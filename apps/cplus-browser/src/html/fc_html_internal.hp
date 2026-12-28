@@ -1,0 +1,116 @@
+/* fc_html_internal.hp — internal contracts shared by the HTML module files.
+ *
+ * Not part of the frozen public surface (fc_html.hp); used by the tokenizer,
+ * tree builder, serializer and XML parser in src/html/.
+ */
+#ifndef FC_HTML_INTERNAL_HP
+#define FC_HTML_INTERNAL_HP
+
+#include <stdint.h>
+#include "../include/fc_html.hp"
+
+/* ---- growable byte buffer ---- */
+typedef struct fc_sbuf {
+    char *data;
+    uint32_t len;
+    uint32_t cap;
+} fc_sbuf;
+
+void fc_sbuf_init(fc_sbuf *b);
+void fc_sbuf_free(fc_sbuf *b);
+int fc_sbuf_reserve(fc_sbuf *b, uint32_t extra);
+int fc_sbuf_append(fc_sbuf *b, const char *s, uint32_t len);
+int fc_sbuf_append_byte(fc_sbuf *b, char c);
+int fc_sbuf_append_utf8(fc_sbuf *b, uint32_t cp);
+int fc_sbuf_lower_append(fc_sbuf *b, unsigned char c);
+char * CPLUS_NULLABLE fc_sbuf_cstr(fc_sbuf *b);
+
+void fc_utf8_encode(uint32_t cp, char out[8], uint32_t *out_len);
+uint32_t fc_utf8_decode_lossy(const unsigned char *src, uint32_t len, char **out, uint32_t *out_len);
+
+/* ---- entities ---- */
+int fc_html_entity_at(const unsigned char *src, uint32_t len, uint32_t pos,
+                      char out[16], uint32_t *out_len, uint32_t *consumed,
+                      int in_attr);
+int fc_html_named_entity(const char *name, uint32_t len, const char **value, uint32_t *value_len);
+int fc_html_is_legacy_entity(const char *name, uint32_t len);
+uint32_t fc_html_decode_numeric_ref(uint32_t code);
+
+/* ---- tokenizer ---- */
+enum {
+    FC_CM_DATA = 0,
+    FC_CM_RCDATA = 1,
+    FC_CM_RAWTEXT = 2,
+    FC_CM_SCRIPT = 3,
+    FC_CM_PLAINTEXT = 4
+};
+
+enum {
+    FC_HTOK_DOCTYPE = 1,
+    FC_HTOK_START = 2,
+    FC_HTOK_END = 3,
+    FC_HTOK_COMMENT = 4,
+    FC_HTOK_TEXT = 5,
+    FC_HTOK_EOF = 6
+};
+
+typedef struct fc_html_rawattr {
+    char *name;
+    uint32_t name_len;
+    char *value;
+    uint32_t value_len;
+} fc_html_rawattr;
+
+typedef struct fc_html_token {
+    int type;
+    char *name;            /* lowercased tag name (start/end) or doctype name */
+    uint32_t name_len;
+    int has_name;
+    int self_closing;
+    int force_quirks;
+    fc_html_rawattr *attrs;
+    uint32_t attr_count;
+    char *text;            /* text or comment bytes */
+    uint32_t text_len;
+} fc_html_token;
+
+typedef struct fc_html_tok {
+    const unsigned char *src;
+    uint32_t len;
+    uint32_t pos;
+    int state;
+    int eof_emitted;
+    char last_start_tag[64];
+    fc_sbuf text;
+    fc_sbuf name;
+    fc_sbuf comment;
+    fc_sbuf attr_name;
+    fc_sbuf attr_value;
+    fc_sbuf doctype;
+    int is_end_tag;
+    int self_closing;
+    int have_attr_name;
+    int attr_has_value;
+    fc_html_rawattr *attrs;
+    uint32_t attr_count;
+    uint32_t attr_cap;
+    char tag_name_buf[64];
+} fc_html_tok;
+
+void fc_html_tok_init(fc_html_tok *t, const unsigned char *src, uint32_t len);
+void fc_html_tok_free(fc_html_tok *t);
+void fc_html_tok_set_content(fc_html_tok *t, int model);
+void fc_html_tok_set_last_start(fc_html_tok *t, const char *tag);
+int fc_html_tok_next(fc_html_tok *t, fc_html_token *out);
+void fc_html_token_init(fc_html_token *tok);
+void fc_html_token_free(fc_html_token *tok);
+
+/* ---- dom internals implemented in src/dom/fc_dom.cp ---- */
+int fc_dom_set_text(fc_document *doc, fc_node_id node, const char *text, uint32_t len);
+int fc_dom_append_text(fc_document *doc, fc_node_id node, const char *text, uint32_t len);
+int fc_dom_insert_before(fc_document *doc, fc_node_id parent, fc_node_id child, fc_node_id ref);
+int fc_dom_reset(fc_document *doc);
+fc_node_id fc_dom_clone_element(fc_document *doc, fc_node_id src_id);
+int fc_dom_set_attr_exact(fc_document *doc, fc_node_id node, const char *name, const char *value);
+
+#endif /* FC_HTML_INTERNAL_HP */
