@@ -28,6 +28,7 @@
 #endif
 #ifdef FC_HAVE_STYLE
 #include "../include/fc_style.hp"
+#include "../style/fc_style_ext.hp"
 #endif
 #ifdef FC_HAVE_LAYOUT
 #include "../include/fc_layout.hp"
@@ -652,6 +653,39 @@ static int fc_cli_is_svg(const unsigned char *bytes, uint32_t len) {
     return 0;
 }
 
+/* Modern pages (viewport meta, external stylesheets, external scripts) are
+ * laid out with browser semantics.  The static Falco snapshot corpus has
+ * none of those markers and keeps the legacy compatibility layout it was
+ * captured with. */
+static int fc_cli_doc_prefers_standards(const fc_document *doc) {
+    uint32_t count;
+    uint32_t i;
+    if (doc == (const fc_document *)0)
+        return 0;
+    count = fc_dom_count(doc);
+    for (i = 0u; i < count; i++) {
+        const fc_node *n = fc_dom_node(doc, i);
+        const char *tag;
+        if (n == (const fc_node *)0 || n->kind != FC_NODE_ELEMENT)
+            continue;
+        tag = fc_dom_tag(doc, i);
+        if (tag == (const char *)0)
+            continue;
+        if (strcmp(tag, "meta") == 0) {
+            const char *name = fc_dom_get_attr(doc, i, "name");
+            if (name != (const char *)0 && strcmp(name, "viewport") == 0)
+                return 1;
+        } else if (strcmp(tag, "link") == 0) {
+            if (fc_dom_get_attr(doc, i, "href") != (const char *)0)
+                return 1;
+        } else if (strcmp(tag, "script") == 0) {
+            if (fc_dom_get_attr(doc, i, "src") != (const char *)0)
+                return 1;
+        }
+    }
+    return 0;
+}
+
 static int fc_cli_load_css(
 #ifdef FC_HAVE_SUBRES
                            fc_subres_ctx *subres,
@@ -745,6 +779,7 @@ static int fc_cli_render_html(const unsigned char *bytes, uint32_t bytes_len,
     float content_h;
     int rc = FC_EXIT_RENDER;
     int dom_ready = 0;
+    int standards = 0;
 #ifdef FC_HAVE_SUBRES
     fc_subres_ctx *subres = (fc_subres_ctx *)0;
 #endif
@@ -805,7 +840,13 @@ static int fc_cli_render_html(const unsigned char *bytes, uint32_t bytes_len,
         fprintf(stderr, "error: failed to assemble CSS\n");
         goto done;
     }
-    fc_css_set_debug_fidelity(1);
+    standards = fc_cli_doc_prefers_standards(&doc);
+#ifdef FC_HAVE_SUBRES
+    if (subres != (fc_subres_ctx *)0 && fc_subres_request_count(subres) > 0)
+        standards = 1;
+#endif
+    fc_style_set_standards(standards);
+    fc_css_set_debug_fidelity(standards == 0 ? 1 : 0);
     if (fc_css_parse(&sheet, &intern, css != (char *)0 ? css : "", css_len,
                      opts->width, opts->height) != 0) {
         fprintf(stderr, "error: CSS parse failed\n");
@@ -821,7 +862,8 @@ static int fc_cli_render_html(const unsigned char *bytes, uint32_t bytes_len,
         fc_subres_prepare_fonts(subres, css != (char *)0 ? css : "", css_len);
     }
 #endif
-    fc_layout_set_debug_fidelity(1);
+    fc_layout_set_debug_fidelity(standards == 0 ? 1 : 0);
+    fc_layout_set_standards(standards);
     if (fc_layout_run(&layout, &doc, &styles, opts->width, opts->height, &intern) != 0) {
         fprintf(stderr, "error: layout failed\n");
         goto done;

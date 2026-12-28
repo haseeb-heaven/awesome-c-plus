@@ -207,6 +207,21 @@ before building, because upstream v1.0.0 routes non-SVG pages through its
 unfinished `html::spec` parser, which drops `<body>` and renders blank. The
 manifest records this as `"binary_patch": "legacy-html-parser"`.
 
+## Real-world layout (standards mode)
+
+The render pipeline runs in **standards mode** for modern pages: documents
+with a `<meta name="viewport">`, an external stylesheet/script, or fetched
+subresources. Standards mode uses browser UA defaults (tables as
+`table`/`table-row`/`table-cell`, `<center>` alignment, `body` margin), real
+inline formatting with wrapping and line boxes, `max-width`/`margin: auto`
+block centering, HTML presentational hints (`bgcolor`, `align`, `width`,
+`colspan`, `valign`) and content-sized table columns with `colspan` support.
+
+Static pages without those markers keep the upstream Falco compatibility
+layout so the 14 golden fixtures stay byte-identical.
+`tests/cplus-browser/test_realworld.py` covers saved snapshots of Hacker News,
+example.com and a table page.
+
 ## Screenshot
 
 ![cplus-browser Wave 0 selftest and CLI](docs/screenshots/cplus-browser/wave0-selftest.png)

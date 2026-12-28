@@ -22,6 +22,7 @@ typedef struct fc_style_ctx {
     uint32_t order;
     fc_computed *slots;
     uint32_t node_cap;
+    int standards;
 } fc_style_ctx;
 
 typedef struct fc_style_winners {
@@ -217,6 +218,45 @@ static void fc_style_apply_svg_size(fc_style_ctx *ctx, fc_node_id id, fc_compute
     }
 }
 
+static void fc_style_apply_presentational(fc_style_ctx *ctx, fc_node_id id, fc_computed *s) {
+    const char *tag = fc_dom_tag(ctx->doc, id);
+    const char *v;
+    fc_color c;
+    if (tag == (const char *)0 || s == (fc_computed *)0)
+        return;
+    v = fc_style_get_attr(ctx->doc, id, "bgcolor");
+    if (v != (const char *)0 && *v != '\0') {
+        if (fc_style_color_value(v, &c) && s->background_color.a <= 0.0f)
+            s->background_color = c;
+    }
+    v = fc_style_get_attr(ctx->doc, id, "align");
+    if (v != (const char *)0 && *v != '\0') {
+        if (strcmp(tag, "table") == 0) {
+            if (fc_style_keyword_eq(v, "center")) {
+                s->margin[1] = FC_MARGIN_AUTO;
+                s->margin[3] = FC_MARGIN_AUTO;
+            }
+        } else if (fc_style_keyword_eq(v, "right")) {
+            s->text_align = 1u;
+        } else if (fc_style_keyword_eq(v, "center")) {
+            s->text_align = 2u;
+        } else if (fc_style_keyword_eq(v, "left")) {
+            s->text_align = 0u;
+        }
+    }
+    if (strcmp(tag, "table") == 0) {
+        const fc_node *n = fc_dom_node(ctx->doc, id);
+        if (n != (const fc_node *)0 && n->parent != FC_NONE_ID) {
+            const char *ptag = fc_dom_tag(ctx->doc, n->parent);
+            if (ptag != (const char *)0 && strcmp(ptag, "center") == 0 &&
+                s->margin[1] > -1.0e8f) {
+                s->margin[1] = FC_MARGIN_AUTO;
+                s->margin[3] = FC_MARGIN_AUTO;
+            }
+        }
+    }
+}
+
 static void fc_style_compute_element(fc_style_ctx *ctx, fc_node_id id, const fc_node *n,
                                      const fc_computed *parent, fc_computed *s) {
     fc_style_cand_list cands;
@@ -243,6 +283,8 @@ static void fc_style_compute_element(fc_style_ctx *ctx, fc_node_id id, const fc_
     fc_style_sort_candidates(&cands);
     fc_style_apply_sorted(ctx, s, parent, &cands);
     fc_style_apply_svg_size(ctx, id, s);
+    if (ctx->standards != 0)
+        fc_style_apply_presentational(ctx, id, s);
     fc_style_cand_free(&cands);
     (void)i;
     (void)win;
@@ -353,6 +395,7 @@ int fc_style_compute(fc_style_set *out, fc_document *doc, fc_stylesheet *author,
     ctx.vh = viewport_h;
     ctx.node_cap = count;
     ctx.slots = (fc_computed *)fc_arena_ptr(&out->computed, 0);
+    ctx.standards = fc_style_standards();
     for (i = 0; i < count; i++) {
         fc_style_default(&ctx.slots[i], doc->intern);
     }

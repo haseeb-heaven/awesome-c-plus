@@ -1002,8 +1002,12 @@ void fc_style_apply_value(fc_intern *t, fc_computed *s, const fc_computed *paren
                 s->margin[side] = parent->margin[side];
                 return;
             }
-            if (initial || fc_style_keyword_eq(value, "auto")) {
+            if (initial) {
                 s->margin[side] = 0.0f;
+                return;
+            }
+            if (fc_style_keyword_eq(value, "auto")) {
+                s->margin[side] = FC_MARGIN_AUTO;
                 return;
             }
             if (fc_style_length_px(value, s->font_size, root_size, (float)vw, (float)vh, &px) == 0)
