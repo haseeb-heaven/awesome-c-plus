@@ -1,0 +1,137 @@
+/* cb_dom.hp — document tree as an arena of nodes addressed by uint32_t.
+ *
+ * Owner: src/dom/cb_dom.cp — Wave 1, stream W1-2 (dom + html).
+ * Consumers: html (tree construction), css (selectors/cascade), extract,
+ * cli. Layout/paint only read `node_of_box` style ids via cb_layout.hp.
+ *
+ * Node ids are indexes into CbDom.nodes; 0 (CB_NODE_NONE) is the null id and
+ * CbDom.nodes[0] is a reserved empty slot. Attributes for node N are the
+ * contiguous slice CbDom.attrs[attr_offset .. attr_offset + attr_count).
+ * Interned ids (`tag`, `ns`, attribute name/value, text) belong to the dom's
+ * own CbIntern table: cb_dom_intern(dom) returns it.
+ */
+#ifndef CB_DOM_HP
+#define CB_DOM_HP
+
+#include <stddef.h>
+#include <stdint.h>
+#include "cb_base.hp"
+
+typedef enum CbNodeType {
+    CB_NT_NONE = 0,
+    CB_NT_DOCUMENT = 1,
+    CB_NT_ELEMENT = 2,
+    CB_NT_TEXT = 3,
+    CB_NT_COMMENT = 4,
+    CB_NT_DOCTYPE = 5,
+    CB_NT_CDATA = 6,
+    CB_NT_PI = 7
+} CbNodeType;
+
+/* CbNode.flags bits. */
+#define CB_NF_MUTATED ((uint32_t)1u)
+#define CB_NF_IN_HTML ((uint32_t)2u)
+#define CB_NF_HIDDEN ((uint32_t)4u)
+
+typedef struct CbAttr {
+    uint32_t name;  /* interned, lowercased for HTML attributes */
+    uint32_t value; /* interned, raw attribute value */
+    uint32_t ns;    /* interned namespace URI/prefix, 0 when none */
+} CbAttr;
+
+typedef struct CbNode {
+    uint32_t type; /* CbNodeType (CB_NT_*) */
+    uint32_t flags;
+    uint32_t parent; /* CB_NODE_NONE for the root */
+    uint32_t first_child;
+    uint32_t last_child;
+    uint32_t next;
+    uint32_t prev;
+    uint32_t tag; /* interned lowercase tag name; 0 for non-elements */
+    uint32_t ns;  /* interned namespace URI prefix; 0 == HTML */
+    uint32_t attr_offset;
+    uint32_t attr_count;
+    uint32_t text; /* interned text for TEXT / COMMENT / CDATA / PI, else 0 */
+    uint32_t child_count;
+} CbNode;
+
+typedef struct CbDom {
+    CbNode *nodes;
+    uint32_t node_count;
+    uint32_t node_capacity;
+    CbAttr *attrs;
+    uint32_t attr_count;
+    uint32_t attr_capacity;
+    uint32_t root; /* document node id */
+    CbIntern intern;
+    const char *source_url; /* optional base URL, not owned (borrowed) */
+    int parsing;            /* non-zero while the tree builder is running */
+} CbDom;
+
+/* Lifecycle.  cb_dom_init returns 0 on success.  cb_dom_drop frees nodes,
+ * attributes and the intern table; the struct is then reusable after init. */
+int cb_dom_init(CbDom *dom);
+void cb_dom_clear(CbDom *dom);
+void cb_dom_drop(CbDom *dom);
+CbIntern *cb_dom_intern(CbDom *dom);
+
+/* Node access.  cb_dom_node returns NULL for CB_NODE_NONE/out-of-range. */
+CPLUS_NULLABLE CbNode *cb_dom_node(CbDom *dom, uint32_t id);
+CPLUS_NULLABLE const CbNode *cb_dom_node_const(const CbDom *dom, uint32_t id);
+
+/* Creation.  New nodes are detached; attach them with cb_dom_append_child or
+ * cb_dom_insert_before.  cb_dom_new_element interns `tag` (ASCII lowercased).
+ * cb_dom_new_text copies `utf8` into the intern table.  All return
+ * CB_NODE_NONE when the arena cannot grow. */
+uint32_t cb_dom_new_node(CbDom *dom, CbNodeType type);
+uint32_t cb_dom_new_element(CbDom *dom, const char *tag);
+uint32_t cb_dom_new_text(CbDom *dom, const char *utf8, size_t len);
+uint32_t cb_dom_new_comment(CbDom *dom, const char *utf8, size_t len);
+uint32_t cb_dom_new_doctype(CbDom *dom, const char *name);
+
+/* Tree surgery.  All of these detach `child` from its current parent first
+ * and return 0 on success, -1 when an id is invalid or a cycle would form. */
+int cb_dom_append_child(CbDom *dom, uint32_t parent, uint32_t child);
+int cb_dom_insert_before(CbDom *dom, uint32_t parent, uint32_t child, uint32_t ref);
+int cb_dom_remove_child(CbDom *dom, uint32_t parent, uint32_t child);
+int cb_dom_detach(CbDom *dom, uint32_t node);
+
+/* Navigation helpers (all tolerate CB_NODE_NONE and return CB_NODE_NONE). */
+uint32_t cb_dom_parent(const CbDom *dom, uint32_t node);
+uint32_t cb_dom_first_child(const CbDom *dom, uint32_t node);
+uint32_t cb_dom_last_child(const CbDom *dom, uint32_t node);
+uint32_t cb_dom_next_sibling(const CbDom *dom, uint32_t node);
+uint32_t cb_dom_prev_sibling(const CbDom *dom, uint32_t node);
+uint32_t cb_dom_next_element(const CbDom *dom, uint32_t node);
+uint32_t cb_dom_prev_element(const CbDom *dom, uint32_t node);
+uint32_t cb_dom_first_element_child(const CbDom *dom, uint32_t node);
+uint32_t cb_dom_last_element_child(const CbDom *dom, uint32_t node);
+int cb_dom_is_element(const CbDom *dom, uint32_t node);
+const char *cb_dom_tag(const CbDom *dom, uint32_t node); /* "" when not element */
+const char *cb_dom_text(const CbDom *dom, uint32_t node); /* "" when absent */
+const char *cb_dom_attr_name(const CbDom *dom, uint32_t node, uint32_t index);
+const char *cb_dom_attr_value_at(const CbDom *dom, uint32_t node, uint32_t index);
+
+/* Attributes.  Names are matched ASCII case-insensitively for HTML. */
+const char *cb_dom_attr(const CbDom *dom, uint32_t node, const char *name);
+int cb_dom_has_attr(const CbDom *dom, uint32_t node, const char *name);
+int cb_dom_set_attr(CbDom *dom, uint32_t node, const char *name, const char *value);
+int cb_dom_remove_attr(CbDom *dom, uint32_t node, const char *name);
+
+/* Serialization helpers (HTML serializer lives in html; text_content here). */
+void cb_dom_text_content(const CbDom *dom, uint32_t node, CbBuf *out);
+uint32_t cb_dom_find_first_tag(const CbDom *dom, uint32_t root, const char *tag);
+uint32_t cb_dom_find_first_id(const CbDom *dom, uint32_t root, const char *id);
+
+/* Growable list of node ids (query results, document order). */
+typedef struct CbNodeList {
+    uint32_t *items;
+    uint32_t count;
+    uint32_t capacity;
+} CbNodeList;
+
+void cb_node_list_init(CbNodeList *list);
+void cb_node_list_drop(CbNodeList *list);
+int cb_node_list_push(CbNodeList *list, uint32_t node);
+
+#endif /* CB_DOM_HP */

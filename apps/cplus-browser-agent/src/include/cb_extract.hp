@@ -1,0 +1,62 @@
+/* cb_extract.hp — text, links, metadata, markdown, tables and selector-spec
+ * extraction from a parsed (and optionally styled) document.
+ *
+ * Owner: src/extract/ — Wave 1, stream W1-8 (extract).
+ * Inputs: CbDom, optional CbStyleTable (visibility/display affect text and
+ * markdown), options. No layout, paint, JS or network needed.
+ */
+#ifndef CB_EXTRACT_HP
+#define CB_EXTRACT_HP
+
+#include <stddef.h>
+#include <stdint.h>
+#include "cb_base.hp"
+#include "cb_dom.hp"
+#include "cb_css.hp"
+
+/* Sentinel selecting the whole document. */
+#define CB_EXTRACT_ALL CB_NODE_NONE
+
+typedef struct CbExtractOpts {
+    uint32_t root;       /* subtree root node id; CB_EXTRACT_ALL == whole doc */
+    const char *base_url;/* absolute-URL resolution for links/images */
+    int main_only;       /* readability-style main content selection */
+    int links;           /* markdown: include link destinations (default 1) */
+    int images;          /* markdown: include images (default 1) */
+    int prefer_markdown; /* CLI hint, does not affect extraction itself */
+} CbExtractOpts;
+
+void cb_extract_opts_init(CbExtractOpts *opts);
+
+/* Each function appends its output to `out` (clearing it first) and returns
+ * 0 on success, -1 on allocation failure. `text` has no added final newline;
+ * `markdown` ends with one newline unless empty. */
+int cb_extract_text(const CbDom *dom, const CbStyleTable *styles, const CbExtractOpts *opts,
+                    CbBuf *out);
+int cb_extract_markdown(const CbDom *dom, const CbStyleTable *styles, const CbExtractOpts *opts,
+                        CbBuf *out);
+/* JSON array of {url, text, rel, internal} in flattened document order. */
+int cb_extract_links(const CbDom *dom, const CbStyleTable *styles, const CbExtractOpts *opts,
+                     CbBuf *out);
+/* JSON object: title, description, canonical, language, author, published,
+ * modified, robots, open_graph, twitter, icons, feeds, alternates, json_ld,
+ * microdata (same keys and order as upstream). */
+int cb_extract_metadata(const CbDom *dom, CbBuf *out);
+/* Tables as JSON (2-D array of cell strings) or CSV (comma, doubled quotes,
+ * CRLF, empty line between tables). `format` is "json" or "csv". */
+int cb_extract_tables(const CbDom *dom, const CbStyleTable *styles, const CbExtractOpts *opts,
+                      const char *format, CbBuf *out);
+/* Selector-driven extraction from a JSON spec (see upstream docs/extract.md):
+ * field -> selector string, or object {selector, attr, all, type, regex,
+ * group, replace, absolute}, with nested `fields`. Output is JSON. */
+int cb_extract_spec(const CbDom *dom, const CbStyleTable *styles, const char *spec_json,
+                    CbBuf *out);
+
+/* Shared helpers available to the CLI and to other streams. */
+/* Finds the readability main-content node (CB_NODE_NONE when none). */
+uint32_t cb_extract_main_node(const CbDom *dom, const CbStyleTable *styles);
+/* Resolves `href` against `base_url` into `out` (cleared first); returns 0 on
+ * success. Relative hrefs with no base are copied unchanged. */
+int cb_extract_resolve_url(const char *base_url, const char *href, CbBuf *out);
+
+#endif /* CB_EXTRACT_HP */

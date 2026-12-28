@@ -1,0 +1,23 @@
+/* fc_svg.hp — frozen contract: SVG parser and renderer (Wave 1).
+ *
+ * Supports standalone .svg / .svgz documents and inline <svg> subtrees:
+ * paths (M/L/H/V/C/S/Q/T/A/Z), rect/circle/ellipse/line/polyline/polygon,
+ * fill/stroke, linear and radial gradients, transforms, <use href>, viewBox
+ * and basic text. */
+#ifndef FC_SVG_HP
+#define FC_SVG_HP
+
+#include <stdint.h>
+#include "fc_base.hp"
+#include "fc_canvas.hp"
+
+typedef struct fc_svg_doc fc_svg_doc;
+
+fc_svg_doc *fc_svg_parse(const char *xml, uint32_t len);
+void fc_svg_drop(fc_svg_doc *doc);
+int fc_svg_size(const fc_svg_doc *doc, float *out_w, float *out_h);
+int fc_svg_render(const fc_svg_doc *doc, fc_canvas *canvas, const fc_rect *viewport);
+/* Gzip-compressed .svgz helper (delegates to fc_net inflate). */
+int fc_svg_gunzip(const unsigned char *data, uint32_t len, unsigned char **out, uint32_t *out_len);
+
+#endif /* FC_SVG_HP */

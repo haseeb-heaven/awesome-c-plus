@@ -1,0 +1,19 @@
+/* fc_png.hp — frozen contract: from-scratch PNG encoder (Wave 1).
+ *
+ * Encoder: RGBA8 -> PNG (zlib stream, CRC32, deterministic output, filter
+ * selection per scanline).  The decoder lives behind fc_image.hp. */
+#ifndef FC_PNG_HP
+#define FC_PNG_HP
+
+#include <stdint.h>
+#include "fc_base.hp"
+#include "fc_canvas.hp"
+
+/* Encode canvas pixels to a PNG byte buffer owned by the caller (free()). */
+int fc_png_encode(const fc_canvas *c, unsigned char **out_bytes, uint32_t *out_len);
+/* Encode and write to a path; returns 0 on success. */
+int fc_png_write(const fc_canvas *c, const char *path);
+/* CRC32 helper (poly 0xEDB88320). */
+uint32_t fc_png_crc32(const unsigned char *data, uint32_t len);
+
+#endif /* FC_PNG_HP */

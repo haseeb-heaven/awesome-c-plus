@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Nested lists</title>
+<style>
+  body { margin: 16px; background: #ffffff; color: #24292f; }
+  ul, ol { margin: 6px 0; padding-left: 26px; }
+  li { font-size: 14px; line-height: 22px; }
+  .inline-block-demo span { display: inline-block; width: 64px; height: 32px; margin: 4px; background: #ddf4ff; border: 1px solid #54aeff; text-align: center; }
+</style>
+</head>
+<body>
+  <h1>Nested lists</h1>
+  <ul>
+    <li>Top level item
+      <ul>
+        <li>Nested item A</li>
+        <li>Nested item B
+          <ol>
+            <li>Ordered child 1</li>
+            <li>Ordered child 2</li>
+          </ol>
+        </li>
+      </ul>
+    </li>
+    <li>Top level item two</li>
+  </ul>
+  <ol>
+    <li>First ordered</li>
+    <li>Second ordered</li>
+    <li>Third ordered</li>
+  </ol>
+  <div class="inline-block-demo">
+    <span>a</span><span>b</span><span>c</span><span>d</span><span>e</span>
+  </div>
+</body>
+</html>

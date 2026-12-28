@@ -1,0 +1,44 @@
+/* fc_html.hp — frozen contract: HTML5 tokenizer, tree builder, encoding,
+ * entity decoder and serializer (Wave 1).
+ *
+ * fc_html_parse() follows WHATWG 13.2: 80 tokenizer states, 22 insertion
+ * modes, adoption agency, foster parenting, template contents.  Input is raw
+ * bytes plus an optional content-type charset; the parser sniffs BOM,
+ * <meta charset> and falls back to UTF-8.
+ */
+#ifndef FC_HTML_HP
+#define FC_HTML_HP
+
+#include <stdint.h>
+#include "fc_base.hp"
+#include "fc_dom.hp"
+
+#define FC_HTML_TOKENIZER_STATES 80
+#define FC_HTML_INSERTION_MODES 22
+
+typedef struct fc_html_error {
+    uint32_t line;
+    uint32_t column;
+    const char *message;
+} fc_html_error;
+
+/* Decode raw page bytes into UTF-8 using BOM / content-type / <meta>. */
+int fc_html_decode(const unsigned char *bytes, uint32_t len, const char *content_type,
+                   char **out_utf8, uint32_t *out_len);
+/* Parse an HTML byte stream into a document owned by doc. */
+int fc_html_parse(fc_document *doc, const unsigned char *bytes, uint32_t len,
+                  const char *content_type, fc_html_error *err);
+/* Parse a fragment for innerHTML context. */
+int fc_html_parse_fragment(fc_document *doc, const char *context_tag,
+                           const unsigned char *bytes, uint32_t len,
+                           fc_node_id *out_fragment);
+/* innerHTML/outerHTML serialization into an arena buffer. */
+uint32_t fc_html_serialize(const fc_document *doc, fc_node_id node, fc_arena *out);
+/* Decode named/numeric character references ("&amp;" -> "&"). */
+uint32_t fc_html_decode_entities(const char *src, uint32_t len, char *out, uint32_t cap);
+/* Extract <style> element text (used by the CLI --css merge). */
+uint32_t fc_html_collect_style(const fc_document *doc, char *out, uint32_t cap);
+/* Strict XML/XHTML fragment parse (for standalone .svg input). */
+int fc_html_parse_xml(fc_document *doc, const char *src, uint32_t len);
+
+#endif /* FC_HTML_HP */

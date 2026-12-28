@@ -1,0 +1,27 @@
+/* fc_webruntime.hp — frozen contract: page runtime (Wave 2).
+ *
+ * fetch()/XHR + Promise integration, the event loop (task and microtask
+ * queues, setTimeout/setInterval/requestAnimationFrame), HTTP/2 client,
+ * WebGL headless context, media source/EME/video stubs. */
+#ifndef FC_WEBRUNTIME_HP
+#define FC_WEBRUNTIME_HP
+
+#include <stdint.h>
+#include "fc_base.hp"
+#include "fc_js.hp"
+#include "fc_net.hp"
+
+typedef struct fc_event_loop fc_event_loop;
+
+fc_event_loop *fc_event_loop_new(fc_js_vm *vm);
+void fc_event_loop_drop(fc_event_loop *loop);
+int fc_event_loop_queue_task(fc_event_loop *loop, void (*fn)(void *), void *arg);
+int fc_event_loop_queue_microtask(fc_event_loop *loop, void (*fn)(void *), void *arg);
+int fc_event_loop_add_timer(fc_event_loop *loop, int64_t due_ms, int repeat_ms, fc_js_value callback);
+/* Run queued tasks/timers until the loop is idle or deadline_ms passes. */
+int fc_event_loop_run(fc_event_loop *loop, int64_t deadline_ms);
+int fc_webruntime_register_fetch(fc_js_vm *vm, fc_event_loop *loop, fc_cookie_jar *jar);
+int fc_webruntime_register_xhr(fc_js_vm *vm, fc_event_loop *loop);
+int fc_webruntime_register_webgl(fc_js_vm *vm);
+
+#endif /* FC_WEBRUNTIME_HP */

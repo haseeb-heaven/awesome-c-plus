@@ -1,0 +1,270 @@
+/* cb_layout_internal.hp — private contract shared by the Wave 1 layout
+ * translation units (box, block, inline, flex, pos). Not a public header:
+ * only src/layout/*.cp include it.
+ */
+#ifndef CB_LAYOUT_INTERNAL_HP
+#define CB_LAYOUT_INTERNAL_HP
+
+#include <stddef.h>
+#include <stdint.h>
+#include "../include/cb_layout.hp"
+
+/* Sentinel for "auto" lengths (no NaN dependency). */
+#define CB_LEN_AUTO (-1.0e30f)
+#define CB_LEN_HUGE (1.0e20f)
+
+/* Display classification used by the layout algorithms. The public box type
+ * still records CB_BOX_* / positioned types; `disp` records what the box's
+ * contents are. */
+enum {
+    CB_DISP_BLOCK = 0,
+    CB_DISP_INLINE = 1,
+    CB_DISP_INLINE_BLOCK = 2,
+    CB_DISP_FLEX = 3,
+    CB_DISP_IMAGE = 4,
+    CB_DISP_TEXT = 5,
+    CB_DISP_NONE = 6
+};
+
+enum {
+    CB_POS_STATIC = 0,
+    CB_POS_RELATIVE = 1,
+    CB_POS_ABSOLUTE = 2,
+    CB_POS_FIXED = 3
+};
+
+enum {
+    CB_WS_NORMAL = 0,
+    CB_WS_NOWRAP = 1,
+    CB_WS_PRE = 2,
+    CB_WS_PRE_WRAP = 3,
+    CB_WS_PRE_LINE = 4
+};
+
+enum {
+    CB_TA_LEFT = 0,
+    CB_TA_CENTER = 1,
+    CB_TA_RIGHT = 2,
+    CB_TA_JUSTIFY = 3
+};
+
+enum {
+    CB_VA_BASELINE = 0,
+    CB_VA_TOP = 1,
+    CB_VA_MIDDLE = 2,
+    CB_VA_BOTTOM = 3
+};
+
+enum {
+    CB_FLEX_ROW = 0,
+    CB_FLEX_ROW_REVERSE = 1,
+    CB_FLEX_COLUMN = 2,
+    CB_FLEX_COLUMN_REVERSE = 3
+};
+
+enum {
+    CB_JUSTIFY_START = 0,
+    CB_JUSTIFY_END = 1,
+    CB_JUSTIFY_CENTER = 2,
+    CB_JUSTIFY_SPACE_BETWEEN = 3,
+    CB_JUSTIFY_SPACE_AROUND = 4,
+    CB_JUSTIFY_SPACE_EVENLY = 5
+};
+
+enum {
+    CB_ALIGN_STRETCH = 0,
+    CB_ALIGN_START = 1,
+    CB_ALIGN_END = 2,
+    CB_ALIGN_CENTER = 3,
+    CB_ALIGN_BASELINE = 4
+};
+
+typedef struct CbProps {
+    uint32_t display;
+    uint32_t position;
+    uint32_t width;
+    uint32_t height;
+    uint32_t min_width;
+    uint32_t max_width;
+    uint32_t min_height;
+    uint32_t max_height;
+    uint32_t margin_top;
+    uint32_t margin_right;
+    uint32_t margin_bottom;
+    uint32_t margin_left;
+    uint32_t padding_top;
+    uint32_t padding_right;
+    uint32_t padding_bottom;
+    uint32_t padding_left;
+    uint32_t border_top_width;
+    uint32_t border_right_width;
+    uint32_t border_bottom_width;
+    uint32_t border_left_width;
+    uint32_t box_sizing;
+    uint32_t font_family;
+    uint32_t font_size;
+    uint32_t font_weight;
+    uint32_t font_style;
+    uint32_t line_height;
+    uint32_t white_space;
+    uint32_t text_align;
+    uint32_t vertical_align;
+    uint32_t flex_direction;
+    uint32_t flex_wrap;
+    uint32_t justify_content;
+    uint32_t align_items;
+    uint32_t align_content;
+    uint32_t flex_grow;
+    uint32_t flex_shrink;
+    uint32_t flex_basis;
+    uint32_t align_self;
+    uint32_t order;
+    uint32_t gap;
+    uint32_t row_gap;
+    uint32_t column_gap;
+    uint32_t top;
+    uint32_t right;
+    uint32_t bottom;
+    uint32_t left;
+    uint32_t overflow;
+    uint32_t overflow_x;
+    uint32_t overflow_y;
+} CbProps;
+
+typedef struct CbBoxStyle {
+    float margin[4]; /* top right bottom left */
+    uint8_t margin_auto[4];
+    float padding[4];
+    float border[4];
+    float width; /* CB_LEN_AUTO == auto */
+    float width_pct;
+    float height;
+    float height_pct;
+    float min_w;
+    float max_w;
+    float min_h;
+    float max_h;
+    float top;
+    float top_pct;
+    float right;
+    float right_pct;
+    float bottom;
+    float bottom_pct;
+    float left;
+    float left_pct;
+    uint8_t position;
+    uint8_t disp;
+    uint8_t is_bfc;
+    uint8_t box_sizing; /* 0 content-box, 1 border-box */
+    uint8_t overflow_x; /* 0 visible, 1 hidden, 2 scroll/auto */
+    uint8_t overflow_y;
+    /* inherited text properties */
+    float font_size;
+    int font_weight;
+    CbFontId font;
+    CbFontMetrics fm;
+    float line_height;
+    uint8_t white_space;
+    uint8_t text_align;
+    uint8_t vertical_align;
+    /* flex container / item */
+    uint8_t flex_direction;
+    uint8_t justify;
+    uint8_t align_items;
+    uint8_t align_self; /* 0..4, 255 == auto */
+    float flex_grow;
+    float flex_shrink;
+    float flex_basis; /* CB_LEN_AUTO == auto/content */
+    float row_gap;
+    float column_gap;
+    /* replaced intrinsic size */
+    float img_w;
+    float img_h;
+    float img_attr_w;
+    float img_attr_h;
+    uint8_t has_img_intrinsic;
+    uint8_t inline_level;
+    /* layout scratch */
+    float static_x;
+    float static_y;
+    uint8_t is_inline_box;
+} CbBoxStyle;
+
+typedef struct CbLayoutCtx {
+    CbLayout *layout;
+    const CbDom *dom;
+    const CbStyleTable *styles;
+    CbFontDb *fonts;
+    CbViewport viewport;
+    CbImageLoader load_image;
+    void *loader_ctx;
+    CbProps props;
+    CbBoxStyle *bstyles;
+    uint32_t bstyle_capacity;
+    CbTextRun *runs;
+    uint32_t run_count;
+    uint32_t run_capacity;
+    uint32_t *abspos;
+    uint32_t abspos_count;
+    uint32_t abspos_capacity;
+    uint8_t *laid_out;
+    uint32_t laid_out_capacity;
+    int in_measure;
+} CbLayoutCtx;
+
+/* Resolve length properties. */
+float cb_lay_style_len(CbLayoutCtx *ctx, uint32_t node, uint32_t prop, float pct_base,
+                       float fallback);
+int cb_lay_parse_number(const char *raw, float *out);
+void cb_lay_trim_copy(const char *raw, char *dst, size_t cap);
+
+/* Box arena. */
+uint32_t cb_lay_new_box(CbLayoutCtx *ctx, uint32_t type, uint32_t node, uint32_t parent);
+void cb_lay_append_box(CbLayoutCtx *ctx, uint32_t parent, uint32_t child);
+CPLUS_NULLABLE CbBox *cb_lay_box(CbLayoutCtx *ctx, uint32_t idx);
+CPLUS_NULLABLE CbBoxStyle *cb_lay_bstyle(CbLayoutCtx *ctx, uint32_t idx);
+
+/* Styles. */
+void cb_lay_style_from_node(CbLayoutCtx *ctx, CbBoxStyle *st, uint32_t style_node);
+void cb_lay_style_inherit_text(CbLayoutCtx *ctx, CbBoxStyle *st, uint32_t parent_box);
+uint8_t cb_lay_style_node_for(CbLayoutCtx *ctx, uint32_t node);
+
+/* Text measurement and runs. */
+float cb_lay_measure_text(CbLayoutCtx *ctx, CbFontId font, float size, const char *s, int len);
+void cb_lay_add_run(CbLayoutCtx *ctx, const CbTextRun *run);
+
+/* Geometry helpers. */
+void cb_lay_set_skeleton(CbLayoutCtx *ctx, uint32_t box, float border_x, float border_y,
+                         float content_w, float content_h);
+void cb_lay_shift_subtree(CbLayoutCtx *ctx, uint32_t box, float dx, float dy);
+void cb_lay_resolve_replaced(CbLayoutCtx *ctx, uint32_t box, float cb_w, float *out_content_w,
+                             float *out_content_h);
+
+/* Flow layout (cb_layout_block.cp). */
+void cb_lay_layout_box_at(CbLayoutCtx *ctx, uint32_t box, float x, float y, float cb_w);
+void cb_lay_layout_forced(CbLayoutCtx *ctx, uint32_t box, float border_x, float border_y,
+                          float content_w, int force_h, float content_h);
+void cb_lay_layout_contents(CbLayoutCtx *ctx, uint32_t box, int force_h, float forced_h);
+void cb_lay_block_children(CbLayoutCtx *ctx, uint32_t box, int height_fixed);
+float cb_lay_eff_mt(CbLayoutCtx *ctx, uint32_t box);
+float cb_lay_eff_mb(CbLayoutCtx *ctx, uint32_t box);
+float cb_lay_intrinsic_width(CbLayoutCtx *ctx, uint32_t box, float avail);
+float cb_lay_outer_h(CbLayoutCtx *ctx, uint32_t box);
+
+/* Inline formatting (cb_layout_inline.cp). */
+void cb_lay_inline_context(CbLayoutCtx *ctx, uint32_t box);
+float cb_lay_inline_max_content(CbLayoutCtx *ctx, uint32_t box);
+void cb_lay_finalize_inline_boxes(CbLayoutCtx *ctx, uint32_t box);
+
+/* Flex (cb_layout_flex.cp). */
+void cb_lay_flex_container(CbLayoutCtx *ctx, uint32_t box);
+
+/* Positioned boxes (cb_layout_pos.cp). */
+void cb_lay_abspos_pass(CbLayoutCtx *ctx);
+void cb_lay_apply_relative(CbLayoutCtx *ctx, uint32_t box);
+void cb_lay_record_abspos(CbLayoutCtx *ctx, uint32_t box);
+
+/* Scroll bounds (cb_layout_block.cp). */
+float cb_lay_compute_scroll(CbLayoutCtx *ctx, uint32_t box);
+
+#endif /* CB_LAYOUT_INTERNAL_HP */

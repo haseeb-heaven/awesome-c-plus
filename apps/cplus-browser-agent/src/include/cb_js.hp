@@ -1,0 +1,45 @@
+/* cb_js.hp — JavaScript engine and DOM bindings (Wave 3; NOT part of
+ * Wave 1 or Wave 2). Declared now only to freeze the boundary so later
+ * streams do not reshape the pipeline.
+ *
+ * Owner (later): src/js/ and src/web/ — Wave 3.
+ *
+ * Capability rule: `js`/`web` never include OS socket or file headers. All
+ * page-initiated I/O goes through cb_net_* (cb_net_http.hp), all timers and
+ * clocks go through the host callbacks below.
+ */
+#ifndef CB_JS_HP
+#define CB_JS_HP
+
+#include <stddef.h>
+#include <stdint.h>
+#include "cb_base.hp"
+#include "cb_dom.hp"
+
+typedef struct CbJsEngine CbJsEngine;
+
+typedef struct CbJsHost {
+    void *ctx;
+    /* Millisecond clock injected into Date/performance; deterministic with
+     * --clock-ms. */
+    int64_t (*now_ms)(void *ctx);
+    /* Called when a script mutates the DOM (Wave 3 restyle hook). */
+    void (*dom_mutated)(void *ctx, uint32_t node);
+} CbJsHost;
+
+typedef struct CbJsResult {
+    int ok;        /* 1 == script ran without an uncaught exception */
+    int is_undefined;
+    int is_json;   /* 1 when `text` holds a JSON serialization */
+    CbBuf text;    /* UTF-8 result or exception message */
+} CbJsResult;
+
+int cb_js_engine_create(CbJsEngine **out, const CbJsHost *host);
+void cb_js_engine_destroy(CbJsEngine *engine);
+/* Attach a parsed document as `window`/`document`. */
+int cb_js_attach_document(CbJsEngine *engine, CbDom *dom);
+/* Evaluate `source` as a script; fills `result` (caller drops result.text). */
+int cb_js_eval(CbJsEngine *engine, const char *source, size_t len, CbJsResult *result);
+void cb_js_result_drop(CbJsResult *result);
+
+#endif /* CB_JS_HP */

@@ -1,0 +1,169 @@
+/* fc_font_internal.hp — private definitions shared by src/fonts/.
+ *
+ * Not part of the frozen contract: only ../include/fc_fonts.hp is public.
+ * fc_font_face is the internal face record behind fc_font_db.faces; the
+ * sfnt, cmap, glyf, raster, metrics and db units share it without exposing
+ * internals to the rest of the browser.
+ */
+#ifndef FC_FONT_INTERNAL_HP
+#define FC_FONT_INTERNAL_HP
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+#include "../include/fc_fonts.hp"
+
+typedef struct fc_font_table {
+    uint32_t offset; /* byte offset in the file */
+    uint32_t length; /* byte length, clamped to the file size */
+} fc_font_table;
+
+typedef struct fc_font_face fc_font_face;
+
+struct fc_font_face {
+    char *path;            /* owned; NULL for a synthetic face */
+    uint8_t *data;         /* lazily loaded file bytes, owned */
+    size_t data_size;
+    int data_loaded;       /* 0 = not yet, 1 = loaded, -1 = load failed */
+    int parsed;            /* metadata (tables, names, metrics) is ready */
+    uint32_t base;         /* sfnt offset inside the file (TTC member) */
+    fc_font_table cmap;
+    fc_font_table head;
+    fc_font_table hhea;
+    fc_font_table hmtx;
+    fc_font_table maxp;
+    fc_font_table os2;
+    fc_font_table name;
+    fc_font_table post;
+    fc_font_table loca;
+    fc_font_table glyf;
+    fc_font_table kern;
+    uint32_t cmap_at;      /* selected cmap subtable file offset */
+    uint32_t cmap_fmt;
+    int symbol;            /* (3,0) symbol cmap: low chars live at U+F000 */
+    uint32_t upem;
+    uint32_t num_glyphs;
+    uint32_t num_hmetrics;
+    int loca_long;
+    uint32_t weight;       /* 100..900 */
+    int italic;
+    int monospace;
+    char *family;          /* owned */
+    char *style;           /* owned */
+    char *full_name;       /* owned */
+    char *postscript;      /* owned */
+    int32_t ascent_units;  /* font units, positive up */
+    int32_t descent_units; /* font units, positive down */
+    int32_t line_gap_units;
+    int32_t x_height_units;
+    int32_t cap_height_units;
+    int32_t underline_pos_units;
+    int32_t underline_size_units;
+};
+
+/* Glyph bitmap cache entry (fc_font_db.glyph_cache). */
+typedef struct fc_glyph_cache_entry {
+    uint32_t font;
+    uint32_t gid;
+    uint32_t size_key;     /* float bits of the pixel size */
+    uint32_t w;
+    uint32_t h;
+    int32_t left;
+    int32_t top;
+    float advance;
+    unsigned char *alpha;  /* owned, w*h */
+} fc_glyph_cache_entry;
+
+typedef struct fc_glyph_cache {
+    fc_glyph_cache_entry *entries;
+    uint32_t count;
+    uint32_t cap;
+    int scanned;           /* 1 after the system font directories/CT were read */
+} fc_glyph_cache;
+
+/* Glyph outline path in pixel units: y grows downward, origin at the pen
+ * position on the baseline.  Quadratic segments are TrueType off-curve
+ * control points. */
+enum {
+    FC_PATH_MOVE = 0,
+    FC_PATH_LINE = 1,
+    FC_PATH_QUAD = 2,
+    FC_PATH_CLOSE = 3
+};
+
+typedef struct fc_path_point {
+    float x;
+    float y;
+} fc_path_point;
+
+typedef struct fc_path {
+    uint8_t *verbs;
+    uint32_t verb_count;
+    uint32_t verb_cap;
+    fc_path_point *points;
+    uint32_t point_count;
+    uint32_t point_cap;
+} fc_path;
+
+static inline uint16_t fc_font_u16(const uint8_t *p) {
+    return (uint16_t)(((uint32_t)p[0] << 8) | (uint32_t)p[1]);
+}
+
+static inline int16_t fc_font_i16(const uint8_t *p) {
+    return (int16_t)fc_font_u16(p);
+}
+
+static inline uint32_t fc_font_u32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static inline int16_t fc_font_i16_at(const uint8_t *d, size_t size, size_t at) {
+    if (at + 2 > size) return 0;
+    return fc_font_i16(d + at);
+}
+
+static inline uint16_t fc_font_u16_at(const uint8_t *d, size_t size, size_t at) {
+    if (at + 2 > size) return 0;
+    return fc_font_u16(d + at);
+}
+
+static inline uint32_t fc_font_u32_at(const uint8_t *d, size_t size, size_t at) {
+    if (at + 4 > size) return 0;
+    return fc_font_u32(d + at);
+}
+
+static inline uint8_t fc_font_u8_at(const uint8_t *d, size_t size, size_t at) {
+    if (at + 1 > size) return 0;
+    return d[at];
+}
+
+/* ---- cross-module helpers (implemented in the listed .cp file) ---- */
+
+/* fc_font_sfnt.cp */
+CPLUS_NULLABLE char *fc_font_strdup(const char *s);
+int fc_font_read_file(const char *path, uint8_t **out, size_t *out_size);
+int fc_font_file_offsets(const uint8_t *data, size_t size, uint32_t *out, int cap);
+int fc_font_face_parse(fc_font_face *face);
+int fc_font_face_ensure(fc_font_face *face);
+void fc_font_face_unload(fc_font_face *face);
+void fc_font_face_free(fc_font_face *face);
+void fc_font_fold_key(const char *in, char *out, size_t cap);
+
+/* fc_font_cmap.cp */
+uint32_t fc_font_cmap_raw(const fc_font_face *face, uint32_t at, uint32_t fmt, uint32_t cp);
+uint32_t fc_font_face_glyph(const fc_font_face *face, uint32_t cp);
+
+/* fc_font_glyf.cp */
+int fc_font_glyf_path(const fc_font_face *face, uint32_t gid, float scale, fc_path *out);
+int fc_font_glyf_bbox(const fc_font_face *face, uint32_t gid, int32_t box[4]);
+
+/* fc_font_metrics.cp */
+int32_t fc_font_advance_units(const fc_font_face *face, uint32_t gid);
+int32_t fc_font_lsb_units(const fc_font_face *face, uint32_t gid);
+int fc_font_kern_units(const fc_font_face *face, uint32_t left, uint32_t right);
+
+/* fc_font_raster.cp */
+int fc_font_rasterize_path(const fc_path *path, fc_glyph_bitmap *out);
+
+#endif /* FC_FONT_INTERNAL_HP */

@@ -1,0 +1,160 @@
+/* cb_css.hp — CSS tokenizer/parser, selector engine, media queries, UA
+ * stylesheet, cascade and computed values.
+ *
+ * Owners (split in two streams):
+ *   W1-3 css-parse:   src/css/cb_css_token.cp, cb_css_parse.cp,
+ *                     cb_css_selector.cp, cb_css_media.cp, cb_css_ua.cp
+ *   W1-4 css-cascade: src/css/cb_css_cascade.cp, cb_css_values.cp
+ *
+ * Representation choices (frozen for Wave 1):
+ *   - A stylesheet is a flat array of rules plus flat arrays of declarations
+ *     and selectors; selector text and declaration values live in the
+ *     stylesheet's CbArena (offset + length slices, not interned, because
+ *     they are parsed once and consumed by the cascade).
+ *   - Computed styles are held in an opaque CbStyleTable owned by the cascade
+ *     (cb_css_cascade.cp). Consumers read them with the typed getters below,
+ *     passing interned property ids obtained from the dom's CbIntern:
+ *         uint32_t p = cb_intern_get(cb_dom_intern(dom), "width");
+ *         float w = cb_style_len(styles, node, p, 0.0f);
+ *   - Lengths returned by getters are resolved to CSS px; percentages that
+ *     cannot be resolved without a containing block are returned as the
+ *     fallback unless the caller uses the *_pct variant.
+ */
+#ifndef CB_CSS_HP
+#define CB_CSS_HP
+
+#include <stddef.h>
+#include <stdint.h>
+#include "cb_base.hp"
+#include "cb_dom.hp"
+
+/* Rule origins, low to high precedence. */
+typedef enum CbOrigin {
+    CB_ORIGIN_UA = 0,
+    CB_ORIGIN_USER = 1,
+    CB_ORIGIN_AUTHOR = 2,
+    CB_ORIGIN_INLINE = 3
+} CbOrigin;
+
+/* CbCssDecl.flags bits. */
+#define CB_DECL_IMPORTANT ((uint32_t)1u)
+#define CB_DECL_INVALID ((uint32_t)2u)
+
+/* CbSelector.flags bits. */
+#define CB_SEL_PSEUDO_ELEMENT ((uint32_t)1u)
+#define CB_SEL_INVALID ((uint32_t)2u)
+
+typedef struct CbCssDecl {
+    uint32_t prop;  /* interned lowercase property name */
+    uint32_t value; /* interned raw value text, trimmed */
+    uint32_t flags; /* CB_DECL_* */
+} CbCssDecl;
+
+typedef struct CbSelector {
+    uint32_t offset;      /* byte offset into CbStylesheet.arena */
+    uint32_t length;      /* byte length of the selector text */
+    uint32_t specificity; /* (a << 20) | (b << 10) | c, like upstream */
+    uint32_t flags;       /* CB_SEL_* */
+} CbSelector;
+
+typedef struct CbCssRule {
+    uint32_t selector_offset; /* first index into CbStylesheet.selectors */
+    uint32_t selector_count;
+    uint32_t decl_offset; /* first index into CbStylesheet.decls */
+    uint32_t decl_count;
+    uint32_t origin;   /* CbOrigin */
+    uint32_t order;    /* source order; assigned monotonically by the parser */
+    uint32_t media;    /* interned media query text, 0 == all */
+} CbCssRule;
+
+typedef struct CbStylesheet {
+    CbArena arena; /* selector text bytes */
+    CbCssRule *rules;
+    uint32_t rule_count;
+    uint32_t rule_capacity;
+    CbCssDecl *decls;
+    uint32_t decl_count;
+    uint32_t decl_capacity;
+    CbSelector *selectors;
+    uint32_t selector_count;
+    uint32_t selector_capacity;
+    CbIntern *intern; /* borrowed from the document */
+    uint32_t origin;  /* default CbOrigin for parsed rules */
+    uint32_t next_order;
+    int has_errors;
+} CbStylesheet;
+
+typedef struct CbMediaEnv {
+    float width;  /* viewport width in CSS px */
+    float height; /* viewport height in CSS px */
+    float dpr;    /* device pixel ratio, >= 0.1 */
+    int dark;     /* prefers-color-scheme: dark */
+    int print;    /* print media */
+    int reduced_motion;
+} CbMediaEnv;
+
+/* ---- stylesheet lifecycle and parsing (W1-3) ---- */
+void cb_css_media_env_default(CbMediaEnv *env);
+int cb_css_stylesheet_init(CbStylesheet *sheet, CbIntern *intern, uint32_t origin);
+void cb_css_stylesheet_drop(CbStylesheet *sheet);
+/* Parse a stylesheet. Returns 0 on success (even with recoverable syntax
+ * errors; sheet->has_errors is set), -1 on allocation failure. */
+int cb_css_parse(CbStylesheet *sheet, const char *text, size_t len);
+/* Parse an inline `style` attribute into declarations appended to `sheet`
+ * as one rule with a synthetic selector. Returns the rule index or -1. */
+int cb_css_parse_inline(CbStylesheet *sheet, const char *text, size_t len);
+
+/* ---- selectors (W1-3) ---- */
+/* Parse one selector list entry into `out`. Returns 0 on success, -1 when
+ * invalid (out->flags gets CB_SEL_INVALID). `out->offset/length` point into
+ * `text`, which must outlive the selector unless copied by the caller. */
+int cb_css_selector_parse(CbSelector *out, const char *text, size_t len);
+/* Match `selector` against `node` in `dom`. Returns 1 on match, 0 otherwise.
+ * When `out_specificity` is non-NULL it receives the specificity. */
+int cb_css_selector_matches(const CbDom *dom, uint32_t node, const CbSelector *selector,
+                            uint32_t *out_specificity);
+/* Convenience: parse `selector_text` and run it over the subtree rooted at
+ * `root` (CB_NODE_NONE == dom->root). Matches are appended to `out` in
+ * document order (pre-order). Returns the number of matches, or -1 when the
+ * selector is invalid. */
+int cb_css_select_all(const CbDom *dom, uint32_t root, const char *selector_text,
+                      CbNodeList *out);
+/* First match for `selector_text` under `root`, or CB_NODE_NONE. */
+uint32_t cb_css_select_first(const CbDom *dom, uint32_t root, const char *selector_text);
+
+/* ---- media queries and UA sheet (W1-3) ---- */
+int cb_css_media_matches(const char *query, size_t len, const CbMediaEnv *env);
+const char *cb_css_ua_stylesheet(void);
+
+/* ---- cascade and computed values (W1-4) ---- */
+typedef struct CbStyleTable CbStyleTable; /* opaque, owned by cb_css_cascade.cp */
+
+int cb_style_table_init(CbStyleTable *table, const CbDom *dom);
+void cb_style_table_drop(CbStyleTable *table);
+/* Compute styles for every node in `dom` from `sheets[0..sheet_count)`.
+ * Returns 0 on success. `sheets` may be NULL. */
+int cb_cascade_compute(CbStyleTable *table, const CbDom *dom, const CbStylesheet *const *sheets,
+                       uint32_t sheet_count, const CbMediaEnv *env);
+
+/* Typed getters. All return 0 / the fallback when the node has no value.
+ * `prop` is an interned property name id (cb_intern_get). */
+int cb_style_has(const CbStyleTable *table, uint32_t node, uint32_t prop);
+/* Keyword id for `prop` (e.g. "block", "flex", "none"), or 0 when unset. */
+uint32_t cb_style_keyword(const CbStyleTable *table, uint32_t node, uint32_t prop);
+int cb_style_keyword_is(const CbStyleTable *table, uint32_t node, uint32_t prop,
+                        const char *keyword);
+/* Resolved length in CSS px. `pct_base` resolves percentages (pass 0 when
+ * unknown, in which case a percentage yields `fallback`). */
+float cb_style_len(const CbStyleTable *table, uint32_t node, uint32_t prop, float pct_base,
+                   float fallback);
+int cb_style_number(const CbStyleTable *table, uint32_t node, uint32_t prop, float fallback_num,
+                    float *out);
+int cb_style_color(const CbStyleTable *table, uint32_t node, uint32_t prop, CbColor *out);
+/* Raw declared text for `prop` (e.g. a font-family list or a URL); "" when
+ * unset. Pointer is valid until the table is dropped. */
+const char *cb_style_raw(const CbStyleTable *table, uint32_t node, uint32_t prop);
+/* `display`/`visibility` conveniences used by layout and extract. */
+int cb_style_display_none(const CbStyleTable *table, uint32_t node);
+int cb_style_visible(const CbStyleTable *table, uint32_t node);
+
+#endif /* CB_CSS_HP */
