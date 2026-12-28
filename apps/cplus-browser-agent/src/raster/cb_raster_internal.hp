@@ -1,0 +1,57 @@
+/* cb_raster_internal.hp — private helpers shared across the raster sources.
+ *
+ * Not part of the frozen cb_*.hp contract. Extra public helpers implemented
+ * beyond cb_raster.hp (arcs, explicit fill rule, module selftest) live here so
+ * integration code can call them without editing the frozen header.
+ */
+#ifndef CB_RASTER_INTERNAL_HP
+#define CB_RASTER_INTERNAL_HP
+
+#include "../include/cb_raster.hp"
+
+/* Extra helpers beyond cb_raster.hp. */
+int cb_path_arc(CbPath *path, float cx, float cy, float rx, float ry,
+                float start_angle, float sweep);
+void cb_canvas_fill_path_rule(CbCanvas *canvas, const CbPath *path, CbColor color,
+                              const CbRect *clip, CbBlendMode mode, int even_odd);
+int cb_raster_selftest(void);
+CbColor cb_color_premultiply(CbColor c);
+CbColor cb_color_unpremultiply(CbColor c);
+float cb_srgb_to_linear(float c);
+float cb_linear_to_srgb(float c);
+
+/* C ABI shim (shims/cb_image_shim.c). */
+int cb_shim_image_decode(const unsigned char *data, size_t len, unsigned char **out_pixels,
+                         uint32_t *out_w, uint32_t *out_h, const char **err);
+void cb_shim_image_free(void *p);
+int cb_shim_encode_png(const unsigned char *rgba, int w, int h, int stride,
+                       unsigned char **out_data, size_t *out_len);
+int cb_shim_encode_jpeg(const unsigned char *rgb, int w, int h, int quality,
+                        unsigned char **out_data, size_t *out_len);
+void cb_shim_buffer_free(void *p);
+
+/* Internal cross-file helpers. */
+typedef struct CbFlatPath {
+    float *xs;
+    float *ys;
+    uint32_t count;
+    uint32_t capacity;
+    uint32_t *contour_start;
+    uint32_t *contour_count;
+    uint8_t *contour_closed;
+    uint32_t contours;
+    uint32_t contour_capacity;
+} CbFlatPath;
+
+int cb_flatten_path(const CbPath *path, float tolerance, CbFlatPath *out);
+void cb_flat_path_drop(CbFlatPath *flat);
+
+/* Alpha-composite one straight sRGB sample at (x, y) with coverage 0..1. */
+void cb_blend_pixel(CbCanvas *c, int x, int y, float r, float g, float b, float a,
+                    float coverage, CbBlendMode mode);
+/* Overlap area (0..1) of pixel (x, y) with `clip`; 1.0 when clip is NULL. */
+float cb_pixel_clip_coverage(const CbRect *clip, int x, int y);
+/* Integer pixel bounds of `clip` (or the canvas) clipped to the canvas. */
+int cb_clip_bounds(const CbCanvas *c, const CbRect *clip, int *x0, int *y0, int *x1, int *y1);
+
+#endif /* CB_RASTER_INTERNAL_HP */
