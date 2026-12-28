@@ -1,0 +1,137 @@
+/* cb_raster.hp — software rasterizer: RGBA canvas, paths, fills, strokes,
+ * clipping, blends, blurs, image decode/encode.
+ *
+ * Owner: src/raster/ — Wave 1, stream W1-1 (base + raster), plus
+ * shims/cb_image_shim.c (stb_image_write / stb_image).
+ *
+ * Canvas pixels are 8-bit RGBA, non-premultiplied when exposed to encoders
+ * and premultiplied internally; the API treats CbColor as straight sRGB and
+ * premultiplies at blend time. Row 0 is the top row; stride is in bytes.
+ */
+#ifndef CB_RASTER_HP
+#define CB_RASTER_HP
+
+#include <stddef.h>
+#include <stdint.h>
+#include "cb_base.hp"
+
+typedef struct CbCanvas {
+    uint8_t *pixels; /* RGBA8, width * 4 bytes per row (stride == width * 4) */
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride;
+    int owns;
+} CbCanvas;
+
+typedef enum CbBlendMode {
+    CB_BLEND_NORMAL = 0,
+    CB_BLEND_MULTIPLY = 1,
+    CB_BLEND_SCREEN = 2,
+    CB_BLEND_OVERLAY = 3,
+    CB_BLEND_DARKEN = 4,
+    CB_BLEND_LIGHTEN = 5
+} CbBlendMode;
+
+typedef enum CbLineCap {
+    CB_CAP_BUTT = 0,
+    CB_CAP_ROUND = 1,
+    CB_CAP_SQUARE = 2
+} CbLineCap;
+
+typedef enum CbLineJoin {
+    CB_JOIN_MITER = 0,
+    CB_JOIN_ROUND = 1,
+    CB_JOIN_BEVEL = 2
+} CbLineJoin;
+
+typedef enum CbPathVerb {
+    CB_PATH_MOVE = 0,
+    CB_PATH_LINE = 1,
+    CB_PATH_QUAD = 2,
+    CB_PATH_CUBIC = 3,
+    CB_PATH_CLOSE = 4
+} CbPathVerb;
+
+/* Path commands: each verb consumes 1 (move/line), 2 (quad) or 3 (cubic)
+ * points from `points`; close consumes none. Verbs are stored in order. */
+typedef struct CbPath {
+    uint8_t *verbs;
+    uint32_t verb_count;
+    uint32_t verb_capacity;
+    CbPoint *points;
+    uint32_t point_count;
+    uint32_t point_capacity;
+} CbPath;
+
+void cb_path_init(CbPath *path);
+void cb_path_drop(CbPath *path);
+void cb_path_clear(CbPath *path);
+int cb_path_move_to(CbPath *path, float x, float y);
+int cb_path_line_to(CbPath *path, float x, float y);
+int cb_path_quad_to(CbPath *path, float cx, float cy, float x, float y);
+int cb_path_cubic_to(CbPath *path, float c1x, float c1y, float c2x, float c2y, float x, float y);
+int cb_path_close(CbPath *path);
+int cb_path_rect(CbPath *path, const CbRect *rect);
+int cb_path_round_rect(CbPath *path, const CbRect *rect, float radius);
+
+typedef struct CbImage {
+    uint8_t *pixels; /* RGBA8, width * 4 bytes per row */
+    uint32_t width;
+    uint32_t height;
+    int owns;
+} CbImage;
+
+/* Decode PNG/JPEG (and GIF/WebP when the shim supports them) from memory.
+ * Returns 0 on success, -1 on unsupported/corrupt data (err gets a static
+ * message when non-NULL). cb_image_free releases pixels. */
+int cb_image_decode(const unsigned char *data, size_t len, CbImage *out, const char **err);
+void cb_image_free(CbImage *image);
+/* Bilinear resample of `src` into `dst` at the given size. */
+int cb_image_resize(const CbImage *src, uint32_t width, uint32_t height, CbImage *dst);
+
+typedef struct CbStrokeStyle {
+    float width;
+    CbColor color;
+    CbLineCap cap;
+    CbLineJoin join;
+    float miter_limit;
+    float dash[8];
+    uint32_t dash_count;
+} CbStrokeStyle;
+
+/* Canvas lifecycle. cb_canvas_init allocates zeroed transparent pixels. */
+int cb_canvas_init(CbCanvas *canvas, uint32_t width, uint32_t height);
+void cb_canvas_drop(CbCanvas *canvas);
+void cb_canvas_clear(CbCanvas *canvas, CbColor color);
+/* Alpha-composites `src` over `dst` at (dx, dy) with `opacity` (0..1). */
+int cb_canvas_draw_image(CbCanvas *dst, const CbImage *src, int dx, int dy, float opacity,
+                         CbBlendMode mode);
+/* Reads the RGBA of one pixel; returns transparent black outside bounds. */
+CbColor cb_canvas_get(const CbCanvas *canvas, int x, int y);
+void cb_canvas_set(CbCanvas *canvas, int x, int y, CbColor color);
+
+/* Drawing. All shapes are clipped to `clip` when non-NULL (canvas bounds
+ * otherwise) and blended with `mode`. Coordinates are device pixels. */
+void cb_canvas_fill_rect(CbCanvas *canvas, const CbRect *rect, CbColor color, CbBlendMode mode);
+void cb_canvas_fill_round_rect(CbCanvas *canvas, const CbRect *rect, const float radius[4],
+                               CbColor color, CbBlendMode mode);
+void cb_canvas_fill_path(CbCanvas *canvas, const CbPath *path, CbColor color, const CbRect *clip,
+                         CbBlendMode mode);
+void cb_canvas_stroke_path(CbCanvas *canvas, const CbPath *path, const CbStrokeStyle *style,
+                           const CbRect *clip, CbBlendMode mode);
+void cb_canvas_draw_line(CbCanvas *canvas, float x0, float y0, float x1, float y1,
+                         const CbStrokeStyle *style, CbBlendMode mode);
+
+/* Filters. `sigma` is the blur radius in device pixels; the blur is clamped
+ * to `rect` (or the full canvas when NULL). */
+void cb_canvas_blur(CbCanvas *canvas, const CbRect *rect, float sigma);
+/* Multiplies the alpha of `rect` by `mask` (same dimensions as the canvas
+ * when non-NULL) or by a constant factor when `mask` is NULL. */
+void cb_canvas_apply_alpha(CbCanvas *canvas, const CbRect *rect, float factor);
+
+/* Encoders. Append the encoded bytes to `out` (cleared first). Return 0 on
+ * success, -1 on failure. JPEG flattens transparency onto white. */
+int cb_image_encode_png(const CbCanvas *canvas, CbBuf *out);
+int cb_image_encode_jpeg(const CbCanvas *canvas, int quality, CbBuf *out);
+
+#endif /* CB_RASTER_HP */

@@ -1,0 +1,19 @@
+{
+  "title": "h1",
+  "paragraphs": {
+    "selector": "p",
+    "all": true
+  },
+  "first_link": {
+    "selector": "a",
+    "attr": "href",
+    "absolute": true
+  },
+  "items": {
+    "selector": "li",
+    "all": true,
+    "fields": {
+      "text": {}
+    }
+  }
+}

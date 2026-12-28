@@ -1,0 +1,112 @@
+/* cb_paint.hp — paint tree / display list and rendering onto a CbCanvas:
+ * stacking contexts, backgrounds, borders, text runs, images, shadows, clip.
+ *
+ * Owner: src/paint/ — Wave 1, stream W1-7 (paint).
+ * Inputs: CbLayout (boxes + text runs), CbDom + CbStyleTable (colours,
+ * backgrounds, borders, opacity, transforms in Wave 2) and a CbFontDb.
+ * Output: pixels in a CbCanvas.
+ *
+ * Two entry points, both implemented in Wave 1:
+ *   cb_paint_build()  — layout -> display list (paint tree flattened into
+ *                       draw ops, sorted by stacking context)
+ *   cb_paint_render() — display list -> CbCanvas
+ * cb_paint_render_page() runs both and is what the CLI screenshot path
+ * calls; streams that only need pictures may implement that directly, but
+ * must also provide the two lower-level functions.
+ */
+#ifndef CB_PAINT_HP
+#define CB_PAINT_HP
+
+#include <stddef.h>
+#include <stdint.h>
+#include "cb_base.hp"
+#include "cb_dom.hp"
+#include "cb_css.hp"
+#include "cb_layout.hp"
+#include "cb_raster.hp"
+#include "cb_fonts.hp"
+
+typedef enum CbPaintOpKind {
+    CB_PAINT_OP_NONE = 0,
+    CB_PAINT_OP_RECT = 1,       /* filled rect (background/border/shadow) */
+    CB_PAINT_OP_BORDER = 2,     /* four-sided border */
+    CB_PAINT_OP_ROUND_RECT = 3, /* rounded corner fill */
+    CB_PAINT_OP_TEXT = 4,       /* CbTextRun glyphs */
+    CB_PAINT_OP_IMAGE = 5,      /* decoded image at rect */
+    CB_PAINT_OP_CLIP_PUSH = 6,
+    CB_PAINT_OP_CLIP_POP = 7,
+    CB_PAINT_OP_LAYER_PUSH = 8, /* opacity/transform layer (Wave 2) */
+    CB_PAINT_OP_LAYER_POP = 9,
+    CB_PAINT_OP_SHADOW = 10
+} CbPaintOpKind;
+
+typedef struct CbPaintOp {
+    uint32_t kind;     /* CbPaintOpKind */
+    uint32_t box;      /* CbBox index, CB_INDEX_NONE when none */
+    uint32_t node;     /* CbNode id, CB_NODE_NONE when none */
+    uint32_t run_index;/* CbTextRun index for CB_PAINT_OP_TEXT */
+    CbRect rect;       /* device-pixel rectangle */
+    CbColor color;
+    float radius[4];
+    float border_width[4];
+    float opacity;
+    float blur;
+    uint32_t blend;    /* CbBlendMode */
+    uint32_t flags;
+    CbImage *image;    /* borrowed from the image store, not owned */
+} CbPaintOp;
+
+typedef struct CbImageStore {
+    CbImage *images;
+    uint32_t count;
+    uint32_t capacity;
+} CbImageStore;
+
+typedef struct CbDisplayList {
+    CbPaintOp *ops;
+    uint32_t op_count;
+    uint32_t op_capacity;
+    CbImageStore images; /* decoded images referenced by paint ops */
+    float width;
+    float height;
+} CbDisplayList;
+
+typedef struct CbPaintOpts {
+    CbColor background; /* initial canvas fill, usually opaque white */
+    int transparent;    /* 1 keeps the canvas transparent */
+    float scale;        /* device scale factor, default 1.0 */
+    CbRect viewport;    /* clip rectangle in CSS px */
+    CbRect clip;        /* optional selector clip in CSS px (empty == none) */
+    int text_aa;        /* 0 grayscale (only mode in Wave 1) */
+} CbPaintOpts;
+
+void cb_paint_opts_default(CbPaintOpts *opts);
+
+int cb_image_store_add(CbImageStore *store, CbImage image); /* takes ownership */
+void cb_image_store_drop(CbImageStore *store);
+CPLUS_NULLABLE const CbImage *cb_image_store_get(const CbImageStore *store, uint32_t index);
+
+void cb_display_list_init(CbDisplayList *list);
+void cb_display_list_drop(CbDisplayList *list);
+void cb_display_list_clear(CbDisplayList *list);
+
+/* Build the display list for a laid-out page. `fonts` is borrowed. The
+ * display list owns decoded images it loads through `load_image` (may be
+ * NULL). Returns 0 on success. */
+typedef int (*CbPaintImageLoader)(void *ctx, const char *url, CbImage *out_image);
+int cb_paint_build(CbDisplayList *list, const CbLayout *layout, const CbDom *dom,
+                   const CbStyleTable *styles, CbFontDb *fonts, const CbPaintOpts *opts,
+                   CbPaintImageLoader load_image, void *loader_ctx);
+
+/* Render a display list onto an already allocated canvas (clears it first
+ * unless opts->transparent). Returns 0 on success. */
+int cb_paint_render(CbCanvas *canvas, const CbDisplayList *list, const CbPaintOpts *opts);
+
+/* One-shot: layout + paint a page into a new canvas sized to `viewport` (or
+ * the full page height when `full_page` is 1). `out_height` receives the
+ * canvas height. Returns 0 on success. */
+int cb_paint_render_page(CbCanvas *canvas, const CbLayout *layout, const CbDom *dom,
+                         const CbStyleTable *styles, CbFontDb *fonts, const CbPaintOpts *opts,
+                         int full_page, uint32_t *out_height);
+
+#endif /* CB_PAINT_HP */

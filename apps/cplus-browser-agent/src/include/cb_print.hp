@@ -1,0 +1,34 @@
+/* cb_print.hp — PDF writer: pages, margins, paper sizes, page ranges,
+ * column fragmentation, font embedding and navigation.
+ *
+ * Owner: src/print/ — Wave 2 (not implemented in Wave 1). Declared in Wave 0
+ * to freeze the `pdf` command boundary.
+ */
+#ifndef CB_PRINT_HP
+#define CB_PRINT_HP
+
+#include <stddef.h>
+#include <stdint.h>
+#include "cb_base.hp"
+#include "cb_dom.hp"
+#include "cb_css.hp"
+#include "cb_layout.hp"
+
+typedef struct CbPrintOpts {
+    const char *paper;     /* "letter" (default), "legal", "A4", "A3", or WxH CSS */
+    const char *margin;    /* 1..4 CSS lengths, default 28pt */
+    const char *page_ranges; /* 1-based list: "1,3-5,8-" */
+    int landscape;
+    int print_background;
+    int header_footer;
+    float default_margin_pt; /* 28 when margin is NULL */
+} CbPrintOpts;
+
+void cb_print_opts_default(CbPrintOpts *opts);
+
+/* Paginate the laid-out document and append the PDF bytes to `out` (cleared
+ * first). Returns 0 on success, -1 on failure. */
+int cb_print_pdf(const CbLayout *layout, const CbDom *dom, const CbStyleTable *styles,
+                 const CbPrintOpts *opts, CbBuf *out);
+
+#endif /* CB_PRINT_HP */

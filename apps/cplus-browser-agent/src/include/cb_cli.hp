@@ -1,0 +1,142 @@
+/* cb_cli.hp — command dispatch, option grammar, job pipeline, output
+ * emission and multi-URL batching.
+ *
+ * Owner: src/cli/ and src/main.cp — Wave 1, stream W1-9 (net + cli).
+ *
+ * Command names and option names mirror upstream blood-browser v0.1.1
+ * exactly (pkg/app/cli.blood). Exit codes: 0 ok, 2 usage, 3 I/O, 4 load or
+ * policy, 5 timeout, 6 render or worker. A bare URL defaults to https://
+ * (http:// for localhost). `--no-javascript` / `--no-js` is accepted as a
+ * no-op in Wave 1.
+ */
+#ifndef CB_CLI_HP
+#define CB_CLI_HP
+
+#include <stddef.h>
+#include <stdint.h>
+#include "cb_base.hp"
+
+#define CB_EXIT_OK 0
+#define CB_EXIT_USAGE 2
+#define CB_EXIT_IO 3
+#define CB_EXIT_LOAD 4
+#define CB_EXIT_TIMEOUT 5
+#define CB_EXIT_RENDER 6
+#define CB_EXIT_NOT_IMPLEMENTED 1 /* Wave 0 stub only */
+
+#define CB_CLI_MAX_URLS 256
+#define CB_CLI_MAX_HEADERS 64
+#define CB_CLI_MAX_COOKIES 64
+
+typedef enum CbCommand {
+    CB_CMD_NONE = 0,
+    CB_CMD_HTML,
+    CB_CMD_TEXT,
+    CB_CMD_LINKS,
+    CB_CMD_METADATA,
+    CB_CMD_MARKDOWN,
+    CB_CMD_EXTRACT,
+    CB_CMD_TABLES,
+    CB_CMD_SCREENSHOT,
+    CB_CMD_PDF,
+    CB_CMD_EVAL,
+    CB_CMD_RENDER,
+    CB_CMD_SERVE,
+    CB_CMD_MCP,
+    CB_CMD_AGENT,
+    CB_CMD_RUN,
+    CB_CMD_DOCTOR,
+    CB_CMD_VERSION,
+    CB_CMD_HELP,
+    CB_CMD_REFERENCE,
+    CB_CMD_SELFTEST,
+    CB_CMD_UNKNOWN
+} CbCommand;
+
+typedef struct CbCliOptions {
+    uint32_t command;       /* CbCommand */
+    const char *urls[CB_CLI_MAX_URLS];
+    uint32_t url_count;
+    const char *output;     /* -o/--output; NULL == stdout */
+    const char *html;       /* --html literal */
+    const char *selector;   /* --selector */
+    const char *format;     /* --format (png|jpeg|json|csv) */
+    const char *spec;       /* --spec (extract JSON) */
+    const char *script;     /* --script */
+    const char *outputs;    /* render: comma list */
+    const char *actions;    /* --actions JSON */
+    const char *paper;
+    const char *margin;
+    const char *page_ranges;
+    const char *wait_until;
+    const char *wait_for;
+    const char *wait_function;
+    const char *animations;
+    const char *fixed_font;
+    const char *text_aa;
+    const char *proxy;
+    const char *no_proxy;
+    const char *user_agent;
+    const char *language;
+    const char *cookie_file;
+    const char *cookie_jar;
+    const char *block[16];
+    uint32_t block_count;
+    const char *headers[CB_CLI_MAX_HEADERS];
+    uint32_t header_count;
+    const char *cookies[CB_CLI_MAX_COOKIES];
+    uint32_t cookie_count;
+    int width;            /* --width / viewport width (default 1280) */
+    int height;           /* --height / viewport height (default 720) */
+    float scale;          /* --scale (default 1.0) */
+    int quality;          /* --quality (default 80) */
+    int timeout_ms;       /* --timeout / --timeout-ms (default 30000) */
+    int64_t clock_ms;     /* --clock-ms (default 0 == unset) */
+    const char *seed;     /* --seed */
+    const char *timezone; /* --timezone */
+    int concurrency;      /* -j (default 4) */
+    int delay_ms;
+    int advance_ms;
+    int settle_ms;
+    int full_page;
+    int transparent;
+    int main_only;
+    int no_links;
+    int no_images;
+    int prefer_markdown;
+    int landscape;
+    int print_background;
+    int header_footer;
+    int insecure;
+    int no_javascript;
+    int dark;
+    int json;             /* --json envelope */
+    int timings;          /* --timings */
+    int sync;
+    int stdout_tty;
+} CbCliOptions;
+
+/* Usage text and help/version strings (owned by src/cli). */
+const char *cb_cli_help(void);
+const char *cb_cli_version(void);
+const char *cb_cli_command_name(uint32_t command);
+/* Maps a command word to CbCommand (CB_CMD_UNKNOWN when unknown). */
+uint32_t cb_cli_command_from_name(const char *name);
+
+void cb_cli_options_init(CbCliOptions *opts);
+/* Parse argv (excluding argv[0]) into `opts`. Returns CB_EXIT_OK on success,
+ * CB_EXIT_USAGE on a bad flag with a message appended to `err` (cleared
+ * first). Help/version are recognised as commands. */
+int cb_cli_parse(int argc, char **argv, CbCliOptions *opts, CbBuf *err);
+
+/* Full CLI entry point (Wave 1 W1-9): parse -> run jobs -> emit -> exit
+ * code. Wave 0's src/main.cp provides the stub dispatch until this lands. */
+int cb_cli_main(int argc, char **argv);
+
+/* Per-command job runner (Wave 1): runs one URL/--html through fetch (if
+ * needed), parse, cascade, and the command's extractor or render pipeline,
+ * writing to stdout or opts->output (with {n} templates for batches).
+ * Returns a CB_EXIT_* code. */
+int cb_cli_run_jobs(const CbCliOptions *opts);
+
+#endif /* CB_CLI_HP */

@@ -1,0 +1,135 @@
+/* cb_fonts.hp — font database, sfnt/TTC parsing, cmap, glyf outlines,
+ * metrics, system font discovery and (Wave 2) shaping/bidi/line breaking.
+ *
+ * Owner: src/fonts/ — Wave 1, stream W1-5 (fonts), plus
+ * shims/cb_sysfonts_shim.c (macOS CoreText enumeration, Linux dir scan).
+ *
+ * Wave 1 lives here: system font DB, family matching, cmap lookup, glyph
+ * outlines as CbPath, horizontal metrics, basic kerning from `kern`/`hmtx`.
+ * Wave 2 adds GSUB/GPOS shaping, bidi (UAX #9), line break classes (UAX #14).
+ * Declarations marked [Wave 2] are frozen now and implemented later.
+ */
+#ifndef CB_FONTS_HP
+#define CB_FONTS_HP
+
+#include <stddef.h>
+#include <stdint.h>
+#include "cb_base.hp"
+#include "cb_raster.hp"
+
+typedef uint32_t CbFontId; /* index into CbFontDb.fonts; 0 == invalid */
+
+typedef enum CbFontStyle {
+    CB_FONT_STYLE_NORMAL = 0,
+    CB_FONT_STYLE_ITALIC = 1,
+    CB_FONT_STYLE_OBLIQUE = 2
+} CbFontStyle;
+
+typedef struct CbFontDesc {
+    const char *family;     /* borrowed; matched case-insensitively */
+    float size_px;
+    int weight;             /* 100..900 */
+    CbFontStyle style;
+    int monospace;
+} CbFontDesc;
+
+typedef struct CbFontMetrics {
+    float ascent;    /* px, positive up */
+    float descent;   /* px, positive down */
+    float line_gap;  /* px */
+    float x_height;  /* px */
+    float cap_height;/* px */
+    float underline_position;
+    float underline_thickness;
+    float strikeout_position;
+    float strikeout_thickness;
+} CbFontMetrics;
+
+typedef struct CbGlyphMetrics {
+    uint32_t glyph_id;
+    float advance; /* px, horizontal */
+    float lsb;     /* px */
+    float x0;
+    float y0;
+    float x1;
+    float y1;
+} CbGlyphMetrics;
+
+/* One positioned glyph in a shaped run, in font units converted to px. */
+typedef struct CbGlyph {
+    uint32_t glyph_id;
+    float x;
+    float y;
+    float advance;
+    uint32_t cluster; /* byte offset into the source text */
+} CbGlyph;
+
+typedef struct CbGlyphRun {
+    CbGlyph *glyphs;
+    uint32_t count;
+    uint32_t capacity;
+    float width;
+    CbFontId font;
+    float size_px;
+} CbGlyphRun;
+
+typedef struct CbFontFace CbFontFace;
+
+typedef struct CbFontDb {
+    CbFontFace *faces;
+    uint32_t face_count;
+    uint32_t face_capacity;
+    CbIntern intern; /* family/style names */
+    int scanned;     /* 1 after cb_font_db_scan_system */
+} CbFontDb;
+
+int cb_font_db_init(CbFontDb *db);
+void cb_font_db_drop(CbFontDb *db);
+/* Enumerate system fonts (macOS CoreText via shim, Linux common dirs).
+ * Returns the number of faces found, or -1 on failure. */
+int cb_font_db_scan_system(CbFontDb *db);
+/* Register a font file (TTF/OTF/TTC) explicitly (used by tests and
+ * @font-face). Returns the face count added or -1. */
+int cb_font_db_add_file(CbFontDb *db, const char *path);
+/* Best match for `desc` with a generic fallback chain; 0 when no font is
+ * available. `out` (when non-NULL) receives the chosen family name. */
+CbFontId cb_font_match(CbFontDb *db, const CbFontDesc *desc, const char **out_family);
+const char *cb_font_family(const CbFontDb *db, CbFontId id);
+
+/* Unscaled (em = size_px) metrics for a face. */
+int cb_font_metrics(const CbFontDb *db, CbFontId id, float size_px, CbFontMetrics *out);
+/* Maps a Unicode scalar to a glyph id; 0 when missing (NOTDEF is 0). */
+uint32_t cb_font_glyph_for(const CbFontDb *db, CbFontId id, uint32_t codepoint);
+/* Appends the glyph outline in px units (y down, origin at the baseline
+ * start) to `out`. Returns 0 on success, -1 when the glyph has no outline
+ * (e.g. bitmap/space). */
+int cb_font_glyph_path(const CbFontDb *db, CbFontId id, uint32_t glyph_id, float size_px,
+                       CbPath *out);
+int cb_font_glyph_metrics(const CbFontDb *db, CbFontId id, uint32_t glyph_id, float size_px,
+                          CbGlyphMetrics *out);
+/* Horizontal advance for a glyph in px. */
+float cb_font_glyph_advance(const CbFontDb *db, CbFontId id, uint32_t glyph_id, float size_px);
+
+/* ---- text layout helpers used by layout/paint ---- */
+void cb_glyph_run_init(CbGlyphRun *run);
+void cb_glyph_run_drop(CbGlyphRun *run);
+/* Measure/split a UTF-8 string into glyphs with advances (Wave 1: cmap +
+ * hmtx + kern, one glyph per code point; Wave 2: full shaping). Returns 0 on
+ * success. `run` is cleared first. */
+int cb_font_shape(CbFontDb *db, CbFontId id, const char *utf8, size_t len, float size_px,
+                  CbGlyphRun *run);
+/* Width of a single line of text in px without building a glyph run. */
+float cb_font_text_width(CbFontDb *db, CbFontId id, const char *utf8, size_t len, float size_px);
+
+/* [Wave 2] Shaping, bidi and line breaking. Declared now, implemented in the
+ * Wave 2 shaping stream. */
+int cb_font_shape_complex(CbFontDb *db, CbFontId id, const char *utf8, size_t len, float size_px,
+                          CbGlyphRun *run);
+/* Fills `out_levels` (one byte per byte of `utf8`) with UAX #9 bidi levels and
+ * returns 0 on success. */
+int cb_text_bidi_levels(const char *utf8, size_t len, uint8_t *out_levels, int base_rtl);
+/* Finds the next line-break opportunity at or after `from` (UAX #14); returns
+ * the byte offset of the break or `len`. */
+size_t cb_text_line_break_next(const char *utf8, size_t len, size_t from);
+
+#endif /* CB_FONTS_HP */
