@@ -95,6 +95,9 @@ int fc_image_selftest(void);
 #ifdef FC_SELFTEST_NET
 int fc_net_selftest(int verbose);
 #endif
+#ifdef FC_SELFTEST_WINDOW
+int fc_window_selftest(void);
+#endif
 
 typedef struct fc_cli_ext {
     int full_page;
@@ -115,7 +118,7 @@ static const char *FC_USAGE =
     "\n"
     "COMMANDS\n"
     "  render <url|file>   Render a page to a PNG file.\n"
-    "  open <url|file>     Open a live interactive window (Wave 2).\n"
+    "  open <url|file>     Open a live interactive SDL3 window.\n"
     "  --selftest          Run the built-in module self-tests.\n"
     "  --version           Print the version.\n"
     "  --help              Show this help.\n"
@@ -375,7 +378,11 @@ static void fc_selftest_list(int only_specific) {
 #endif
     fprintf(stderr, "  fc_js        Wave 2\n");
     fprintf(stderr, "  fc_bindings  Wave 2\n");
+#ifdef FC_SELFTEST_WINDOW
+    fprintf(stderr, "  fc_window    implemented\n");
+#else
     fprintf(stderr, "  fc_window    Wave 2\n");
+#endif
     fprintf(stderr, "  fc_forms     Wave 2\n");
     fprintf(stderr, "  fc_wasm      Wave 2\n");
     fprintf(stderr, "  fc_webapi    Wave 2\n");
@@ -436,6 +443,10 @@ static int fc_selftest_module(const char *name) {
     if (strcmp(name, "net") == 0)
         return fc_sst("fc_net", fc_net_selftest(0) != 0);
 #endif
+#ifdef FC_SELFTEST_WINDOW
+    if (strcmp(name, "window") == 0)
+        return fc_sst("fc_window", fc_window_selftest() != 0);
+#endif
     fprintf(stderr, "error: unknown or not-yet-implemented module '%s'\n", name);
     return -1;
 }
@@ -485,6 +496,9 @@ static int fc_cli_selftest(void) {
 #endif
 #ifdef FC_SELFTEST_PAINT
     fails += fc_sst("fc_paint", fc_paint_selftest() != 0);
+#endif
+#ifdef FC_SELFTEST_WINDOW
+    fails += fc_sst("fc_window", fc_window_selftest() != 0);
 #endif
     fc_selftest_list(0);
     fprintf(stderr, "\nselftest: %s\n", fails == 0 ? "PASS" : "FAIL");
@@ -863,6 +877,22 @@ static int fc_cli_open(const fc_cli_opts *opts) {
 #ifdef FC_HAVE_WINDOW
     fc_window_opts wopts;
     char title[512];
+    if (opts->input == (const char *)0 || opts->input[0] == '\0') {
+        fprintf(stderr, "error: missing input file or URL\n");
+        return FC_EXIT_USAGE;
+    }
+#ifdef FC_HAVE_NET
+    if (!fc_net_is_url(opts->input)) {
+        unsigned char * CPLUS_NULLABLE probe = (unsigned char * CPLUS_NULLABLE)0;
+        uint32_t probe_len = 0u;
+        if (fc_net_read_file(opts->input, &probe, &probe_len) != 0) {
+            fprintf(stderr, "error: failed to read %s\n", opts->input);
+            return FC_EXIT_INPUT;
+        }
+        if (probe != (unsigned char *)0)
+            free(probe);
+    }
+#endif
     memset(&wopts, 0, sizeof(wopts));
     if (fc_window_display_available() != 0) {
         fprintf(stderr, "cplus-browser: no display available for an interactive window\n");

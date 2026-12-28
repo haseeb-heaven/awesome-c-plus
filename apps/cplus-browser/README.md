@@ -10,18 +10,23 @@ It is not a wrapper around WebKit, Gecko or Chromium — every module (HTML
 tokenizer, CSS parser, arena DOM, layout engine, software canvas, PNG encoder,
 fonts, JS VM, SVG renderer) is written in C+.
 
-> **Status: Wave 0 scaffold.** This branch ships the plan, the frozen module
-> contract headers (`src/include/fc_*.hp`), the CLI stub, the `fc_base`
-> module (arena, interned strings, colour parsing, rects) and the golden PNG
-> corpus captured from the upstream Falco binary. The Wave 1 static renderer
-> (`render` → real PNG) and Wave 2 (`open` window, JS engine, forms) are the
-> next parallel workstreams — see
+> **Status: Wave 1 static renderer complete + interactive SDL3 window.** The
+> HTML/DOM/CSS/style/layout/paint/canvas/fonts/PNG/SVG/image/net modules
+> render the 14-page fixture corpus with Falco golden geometry parity, and
+> `open <url|file>` now drives a real SDL3 window with browser chrome
+> (Back/Forward/Reload/Home buttons, editable URL bar, status bar, link
+> clicks, wheel/key scrolling, resize). Remaining Wave 2 work (JS engine,
+> forms, event loop, web APIs) is tracked in
 > [docs/plans/falco-port.md](../../docs/plans/falco-port.md).
 
 ## Build
 
-Requires C+ 0.4.0-alpha (`c+` on `PATH`, or `CPLUS=/path/to/c+`). Wave 0 has
-no external library dependencies.
+Requires C+ 0.4.0-alpha (`c+` on `PATH`, or `CPLUS=/path/to/c+`), plus
+Homebrew `openssl@3`, `zlib`, `brotli` for the render pipeline and `sdl3` for
+the interactive window (`brew install openssl@3 brotli zlib sdl3`).
+`build.sh` links SDL3 via `pkg-config` (or `/opt/homebrew`), defines
+`FC_HAVE_WINDOW`/`FC_HAVE_SDL3`, and simply builds without the window module
+if SDL3 is missing.
 
 ```bash
 # macOS / Linux
@@ -36,15 +41,14 @@ apps/cplus-browser/bin/cplus-browser --version
 `build.sh --release` also copies the binary to
 `apps/cplus-browser/dist/cplus-browser-macos-arm64`.
 
-System dependencies for later waves (not needed in Wave 0): Homebrew
-`openssl@3`, `zlib`, `brotli` (Wave 1) and `sdl3` (Wave 2); Linux
-`libssl-dev zlib1g-dev libbrotli-dev libsdl3-dev`.
+System dependencies: Homebrew `openssl@3`, `zlib`, `brotli` and `sdl3`;
+Linux `libssl-dev zlib1g-dev libbrotli-dev libsdl3-dev`.
 
 ## Usage
 
 ```
 cplus-browser render <url|file> [OPTIONS]   render a page to a PNG (Wave 1)
-cplus-browser open <url|file> [OPTIONS]     interactive window (Wave 2)
+cplus-browser open <url|file> [OPTIONS]     interactive SDL3 window
 cplus-browser --selftest                    run built-in module self-tests
 cplus-browser --version | -V
 cplus-browser --help | -h
@@ -71,6 +75,46 @@ fc_base: PASS (0 failures)
 ```
 
 Exit codes: 0 ok · 1 usage · 2 input/read/fetch · 3 render · 4 window · 5 timeout.
+
+## Interactive window (`open`)
+
+```bash
+cplus-browser open page.html                       # local file
+cplus-browser open https://example.com             # URL (HTTP/HTTPS via fc_net)
+cplus-browser open page.html --width 1200 --height 800
+```
+
+The window has a top toolbar (Back, Forward, Reload, Home buttons and an
+editable URL bar), the page viewport, and a bottom status bar that shows the
+hovered link URL (or the current URL / edit hint). The window title tracks
+the current URL (`cplus-browser — <url>`).
+
+| Input | Action |
+| --- | --- |
+| click a link | navigate (relative hrefs resolve against the current page) |
+| click the URL bar / `Cmd+L` / `Ctrl+L` / `F6` | edit the address (select all) |
+| type text, `Backspace`, `←` / `→`, `Home` / `End` | edit the URL or file path |
+| `Enter` in the URL bar | navigate; `Esc` cancels the edit |
+| Back / Forward / Reload / Home buttons | history and reload |
+| `Alt+←` / `Alt+→` (or `Cmd+←/→`) | back / forward |
+| `r` / `F5` | reload the current page |
+| `↑` / `↓`, `PgUp` / `PgDn`, `Space` / `Shift+Space`, `Home` / `End` | scroll |
+| mouse wheel | scroll |
+| `Esc` / `Cmd+W` / `Cmd+Q` | quit |
+
+Resizing the window re-runs style/layout/paint at the new viewport width.
+Standalone SVG files are wrapped in an HTML shell and rendered inline.
+
+![cplus-browser interactive window](docs/screenshots/cplus-browser/window-chrome-hello.png)
+
+Headless smoke (no display, SDL dummy driver, one presented frame; the same
+test hook also dumps the composited window to PNG):
+
+```bash
+SDL_VIDEODRIVER=dummy CPLUS_BROWSER_MAX_FRAMES=1 \
+  CPLUS_BROWSER_DUMP_FRAME=/tmp/frame.png \
+  cplus-browser open page.html --width 900 --height 600
+```
 
 ## Module contract (`src/include/fc_*.hp`, frozen in Wave 0)
 
@@ -141,7 +185,8 @@ Terminal capture: `docs/screenshots/cplus-browser/wave0-selftest.png`
 
 - **Wave 0 (done):** plan, 23 frozen headers, CLI stub, `fc_base`, golden corpus.
 - **Wave 1:** static renderer — html/dom/css/style/layout/paint/canvas/fonts/png/svg/image/net/cli, golden PNG parity.
-- **Wave 2:** JS engine, WASM, SDL3 window, forms, event loop, web APIs, security.
+- **Wave 2 (window shipped):** SDL3 interactive window with browser chrome is
+  done; JS engine, WASM, forms, event loop, web APIs, security remain.
 
 Full inventory, stream ownership, test/benchmark plans and risks:
 [docs/plans/falco-port.md](../../docs/plans/falco-port.md).

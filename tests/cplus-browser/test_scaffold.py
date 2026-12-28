@@ -86,10 +86,15 @@ def test_render_missing_input_exits_2():
     assert "/nonexistent/page.html" in p.stderr
 
 
-def test_open_stub_is_explicit_and_exits_4():
+def test_open_missing_input_is_input_error_when_window_wired():
     p = run_cli("open", "page.html")
-    assert p.returncode == 4
-    assert "Wave 2" in p.stderr
+    wired = run_cli("--selftest", "--module", "window").returncode == 0
+    if wired:
+        assert p.returncode == 2
+        assert "failed to read" in p.stderr
+    else:
+        assert p.returncode == 4
+        assert "Wave 2" in p.stderr
 
 
 def test_invalid_usage_exits_1():
@@ -194,7 +199,7 @@ def test_base_and_cli_are_the_wave0_and_w1_10_sources():
                         for f in files if f.endswith(".cp"))
     assert "base/fc_base.cp" in cp_files and "main.cp" in cp_files, cp_files
     assert "cli/fc_cli.cp" in cp_files, cp_files
-    for wave2 in ("js/", "bindings/", "window/", "forms/", "wasm/",
+    for wave2 in ("js/", "bindings/", "forms/", "wasm/",
                   "webapi/", "webruntime/", "security/", "media/"):
         assert not any(f.startswith(wave2) for f in cp_files), (wave2, cp_files)
 
