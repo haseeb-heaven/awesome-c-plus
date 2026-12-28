@@ -102,6 +102,9 @@ int fc_net_selftest(int verbose);
 #ifdef FC_SELFTEST_WINDOW
 int fc_window_selftest(void);
 #endif
+#ifdef FC_SELFTEST_FORMS
+int fc_forms_selftest(void);
+#endif
 #ifdef FC_SELFTEST_JS
 int fc_js_selftest(void);
 #endif
@@ -407,7 +410,11 @@ static void fc_selftest_list(int only_specific) {
 #else
     fprintf(stderr, "  fc_window    Wave 2\n");
 #endif
+#ifdef FC_SELFTEST_FORMS
+    fprintf(stderr, "  fc_forms     implemented\n");
+#else
     fprintf(stderr, "  fc_forms     Wave 2\n");
+#endif
     fprintf(stderr, "  fc_wasm      Wave 2\n");
     fprintf(stderr, "  fc_webapi    Wave 2\n");
     fprintf(stderr, "  fc_webruntime Wave 2\n");
@@ -475,6 +482,10 @@ static int fc_selftest_module(const char *name) {
     if (strcmp(name, "js") == 0)
         return fc_sst("fc_js", fc_js_selftest() != 0);
 #endif
+#ifdef FC_SELFTEST_FORMS
+    if (strcmp(name, "forms") == 0)
+        return fc_sst("fc_forms", fc_forms_selftest() != 0);
+#endif
     fprintf(stderr, "error: unknown or not-yet-implemented module '%s'\n", name);
     return -1;
 }
@@ -530,6 +541,9 @@ static int fc_cli_selftest(void) {
 #endif
 #ifdef FC_SELFTEST_JS
     fails += fc_sst("fc_js", fc_js_selftest() != 0);
+#endif
+#ifdef FC_SELFTEST_FORMS
+    fails += fc_sst("fc_forms", fc_forms_selftest() != 0);
 #endif
     fc_selftest_list(0);
     fprintf(stderr, "\nselftest: %s\n", fails == 0 ? "PASS" : "FAIL");

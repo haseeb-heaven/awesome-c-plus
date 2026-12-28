@@ -10,7 +10,7 @@ It is not a wrapper around WebKit, Gecko or Chromium — every module (HTML
 tokenizer, CSS parser, arena DOM, layout engine, software canvas, PNG encoder,
 fonts, JS VM, SVG renderer) is written in C+.
 
-> **Status: Wave 1 static renderer complete + SDL3 window + JS engine core.**
+> **Status: Wave 1 static renderer complete + SDL3 window + JS engine core + forms.**
 > The HTML/DOM/CSS/style/layout/paint/canvas/fonts/PNG/SVG/image/net modules
 > render the 14-page fixture corpus with Falco golden geometry parity, and
 > `open <url|file>` drives a real SDL3 window with browser chrome
@@ -23,8 +23,11 @@ fonts, JS VM, SVG renderer) is written in C+.
 > minimal DOM bridge (`src/bindings/fc_bindings.cp`: getElementById,
 > querySelector(All), innerText/textContent/innerHTML, attributes, tree
 > mutation, style, document.write), and `--js-run <file.js>` executes a
-> script standalone. Remaining Wave 2 work (event loop/timers, fetch/XHR,
-> WASM, forms, web APIs) is tracked in
+> script standalone. Form controls are interactive in the window
+> (`src/forms/fc_forms.cp`): focus/tab order, caret editing with selection,
+> password masking, checkbox/radio/select widgets and GET/POST form submission
+> with a scripted headless test hook. Remaining Wave 2 work
+> (event loop/timers, fetch/XHR, WASM, web APIs) is tracked in
 > [docs/plans/falco-port.md](../../docs/plans/falco-port.md).
 
 ## Build
@@ -101,6 +104,12 @@ the current URL (`cplus-browser — <url>`).
 | Input | Action |
 | --- | --- |
 | click a link | navigate (relative hrefs resolve against the current page) |
+| click an `<input>` / `<textarea>` / `<select>` | focus it (caret, focus ring, option dropdown) |
+| `Tab` / `Shift+Tab` | cycle focus through form controls, buttons and links |
+| type text, `Backspace`, `Delete`, `←` / `→`, `Home` / `End` | edit the focused field; `Shift`+arrows or `Ctrl+A` select |
+| click a checkbox / radio / select option | toggle / choose; disabled controls are ignored |
+| `Enter` in a single-line input | submit the enclosing form (GET query or POST body) |
+| click a `<button>` / `<input type=submit>` | submit the enclosing form |
 | click the URL bar / `Cmd+L` / `Ctrl+L` / `F6` | edit the address (select all) |
 | type text, `Backspace`, `←` / `→`, `Home` / `End` | edit the URL or file path |
 | `Enter` in the URL bar | navigate; `Esc` cancels the edit |
@@ -125,6 +134,22 @@ SDL_VIDEODRIVER=dummy CPLUS_BROWSER_MAX_FRAMES=1 \
   cplus-browser open page.html --width 900 --height 600
 ```
 
+Scripted headless interaction (no display needed; `CPLUS_BROWSER_SCRIPT` runs
+commands before the frame is presented, and `print` reports the focused
+control's state):
+
+```bash
+SDL_VIDEODRIVER=dummy CPLUS_BROWSER_DUMP_FRAME=/tmp/frame.png \
+  CPLUS_BROWSER_SCRIPT='click 60,65; type hello; key Tab; key Return; print' \
+  cplus-browser open page.html --width 900 --height 600
+```
+
+Supported commands: `click X,Y`, `type TEXT`, `key NAME` (`Return`, `Tab`,
+`Shift+Tab`, `Backspace`, `Delete`, arrows, `Home`, `End`, `Escape`, `Space`,
+`Ctrl+A`), `focus #id|name`, `blur`, `select IDX`, `print`. Submitting a form
+navigates the window (GET appends the URL-encoded query, POST sends the
+`application/x-www-form-urlencoded` body).
+
 ## Module contract (`src/include/fc_*.hp`, frozen in Wave 0)
 
 | Header | Wave | Module |
@@ -146,7 +171,7 @@ SDL_VIDEODRIVER=dummy CPLUS_BROWSER_MAX_FRAMES=1 \
 | `fc_js.hp` | 2 | JavaScript VM (values, lexer, parser, bytecode, eval) |
 | `fc_bindings.hp` | 2 | JS ↔ DOM bindings |
 | `fc_window.hp` | 2 | interactive SDL3 window |
-| `fc_forms.hp` | 2 | form state, focus, editing, submit |
+| `fc_forms.hp` | 2 | form state, focus, editing, submit (implemented) |
 | `fc_wasm.hp` | 2 | WebAssembly parser/validator/interpreter |
 | `fc_webapi.hp` | 2 | Web Platform APIs |
 | `fc_webruntime.hp` | 2 | event loop, fetch/XHR, WebGL |
@@ -194,10 +219,12 @@ Terminal capture: `docs/screenshots/cplus-browser/wave0-selftest.png`
 
 - **Wave 0 (done):** plan, 23 frozen headers, CLI stub, `fc_base`, golden corpus.
 - **Wave 1:** static renderer — html/dom/css/style/layout/paint/canvas/fonts/png/svg/image/net/cli, golden PNG parity.
-- **Wave 2 (window + JS core shipped):** SDL3 interactive window with browser
-  chrome and the fc_js engine (parser/interpreter/builtins) with page script
-  execution are done; event loop/timers, fetch/XHR, WASM, forms, web APIs and
-  extended DOM bindings remain.
+- **Wave 2 (window + JS core + forms shipped):** SDL3 interactive window with
+  browser chrome, the fc_js engine (parser/interpreter/builtins) with page
+  script execution, and fc_forms (focus/tab order, caret editing, selection,
+  password masking, checkbox/radio/select widgets and GET/POST form submit)
+  are done; event loop/timers, fetch/XHR, WASM, web APIs and extended DOM
+  bindings remain.
 
 Full inventory, stream ownership, test/benchmark plans and risks:
 [docs/plans/falco-port.md](../../docs/plans/falco-port.md).
