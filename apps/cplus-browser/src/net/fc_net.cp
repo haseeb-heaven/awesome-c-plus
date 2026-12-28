@@ -1801,9 +1801,6 @@ static int build_request(cbuf *head, const fc_url_parts *u, const fc_net_opts *o
     int ipv6 = (strchr(u->host, ':') != NULL);
     const char *method = "GET";
 
-    if (!g_fc_req_first) {
-        /* only the first hop of a fetch_method call carries a custom body */
-    }
     if (g_fc_req_first && g_fc_req_method && g_fc_req_method[0])
         method = g_fc_req_method;
 

@@ -17,15 +17,63 @@
 #include "../js/fc_js_internal.hp"
 
 int fc_dom_insert_before(fc_document *doc, fc_node_id parent, fc_node_id child, fc_node_id ref);
+int fc_net_fetch_method(const char *url, const fc_net_opts *opts, fc_cookie_jar *jar,
+                        const char *method, const unsigned char *body, uint32_t body_len,
+                        fc_http_response *resp);
+
+typedef struct bind_listener {
+    int kind;
+    int handle;
+    char type[48];
+    fc_js_value fn;
+    int is_prop;
+    struct bind_listener *next;
+} bind_listener;
+
+typedef struct bind_xhr {
+    int id;
+    char method[16];
+    char url[1200];
+    char *headers;
+    char *response_text;
+    int status;
+    int ready_state;
+    fc_js_value obj;
+} bind_xhr;
 
 typedef struct fcjs_bind {
     fc_binding_ctx *pub;
     fc_js_value doc_obj;
     fc_js_value window_obj;
     fc_js_value location_obj;
+    fc_js_value history_obj;
+    fc_js_value history_state;
     fc_node_id write_parent;
     int script_depth;
+    bind_listener *listeners;
+    bind_xhr *xhrs;
+    int xhr_count;
+    int xhr_cap;
+    int next_xhr;
+    char page_url[1200];
+    char pending_nav[1200];
+    int has_pending_nav;
+    int dom_dirty;
+    int loaded_fired;
 } fcjs_bind;
+
+#ifndef FCJS_HOST_XHR
+#define FCJS_HOST_XHR 7
+#endif
+#ifndef FCJS_HOST_RESPONSE
+#define FCJS_HOST_RESPONSE 8
+#endif
+
+static void bind_join_url(const char *base, const char *rel, char *out, uint32_t cap);
+static fc_js_value bind_make_event(fcjs_bind *bd, const char *type, int bubbles, int cancelable);
+static int bind_dispatch_event(fcjs_bind *bd, int kind, int handle, fc_js_value event_obj, int bubbles);
+static int bind_event_call(fcjs_bind *bd, int kind, int handle, const char *name,
+                           fc_js_value *args, uint32_t argc, fc_js_value *out);
 
 static CPLUS_NULLABLE fcjs_bind *g_bind = (fcjs_bind *)0;
 
@@ -434,6 +482,299 @@ static fc_js_value bind_node_obj(fcjs_bind *bd, fc_node_id node) {
     return fcjs_new_host(bd->pub->vm, FCJS_HOST_NODE, (int)node);
 }
 
+/* ---- event listeners --------------------------------------------------- */
+
+#define BIND_TARGET_DOCUMENT 1
+#define BIND_TARGET_WINDOW 2
+#define BIND_TARGET_NODE 3
+#define BIND_TARGET_XHR 4
+
+static fc_js_value bind_target_obj(fcjs_bind *bd, int kind, int handle) {
+    fc_js_vm *vm = bd->pub->vm;
+    if (kind == BIND_TARGET_DOCUMENT)
+        return bd->doc_obj;
+    if (kind == BIND_TARGET_WINDOW)
+        return bd->window_obj;
+    if (kind == BIND_TARGET_NODE)
+        return bind_node_obj(bd, (fc_node_id)handle);
+    if (kind == BIND_TARGET_XHR && handle >= 0 && handle < bd->xhr_count)
+        return bd->xhrs[handle].obj;
+    return fcjs_undef();
+}
+
+static bind_listener * CPLUS_NULLABLE bind_find_listener(fcjs_bind *bd, int kind, int handle,
+                                         const char *type, int is_prop) {
+    bind_listener *l = bd->listeners;
+    while (l != (bind_listener *)0) {
+        if (l->kind == kind && l->handle == handle && l->is_prop == is_prop &&
+            strcmp(l->type, type) == 0)
+            return l;
+        l = l->next;
+    }
+    return (bind_listener *)0;
+}
+
+static void bind_remove_listener_ptr(fcjs_bind *bd, bind_listener *target) {
+    bind_listener *l = bd->listeners;
+    bind_listener * CPLUS_NULLABLE prev = (bind_listener *)0;
+    while (l != (bind_listener *)0) {
+        if (l == target) {
+            if (prev != (bind_listener *)0)
+                prev->next = l->next;
+            else
+                bd->listeners = l->next;
+            fcjs_zone_drop(l);
+            return;
+        }
+        prev = l;
+        l = l->next;
+    }
+}
+
+static void bind_add_listener(fcjs_bind *bd, int kind, int handle, const char *type,
+                              fc_js_value fn, int is_prop) {
+    fc_js_vm *vm = bd->pub->vm;
+    bind_listener *l = bind_find_listener(bd, kind, handle, type, is_prop);
+    if (l != (bind_listener *)0) {
+        if (strict_eq(vm, l->fn, fn))
+            return;
+        l->fn = fn;
+        return;
+    }
+    l = (bind_listener *)fcjs_zone_get0((uint32_t)sizeof(bind_listener));
+    if (l == (bind_listener *)0)
+        return;
+    l->kind = kind;
+    l->handle = handle;
+    snprintf(l->type, sizeof(l->type), "%s", type);
+    l->fn = fn;
+    l->is_prop = is_prop;
+    l->next = bd->listeners;
+    bd->listeners = l;
+}
+
+static void bind_remove_listener(fcjs_bind *bd, int kind, int handle, const char *type,
+                                 fc_js_value fn, int is_prop) {
+    fc_js_vm *vm = bd->pub->vm;
+    bind_listener *l = bd->listeners;
+    while (l != (bind_listener *)0) {
+        bind_listener *next = l->next;
+        if (l->kind == kind && l->handle == handle && l->is_prop == is_prop &&
+            strcmp(l->type, type) == 0 && strict_eq(vm, l->fn, fn)) {
+            bind_remove_listener_ptr(bd, l);
+            return;
+        }
+        l = next;
+    }
+}
+
+static int bind_get_onprop(fcjs_bind *bd, int kind, int handle, const char *name,
+                           fc_js_value *out) {
+    fc_js_vm *vm = bd->pub->vm;
+    bind_listener *l;
+    if (!(name[0] == 'o' && name[1] == 'n' && name[2] != '\0'))
+        return 0;
+    l = bind_find_listener(bd, kind, handle, name + 2, 1);
+    if (l != (bind_listener *)0 && fcjs_is_function(vm, l->fn))
+        *out = l->fn;
+    else
+        *out = fcjs_null();
+    return 1;
+}
+
+static int bind_set_onprop(fcjs_bind *bd, int kind, int handle, const char *name,
+                           fc_js_value value) {
+    fc_js_vm *vm = bd->pub->vm;
+    bind_listener *l;
+    if (!(name[0] == 'o' && name[1] == 'n' && name[2] != '\0'))
+        return 0;
+    l = bind_find_listener(bd, kind, handle, name + 2, 1);
+    if (!fcjs_is_function(vm, value)) {
+        if (l != (bind_listener *)0)
+            bind_remove_listener_ptr(bd, l);
+        return 1;
+    }
+    if (l != (bind_listener *)0)
+        l->fn = value;
+    else
+        bind_add_listener(bd, kind, handle, name + 2, value, 1);
+    return 1;
+}
+
+static fc_js_value bind_make_event(fcjs_bind *bd, const char *type, int bubbles, int cancelable) {
+    fc_js_vm *vm = bd->pub->vm;
+    fc_js_value evctor = fcjs_global_get(vm, "Event");
+    fc_js_value opts = fcjs_new_object(vm);
+    fc_js_value args[2];
+    fcjs_def_prop(vm, fcjs_obj_id_of(opts), "bubbles", fcjs_bool(bubbles));
+    fcjs_def_prop(vm, fcjs_obj_id_of(opts), "cancelable", fcjs_bool(cancelable));
+    args[0] = fcjs_cstr(vm, type);
+    args[1] = opts;
+    if (fcjs_is_function(vm, evctor))
+        return fcjs_call(vm, evctor, fcjs_undef(), args, 2u);
+    return fcjs_new_object(vm);
+}
+
+static void bind_eval_attr_handler(fcjs_bind *bd, fc_node_id node, const char *attr,
+                                   fc_js_value target_obj, fc_js_value event_obj) {
+    fc_document *doc = bd->pub->doc;
+    fc_js_vm *vm = bd->pub->vm;
+    const char *code = fc_dom_get_attr(doc, node, attr);
+    char *src;
+    size_t clen;
+    fc_js_value fn;
+    fc_js_value out = fcjs_undef();
+    if (code == (const char *)0 || *code == '\0')
+        return;
+    clen = strlen(code);
+    src = (char *)malloc(clen + 32u);
+    if (src == (char *)0)
+        return;
+    sprintf(src, "(function(event){%s\n})", code);
+    if (fc_js_eval(vm, src, (uint32_t)strlen(src), "inline-handler", &out) == 0 &&
+        fcjs_is_function(vm, out)) {
+        fc_js_value fargs[1];
+        fargs[0] = event_obj;
+        fcjs_call(vm, out, target_obj, fargs, 1u);
+        if (vm->has_exc)
+            fcjs_report_exception(vm, "event handler");
+    }
+    free(src);
+}
+
+static int bind_dispatch_event(fcjs_bind *bd, int kind, int handle, fc_js_value event_obj,
+                               int bubbles) {
+    fc_js_vm *vm = bd->pub->vm;
+    uint32_t tsid;
+    char type[64];
+    int path_kind[64];
+    int path_handle[64];
+    int path_count = 0;
+    int idx;
+    uint32_t tgt = 0u;
+    if (event_obj == (fc_js_value)0 || !fcjs_is_object_val(event_obj))
+        return 0;
+    tsid = fcjs_to_string_id(vm, fcjs_get_prop_cstr(vm, event_obj, "type"));
+    snprintf(type, sizeof(type), "%s", fcjs_str_data(vm, tsid));
+    if (type[0] == '\0')
+        return 0;
+    {
+        fc_js_value tg = fcjs_get_prop_cstr(vm, event_obj, "target");
+        if (fcjs_is_undef(tg))
+            fcjs_set_prop_cstr(vm, event_obj, "target", bind_target_obj(bd, kind, handle));
+    }
+    if (kind == BIND_TARGET_NODE) {
+        fc_node_id cur = (fc_node_id)handle;
+        while (cur != FC_NONE_ID && path_count < 60) {
+            const fc_node *n = fc_dom_node(bd->pub->doc, cur);
+            path_kind[path_count] = BIND_TARGET_NODE;
+            path_handle[path_count] = (int)cur;
+            path_count++;
+            if (n == (const fc_node *)0)
+                break;
+            cur = n->parent;
+            if (cur == FC_NONE_ID) {
+                path_kind[path_count] = BIND_TARGET_DOCUMENT;
+                path_handle[path_count] = 0;
+                path_count++;
+                break;
+            }
+        }
+        if (bubbles && path_count < 62) {
+            path_kind[path_count] = BIND_TARGET_WINDOW;
+            path_handle[path_count] = 0;
+            path_count++;
+        }
+    } else if (kind == BIND_TARGET_DOCUMENT) {
+        path_kind[path_count] = BIND_TARGET_DOCUMENT;
+        path_handle[path_count] = 0;
+        path_count++;
+        if (bubbles) {
+            path_kind[path_count] = BIND_TARGET_WINDOW;
+            path_handle[path_count] = 0;
+            path_count++;
+        }
+    } else if (kind == BIND_TARGET_WINDOW) {
+        path_kind[path_count] = BIND_TARGET_WINDOW;
+        path_handle[path_count] = 0;
+        path_count++;
+    } else {
+        path_kind[path_count] = kind;
+        path_handle[path_count] = handle;
+        path_count++;
+    }
+    for (idx = 0; idx < path_count; idx++) {
+        fc_js_value cur_obj = bind_target_obj(bd, path_kind[idx], path_handle[idx]);
+        fc_js_value stopped;
+        bind_listener *l;
+        if (path_kind[idx] == BIND_TARGET_NODE) {
+            char attr[64];
+            snprintf(attr, sizeof(attr), "on%s", type);
+            bind_eval_attr_handler(bd, (fc_node_id)path_handle[idx], attr, cur_obj, event_obj);
+        }
+        l = bd->listeners;
+        while (l != (bind_listener *)0) {
+            bind_listener *next = l->next;
+            if (l->kind == path_kind[idx] && l->handle == path_handle[idx] &&
+                strcmp(l->type, type) == 0) {
+                if (fcjs_is_function(vm, l->fn)) {
+                    fc_js_value fargs[1];
+                    fcjs_set_prop_cstr(vm, event_obj, "currentTarget", cur_obj);
+                    fargs[0] = event_obj;
+                    fcjs_call(vm, l->fn, cur_obj, fargs, 1u);
+                    if (vm->has_exc)
+                        fcjs_report_exception(vm, "event listener");
+                }
+            }
+            l = next;
+        }
+        stopped = fcjs_get_prop_cstr(vm, event_obj, "__stopped");
+        if (fcjs_is_undef(stopped) || fcjs_truthy(vm, stopped))
+            break;
+        if (!bubbles)
+            break;
+    }
+    {
+        fc_js_value dp = fcjs_get_prop_cstr(vm, event_obj, "defaultPrevented");
+        if (fcjs_is_undef(dp))
+            dp = fcjs_get_prop_cstr(vm, event_obj, "returnValue");
+        tgt = fcjs_truthy(vm, dp) ? 1u : 0u;
+    }
+    return (int)tgt;
+}
+
+static void bind_fire_named(fcjs_bind *bd, int kind, int handle, const char *type,
+                            int bubbles, int cancelable) {
+    fc_js_value ev = bind_make_event(bd, type, bubbles, cancelable);
+    bind_dispatch_event(bd, kind, handle, ev, bubbles);
+}
+
+static int bind_event_call(fcjs_bind *bd, int kind, int handle, const char *name,
+                           fc_js_value *args, uint32_t argc, fc_js_value *out) {
+    fc_js_vm *vm = bd->pub->vm;
+    if (strcmp(name, "addEventListener") == 0) {
+        uint32_t sid = fcjs_to_string_id(vm, arg_at(args, argc, 0));
+        fc_js_value fn = arg_at(args, argc, 1);
+        if (fcjs_is_function(vm, fn))
+            bind_add_listener(bd, kind, handle, fcjs_str_data(vm, sid), fn, 0);
+        *out = fcjs_undef();
+        return 1;
+    }
+    if (strcmp(name, "removeEventListener") == 0) {
+        uint32_t sid = fcjs_to_string_id(vm, arg_at(args, argc, 0));
+        bind_remove_listener(bd, kind, handle, fcjs_str_data(vm, sid), arg_at(args, argc, 1), 0);
+        *out = fcjs_undef();
+        return 1;
+    }
+    if (strcmp(name, "dispatchEvent") == 0) {
+        fc_js_value ev = arg_at(args, argc, 0);
+        int prevented = bind_dispatch_event(bd, kind, handle, ev, 1);
+        *out = fcjs_bool(prevented == 0);
+        return 1;
+    }
+    return 0;
+}
+
 /* ---- style attribute manipulation -------------------------------------- */
 
 static void bind_kebab_name(const char *camel, char *out, uint32_t cap) {
@@ -546,6 +887,8 @@ static int bind_node_get(fcjs_bind *bd, fc_node_id node, const char *name, fc_js
     const fc_node *n = fc_dom_node(doc, node);
     if (n == (const fc_node *)0)
         return 0;
+    if (bind_get_onprop(bd, BIND_TARGET_NODE, (int)node, name, out))
+        return 1;
     if (strcmp(name, "innerText") == 0 || strcmp(name, "textContent") == 0) {
         *out = bind_text_value(bd, node);
         return 1;
@@ -646,7 +989,8 @@ static int bind_node_get(fcjs_bind *bd, fc_node_id node, const char *name, fc_js
         strcmp(name, "getElementsByClassName") == 0 || strcmp(name, "click") == 0 ||
         strcmp(name, "focus") == 0 || strcmp(name, "blur") == 0 || strcmp(name, "remove") == 0 ||
         strcmp(name, "contains") == 0 || strcmp(name, "matches") == 0 ||
-        strcmp(name, "insertAdjacentHTML") == 0 || strcmp(name, "getBoundingClientRect") == 0) {
+        strcmp(name, "insertAdjacentHTML") == 0 || strcmp(name, "getBoundingClientRect") == 0 ||
+        strcmp(name, "dispatchEvent") == 0) {
         *out = fcjs_new_host_method(vm, FCJS_HOST_NODE, (int)node, name);
         return 1;
     }
@@ -656,6 +1000,9 @@ static int bind_node_get(fcjs_bind *bd, fc_node_id node, const char *name, fc_js
 static int bind_node_set(fcjs_bind *bd, fc_node_id node, const char *name, fc_js_value value) {
     fc_document *doc = bd->pub->doc;
     fc_js_vm *vm = bd->pub->vm;
+    if (bind_set_onprop(bd, BIND_TARGET_NODE, (int)node, name, value))
+        return 1;
+    bd->dom_dirty = 1;
     if (strcmp(name, "innerText") == 0 || strcmp(name, "textContent") == 0) {
         uint32_t sid = fcjs_to_string_id(vm, value);
         bind_set_text(doc, node, fcjs_str_data(vm, sid), fcjs_str_len(vm, sid));
@@ -868,10 +1215,8 @@ static fc_js_value bind_doc_call(fcjs_bind *bd, const char *name, fc_js_value *a
         *out = fcjs_undef();
         return 1;
     }
-    if (strcmp(name, "addEventListener") == 0 || strcmp(name, "removeEventListener") == 0) {
-        *out = fcjs_undef();
+    if (bind_event_call(bd, BIND_TARGET_DOCUMENT, 0, name, args, argc, out))
         return 1;
-    }
     return 0;
 }
 
@@ -879,7 +1224,16 @@ static fc_js_value bind_node_call(fcjs_bind *bd, fc_node_id node, const char *na
                                   fc_js_value *args, uint32_t argc, fc_js_value *out) {
     fc_document *doc = bd->pub->doc;
     fc_js_vm *vm = bd->pub->vm;
+    if (bind_event_call(bd, BIND_TARGET_NODE, (int)node, name, args, argc, out))
+        return 1;
+    if (strcmp(name, "click") == 0) {
+        bind_fire_named(bd, BIND_TARGET_NODE, (int)node, "click", 1, 1);
+        bd->dom_dirty = 1;
+        *out = fcjs_undef();
+        return 1;
+    }
     if (strcmp(name, "appendChild") == 0) {
+        bd->dom_dirty = 1;
         fc_js_value av = arg_at(args, argc, 0);
         int tag = 0, handle = 0;
         if (fcjs_is_host_object(vm, av, &tag, &handle) && tag == FCJS_HOST_NODE) {
@@ -892,6 +1246,7 @@ static fc_js_value bind_node_call(fcjs_bind *bd, fc_node_id node, const char *na
     }
     if (strcmp(name, "insertBefore") == 0) {
         fc_js_value av = arg_at(args, argc, 0);
+        bd->dom_dirty = 1;
         fc_js_value rv = arg_at(args, argc, 1);
         int tag = 0, handle = 0, rtag = 0, rhandle = 0;
         if (fcjs_is_host_object(vm, av, &tag, &handle) && tag == FCJS_HOST_NODE) {
@@ -907,6 +1262,7 @@ static fc_js_value bind_node_call(fcjs_bind *bd, fc_node_id node, const char *na
     }
     if (strcmp(name, "removeChild") == 0) {
         fc_js_value av = arg_at(args, argc, 0);
+        bd->dom_dirty = 1;
         int tag = 0, handle = 0;
         if (fcjs_is_host_object(vm, av, &tag, &handle) && tag == FCJS_HOST_NODE)
             fc_dom_remove(doc, (fc_node_id)handle);
@@ -915,6 +1271,7 @@ static fc_js_value bind_node_call(fcjs_bind *bd, fc_node_id node, const char *na
     }
     if (strcmp(name, "setAttribute") == 0) {
         uint32_t sid = fcjs_to_string_id(vm, arg_at(args, argc, 0));
+        bd->dom_dirty = 1;
         uint32_t vsid = fcjs_to_string_id(vm, arg_at(args, argc, 1));
         fc_dom_set_attr(doc, node, fcjs_str_data(vm, sid), fcjs_str_data(vm, vsid));
         *out = fcjs_undef();
@@ -928,11 +1285,13 @@ static fc_js_value bind_node_call(fcjs_bind *bd, fc_node_id node, const char *na
     }
     if (strcmp(name, "removeAttribute") == 0) {
         uint32_t sid = fcjs_to_string_id(vm, arg_at(args, argc, 0));
+        bd->dom_dirty = 1;
         fc_dom_remove_attr(doc, node, fcjs_str_data(vm, sid));
         *out = fcjs_undef();
         return 1;
     }
     if (strcmp(name, "remove") == 0) {
+        bd->dom_dirty = 1;
         fc_dom_remove(doc, node);
         *out = fcjs_undef();
         return 1;
@@ -1057,6 +1416,7 @@ static fc_js_value bind_node_call(fcjs_bind *bd, fc_node_id node, const char *na
     }
     if (strcmp(name, "insertAdjacentHTML") == 0) {
         uint32_t sid = fcjs_to_string_id(vm, arg_at(args, argc, 1));
+        bd->dom_dirty = 1;
         const fc_node *cn = fc_dom_node(doc, node);
         fc_node_id parent = cn != (const fc_node *)0 ? cn->parent : FC_NONE_ID;
         if (parent != FC_NONE_ID)
@@ -1064,8 +1424,7 @@ static fc_js_value bind_node_call(fcjs_bind *bd, fc_node_id node, const char *na
         *out = fcjs_undef();
         return 1;
     }
-    if (strcmp(name, "addEventListener") == 0 || strcmp(name, "removeEventListener") == 0 ||
-        strcmp(name, "click") == 0 || strcmp(name, "focus") == 0 || strcmp(name, "blur") == 0) {
+    if (strcmp(name, "focus") == 0 || strcmp(name, "blur") == 0) {
         *out = fcjs_undef();
         return 1;
     }
@@ -1086,6 +1445,8 @@ static fc_js_value bind_node_call(fcjs_bind *bd, fc_node_id node, const char *na
 static fc_js_value bind_doc_get(fcjs_bind *bd, const char *name, fc_js_value *out) {
     fc_document *doc = bd->pub->doc;
     fc_js_vm *vm = bd->pub->vm;
+    if (bind_get_onprop(bd, BIND_TARGET_DOCUMENT, 0, name, out))
+        return 1;
     if (strcmp(name, "body") == 0) {
         *out = bind_node_obj(bd, bind_first_by_tag(doc, doc->root, "body"));
         return 1;
@@ -1124,7 +1485,7 @@ static fc_js_value bind_doc_get(fcjs_bind *bd, const char *name, fc_js_value *ou
         strcmp(name, "getElementsByClassName") == 0 || strcmp(name, "createElement") == 0 ||
         strcmp(name, "createTextNode") == 0 || strcmp(name, "write") == 0 ||
         strcmp(name, "writeln") == 0 || strcmp(name, "addEventListener") == 0 ||
-        strcmp(name, "removeEventListener") == 0) {
+        strcmp(name, "removeEventListener") == 0 || strcmp(name, "dispatchEvent") == 0) {
         *out = fcjs_new_host_method(vm, FCJS_HOST_DOCUMENT, 0, name);
         return 1;
     }
@@ -1133,6 +1494,16 @@ static fc_js_value bind_doc_get(fcjs_bind *bd, const char *name, fc_js_value *ou
 
 static fc_js_value bind_win_get(fcjs_bind *bd, const char *name, fc_js_value *out) {
     fc_js_vm *vm = bd->pub->vm;
+    if (bind_get_onprop(bd, BIND_TARGET_WINDOW, 0, name, out))
+        return 1;
+    if (strcmp(name, "history") == 0) {
+        *out = bd->history_obj;
+        return 1;
+    }
+    if (strcmp(name, "fetch") == 0 || strcmp(name, "XMLHttpRequest") == 0) {
+        *out = fcjs_global_get(vm, name);
+        return 1;
+    }
     if (strcmp(name, "document") == 0) {
         *out = bd->doc_obj;
         return 1;
@@ -1164,7 +1535,8 @@ static fc_js_value bind_win_get(fcjs_bind *bd, const char *name, fc_js_value *ou
         strcmp(name, "setTimeout") == 0 || strcmp(name, "clearTimeout") == 0 ||
         strcmp(name, "setInterval") == 0 || strcmp(name, "clearInterval") == 0 ||
         strcmp(name, "requestAnimationFrame") == 0 || strcmp(name, "alert") == 0 ||
-        strcmp(name, "scrollTo") == 0 || strcmp(name, "open") == 0) {
+        strcmp(name, "scrollTo") == 0 || strcmp(name, "open") == 0 ||
+        strcmp(name, "dispatchEvent") == 0) {
         *out = fcjs_new_host_method(vm, FCJS_HOST_WINDOW, 0, name);
         return 1;
     }
@@ -1174,31 +1546,478 @@ static fc_js_value bind_win_get(fcjs_bind *bd, const char *name, fc_js_value *ou
 static int bind_win_call(fcjs_bind *bd, const char *name, fc_js_value *args, uint32_t argc,
                          fc_js_value *out) {
     fc_js_vm *vm = bd->pub->vm;
-    if (strcmp(name, "setTimeout") == 0 || strcmp(name, "requestAnimationFrame") == 0) {
-        fc_js_value fn = arg_at(args, argc, 0);
-        if (fcjs_is_function(vm, fn)) {
-            fc_js_value fargs[8];
-            uint32_t n = 0u, i;
-            if (strcmp(name, "setTimeout") == 0) {
-                for (i = 2u; i < argc && n < 8u; i++)
-                    fargs[n++] = args[i];
-            }
-            fcjs_call(vm, fn, fcjs_undef(), fargs, n);
+    if (bind_event_call(bd, BIND_TARGET_WINDOW, 0, name, args, argc, out))
+        return 1;
+    if (strcmp(name, "setTimeout") == 0 || strcmp(name, "requestAnimationFrame") == 0 ||
+        strcmp(name, "setInterval") == 0) {
+        fc_js_value gf = fcjs_global_get(vm, name);
+        if (fcjs_is_function(vm, gf)) {
+            *out = fcjs_call(vm, gf, fcjs_undef(), args, argc);
+        } else {
+            *out = fcjs_num(0.0);
         }
-        *out = fcjs_num(0.0);
+        return 1;
+    }
+    if (strcmp(name, "clearTimeout") == 0 || strcmp(name, "clearInterval") == 0) {
+        fc_js_value gf = fcjs_global_get(vm, name);
+        if (fcjs_is_function(vm, gf))
+            *out = fcjs_call(vm, gf, fcjs_undef(), args, argc);
+        else
+            *out = fcjs_undef();
         return 1;
     }
     if (strcmp(name, "alert") == 0) {
         *out = fcjs_undef();
         return 1;
     }
-    if (strcmp(name, "addEventListener") == 0 || strcmp(name, "removeEventListener") == 0 ||
-        strcmp(name, "clearTimeout") == 0 || strcmp(name, "clearInterval") == 0 ||
-        strcmp(name, "setInterval") == 0 || strcmp(name, "scrollTo") == 0 || strcmp(name, "open") == 0) {
+    if (strcmp(name, "scrollTo") == 0 || strcmp(name, "open") == 0) {
         *out = fcjs_undef();
         return 1;
     }
     return 0;
+}
+
+/* ---- fetch / XHR / location / history ---------------------------------- */
+
+static void bind_url_parts(const char *url, char *protocol, uint32_t pcap,
+                           char *host, uint32_t hcap, char *pathname, uint32_t pcap2,
+                           char *search, uint32_t scap, char *hash, uint32_t hashcap) {
+    const char *p = url != (const char *)0 ? url : "";
+    const char *sep = strstr(p, "://");
+    const char *path;
+    const char *q;
+    const char *h;
+    protocol[0] = '\0';
+    host[0] = '\0';
+    pathname[0] = '\0';
+    search[0] = '\0';
+    hash[0] = '\0';
+    if (sep != (const char *)0) {
+        size_t pl = (size_t)(sep - p);
+        if (pl >= pcap) pl = pcap - 1u;
+        memcpy(protocol, p, pl);
+        protocol[pl] = '\0';
+        h = sep + 3;
+        path = strchr(h, '/');
+        if (path == (const char *)0) path = h + strlen(h);
+        {
+            size_t hl = (size_t)(path - h);
+            if (hl >= hcap) hl = hcap - 1u;
+            memcpy(host, h, hl);
+            host[hl] = '\0';
+        }
+    } else {
+        path = p;
+    }
+    q = strchr(path, '?');
+    {
+        const char *hashp = strchr(path, '#');
+        const char *pend = q != (const char *)0 ? q : (hashp != (const char *)0 ? hashp : path + strlen(path));
+        size_t pl = (size_t)(pend - path);
+        if (pl >= pcap2) pl = pcap2 - 1u;
+        memcpy(pathname, path, pl);
+        pathname[pl] = '\0';
+    }
+    if (q != (const char *)0) {
+        const char *hashp = strchr(q, '#');
+        const char *qend = hashp != (const char *)0 ? hashp : q + strlen(q);
+        size_t ql = (size_t)(qend - q);
+        if (ql >= scap) ql = scap - 1u;
+        memcpy(search, q, ql);
+        search[ql] = '\0';
+    }
+    {
+        const char *hashp = strchr(p, '#');
+        if (hashp != (const char *)0) {
+            snprintf(hash, hashcap, "%s", hashp);
+        }
+    }
+}
+
+static fc_js_value response_text_fn(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac) {
+    fc_js_value txt = fcjs_get_prop_cstr(vm, t, "_text");
+    fc_js_value p = fcjs_new_promise(vm);
+    (void)a; (void)ac;
+    fcjs_promise_settle(vm, p, txt, 0);
+    return p;
+}
+
+static fc_js_value response_json_fn(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac) {
+    fc_js_value txt = fcjs_get_prop_cstr(vm, t, "_text");
+    (void)a; (void)ac;
+    return fcjs_json_promise(vm, txt);
+}
+
+static fc_js_value headers_get_fn(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac) {
+    fc_js_value map = fcjs_get_prop_cstr(vm, t, "_map");
+    uint32_t sid = fcjs_to_string_id(vm, arg_at(a, ac, 0));
+    const char *want = fcjs_str_data(vm, sid);
+    char lower[128];
+    uint32_t i;
+    fc_js_object *mo = fcjs_obj_of(vm, map);
+    for (i = 0; i < strlen(want) && i + 1u < sizeof(lower); i++) {
+        char c = want[i];
+        lower[i] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+    }
+    lower[i] = '\0';
+    if (mo != (fc_js_object *)0) {
+        uint32_t nid = fcjs_intern_cstr(vm, lower);
+        fc_js_value v = fcjs_get_prop(vm, map, nid);
+        if (!fcjs_is_undef(v))
+            return v;
+    }
+    return fcjs_null();
+}
+
+static fc_js_value bind_make_response(fcjs_bind *bd, fc_http_response *resp) {
+    fc_js_vm *vm = bd->pub->vm;
+    fc_js_value obj = fcjs_new_object(vm);
+    uint32_t oid = fcjs_obj_id_of(obj);
+    fc_js_value text = fcjs_str(vm, resp->body != (unsigned char *)0 ? (const char *)resp->body : "",
+                                resp->body_len);
+    fc_js_value headers = fcjs_new_object(vm);
+    fc_js_value map = fcjs_new_object(vm);
+    uint32_t i;
+    fcjs_def_prop(vm, oid, "ok", fcjs_bool(resp->status >= 200 && resp->status < 300));
+    fcjs_def_prop(vm, oid, "status", fcjs_num((double)resp->status));
+    fcjs_def_prop(vm, oid, "statusText", fcjs_cstr(vm, resp->status == 200 ? "OK" : ""));
+    fcjs_def_prop(vm, oid, "url", fcjs_cstr(vm, resp->final_url[0] ? resp->final_url : ""));
+    fcjs_def_prop(vm, oid, "redirected", fcjs_bool(0));
+    fcjs_def_prop(vm, oid, "type", fcjs_cstr(vm, "basic"));
+    fcjs_def_prop(vm, oid, "_text", text);
+    for (i = 0; i < resp->header_count; i++) {
+        const char *nm = resp->headers[i].name != (char *)0 ? resp->headers[i].name : "";
+        char lower[128];
+        uint32_t k;
+        for (k = 0; k < strlen(nm) && k + 1u < sizeof(lower); k++) {
+            char c = nm[k];
+            lower[k] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+        }
+        lower[k] = '\0';
+        fcjs_def_prop(vm, fcjs_obj_id_of(map), lower,
+                      fcjs_cstr(vm, resp->headers[i].value != (char *)0 ? resp->headers[i].value : ""));
+    }
+    fcjs_def_prop(vm, fcjs_obj_id_of(headers), "_map", map);
+    fcjs_def_prop(vm, fcjs_obj_id_of(headers), "get", fcjs_new_native(vm, "get", headers_get_fn));
+    fcjs_def_prop(vm, oid, "headers", headers);
+    fcjs_def_prop(vm, oid, "text", fcjs_new_native(vm, "text", response_text_fn));
+    fcjs_def_prop(vm, oid, "json", fcjs_new_native(vm, "json", response_json_fn));
+    return obj;
+}
+
+static fc_js_value bind_fetch_native(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac) {
+    fcjs_bind *bd = g_bind;
+    fc_js_value p = fcjs_new_promise(vm);
+    char resolved[1200];
+    const char *method = "GET";
+    char * CPLUS_NULLABLE body_copy = (char *)0;
+    const char *body = "";
+    char * CPLUS_NULLABLE header_copy = (char *)0;
+    char local_url[1200];
+    fc_net_opts nopts;
+    fc_http_response resp;
+    int rc;
+    (void)t;
+    if (bd == (fcjs_bind *)0)
+        return p;
+    {
+        uint32_t sid = fcjs_to_string_id(vm, arg_at(a, ac, 0));
+        local_url[0] = '\0';
+        snprintf(local_url, sizeof(local_url), "%s", fcjs_str_data(vm, sid));
+    }
+    bind_join_url(bd->page_url, local_url, resolved, sizeof(resolved));
+    {
+        fc_js_value opts = arg_at(a, ac, 1);
+        if (fcjs_is_object_val(opts)) {
+            fc_js_value mv = fcjs_get_prop_cstr(vm, opts, "method");
+            fc_js_value bv = fcjs_get_prop_cstr(vm, opts, "body");
+            fc_js_value hv = fcjs_get_prop_cstr(vm, opts, "headers");
+            if (!fcjs_is_undef(mv) && !fcjs_is_null(mv)) {
+                uint32_t ms = fcjs_to_string_id(vm, mv);
+                method = "POST";
+                if (strcmp(fcjs_str_data(vm, ms), "GET") == 0) method = "GET";
+                else if (strcmp(fcjs_str_data(vm, ms), "get") == 0) method = "GET";
+                else if (strcmp(fcjs_str_data(vm, ms), "HEAD") == 0) method = "HEAD";
+                else method = "POST";
+            }
+            if (!fcjs_is_undef(bv) && !fcjs_is_null(bv)) {
+                uint32_t bs = fcjs_to_string_id(vm, bv);
+                body_copy = (char *)malloc(fcjs_str_len(vm, bs) + 1u);
+                if (body_copy != (char *)0) {
+                    memcpy(body_copy, fcjs_str_data(vm, bs), fcjs_str_len(vm, bs));
+                    body_copy[fcjs_str_len(vm, bs)] = '\0';
+                    body = body_copy;
+                }
+            }
+            if (fcjs_is_object_val(hv)) {
+                fc_js_object *ho = fcjs_obj_of(vm, hv);
+                size_t cap = 256u, len = 0u;
+                header_copy = (char *)malloc(cap);
+                if (header_copy != (char *)0 && ho != (fc_js_object *)0) {
+                    uint32_t i;
+                    header_copy[0] = '\0';
+                    for (i = 0; i < ho->prop_count; i++) {
+                        uint32_t nm = ho->props[i].name;
+                        uint32_t vs = fcjs_to_string_id(vm, ho->props[i].value);
+                        const char *ns = fcjs_str_data(vm, nm);
+                        uint32_t nl = fcjs_str_len(vm, nm);
+                        uint32_t vl = fcjs_str_len(vm, vs);
+                        if (len + nl + vl + 6u > cap) {
+                            char *nb;
+                            cap = (len + nl + vl + 16u) * 2u;
+                            nb = (char *)realloc(header_copy, cap);
+                            if (nb == (char *)0) break;
+                            header_copy = nb;
+                        }
+                        memcpy(header_copy + len, ns, nl);
+                        len += nl;
+                        header_copy[len++] = ':';
+                        header_copy[len++] = ' ';
+                        memcpy(header_copy + len, fcjs_str_data(vm, vs), vl);
+                        len += vl;
+                        header_copy[len++] = '\r';
+                        header_copy[len++] = '\n';
+                        header_copy[len] = '\0';
+                    }
+                }
+            } else if (fcjs_is_string(hv)) {
+                uint32_t hs = fcjs_str_id_of(hv);
+                header_copy = (char *)malloc(fcjs_str_len(vm, hs) + 1u);
+                if (header_copy != (char *)0) {
+                    memcpy(header_copy, fcjs_str_data(vm, hs), fcjs_str_len(vm, hs));
+                    header_copy[fcjs_str_len(vm, hs)] = '\0';
+                }
+            }
+        }
+    }
+    nopts = bd->pub->net_opts;
+    if (header_copy != (char *)0)
+        nopts.extra_headers = header_copy;
+    memset(&resp, 0, sizeof(resp));
+    rc = fc_net_fetch_method(resolved, &nopts, bd->pub->cookies, method, (const unsigned char *)body, (uint32_t)strlen(body), &resp);
+    if (rc != 0) {
+        fc_js_value errctor = fcjs_global_get(vm, "Error");
+        fc_js_value err;
+        fc_js_value eargs[1];
+        eargs[0] = fcjs_cstr(vm, "Failed to fetch");
+        if (fcjs_is_function(vm, errctor))
+            err = fcjs_call(vm, errctor, fcjs_undef(), eargs, 1u);
+        else
+            err = fcjs_cstr(vm, "Failed to fetch");
+        fcjs_promise_settle(vm, p, err, 1);
+    } else {
+        fc_js_value robj = bind_make_response(bd, &resp);
+        fcjs_promise_settle(vm, p, robj, 0);
+        fc_net_response_drop(&resp);
+    }
+    if (body_copy != (char *)0) free(body_copy);
+    if (header_copy != (char *)0) free(header_copy);
+    return p;
+}
+
+static fc_js_value bind_xhr_get(fcjs_bind *bd, int idx, const char *name, fc_js_value *out) {
+    fc_js_vm *vm = bd->pub->vm;
+    bind_xhr *x;
+    if (idx < 0 || idx >= bd->xhr_count)
+        return 0;
+    x = &bd->xhrs[idx];
+    if (bind_get_onprop(bd, BIND_TARGET_XHR, idx, name, out))
+        return 1;
+    if (strcmp(name, "readyState") == 0) { *out = fcjs_num((double)x->ready_state); return 1; }
+    if (strcmp(name, "status") == 0) { *out = fcjs_num((double)x->status); return 1; }
+    if (strcmp(name, "statusText") == 0) { *out = fcjs_cstr(vm, x->status == 200 ? "OK" : ""); return 1; }
+    if (strcmp(name, "responseText") == 0 || strcmp(name, "response") == 0) {
+        *out = fcjs_cstr(vm, x->response_text != (char *)0 ? x->response_text : "");
+        return 1;
+    }
+    if (strcmp(name, "responseType") == 0) { *out = fcjs_cstr(vm, ""); return 1; }
+    if (strcmp(name, "open") == 0 || strcmp(name, "send") == 0 ||
+        strcmp(name, "setRequestHeader") == 0 || strcmp(name, "getResponseHeader") == 0 ||
+        strcmp(name, "abort") == 0 || strcmp(name, "addEventListener") == 0 ||
+        strcmp(name, "removeEventListener") == 0 || strcmp(name, "dispatchEvent") == 0) {
+        *out = fcjs_new_host_method(vm, FCJS_HOST_XHR, idx, name);
+        return 1;
+    }
+    return 0;
+}
+
+static int bind_xhr_call(fcjs_bind *bd, int idx, const char *name, fc_js_value *args,
+                         uint32_t argc, fc_js_value *out) {
+    fc_js_vm *vm = bd->pub->vm;
+    bind_xhr *x;
+    if (idx < 0 || idx >= bd->xhr_count)
+        return 0;
+    x = &bd->xhrs[idx];
+    if (bind_event_call(bd, BIND_TARGET_XHR, idx, name, args, argc, out))
+        return 1;
+    if (strcmp(name, "open") == 0) {
+        uint32_t ms = fcjs_to_string_id(vm, arg_at(args, argc, 0));
+        uint32_t us = fcjs_to_string_id(vm, arg_at(args, argc, 1));
+        snprintf(x->method, sizeof(x->method), "%s", fcjs_str_data(vm, ms));
+        snprintf(x->url, sizeof(x->url), "%s", fcjs_str_data(vm, us));
+        x->ready_state = 1;
+        bind_fire_named(bd, BIND_TARGET_XHR, idx, "readystatechange", 0, 0);
+        *out = fcjs_undef();
+        return 1;
+    }
+    if (strcmp(name, "setRequestHeader") == 0) {
+        uint32_t ns = fcjs_to_string_id(vm, arg_at(args, argc, 0));
+        uint32_t vs = fcjs_to_string_id(vm, arg_at(args, argc, 1));
+        const char *nn = fcjs_str_data(vm, ns);
+        const char *vv = fcjs_str_data(vm, vs);
+        size_t old = x->headers != (char *)0 ? strlen(x->headers) : 0u;
+        char *nh = (char *)realloc(x->headers, old + strlen(nn) + strlen(vv) + 6u);
+        if (nh != (char *)0) {
+            x->headers = nh;
+            sprintf(x->headers + old, "%s: %s\r\n", nn, vv);
+        }
+        *out = fcjs_undef();
+        return 1;
+    }
+    if (strcmp(name, "getResponseHeader") == 0) {
+        *out = fcjs_null();
+        return 1;
+    }
+    if (strcmp(name, "abort") == 0) {
+        *out = fcjs_undef();
+        return 1;
+    }
+    if (strcmp(name, "send") == 0) {
+        char resolved[1200];
+        fc_net_opts nopts;
+        fc_http_response resp;
+        const char *body = "";
+        char * CPLUS_NULLABLE body_copy = (char *)0;
+        int rc;
+        if (!fcjs_is_undef(arg_at(args, argc, 0))) {
+            uint32_t bs = fcjs_to_string_id(vm, arg_at(args, argc, 0));
+            body_copy = (char *)malloc(fcjs_str_len(vm, bs) + 1u);
+            if (body_copy != (char *)0) {
+                memcpy(body_copy, fcjs_str_data(vm, bs), fcjs_str_len(vm, bs));
+                body_copy[fcjs_str_len(vm, bs)] = '\0';
+                body = body_copy;
+            }
+        }
+        if (x->method[0] == '\0') strcpy(x->method, "GET");
+        bind_join_url(bd->page_url, x->url, resolved, sizeof(resolved));
+        nopts = bd->pub->net_opts;
+        if (x->headers != (char *)0) nopts.extra_headers = x->headers;
+        memset(&resp, 0, sizeof(resp));
+        rc = fc_net_fetch_method(resolved, &nopts, bd->pub->cookies, x->method, (const unsigned char *)body, (uint32_t)strlen(body), &resp);
+        x->ready_state = 4;
+        if (rc != 0) {
+            x->status = 0;
+            if (x->response_text != (char *)0) free(x->response_text);
+            x->response_text = (char *)fcjs_dupstr("");
+            bind_fire_named(bd, BIND_TARGET_XHR, idx, "readystatechange", 0, 0);
+            bind_fire_named(bd, BIND_TARGET_XHR, idx, "error", 0, 0);
+        } else {
+            x->status = resp.status;
+            if (x->response_text != (char *)0) free(x->response_text);
+            x->response_text = (char *)malloc((size_t)resp.body_len + 1u);
+            if (x->response_text != (char *)0) {
+                char *rt = x->response_text;
+                if (resp.body != (unsigned char *)0)
+                    memcpy(rt, resp.body, resp.body_len);
+                rt[resp.body_len] = '\0';
+            }
+            bind_fire_named(bd, BIND_TARGET_XHR, idx, "readystatechange", 0, 0);
+            bind_fire_named(bd, BIND_TARGET_XHR, idx, "load", 0, 0);
+            fc_net_response_drop(&resp);
+        }
+        if (body_copy != (char *)0) free(body_copy);
+        *out = fcjs_undef();
+        return 1;
+    }
+    return 0;
+}
+
+static fc_js_value bind_xhr_ctor(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac) {
+    fcjs_bind *bd = g_bind;
+    int idx;
+    bind_xhr *x;
+    (void)t; (void)a; (void)ac;
+    if (bd == (fcjs_bind *)0)
+        return fcjs_undef();
+    if (bd->xhr_count >= bd->xhr_cap) {
+        int ncap = bd->xhr_cap == 0 ? 8 : bd->xhr_cap * 2;
+        bind_xhr *nx = (bind_xhr *)realloc(bd->xhrs, (size_t)ncap * sizeof(bind_xhr));
+        if (nx == (bind_xhr *)0)
+            return fcjs_undef();
+        memset(nx + bd->xhr_cap, 0, (size_t)(ncap - bd->xhr_cap) * sizeof(bind_xhr));
+        bd->xhrs = nx;
+        bd->xhr_cap = ncap;
+    }
+    idx = bd->xhr_count++;
+    x = &bd->xhrs[idx];
+    memset(x, 0, sizeof(*x));
+    x->id = ++bd->next_xhr;
+    x->obj = fcjs_new_host(vm, FCJS_HOST_XHR, idx);
+    return x->obj;
+}
+
+static fc_js_value bind_location_get(fcjs_bind *bd, const char *name, fc_js_value *out) {
+    char protocol[32], host[256], pathname[1024], search[512], hash[256];
+    bind_url_parts(bd->page_url, protocol, sizeof(protocol), host, sizeof(host),
+                   pathname, sizeof(pathname), search, sizeof(search), hash, sizeof(hash));
+    if (strcmp(name, "href") == 0) { *out = fcjs_cstr(bd->pub->vm, bd->page_url); return 1; }
+    if (strcmp(name, "protocol") == 0) { *out = fcjs_cstr(bd->pub->vm, protocol); return 1; }
+    if (strcmp(name, "host") == 0) { *out = fcjs_cstr(bd->pub->vm, host); return 1; }
+    if (strcmp(name, "hostname") == 0) { *out = fcjs_cstr(bd->pub->vm, host); return 1; }
+    if (strcmp(name, "pathname") == 0) { *out = fcjs_cstr(bd->pub->vm, pathname); return 1; }
+    if (strcmp(name, "search") == 0) { *out = fcjs_cstr(bd->pub->vm, search); return 1; }
+    if (strcmp(name, "hash") == 0) { *out = fcjs_cstr(bd->pub->vm, hash); return 1; }
+    if (strcmp(name, "origin") == 0) {
+        char og[300];
+        snprintf(og, sizeof(og), "%s://%s", protocol, host);
+        *out = fcjs_cstr(bd->pub->vm, og);
+        return 1;
+    }
+    return 0;
+}
+
+static fc_js_value history_push_fn(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac) {
+    fcjs_bind *bd = g_bind;
+    (void)t;
+    if (bd == (fcjs_bind *)0)
+        return fcjs_undef();
+    bd->history_state = arg_at(a, ac, 0);
+    {
+        fc_js_value uv = arg_at(a, ac, 2);
+        if (!fcjs_is_undef(uv) && !fcjs_is_null(uv)) {
+            uint32_t sid = fcjs_to_string_id(vm, uv);
+            char resolved[1200];
+            bind_join_url(bd->page_url, fcjs_str_data(vm, sid), resolved, sizeof(resolved));
+            snprintf(bd->page_url, sizeof(bd->page_url), "%s", resolved);
+            if (strncmp(resolved, "http://", 7) == 0 || strncmp(resolved, "https://", 8) == 0)
+                snprintf(bd->pending_nav, sizeof(bd->pending_nav), "%s", resolved);
+        }
+    }
+    fcjs_set_prop_cstr(vm, bd->history_obj, "state", bd->history_state);
+    fcjs_set_prop_cstr(vm, bd->history_obj, "length", fcjs_num(1.0));
+    return fcjs_undef();
+}
+
+static fc_js_value history_go_fn(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac) {
+    (void)vm; (void)t; (void)a; (void)ac;
+    return fcjs_undef();
+}
+
+static void bind_install_extra_globals(fcjs_bind *bd) {
+    fc_js_vm *vm = bd->pub->vm;
+    fc_js_value hist = fcjs_new_object(vm);
+    fcjs_def_prop(vm, fcjs_obj_id_of(hist), "pushState", fcjs_new_native(vm, "pushState", history_push_fn));
+    fcjs_def_prop(vm, fcjs_obj_id_of(hist), "replaceState", fcjs_new_native(vm, "replaceState", history_push_fn));
+    fcjs_def_prop(vm, fcjs_obj_id_of(hist), "back", fcjs_new_native(vm, "back", history_go_fn));
+    fcjs_def_prop(vm, fcjs_obj_id_of(hist), "forward", fcjs_new_native(vm, "forward", history_go_fn));
+    fcjs_def_prop(vm, fcjs_obj_id_of(hist), "go", fcjs_new_native(vm, "go", history_go_fn));
+    fcjs_def_prop(vm, fcjs_obj_id_of(hist), "length", fcjs_num(1.0));
+    fcjs_def_prop(vm, fcjs_obj_id_of(hist), "state", fcjs_null());
+    bd->history_obj = hist;
+    bd->history_state = fcjs_null();
+    fcjs_global_set(vm, "history", hist);
+    fcjs_global_set(vm, "fetch", fcjs_new_native(vm, "fetch", bind_fetch_native));
+    fcjs_global_set(vm, "XMLHttpRequest", fcjs_new_native(vm, "XMLHttpRequest", bind_xhr_ctor));
 }
 
 /* ---- host hooks --------------------------------------------------------- */
@@ -1216,17 +2035,10 @@ static int bind_hook_get(void *ctx, fc_js_vm *vm, int tag, int handle, const cha
     if (tag == FCJS_HOST_WINDOW)
         return bind_win_get(bd, name, out);
     if (tag == FCJS_HOST_LOCATION) {
-        if (strcmp(name, "href") == 0) {
-            *out = fcjs_cstr(bd->pub->vm, bd->pub->base_url != (const char *)0 ? bd->pub->base_url : "");
-            return 1;
-        }
-        if (strcmp(name, "protocol") == 0 || strcmp(name, "host") == 0 ||
-            strcmp(name, "pathname") == 0 || strcmp(name, "search") == 0 ||
-            strcmp(name, "hash") == 0 || strcmp(name, "origin") == 0) {
-            *out = fcjs_cstr(bd->pub->vm, "");
-            return 1;
-        }
-        return 0;
+        return bind_location_get(bd, name, out) ? 1 : 0;
+    }
+    if (tag == FCJS_HOST_XHR) {
+        return bind_xhr_get(bd, handle, name, out) ? 1 : 0;
     }
     if (tag == FCJS_HOST_STYLE) {
         char val[256];
@@ -1254,6 +2066,12 @@ static int bind_hook_set(void *ctx, fc_js_vm *vm, int tag, int handle, const cha
         return 0;
     if (tag == FCJS_HOST_NODE)
         return bind_node_set(bd, (fc_node_id)handle, name, value);
+    if (tag == FCJS_HOST_DOCUMENT && bind_set_onprop(bd, BIND_TARGET_DOCUMENT, 0, name, value))
+        return 1;
+    if (tag == FCJS_HOST_WINDOW && bind_set_onprop(bd, BIND_TARGET_WINDOW, 0, name, value))
+        return 1;
+    if (tag == FCJS_HOST_XHR && bind_set_onprop(bd, BIND_TARGET_XHR, handle, name, value))
+        return 1;
     if (tag == FCJS_HOST_DOCUMENT) {
         if (strcmp(name, "title") == 0) {
             fc_node_id t = bind_first_by_tag(bd->pub->doc, bd->pub->doc->root, "title");
@@ -1283,6 +2101,18 @@ static int bind_hook_set(void *ctx, fc_js_vm *vm, int tag, int handle, const cha
         return 1;
     }
     if (tag == FCJS_HOST_LOCATION) {
+        if (strcmp(name, "href") == 0) {
+            uint32_t sid = fcjs_to_string_id(bd->pub->vm, value);
+            char resolved[1200];
+            bind_join_url(bd->page_url, fcjs_str_data(bd->pub->vm, sid), resolved, sizeof(resolved));
+            snprintf(bd->page_url, sizeof(bd->page_url), "%s", resolved);
+            snprintf(bd->pending_nav, sizeof(bd->pending_nav), "%s", resolved);
+            bd->has_pending_nav = 1;
+            return 1;
+        }
+        if (strcmp(name, "pathname") == 0 || strcmp(name, "search") == 0 || strcmp(name, "hash") == 0) {
+            return 1;
+        }
         return 1;
     }
     return 0;
@@ -1300,6 +2130,8 @@ static int bind_hook_call(void *ctx, fc_js_vm *vm, int tag, int handle, const ch
         return bind_node_call(bd, (fc_node_id)handle, name, args, argc, out);
     if (tag == FCJS_HOST_WINDOW)
         return bind_win_call(bd, name, args, argc, out);
+    if (tag == FCJS_HOST_XHR)
+        return bind_xhr_call(bd, handle, name, args, argc, out);
     return 0;
 }
 
@@ -1322,6 +2154,11 @@ static int bind_attr_is_js(const char *type) {
 
 static void bind_join_url(const char *base, const char *rel, char *out, uint32_t cap) {
     if (rel[0] == 'h' && (strncmp(rel, "http://", 7) == 0 || strncmp(rel, "https://", 8) == 0)) {
+        snprintf(out, cap, "%s", rel);
+        return;
+    }
+    if (strncmp(rel, "data:", 5) == 0 || strncmp(rel, "file:", 5) == 0 ||
+        strncmp(rel, "blob:", 5) == 0 || strncmp(rel, "about:", 6) == 0) {
         snprintf(out, cap, "%s", rel);
         return;
     }
@@ -1396,7 +2233,6 @@ static void bind_join_url(const char *base, const char *rel, char *out, uint32_t
 static void bind_eval_source(fcjs_bind *bd, const char *src, uint32_t len, const char *filename) {
     fc_js_value out = fcjs_undef();
     fc_js_eval(bd->pub->vm, src, len, filename, &out);
-    fc_js_drain(bd->pub->vm, 0);
 }
 
 static void bind_run_script_node(fcjs_bind *bd, fc_node_id node) {
@@ -1481,10 +2317,14 @@ static void bind_install_globals(fcjs_bind *bd) {
     bd->doc_obj = fcjs_new_host(vm, FCJS_HOST_DOCUMENT, 0);
     bd->window_obj = fcjs_new_host(vm, FCJS_HOST_WINDOW, 0);
     bd->location_obj = fcjs_new_host(vm, FCJS_HOST_LOCATION, 0);
+    snprintf(bd->page_url, sizeof(bd->page_url), "%s",
+             bd->pub->base_url != (const char *)0 ? bd->pub->base_url : "");
     fcjs_global_set(vm, "document", bd->doc_obj);
     fcjs_global_set(vm, "window", bd->window_obj);
     fcjs_global_set(vm, "self", bd->window_obj);
     fcjs_global_set(vm, "globalThis", bd->window_obj);
+    fcjs_global_set(vm, "location", bd->location_obj);
+    bind_install_extra_globals(bd);
 }
 
 int fc_bindings_attach(fc_binding_ctx *ctx) {
@@ -1526,6 +2366,18 @@ int fc_bindings_run_document_scripts(fc_binding_ctx *ctx) {
         return -1;
     if (ctx->doc->root != FC_NONE_ID)
         bind_walk_scripts(g_bind, ctx->doc->root);
+    if (!g_bind->loaded_fired) {
+        g_bind->loaded_fired = 1;
+        bind_fire_named(g_bind, BIND_TARGET_DOCUMENT, 0, "DOMContentLoaded", 1, 0);
+        {
+            fc_node_id body = bind_first_by_tag(ctx->doc, ctx->doc->root, "body");
+            fc_js_value ev = bind_make_event(g_bind, "load", 0, 0);
+            if (body != FC_NONE_ID)
+                bind_eval_attr_handler(g_bind, body, "onload", g_bind->window_obj, ev);
+            bind_fire_named(g_bind, BIND_TARGET_WINDOW, 0, "load", 0, 0);
+        }
+    }
+    fc_js_drain(ctx->vm, 100);
     return 0;
 }
 
@@ -1540,6 +2392,45 @@ int fc_bindings_run_file(fc_binding_ctx *ctx, const char *path) {
     {
         int rc = fc_js_eval(ctx->vm, (const char *)bytes, len, path, &out);
         fcjs_zone_drop(bytes);
+        if (rc == 0)
+            fc_js_drain(ctx->vm, 100);
         return rc;
     }
+}
+
+/* ---- additional hooks for the interactive window ----------------------- */
+
+int fc_bindings_dispatch_click(fc_binding_ctx *ctx, int node_id, float x, float y) {
+    fc_js_value ev;
+    (void)x; (void)y;
+    if (g_bind == (fcjs_bind *)0 || ctx == (fc_binding_ctx *)0 || g_bind->pub != ctx)
+        return 0;
+    ev = bind_make_event(g_bind, "click", 1, 1);
+    return bind_dispatch_event(g_bind, BIND_TARGET_NODE, node_id, ev, 1);
+}
+
+int fc_bindings_take_dom_dirty(fc_binding_ctx *ctx) {
+    if (g_bind == (fcjs_bind *)0 || ctx == (fc_binding_ctx *)0 || g_bind->pub != ctx)
+        return 0;
+    if (g_bind->dom_dirty) {
+        g_bind->dom_dirty = 0;
+        return 1;
+    }
+    return 0;
+}
+
+void fc_bindings_tick(fc_binding_ctx *ctx, int budget_ms) {
+    if (ctx == (fc_binding_ctx *)0 || ctx->vm == (fc_js_vm *)0)
+        return;
+    fc_js_drain(ctx->vm, (int64_t)budget_ms);
+}
+
+int fc_bindings_take_navigation(fc_binding_ctx *ctx, char *out, uint32_t cap) {
+    if (g_bind == (fcjs_bind *)0 || ctx == (fc_binding_ctx *)0 || g_bind->pub != ctx)
+        return 0;
+    if (!g_bind->has_pending_nav)
+        return 0;
+    g_bind->has_pending_nav = 0;
+    snprintf(out, cap, "%s", g_bind->pending_nav);
+    return 1;
 }

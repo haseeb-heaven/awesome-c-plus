@@ -25,6 +25,7 @@ typedef struct fcjs_lexer {
     /* template interpolation stack: brace depth of each open ${ */
     int tstack[64];
     int ttop;
+    int allow_regex;
 } fcjs_lexer;
 
 static void lex_error(fcjs_lexer *lx, const char *msg) {
@@ -67,6 +68,31 @@ static void lex_push(fcjs_lexer *lx, int kind, const char * CPLUS_NULLABLE s, ui
         t->items[t->count].len = slen;
     }
     t->count++;
+    if (kind == TK_IDENT && s != (const char *)0) {
+        int ok = 0;
+        if (slen == 6u && memcmp(s, "return", 6) == 0) ok = 1;
+        else if (slen == 5u && memcmp(s, "throw", 5) == 0) ok = 1;
+        else if (slen == 4u && memcmp(s, "case", 4) == 0) ok = 1;
+        else if (slen == 6u && memcmp(s, "delete", 6) == 0) ok = 1;
+        else if (slen == 4u && memcmp(s, "void", 4) == 0) ok = 1;
+        else if (slen == 6u && memcmp(s, "typeof", 6) == 0) ok = 1;
+        else if (slen == 2u && memcmp(s, "in", 2) == 0) ok = 1;
+        else if (slen == 2u && memcmp(s, "of", 2) == 0) ok = 1;
+        else if (slen == 10u && memcmp(s, "instanceof", 10) == 0) ok = 1;
+        else if (slen == 3u && memcmp(s, "new", 3) == 0) ok = 1;
+        else if (slen == 2u && memcmp(s, "do", 2) == 0) ok = 1;
+        else if (slen == 4u && memcmp(s, "else", 4) == 0) ok = 1;
+        else if (slen == 5u && memcmp(s, "await", 5) == 0) ok = 1;
+        else if (slen == 5u && memcmp(s, "yield", 5) == 0) ok = 1;
+        lx->allow_regex = ok;
+    } else if (kind == TK_PUNC && s != (const char *)0) {
+        int no = 0;
+        if (slen == 1u && (s[0] == ')' || s[0] == ']' || s[0] == '}')) no = 1;
+        if (slen == 2u && ((s[0] == '+' && s[1] == '+') || (s[0] == '-' && s[1] == '-'))) no = 1;
+        lx->allow_regex = no ? 0 : 1;
+    } else {
+        lx->allow_regex = 0;
+    }
 }
 
 static int is_ident_start(unsigned char c) {
@@ -261,6 +287,56 @@ static void lex_string(fcjs_lexer *lx, int nl, int line) {
         free(b.data);
 }
 
+static void lex_regex(fcjs_lexer *lx, int nl, int line) {
+    lexbuf b;
+    int in_class = 0;
+    int flags = 0;
+    b.data = (char *)malloc(32u);
+    b.len = 0u;
+    b.cap = 32u;
+    if (b.data != (char *)0)
+        b.data[0] = '\0';
+    lx->pos++; /* skip opening slash */
+    while (lx->pos < lx->len) {
+        unsigned char c = (unsigned char)lx->src[lx->pos];
+        if (c == '\n' || c == '\r') {
+            lex_error(lx, "unterminated regular expression");
+            break;
+        }
+        if (c == '\\') {
+            lx->pos++;
+            if (b.data != (char *)0) lb_put(&b, '\\');
+            if (lx->pos < lx->len) {
+                if (b.data != (char *)0) lb_put(&b, lx->src[lx->pos]);
+                lx->pos++;
+            }
+            continue;
+        }
+        if (c == '[') in_class = 1;
+        else if (c == ']') in_class = 0;
+        if (c == '/' && !in_class) {
+            lx->pos++;
+            break;
+        }
+        lx->pos++;
+        if (b.data != (char *)0) lb_put(&b, (char)c);
+    }
+    while (lx->pos < lx->len) {
+        unsigned char c = (unsigned char)lx->src[lx->pos];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) break;
+        if (c == 'g') flags |= 1;
+        else if (c == 'i') flags |= 2;
+        else if (c == 'm') flags |= 4;
+        else if (c == 's') flags |= 8;
+        else if (c == 'u') flags |= 16;
+        else if (c == 'y') flags |= 32;
+        else if (c == 'd') flags |= 64;
+        lx->pos++;
+    }
+    lex_push(lx, TK_REGEX, b.data != (char *)0 ? b.data : "", b.len, 0.0, flags, line, nl);
+    if (b.data != (char *)0) free(b.data);
+}
+
 /* Scan a template chunk starting at lx->pos.  Emits a TK_TSTR token:
  * tflag 0 = complete `...`, 1 = head/middle ending with ${, 2 = tail ending with `. */
 static void lex_template_part(fcjs_lexer *lx, int nl, int line, int is_first) {
@@ -426,6 +502,7 @@ int fcjs_lex(const char *src, uint32_t len, fc_js_tokens *out, char *err, uint32
     lx.err = err;
     lx.err_cap = err_cap;
     lx.out = out;
+    lx.allow_regex = 1;
     memset(out, 0, sizeof(*out));
     if (err != (char *)0 && err_cap > 0u)
         err[0] = '\0';
@@ -474,6 +551,11 @@ int fcjs_lex(const char *src, uint32_t len, fc_js_tokens *out, char *err, uint32
             if (lx.ttop > 0)
                 lx.tstack[lx.ttop - 1]--;
             lex_punct(&lx, nl, line);
+            continue;
+        }
+        if (c == '/' && lx.allow_regex && lx.pos + 1u < lx.len &&
+            lx.src[lx.pos + 1u] != '/' && lx.src[lx.pos + 1u] != '*') {
+            lex_regex(&lx, nl, line);
             continue;
         }
         if (strchr("()[];,.:?~+-*/%<>=!&|^", (int)c) != (char *)0) {

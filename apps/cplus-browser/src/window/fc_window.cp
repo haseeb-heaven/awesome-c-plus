@@ -60,6 +60,13 @@
 #include "../subres/fc_subres.hp"
 #include "../fonts/fc_fonts_ext.hp"
 
+#ifdef FC_HAVE_BINDINGS
+int fc_bindings_dispatch_click(fc_binding_ctx *ctx, int node_id, float x, float y);
+int fc_bindings_take_dom_dirty(fc_binding_ctx *ctx);
+void fc_bindings_tick(fc_binding_ctx *ctx, int budget_ms);
+int fc_bindings_take_navigation(fc_binding_ctx *ctx, char *out, uint32_t cap);
+#endif
+
 #define FC_WIN_URL_CAP 2048
 #define FC_WIN_MAX_CANVAS_H 32768u
 #define FC_WIN_TOOLBAR_H 38
@@ -224,6 +231,12 @@ struct fc_window {
     fc_subres_ctx *subres;
 
     fc_form_state *forms;
+
+#ifdef FC_HAVE_BINDINGS
+    fc_binding_ctx bctx;
+    fc_js_vm *jsvm;
+    int js_ready;
+#endif
 
     fc_win_link *links;
     int link_count;
@@ -743,6 +756,15 @@ static void fc_win_drop_page(fc_window *win) {
         fc_css_drop(&win->sheet);
         win->sheet_ready = 0;
     }
+#ifdef FC_HAVE_BINDINGS
+    if (win->js_ready) {
+        fc_bindings_detach(&win->bctx);
+        if (win->jsvm != (fc_js_vm *)0)
+            fc_js_vm_drop(win->jsvm);
+        win->jsvm = (fc_js_vm *)0;
+        win->js_ready = 0;
+    }
+#endif
     if (win->dom_ready) {
         fc_dom_drop(&win->doc);
         win->dom_ready = 0;
@@ -814,23 +836,141 @@ static void fc_win_collect_links(fc_window *win) {
     fc_win_walk_links(win, win->layout.root);
 }
 
+static int fc_win_render_pipeline(fc_window *win) {
+    int vp_h = fc_win_viewport_h(win);
+    char * CPLUS_NULLABLE css = (char *)0;
+    uint32_t css_len = 0u;
+    uint32_t sub_len = 0u;
+    char * CPLUS_NULLABLE sub_css = (char *)0;
+    uint32_t cap;
+    uint32_t n;
+    float content_h;
+    uint32_t canvas_h;
+    fc_paint_ctx pctx;
+    if (win->subres != (fc_subres_ctx *)0) {
+        fc_fonts_flush_aliases();
+        fc_subres_drop(cplus_move(win->subres));
+        win->subres = (fc_subres_ctx *)0;
+    }
+    if (win->canvas_ready) { fc_canvas_drop(&win->canvas); win->canvas_ready = 0; }
+    if (win->layout_ready) { fc_layout_drop(&win->layout); win->layout_ready = 0; }
+    if (win->styles_ready) { fc_style_drop(&win->styles); win->styles_ready = 0; }
+    if (win->sheet_ready) { fc_css_drop(&win->sheet); win->sheet_ready = 0; }
+#ifdef FC_HAVE_SUBRES
+    win->subres = fc_subres_create((uint32_t)win->win_w, (uint32_t)vp_h);
+    if (win->subres == (fc_subres_ctx *)0)
+        return -1;
+    if (fc_subres_collect_css(win->subres, &win->doc, win->url, &sub_css, &sub_len) != 0 ||
+        sub_css == (char *)0)
+        return -1;
+    css = sub_css;
+    css_len = sub_len;
+    cap = sub_len + 1u;
+    n = sub_len;
+#else
+    cap = 4096u;
+    css = (char *)malloc(cap);
+    if (css == (char *)0)
+        return -1;
+    n = fc_html_collect_style(&win->doc, css, cap);
+    if (n >= cap) {
+        free(css);
+        cap = n + 1u;
+        css = (char *)malloc(cap);
+        if (css == (char *)0)
+            return -1;
+        n = fc_html_collect_style(&win->doc, css, cap);
+        if (n >= cap)
+            n = cap - 1u;
+    }
+    css[n] = '\0';
+    css_len = n;
+#endif
+    memset(&win->sheet, 0, sizeof(win->sheet));
+    memset(&win->styles, 0, sizeof(win->styles));
+    memset(&win->layout, 0, sizeof(win->layout));
+    fc_css_set_debug_fidelity(1);
+    win->sheet_ready = 1;
+    if (fc_css_parse(&win->sheet, &win->intern, css, css_len,
+                     (uint32_t)win->win_w, (uint32_t)vp_h) != 0) {
+        fprintf(stderr, "cplus-browser: CSS parse failed\n");
+        free(css);
+        return -1;
+    }
+    win->styles_ready = 1;
+    if (fc_style_compute(&win->styles, &win->doc, &win->sheet, (const char *)0,
+                         (uint32_t)win->win_w, (uint32_t)vp_h) != 0) {
+        fprintf(stderr, "cplus-browser: style computation failed\n");
+        free(css);
+        return -1;
+    }
+#ifdef FC_HAVE_SUBRES
+    if (win->subres != (fc_subres_ctx *)0) {
+        fc_subres_prepare_images(win->subres, &win->doc,
+                                 css != (char *)0 ? css : "", css_len);
+        fc_subres_prepare_fonts(win->subres, css != (char *)0 ? css : "", css_len);
+        if (win->fonts_ready)
+            fc_subres_apply_fonts(win->subres, &win->fonts);
+    }
+#endif
+    fc_layout_set_debug_fidelity(1);
+    win->layout_ready = 1;
+    if (fc_layout_run(&win->layout, &win->doc, &win->styles,
+                      (uint32_t)win->win_w, (uint32_t)vp_h, &win->intern) != 0) {
+        fprintf(stderr, "cplus-browser: layout failed\n");
+        free(css);
+        return -1;
+    }
+    if (win->forms != (fc_form_state *)0)
+        fc_forms_set_layout(win->forms, &win->layout);
+    content_h = fc_layout_content_height(&win->layout);
+    canvas_h = (uint32_t)vp_h;
+    if (content_h > 0.0f) {
+        uint32_t need = (uint32_t)(content_h + 0.5f);
+        if (need > canvas_h)
+            canvas_h = need;
+    }
+    if (canvas_h < 1u)
+        canvas_h = 1u;
+    if (canvas_h > FC_WIN_MAX_CANVAS_H)
+        canvas_h = FC_WIN_MAX_CANVAS_H;
+    memset(&win->canvas, 0, sizeof(win->canvas));
+    if (fc_canvas_init(&win->canvas, (uint32_t)win->win_w, canvas_h, win->bg) != 0) {
+        fprintf(stderr, "cplus-browser: failed to allocate %dx%u canvas\n", win->win_w, canvas_h);
+        free(css);
+        return -1;
+    }
+    win->canvas_ready = 1;
+    memset(&pctx, 0, sizeof(pctx));
+    pctx.doc = &win->doc;
+    pctx.styles = &win->styles;
+    pctx.layout = &win->layout;
+    pctx.fonts = win->fonts_ready ? &win->fonts : (fc_font_db *)0;
+#ifdef FC_HAVE_SUBRES
+    pctx.images = win->subres != (fc_subres_ctx *)0 ? fc_subres_image_cache(win->subres) : (fc_image_cache *)0;
+#else
+    pctx.images = (fc_image_cache *)0;
+#endif
+    pctx.canvas = &win->canvas;
+    if (fc_paint_render(&pctx) != 0)
+        fprintf(stderr, "cplus-browser: paint failed\n");
+    fc_win_collect_links(win);
+#ifdef FC_HAVE_SUBRES
+    if (sub_css != (char *)0)
+        free(sub_css);
+#else
+    free(css);
+#endif
+    return 0;
+}
+
 static int fc_win_build(fc_window *win) {
     const unsigned char *html_bytes = win->src;
     uint32_t html_len = win->src_len;
     unsigned char * CPLUS_NULLABLE wrapped = (unsigned char * CPLUS_NULLABLE)0;
     char * CPLUS_NULLABLE utf8 = (char * CPLUS_NULLABLE)0;
     uint32_t utf8_len = 0u;
-    char * CPLUS_NULLABLE css = (char * CPLUS_NULLABLE)0;
-    uint32_t css_len = 0u;
-    uint32_t sub_len = 0u;
-    char * CPLUS_NULLABLE sub_css = (char * CPLUS_NULLABLE)0;
-    uint32_t cap;
-    uint32_t n;
-    float content_h;
-    uint32_t canvas_h;
-    int vp_h = fc_win_viewport_h(win);
     fc_html_error herr;
-    fc_paint_ctx pctx;
     int rc = -1;
 
     fc_win_drop_page(win);
@@ -867,127 +1007,33 @@ static int fc_win_build(fc_window *win) {
     }
 #ifdef FC_HAVE_BINDINGS
     {
-        fc_binding_ctx bctx;
         fc_js_vm *jsvm = fc_js_vm_new((fc_js_host *)0);
         if (jsvm != (fc_js_vm *)0) {
-            memset(&bctx, 0, sizeof(bctx));
-            bctx.vm = jsvm;
-            bctx.doc = &win->doc;
-            bctx.intern = &win->intern;
-            bctx.base_url = win->url;
-            fc_net_opts_default(&bctx.net_opts);
-            if (fc_bindings_attach(&bctx) == 0) {
-                fc_bindings_run_document_scripts(&bctx);
-                fc_bindings_detach(&bctx);
+            memset(&win->bctx, 0, sizeof(win->bctx));
+            win->bctx.vm = jsvm;
+            win->bctx.doc = &win->doc;
+            win->bctx.intern = &win->intern;
+            win->bctx.base_url = win->url;
+            fc_net_opts_default(&win->bctx.net_opts);
+            if (fc_bindings_attach(&win->bctx) == 0) {
+                win->jsvm = jsvm;
+                win->js_ready = 1;
+                fc_bindings_run_document_scripts(&win->bctx);
+            } else {
+                fc_js_vm_drop(jsvm);
             }
-            fc_js_vm_drop(jsvm);
         }
     }
 #endif
     win->forms = fc_forms_new(&win->doc);
-#ifdef FC_HAVE_SUBRES
-    win->subres = fc_subres_create((uint32_t)win->win_w, (uint32_t)vp_h);
-    if (win->subres == (fc_subres_ctx *)0)
+    if (fc_win_render_pipeline(win) != 0)
         goto done;
-    if (fc_subres_collect_css(win->subres, &win->doc, win->url, &sub_css, &sub_len) != 0 ||
-        sub_css == (char *)0)
-        goto done;
-    css = sub_css;
-    css_len = sub_len;
-    cap = sub_len + 1u;
-    n = sub_len;
-#else
-    cap = 4096u;
-    css = (char *)malloc(cap);
-    if (css == (char *)0)
-        goto done;
-    n = fc_html_collect_style(&win->doc, css, cap);
-    if (n >= cap) {
-        free(css);
-        cap = n + 1u;
-        css = (char *)malloc(cap);
-        if (css == (char *)0)
-            goto done;
-        n = fc_html_collect_style(&win->doc, css, cap);
-        if (n >= cap)
-            n = cap - 1u;
-    }
-    css[n] = '\0';
-    css_len = n;
-#endif
-    memset(&win->sheet, 0, sizeof(win->sheet));
-    memset(&win->styles, 0, sizeof(win->styles));
-    memset(&win->layout, 0, sizeof(win->layout));
-    fc_css_set_debug_fidelity(1);
-    win->sheet_ready = 1;
-    if (fc_css_parse(&win->sheet, &win->intern, css, css_len,
-                     (uint32_t)win->win_w, (uint32_t)vp_h) != 0) {
-        fprintf(stderr, "cplus-browser: CSS parse failed\n");
-        goto done;
-    }
-    win->styles_ready = 1;
-    if (fc_style_compute(&win->styles, &win->doc, &win->sheet, (const char *)0,
-                         (uint32_t)win->win_w, (uint32_t)vp_h) != 0) {
-        fprintf(stderr, "cplus-browser: style computation failed\n");
-        goto done;
-    }
-#ifdef FC_HAVE_SUBRES
-    if (win->subres != (fc_subres_ctx *)0) {
-        fc_subres_prepare_images(win->subres, &win->doc,
-                                 css != (char *)0 ? css : "", css_len);
-        fc_subres_prepare_fonts(win->subres, css != (char *)0 ? css : "", css_len);
-        if (win->fonts_ready)
-            fc_subres_apply_fonts(win->subres, &win->fonts);
-    }
-#endif
-    fc_layout_set_debug_fidelity(1);
-    win->layout_ready = 1;
-    if (fc_layout_run(&win->layout, &win->doc, &win->styles,
-                      (uint32_t)win->win_w, (uint32_t)vp_h, &win->intern) != 0) {
-        fprintf(stderr, "cplus-browser: layout failed\n");
-        goto done;
-    }
-    if (win->forms != (fc_form_state *)0)
-        fc_forms_set_layout(win->forms, &win->layout);
-    content_h = fc_layout_content_height(&win->layout);
-    canvas_h = (uint32_t)vp_h;
-    if (content_h > 0.0f) {
-        uint32_t need = (uint32_t)(content_h + 0.5f);
-        if (need > canvas_h)
-            canvas_h = need;
-    }
-    if (canvas_h < 1u)
-        canvas_h = 1u;
-    if (canvas_h > FC_WIN_MAX_CANVAS_H)
-        canvas_h = FC_WIN_MAX_CANVAS_H;
-    memset(&win->canvas, 0, sizeof(win->canvas));
-    if (fc_canvas_init(&win->canvas, (uint32_t)win->win_w, canvas_h, win->bg) != 0) {
-        fprintf(stderr, "cplus-browser: failed to allocate %dx%u canvas\n", win->win_w, canvas_h);
-        goto done;
-    }
-    win->canvas_ready = 1;
-    memset(&pctx, 0, sizeof(pctx));
-    pctx.doc = &win->doc;
-    pctx.styles = &win->styles;
-    pctx.layout = &win->layout;
-    pctx.fonts = win->fonts_ready ? &win->fonts : (fc_font_db *)0;
-#ifdef FC_HAVE_SUBRES
-    pctx.images = win->subres != (fc_subres_ctx *)0 ? fc_subres_image_cache(win->subres) : (fc_image_cache *)0;
-#else
-    pctx.images = (fc_image_cache *)0;
-#endif
-    pctx.canvas = &win->canvas;
-    if (fc_paint_render(&pctx) != 0)
-        fprintf(stderr, "cplus-browser: paint failed\n");
-    fc_win_collect_links(win);
     rc = 0;
 done:
     if (wrapped != (unsigned char *)0)
         free(wrapped);
     if (utf8 != (char *)0)
         free(utf8);
-    if (css != (char *)0)
-        free(css);
     return rc;
 }
 
@@ -2135,6 +2181,35 @@ static void fc_win_handle_text(fc_window *win, const fc_win_sdl_event *ev) {
     }
 }
 
+static fc_node_id fc_win_hit_node(fc_window *win, float x, float y) {
+    fc_box_id *ids = (fc_box_id *)0;
+    uint32_t count;
+    int i;
+    if (!win->layout_ready)
+        return FC_NONE_ID;
+    count = fc_layout_paint_order(&win->layout, &ids);
+    if (ids == (fc_box_id *)0)
+        return FC_NONE_ID;
+    for (i = (int)count - 1; i >= 0; i--) {
+        const fc_box *b = fc_layout_box(&win->layout, ids[i]);
+        fc_node_id nid;
+        const fc_node *fn;
+        if (b == (const fc_box *)0)
+            continue;
+        if (!(x >= b->x && x < b->x + b->w && y >= b->y && y < b->y + b->h))
+            continue;
+        nid = b->node;
+        fn = fc_dom_node(&win->doc, nid);
+        while (nid != FC_NONE_ID && fn != (const fc_node *)0 && fn->kind != FC_NODE_ELEMENT) {
+            nid = fn->parent;
+            fn = fc_dom_node(&win->doc, nid);
+        }
+        if (nid != FC_NONE_ID && fn != (const fc_node *)0 && fn->kind == FC_NODE_ELEMENT)
+            return nid;
+    }
+    return FC_NONE_ID;
+}
+
 static void fc_win_handle_mouse_down(fc_window *win, const fc_win_sdl_event *ev) {
     if (ev->y < (float)win->toolbar_h) {
         fc_rect rects[FC_WB_COUNT];
@@ -2202,13 +2277,28 @@ static void fc_win_handle_mouse_down(fc_window *win, const fc_win_sdl_event *ev)
         }
     }
     {
-        int idx = fc_win_hit_links(win->links, win->link_count,
-                                   ev->x, ev->y - (float)win->toolbar_h + (float)win->scroll_y);
-        if (idx >= 0) {
-            char href[FC_WIN_URL_CAP];
-            strcpy(href, win->links[idx].href);
-            if (href[0] != '#')
-                fc_win_load(win, href, 1);
+        int prevented = 0;
+        float doc_y = ev->y - (float)win->toolbar_h + (float)win->scroll_y;
+        fc_node_id target = fc_win_hit_node(win, ev->x, doc_y);
+#ifdef FC_HAVE_BINDINGS
+        if (win->js_ready && target != FC_NONE_ID) {
+            prevented = fc_bindings_dispatch_click(&win->bctx, (int)target, ev->x, ev->y);
+            fc_bindings_tick(&win->bctx, 10);
+            if (fc_bindings_take_dom_dirty(&win->bctx)) {
+                fc_win_render_pipeline(win);
+                win->dirty = 1;
+            }
+        }
+#endif
+        if (!prevented) {
+            int idx = fc_win_hit_links(win->links, win->link_count,
+                                       ev->x, doc_y);
+            if (idx >= 0) {
+                char href[FC_WIN_URL_CAP];
+                strcpy(href, win->links[idx].href);
+                if (href[0] != '#')
+                    fc_win_load(win, href, 1);
+            }
         }
     }
 }
@@ -2723,6 +2813,20 @@ int fc_window_open(const fc_window_opts *opts) {
             win->pending_forward = 0;
             fc_win_forward_now(win);
         }
+#ifdef FC_HAVE_BINDINGS
+        if (win->js_ready) {
+            char nav[FC_WIN_URL_CAP];
+            fc_bindings_tick(&win->bctx, 5);
+            if (fc_bindings_take_dom_dirty(&win->bctx)) {
+                fc_win_render_pipeline(win);
+                win->dirty = 1;
+            }
+            if (fc_bindings_take_navigation(&win->bctx, nav, sizeof(nav)) && nav[0] != '\0') {
+                snprintf(win->pending_url, sizeof(win->pending_url), "%s", nav);
+                win->pending_load = 1;
+            }
+        }
+#endif
     }
     fprintf(stderr, "cplus-browser: window closed after %d frame%s (%s)\n",
             win->frames, win->frames == 1 ? "" : "s", win->url);

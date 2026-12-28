@@ -361,6 +361,10 @@ fc_js_value str_substr(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac)
 
 fc_js_value str_split(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac) {
     uint32_t sid = this_str_id(vm, t);
+    if (ac > 0u && fcjs_is_regexp(vm, arg_at(a, ac, 0u))) {
+        uint32_t limit = ac > 1u && !fcjs_is_undef(arg_at(a, ac, 1u)) ? fcjs_to_uint(vm, arg_at(a, ac, 1u)) : 0xFFFFFFFFu;
+        return fcjs_str_split_regex(vm, fcjs_str_id(vm, sid), arg_at(a, ac, 0u), limit);
+    }
     const char *s = fcjs_str_data(vm, sid);
     uint32_t len = fcjs_str_len(vm, sid);
     fc_js_value arr = fcjs_new_array(vm);
@@ -505,10 +509,14 @@ fc_js_value str_replace_impl(fc_js_vm *vm, fc_js_value *a, uint32_t ac,
 }
 
 fc_js_value str_replace(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac) {
+    if (ac > 0u && fcjs_is_regexp(vm, arg_at(a, ac, 0u)))
+        return fcjs_str_replace_regex(vm, t, arg_at(a, ac, 0u), arg_at(a, ac, 1u), 0);
     return str_replace_impl(vm, a, ac, t, 0);
 }
 
 fc_js_value str_replaceall(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac) {
+    if (ac > 0u && fcjs_is_regexp(vm, arg_at(a, ac, 0u)))
+        return fcjs_str_replace_regex(vm, t, arg_at(a, ac, 0u), arg_at(a, ac, 1u), 1);
     return str_replace_impl(vm, a, ac, t, 1);
 }
 
