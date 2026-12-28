@@ -124,9 +124,9 @@ def test_default_render_subcommand_and_options_parse():
 
 def test_dist_binary_matches_bin():
     ensure_built()
-    if os.path.exists(DIST):
-        with open(BIN, "rb") as a, open(DIST, "rb") as b:
-            assert hashlib.sha256(a.read()).digest() == hashlib.sha256(b.read()).digest()
+    assert os.path.exists(DIST), "dist release binary missing"
+    with open(BIN, "rb") as a, open(DIST, "rb") as b:
+        assert hashlib.sha256(a.read()).digest() == hashlib.sha256(b.read()).digest()
 
 
 # ------------------------------------------------------------ headers ----
