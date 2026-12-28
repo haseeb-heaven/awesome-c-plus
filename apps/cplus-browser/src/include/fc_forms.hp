@@ -1,0 +1,26 @@
+/* fc_forms.hp — frozen contract: form control state and interaction
+ * (Wave 2).  Backs the interactive window and the <input>/<textarea>/<select>
+ * widgets: focus, editing, masked password, checked state, submit. */
+#ifndef FC_FORMS_HP
+#define FC_FORMS_HP
+
+#include <stdint.h>
+#include "fc_base.hp"
+#include "fc_dom.hp"
+
+typedef struct fc_form_state fc_form_state;
+
+fc_form_state *fc_forms_new(fc_document *doc);
+void fc_forms_drop(fc_form_state *fs);
+/* Focus the next/previous focusable element; returns node id or FC_NONE_ID. */
+uint32_t fc_forms_focus_next(fc_form_state *fs, int backwards);
+/* Feed a key (ASCII or SDL keycode) and a UTF-8 text chunk into the focused
+ * control; returns 1 when the key was consumed. */
+int fc_forms_key(fc_form_state *fs, int key, const char *text);
+/* Click an element (toggles checkboxes, activates buttons/submits). */
+int fc_forms_click(fc_form_state *fs, fc_node_id node);
+/* Build the URL-encoded query body for the form containing `node`. */
+int fc_forms_submit(fc_form_state *fs, fc_node_id node, char *out, uint32_t cap);
+int fc_forms_is_focusable(const fc_document *doc, fc_node_id node);
+
+#endif /* FC_FORMS_HP */

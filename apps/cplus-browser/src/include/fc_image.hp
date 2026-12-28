@@ -1,0 +1,30 @@
+/* fc_image.hp — frozen contract: image decoding and loading (Wave 1).
+ *
+ * Formats: PNG, JPEG, GIF (first frame), BMP, WebP, ICO, TIFF, TGA, DDS
+ * (AVIF is Wave 2).  The loader resolves http(s):, data: and local paths
+ * relative to the page base URL and caches decoded bitmaps by URL. */
+#ifndef FC_IMAGE_HP
+#define FC_IMAGE_HP
+
+#include <stdint.h>
+#include "fc_base.hp"
+#include "fc_canvas.hp"
+
+typedef struct fc_bitmap {
+    uint32_t width;
+    uint32_t height;
+    unsigned char *rgba;      /* RGBA8 */
+} fc_bitmap;
+
+typedef struct fc_image_cache fc_image_cache;
+
+fc_image_cache *fc_image_cache_new(void);
+void fc_image_cache_drop(fc_image_cache *cache);
+/* Decode an image from memory; format sniffed from magic bytes. */
+int fc_image_decode(const unsigned char *bytes, uint32_t len, fc_bitmap *out);
+void fc_image_bitmap_drop(fc_bitmap *bmp);
+/* Load from URL / data: / path relative to base_url (uses fc_net). */
+int fc_image_load(fc_image_cache *cache, const char *url, const char *base_url, fc_bitmap *out);
+void fc_image_scale_nearest(const fc_bitmap *src, uint32_t dw, uint32_t dh, fc_bitmap *out);
+
+#endif /* FC_IMAGE_HP */

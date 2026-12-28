@@ -1,0 +1,23 @@
+/* fc_media.hp — frozen contract: <video>/<audio> demux and decode stubs
+ * (Wave 2).  Container sniffing (MP4/WebM/Ogg), frame timing, H.264 decode
+ * when an optional decoder is linked; otherwise metadata only. */
+#ifndef FC_MEDIA_HP
+#define FC_MEDIA_HP
+
+#include <stdint.h>
+#include "fc_base.hp"
+#include "fc_canvas.hp"
+
+typedef struct fc_media_info {
+    uint32_t width;
+    uint32_t height;
+    double duration_s;
+    uint32_t has_video;
+    uint32_t has_audio;
+} fc_media_info;
+
+int fc_media_probe(const unsigned char *bytes, uint32_t len, fc_media_info *out);
+int fc_media_decode_frame(const unsigned char *bytes, uint32_t len, double time_s,
+                          fc_canvas *out_frame);
+
+#endif /* FC_MEDIA_HP */

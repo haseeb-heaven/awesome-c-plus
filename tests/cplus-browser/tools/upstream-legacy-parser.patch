@@ -1,0 +1,27 @@
+--- /tmp/lib.rs.orig	2026-12-28 09:31:37
++++ src/lib.rs	2026-12-28 09:31:37
+@@ -351,19 +351,11 @@
+     //    first, fall back to legacy if it fails.
+     //    Skip spec parser for SVG content — it doesn't handle SVG elements
+     //    properly (drops them during tree construction).
+-    let has_svg = clean_html.contains("<svg");
+-    let dom = if has_svg {
+-        html::parse(&clean_html)
+-    } else {
+-        let spec_doc = crate::html::spec::parse(&clean_html);
+-        match crate::js_tjs::spec_document_to_legacy_dom(&spec_doc) {
+-            Some(d) => d,
+-            None => {
+-                eprintln!("[falco:html] spec parser failed, using legacy parser");
+-                html::parse(&clean_html)
+-            }
+-        }
+-    };
++    // Golden-capture patch (cplus-browser Wave 0): upstream v1.0.0 routes
++    // non-SVG pages through html::spec, which drops <body> and renders blank.
++    // Restore the documented legacy parser path so the upstream binary
++    // produces the PNGs its README describes.
++    let dom = html::parse(&clean_html);
+ 
+     // 3. Extract and execute inline <script> tags via TJS with the DOM bridge.
+     let scripts = crate::js_runner::extract_scripts(html_src);

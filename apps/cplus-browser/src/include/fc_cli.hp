@@ -1,0 +1,56 @@
+/* fc_cli.hp — frozen contract: CLI options, command dispatch, exit codes.
+ *
+ * Commands (Wave 0 stub + Wave 1 render):
+ *   cplus-browser render <url|file> [-o out.png] [--width N] [--height N]
+ *                                     [--bg 0xRRGGBBAA] [--css file]
+ *   cplus-browser open <url|file> [--width N] [--height N]     (Wave 2: SDL3)
+ *   cplus-browser --selftest
+ *   cplus-browser --version | -V
+ *   cplus-browser --help | -h
+ *
+ * Exit codes: 0 ok, 1 usage, 2 input/read/fetch failure, 3 render failure,
+ * 4 window failure, 5 timeout.
+ */
+#ifndef FC_CLI_HP
+#define FC_CLI_HP
+
+#include <stdint.h>
+
+#define FC_CLI_DEFAULT_WIDTH 1200u
+#define FC_CLI_DEFAULT_HEIGHT 800u
+#define FC_CLI_DEFAULT_OUT "cplus-browser.png"
+
+enum {
+    FC_EXIT_OK = 0,
+    FC_EXIT_USAGE = 1,
+    FC_EXIT_INPUT = 2,
+    FC_EXIT_RENDER = 3,
+    FC_EXIT_WINDOW = 4,
+    FC_EXIT_TIMEOUT = 5
+};
+
+typedef enum fc_command {
+    FC_CMD_NONE = 0,
+    FC_CMD_RENDER,
+    FC_CMD_OPEN,
+    FC_CMD_SELFTEST,
+    FC_CMD_VERSION,
+    FC_CMD_HELP
+} fc_command;
+
+typedef struct fc_cli_opts {
+    fc_command command;
+    const char *input;
+    const char *out_path;
+    const char *css_path;
+    uint32_t width;
+    uint32_t height;
+    uint32_t background_rgba;
+    int window;
+} fc_cli_opts;
+
+int fc_cli_parse(int argc, char **argv, fc_cli_opts *out);
+int fc_cli_run(const fc_cli_opts *opts);
+void fc_cli_usage(void *file);
+
+#endif /* FC_CLI_HP */

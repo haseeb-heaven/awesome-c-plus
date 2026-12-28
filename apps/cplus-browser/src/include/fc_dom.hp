@@ -1,0 +1,70 @@
+/* fc_dom.hp — frozen contract: DOM tree as an arena of nodes (Wave 1).
+ *
+ * Nodes live in one flat vector owned by fc_document and are addressed by
+ * NodeId (uint32); FC_NONE_ID is "no node".  Attributes are stored per node
+ * as an arena slice of (name -> interned id, value -> arena bytes).
+ * Tree surgery keeps parent/first_child/last_child/next_sibling/prev_sibling
+ * consistent; all mutators leave ids stable.
+ */
+#ifndef FC_DOM_HP
+#define FC_DOM_HP
+
+#include <stdint.h>
+#include "fc_base.hp"
+
+typedef uint32_t fc_node_id;
+
+enum {
+    FC_NODE_DOCUMENT = 0,
+    FC_NODE_ELEMENT = 1,
+    FC_NODE_TEXT = 2,
+    FC_NODE_COMMENT = 3,
+    FC_NODE_DOCTYPE = 4,
+    FC_NODE_FRAGMENT = 5
+};
+
+typedef struct fc_attr {
+    uint32_t name_id;
+    uint32_t value_off;
+    uint32_t value_len;
+} fc_attr;
+
+typedef struct fc_node {
+    uint32_t kind;
+    uint32_t tag_id;       /* interned lowercase tag name (elements) */
+    uint32_t parent;
+    uint32_t first_child;
+    uint32_t last_child;
+    uint32_t prev_sibling;
+    uint32_t next_sibling;
+    uint32_t attrs_off;    /* offset into doc->attrs arena */
+    uint32_t attr_count;
+    uint32_t text_off;     /* offset into doc->text arena (text/comment) */
+    uint32_t text_len;
+} fc_node;
+
+typedef struct fc_document {
+    fc_arena nodes;
+    fc_arena attrs;
+    fc_arena text;
+    fc_intern *intern;
+    uint32_t root;         /* html element, or FC_NONE_ID */
+} fc_document;
+
+int fc_dom_init(fc_document *doc, fc_intern *intern);
+void fc_dom_drop(fc_document *doc);
+fc_node_id fc_dom_create(fc_document *doc, uint32_t kind, uint32_t tag_id);
+fc_node_id fc_dom_create_text(fc_document *doc, const char *text, uint32_t len);
+fc_node_id fc_dom_create_element(fc_document *doc, const char *tag);
+int fc_dom_append(fc_document *doc, fc_node_id parent, fc_node_id child);
+int fc_dom_remove(fc_document *doc, fc_node_id node);
+int fc_dom_set_attr(fc_document *doc, fc_node_id node, const char *name, const char *value);
+const char *fc_dom_get_attr(const fc_document *doc, fc_node_id node, const char *name);
+int fc_dom_remove_attr(fc_document *doc, fc_node_id node, const char *name);
+const fc_node *fc_dom_node(const fc_document *doc, fc_node_id id);
+const char *fc_dom_tag(const fc_document *doc, fc_node_id id);
+const char *fc_dom_text(const fc_document *doc, fc_node_id id, uint32_t *len);
+fc_node_id fc_dom_find_by_id(const fc_document *doc, const char *id);
+uint32_t fc_dom_count(const fc_document *doc);
+
+#endif /* FC_DOM_HP */

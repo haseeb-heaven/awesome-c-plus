@@ -1,0 +1,69 @@
+/* fc_fonts.hp — frozen contract: TrueType font loading, metrics, glyph
+ * rasterization and text shaping (Wave 1: metrics + outlines; Wave 2:
+ * GSUB/GPOS shaping, bidi, line breaking).
+ *
+ * Fonts are parsed from sfnt (TTF/OTF) files plus macOS system fonts; the
+ * rasterizer is a from-scratch grayscale glyph cache.  Glyph ids are uint16
+ * within a face; a font handle is a uint32 index in the font database.
+ */
+#ifndef FC_FONTS_HP
+#define FC_FONTS_HP
+
+#include <stdint.h>
+#include "fc_base.hp"
+
+typedef uint32_t fc_font_id;
+typedef uint16_t fc_glyph_id;
+
+enum {
+    FC_WEIGHT_REGULAR = 400,
+    FC_WEIGHT_BOLD = 700
+};
+
+typedef struct fc_font_metrics {
+    float ascent;
+    float descent;
+    float line_gap;
+    float x_height;
+    float cap_height;
+    float units_per_em;
+} fc_font_metrics;
+
+typedef struct fc_glyph_bitmap {
+    uint32_t w;
+    uint32_t h;
+    int32_t left;
+    int32_t top;
+    float advance;
+    unsigned char *alpha;    /* w*h coverage, 0..255 */
+} fc_glyph_bitmap;
+
+typedef struct fc_font_db {
+    void *faces;
+    uint32_t face_count;
+    uint32_t cap;
+    void *glyph_cache;
+    uint32_t cache_count;
+} fc_font_db;
+
+int fc_fonts_init(fc_font_db *db);
+void fc_fonts_drop(fc_font_db *db);
+/* Load a font file; returns FC_NONE_ID on failure. */
+fc_font_id fc_fonts_load_file(fc_font_db *db, const char *path);
+/* Resolve a family/weight/style to a face (system fallback included). */
+fc_font_id fc_fonts_resolve(fc_font_db *db, const char *family, uint32_t weight, int italic);
+int fc_fonts_metrics(const fc_font_db *db, fc_font_id font, fc_font_metrics *out);
+/* Measure a UTF-8 string in px at font_size. */
+float fc_fonts_measure(const fc_font_db *db, fc_font_id font, float font_size,
+                       const char *text, uint32_t len);
+/* Rasterize one glyph at pixel_size into the caller-provided bitmap. */
+int fc_fonts_glyph(fc_font_db *db, fc_font_id font, fc_glyph_id gid,
+                   float font_size, fc_glyph_bitmap *out);
+void fc_fonts_bitmap_drop(fc_glyph_bitmap *bmp);
+/* Shape a run into glyph ids + advances (Wave 2: GSUB/GPOS + bidi). */
+int fc_fonts_shape(fc_font_db *db, fc_font_id font, float font_size,
+                   const char *text, uint32_t len,
+                   fc_glyph_id *out_glyphs, float *out_advances, uint32_t cap,
+                   uint32_t *out_count);
+
+#endif /* FC_FONTS_HP */

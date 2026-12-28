@@ -1,0 +1,299 @@
+{
+  "upstream": {
+    "repo": "https://github.com/poxk/Falco",
+    "tag": "v1.0.0",
+    "commit": "f0b4028162be014f66cbf508913c2c1c1e334e15",
+    "version": "falco 1.0.0",
+    "binary_sha256": "249e9381a0359561afe9c744d90bd8c797be1c3ea56a8684fce274da97061fd2",
+    "binary_bytes": 6858288,
+    "binary_patch": "legacy-html-parser",
+    "binary_patch_note": "upstream f0b4028 routes non-SVG pages through html::spec, which drops <body> and renders blank; tools/upstream-legacy-parser.patch restores the legacy parser the README documents"
+  },
+  "viewport": {
+    "width": 800,
+    "height": 600
+  },
+  "captured_at": "2026-12-28T04:05:28Z",
+  "fixtures": [
+    {
+      "page": "box-model.html",
+      "url": "/box-model.html",
+      "golden": "box-model.png",
+      "width": 800,
+      "height": 600,
+      "bytes": 1920813,
+      "sha256": "0bfe8e431b093210f821f7d7b8cd324317a2520143abfa00f4d2d2a644f0efe7",
+      "elapsed_ms": 40.0,
+      "command": [
+        "falco",
+        "http://127.0.0.1:60030/box-model.html",
+        "--out",
+        "/Users/haseeb-mir/.capy/worktrees/jam_01MAXBZ6AF82TQRYZVEAC7S363/tests/cplus-browser/fixtures/golden/box-model.png",
+        "--width",
+        "800",
+        "--height",
+        "600"
+      ]
+    },
+    {
+      "page": "entities-unicode.html",
+      "url": "/entities-unicode.html",
+      "golden": "entities-unicode.png",
+      "width": 800,
+      "height": 600,
+      "bytes": 1920813,
+      "sha256": "3189f179b6ed48db7bcd685bbdb2b2618fdd81e53e74ae3a38066d276a506b16",
+      "elapsed_ms": 25.8,
+      "command": [
+        "falco",
+        "http://127.0.0.1:60030/entities-unicode.html",
+        "--out",
+        "/Users/haseeb-mir/.capy/worktrees/jam_01MAXBZ6AF82TQRYZVEAC7S363/tests/cplus-browser/fixtures/golden/entities-unicode.png",
+        "--width",
+        "800",
+        "--height",
+        "600"
+      ]
+    },
+    {
+      "page": "flex.html",
+      "url": "/flex.html",
+      "golden": "flex.png",
+      "width": 800,
+      "height": 600,
+      "bytes": 1920813,
+      "sha256": "64a55ae3ec05aef72dca7cf4909a4f71bd7426ea85f7d0e7ddadbb9712a43d5a",
+      "elapsed_ms": 20.1,
+      "command": [
+        "falco",
+        "http://127.0.0.1:60030/flex.html",
+        "--out",
+        "/Users/haseeb-mir/.capy/worktrees/jam_01MAXBZ6AF82TQRYZVEAC7S363/tests/cplus-browser/fixtures/golden/flex.png",
+        "--width",
+        "800",
+        "--height",
+        "600"
+      ]
+    },
+    {
+      "page": "floats-position.html",
+      "url": "/floats-position.html",
+      "golden": "floats-position.png",
+      "width": 800,
+      "height": 600,
+      "bytes": 1920813,
+      "sha256": "3e7985a1385518b769a208757ad689fe9e3dc83f4f4bb82e3308cd7cb96f0596",
+      "elapsed_ms": 27.2,
+      "command": [
+        "falco",
+        "http://127.0.0.1:60030/floats-position.html",
+        "--out",
+        "/Users/haseeb-mir/.capy/worktrees/jam_01MAXBZ6AF82TQRYZVEAC7S363/tests/cplus-browser/fixtures/golden/floats-position.png",
+        "--width",
+        "800",
+        "--height",
+        "600"
+      ]
+    },
+    {
+      "page": "forms.html",
+      "url": "/forms.html",
+      "golden": "forms.png",
+      "width": 800,
+      "height": 625,
+      "bytes": 2000843,
+      "sha256": "8c31a8653a63ea3b62704bb0f47f7b1a9009a8d2d79ea353b9d47b6cdbf5be02",
+      "elapsed_ms": 25.8,
+      "command": [
+        "falco",
+        "http://127.0.0.1:60030/forms.html",
+        "--out",
+        "/Users/haseeb-mir/.capy/worktrees/jam_01MAXBZ6AF82TQRYZVEAC7S363/tests/cplus-browser/fixtures/golden/forms.png",
+        "--width",
+        "800",
+        "--height",
+        "600"
+      ]
+    },
+    {
+      "page": "gradient-shadow.html",
+      "url": "/gradient-shadow.html",
+      "golden": "gradient-shadow.png",
+      "width": 800,
+      "height": 600,
+      "bytes": 1920813,
+      "sha256": "ec05cdb77b05f25ce27d4b103990b8b84194601989c3a01808d8d1679799cdcb",
+      "elapsed_ms": 22.7,
+      "command": [
+        "falco",
+        "http://127.0.0.1:60030/gradient-shadow.html",
+        "--out",
+        "/Users/haseeb-mir/.capy/worktrees/jam_01MAXBZ6AF82TQRYZVEAC7S363/tests/cplus-browser/fixtures/golden/gradient-shadow.png",
+        "--width",
+        "800",
+        "--height",
+        "600"
+      ]
+    },
+    {
+      "page": "grid.html",
+      "url": "/grid.html",
+      "golden": "grid.png",
+      "width": 800,
+      "height": 654,
+      "bytes": 2093677,
+      "sha256": "ff3f1a1ac7282caee145c40d44810649cfd22e3bfb13847ce32089ac31d85f4e",
+      "elapsed_ms": 26.6,
+      "command": [
+        "falco",
+        "http://127.0.0.1:60030/grid.html",
+        "--out",
+        "/Users/haseeb-mir/.capy/worktrees/jam_01MAXBZ6AF82TQRYZVEAC7S363/tests/cplus-browser/fixtures/golden/grid.png",
+        "--width",
+        "800",
+        "--height",
+        "600"
+      ]
+    },
+    {
+      "page": "hello.html",
+      "url": "/hello.html",
+      "golden": "hello.png",
+      "width": 800,
+      "height": 600,
+      "bytes": 1920813,
+      "sha256": "a5d5307b148e70e984643699d620405b6a33e674af88e2a3fc16b96759918802",
+      "elapsed_ms": 26.6,
+      "command": [
+        "falco",
+        "http://127.0.0.1:60030/hello.html",
+        "--out",
+        "/Users/haseeb-mir/.capy/worktrees/jam_01MAXBZ6AF82TQRYZVEAC7S363/tests/cplus-browser/fixtures/golden/hello.png",
+        "--width",
+        "800",
+        "--height",
+        "600"
+      ]
+    },
+    {
+      "page": "malformed.html",
+      "url": "/malformed.html",
+      "golden": "malformed.png",
+      "width": 800,
+      "height": 600,
+      "bytes": 1920813,
+      "sha256": "b297f2425806f5dcffecd319f8243d7ca39d5fa5a2a89ea642ac5be592c898f2",
+      "elapsed_ms": 31.2,
+      "command": [
+        "falco",
+        "http://127.0.0.1:60030/malformed.html",
+        "--out",
+        "/Users/haseeb-mir/.capy/worktrees/jam_01MAXBZ6AF82TQRYZVEAC7S363/tests/cplus-browser/fixtures/golden/malformed.png",
+        "--width",
+        "800",
+        "--height",
+        "600"
+      ]
+    },
+    {
+      "page": "nested-lists.html",
+      "url": "/nested-lists.html",
+      "golden": "nested-lists.png",
+      "width": 800,
+      "height": 622,
+      "bytes": 1991240,
+      "sha256": "359e9cf9be300bbaa0588d50133439cc90d8657fdd426a9e27adb2e20557485b",
+      "elapsed_ms": 31.2,
+      "command": [
+        "falco",
+        "http://127.0.0.1:60030/nested-lists.html",
+        "--out",
+        "/Users/haseeb-mir/.capy/worktrees/jam_01MAXBZ6AF82TQRYZVEAC7S363/tests/cplus-browser/fixtures/golden/nested-lists.png",
+        "--width",
+        "800",
+        "--height",
+        "600"
+      ]
+    },
+    {
+      "page": "selectors.html",
+      "url": "/selectors.html",
+      "golden": "selectors.png",
+      "width": 800,
+      "height": 600,
+      "bytes": 1920813,
+      "sha256": "4ab3a2c298b8bb13c6d50d90c0ac3418dbaf79f6ae94a69cb3203cae0ec8f754",
+      "elapsed_ms": 27.5,
+      "command": [
+        "falco",
+        "http://127.0.0.1:60030/selectors.html",
+        "--out",
+        "/Users/haseeb-mir/.capy/worktrees/jam_01MAXBZ6AF82TQRYZVEAC7S363/tests/cplus-browser/fixtures/golden/selectors.png",
+        "--width",
+        "800",
+        "--height",
+        "600"
+      ]
+    },
+    {
+      "page": "svg.html",
+      "url": "/svg.html",
+      "golden": "svg.png",
+      "width": 800,
+      "height": 600,
+      "bytes": 1920813,
+      "sha256": "93dbecb4d02c9544327a7a37cbf592f79ab69a2b51e581e468f79a9306145e52",
+      "elapsed_ms": 27.3,
+      "command": [
+        "falco",
+        "http://127.0.0.1:60030/svg.html",
+        "--out",
+        "/Users/haseeb-mir/.capy/worktrees/jam_01MAXBZ6AF82TQRYZVEAC7S363/tests/cplus-browser/fixtures/golden/svg.png",
+        "--width",
+        "800",
+        "--height",
+        "600"
+      ]
+    },
+    {
+      "page": "table.html",
+      "url": "/table.html",
+      "golden": "table.png",
+      "width": 800,
+      "height": 888,
+      "bytes": 2842771,
+      "sha256": "af1948f6285a2f2b462c684f4fd1d9a22ea7337fe0452dbd08cc1f2e9e67404f",
+      "elapsed_ms": 26.9,
+      "command": [
+        "falco",
+        "http://127.0.0.1:60030/table.html",
+        "--out",
+        "/Users/haseeb-mir/.capy/worktrees/jam_01MAXBZ6AF82TQRYZVEAC7S363/tests/cplus-browser/fixtures/golden/table.png",
+        "--width",
+        "800",
+        "--height",
+        "600"
+      ]
+    },
+    {
+      "page": "typography.html",
+      "url": "/typography.html",
+      "golden": "typography.png",
+      "width": 800,
+      "height": 686,
+      "bytes": 2196119,
+      "sha256": "8bae90f4eed03bea1870a62c5a558b0fe0763316625e1049e5658e086630aef7",
+      "elapsed_ms": 29.4,
+      "command": [
+        "falco",
+        "http://127.0.0.1:60030/typography.html",
+        "--out",
+        "/Users/haseeb-mir/.capy/worktrees/jam_01MAXBZ6AF82TQRYZVEAC7S363/tests/cplus-browser/fixtures/golden/typography.png",
+        "--width",
+        "800",
+        "--height",
+        "600"
+      ]
+    }
+  ]
+}

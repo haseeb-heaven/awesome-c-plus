@@ -1,0 +1,33 @@
+/* fc_bindings.hp — frozen contract: JS <-> DOM bindings (Wave 2).
+ *
+ * Exposes window, document (getElementById, querySelector(All), innerHTML,
+ * createElement, attributes, style, addEventListener), console, alert,
+ * timers, fetch/XHR, storage, history, location and MutationObserver to
+ * fc_js.  Host calls route through this bridge only; page scripts never get
+ * direct file/socket authority (they go through fc_net). */
+#ifndef FC_BINDINGS_HP
+#define FC_BINDINGS_HP
+
+#include <stdint.h>
+#include "fc_base.hp"
+#include "fc_dom.hp"
+#include "fc_js.hp"
+#include "fc_net.hp"
+
+typedef struct fc_binding_ctx {
+    fc_js_vm *vm;
+    fc_document *doc;
+    fc_intern *intern;
+    fc_net_opts net_opts;
+    fc_cookie_jar *cookies;
+    const char *base_url;
+} fc_binding_ctx;
+
+int fc_bindings_attach(fc_binding_ctx *ctx);
+void fc_bindings_detach(fc_binding_ctx *ctx);
+/* Run all inline <script> and external <script src> in the document. */
+int fc_bindings_run_document_scripts(fc_binding_ctx *ctx);
+/* Execute a saved .js file (upstream --js-run). */
+int fc_bindings_run_file(fc_binding_ctx *ctx, const char *path);
+
+#endif /* FC_BINDINGS_HP */

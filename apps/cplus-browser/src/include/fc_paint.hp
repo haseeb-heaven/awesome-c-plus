@@ -1,0 +1,37 @@
+/* fc_paint.hp — frozen contract: paint tree -> canvas (Wave 1).
+ *
+ * Walks the layout boxes in paint order, resolves computed colours, draws
+ * backgrounds, borders, border-radius, shadows, text runs (through fc_fonts)
+ * and replaced images/SVGs, then hands the finished canvas to fc_png or the
+ * window. */
+#ifndef FC_PAINT_HP
+#define FC_PAINT_HP
+
+#include <stdint.h>
+#include "fc_base.hp"
+#include "fc_dom.hp"
+#include "fc_style.hp"
+#include "fc_layout.hp"
+#include "fc_canvas.hp"
+#include "fc_fonts.hp"
+#include "fc_image.hp"
+
+typedef struct fc_paint_ctx {
+    const fc_document *doc;
+    const fc_style_set *styles;
+    const fc_layout *layout;
+    fc_font_db *fonts;
+    fc_image_cache *images;
+    fc_canvas *canvas;
+} fc_paint_ctx;
+
+int fc_paint_render(fc_paint_ctx *ctx);
+void fc_paint_text(fc_paint_ctx *ctx, const fc_box *box, const fc_computed *st);
+void fc_paint_background(fc_paint_ctx *ctx, const fc_box *box, const fc_computed *st);
+void fc_paint_borders(fc_paint_ctx *ctx, const fc_box *box, const fc_computed *st);
+void fc_paint_shadow(fc_paint_ctx *ctx, const fc_box *box, const fc_computed *st);
+void fc_paint_image(fc_paint_ctx *ctx, const fc_box *box, const fc_computed *st);
+void fc_paint_inline_svg(fc_paint_ctx *ctx, fc_node_id node, const fc_rect *r);
+void fc_paint_svg_document(fc_paint_ctx *ctx, const char *svg_xml, uint32_t len, const fc_rect *r);
+
+#endif /* FC_PAINT_HP */

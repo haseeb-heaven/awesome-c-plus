@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Selectors</title>
+<style>
+  body { margin: 16px; color: #111111; background: #ffffff; }
+  #main { border: 2px solid #0969da; padding: 10px; }
+  .card { border: 1px solid #d0d7de; padding: 8px; margin: 6px 0; background: #ffffff; }
+  .card p { margin: 0; color: #24292f; }
+  .card.highlight { background: #fff8c5; border-color: #d4a72c; }
+  ul li:first-child { color: #cf222e; }
+  ul li:last-child { color: #1a7f37; }
+  a[href^="https"] { color: #8250df; }
+  div > p.special { font-weight: bold; }
+  p + p { margin-top: 10px; }
+  .a, .b { color: #bc4c00; }
+</style>
+</head>
+<body>
+  <div id="main">
+    <div class="card"><p class="special">First card paragraph</p></div>
+    <div class="card highlight"><p>Highlighted card paragraph</p><p class="a">Second paragraph in card</p></div>
+    <ul>
+      <li>First list item</li>
+      <li>Middle list item</li>
+      <li>Last list item</li>
+    </ul>
+    <p class="b">Link to <a href="https://example.com/">HTTPS</a> and <a href="/local">local</a>.</p>
+  </div>
+</body>
+</html>

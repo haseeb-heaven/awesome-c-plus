@@ -1,0 +1,111 @@
+/* fc_base.hp — frozen contract: shared value types, arenas, interned strings.
+ *
+ * Every Falco module speaks in uint32_t ids into flat arenas rather than raw
+ * pointers, and in uint32_t interned-string ids for tag/attribute/property
+ * names.  FC_NONE_ID (0xFFFFFFFF) is the "no reference" sentinel; intern id 0
+ * is always the empty string.
+ *
+ * Ownership: arenas own their backing buffer and are freed with
+ * fc_arena_drop(); fc_intern owns its string table and is freed with
+ * fc_intern_drop().  No module allocates across an arena boundary.
+ */
+#ifndef FC_BASE_HP
+#define FC_BASE_HP
+
+#include <stddef.h>
+#include <stdint.h>
+#include "cplus/cplus.h"
+
+#define FC_VERSION "0.1.0"
+#define FC_NONE_ID 0xFFFFFFFFu
+#define FC_MAX_NODES 0x00FFFFFFu
+
+typedef uint32_t fc_id;
+
+/* Axis-aligned rectangle in CSS pixels (y grows downward). */
+typedef struct fc_rect {
+    float x;
+    float y;
+    float w;
+    float h;
+} fc_rect;
+
+/* RGBA colour, each component 0..1, straight (non-premultiplied) alpha. */
+typedef struct fc_color {
+    float r;
+    float g;
+    float b;
+    float a;
+} fc_color;
+
+/* Bump arena: flat byte buffer addressed by 4-byte-aligned offsets.  An
+ * offset of FC_NONE_ID is a failed allocation. */
+typedef struct fc_arena {
+    unsigned char *data;
+    uint32_t len;
+    uint32_t cap;
+} fc_arena;
+
+typedef struct fc_arena_stats {
+    uint32_t live_bytes;
+    uint32_t capacity;
+    uint32_t allocations;
+} fc_arena_stats;
+
+/* Interned string table: byte buffer + open-addressed index; ids are stable
+ * for the lifetime of the table. */
+typedef struct fc_intern_entry {
+    uint32_t off;
+    uint32_t len;
+    uint32_t hash;
+    uint32_t next;
+} fc_intern_entry;
+
+typedef struct fc_intern {
+    char *bytes;
+    uint32_t bytes_len;
+    uint32_t bytes_cap;
+    fc_intern_entry *entries;
+    uint32_t entry_count;
+    uint32_t entry_cap;
+    uint32_t *buckets;
+    uint32_t bucket_cap;
+} fc_intern;
+
+/* ---- version / diagnostics ---- */
+const char *fc_version(void);
+
+/* ---- arena ---- */
+int fc_arena_init(fc_arena *a, uint32_t initial_cap);
+void fc_arena_drop(fc_arena *a);
+void fc_arena_reset(fc_arena *a);
+uint32_t fc_arena_alloc(fc_arena *a, uint32_t bytes);
+void * CPLUS_NULLABLE fc_arena_ptr(const fc_arena *a, uint32_t off);
+uint32_t fc_arena_copy(fc_arena *a, const void *src, uint32_t len);
+void fc_arena_stats_of(const fc_arena *a, fc_arena_stats *out);
+
+/* ---- interned strings (id 0 == "") ---- */
+int fc_intern_init(fc_intern *t);
+void fc_intern_drop(fc_intern *t);
+uint32_t fc_intern_put(fc_intern *t, const char *s, uint32_t len);
+uint32_t fc_intern_cstr(fc_intern *t, const char *s);
+uint32_t fc_intern_id(const fc_intern *t, const char *s, uint32_t len);
+const char *fc_intern_str(const fc_intern *t, uint32_t id);
+uint32_t fc_intern_len(const fc_intern *t, uint32_t id);
+uint32_t fc_intern_count(const fc_intern *t);
+
+/* ---- colours: "#rgb", "#rrggbb", "#rrggbbaa", "rgb(r,g,b)",
+ *      "rgba(r,g,b,a)", "transparent", basic CSS named colours ---- */
+int fc_color_parse(const char *s, fc_color *out);
+uint32_t fc_color_pack_rgba8(const fc_color *c);
+int fc_color_eq(const fc_color *a, const fc_color *b);
+
+/* ---- rect helpers ---- */
+fc_rect fc_rect_make(float x, float y, float w, float h);
+int fc_rect_intersect(const fc_rect *a, const fc_rect *b, fc_rect *out);
+int fc_rect_contains(const fc_rect *a, float x, float y);
+
+/* ---- Wave 0 self-test: prints one line per check, returns 0 on success ---- */
+int fc_base_selftest(void);
+
+#endif /* FC_BASE_HP */
