@@ -1,0 +1,106 @@
+/* cb_html_internal.hp — private contract between the html submodules
+ * (encoding, entities, tokenizer, tree builder, serializer).
+ *
+ * Owner: src/html/ — Wave 1, stream W1-2. Not a public module header:
+ * consumers include cb_html.hp / cb_dom.hp only.
+ */
+#ifndef CB_HTML_INTERNAL_HP
+#define CB_HTML_INTERNAL_HP
+
+#include <stddef.h>
+#include <stdint.h>
+#include "../include/cb_base.hp"
+#include "../include/cb_dom.hp"
+#include "../include/cb_html.hp"
+
+/* ---- encoding helpers (cb_html_enc.cp) ---- */
+
+/* Windows-1252 byte -> Unicode code point (0x80..0x9F table; others map to
+ * themselves). */
+uint32_t cb_html_cp1252_codepoint(unsigned char byte);
+
+/* Appends `cp` (a scalar value) to `out` as UTF-8. Invalid code points are
+ * replaced with U+FFFD. */
+void cb_html_append_utf8(CbBuf *out, uint32_t cp);
+
+/* ---- entity decoding (cb_html_entity.cp) ---- */
+
+/* Same as cb_html_decode_entity but `in_attr` selects the attribute-value
+ * ambiguity rules (legacy names without ';' are not decoded when followed by
+ * '=' or an ASCII alphanumeric). */
+size_t cb_html_entity_decode_ex(const char *s, size_t len, CbBuf *out, int in_attr);
+
+/* ---- tag classification helpers (cb_html_serial.cp / cb_html_tree.cp) ---- */
+
+int cb_html_is_void_tag(const char *tag);
+int cb_html_is_rawtext_tag(const char *tag);
+int cb_html_is_rcdata_tag(const char *tag);
+int cb_html_is_block_tag(const char *tag);
+
+/* ---- tokenizer (cb_html_token.cp) ---- */
+
+typedef enum CbTokType {
+    CB_TOK_EOF = 0,
+    CB_TOK_TEXT = 1,
+    CB_TOK_START = 2,
+    CB_TOK_END = 3,
+    CB_TOK_COMMENT = 4,
+    CB_TOK_DOCTYPE = 5,
+    CB_TOK_CDATA = 6
+} CbTokType;
+
+typedef struct CbTokAttr {
+    char *name;
+    char *value;
+    size_t name_len;
+    size_t value_len;
+} CbTokAttr;
+
+typedef struct CbToken {
+    int type;
+    int self_closing;
+    CbBuf name; /* tag name (lowercased) or doctype name */
+    CbBuf text; /* text / comment data */
+    CbBuf doctype_public;
+    CbBuf doctype_system;
+    CbTokAttr *attrs;
+    uint32_t attr_count;
+    uint32_t attr_cap;
+} CbToken;
+
+typedef struct CbTokenizer {
+    const char *src;
+    size_t len;
+    size_t pos;
+    int scripting;
+    int state;             /* 0 data, 1 rcdata, 2 rawtext, 3 plaintext */
+    char raw_tag[32];
+    size_t raw_tag_len;
+    int done;
+} CbTokenizer;
+
+void cb_token_init(CbToken *t);
+void cb_token_drop(CbToken *t);
+void cb_token_reset(CbToken *t);
+int cb_token_add_attr(CbToken *t, const char *name, size_t name_len, const char *value,
+                      size_t value_len);
+
+void cb_tokenizer_init(CbTokenizer *tk, const char *input, size_t len, int scripting);
+/* Force a rawtext/rcdata state before the first token (fragment parsing in a
+ * <title>, <style>, <script> or <textarea> context). `rcdata` != 0 selects
+ * RCDATA instead of RAWTEXT. */
+void cb_tokenizer_force_state(CbTokenizer *tk, const char *tag, int rcdata);
+void cb_tokenizer_drop(CbTokenizer *tk);
+/* Fills `tok` with the next token. Returns 0 when the stream ended (the token
+ * type is CB_TOK_EOF), 1 otherwise. */
+int cb_tokenizer_next(CbTokenizer *tk, CbToken *tok);
+
+/* ---- tree builder (cb_html_tree.cp) ---- */
+
+int cb_html_tree_parse(CbDom *dom, const char *utf8, size_t len, const CbHtmlOpts *opts,
+                       uint32_t fragment_context, int fragment_mode);
+
+/* Convenience wrappers on the DOM. */
+int cb_dom_is_tag(const CbDom *dom, uint32_t node, const char *tag);
+
+#endif /* CB_HTML_INTERNAL_HP */

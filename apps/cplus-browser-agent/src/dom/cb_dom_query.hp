@@ -1,0 +1,32 @@
+/* cb_dom_query.hp — DOM query helpers layered on cb_dom.hp.
+ *
+ * Owner: src/dom/ — Wave 1, stream W1-2 (dom + html).
+ * A small selector subset for tests and in-module lookups:
+ *   tag, *, .class, #id, [attr], [attr=val], [attr~=val], [attr^=val],
+ *   [attr$=val], [attr*=val], compound selectors ("div.card#main[data-x]"),
+ *   descendant ("a b"), child ("a > b") combinators and comma lists.
+ *   Quasi-selectors :first-child are intentionally not handled here (the
+ *   CSS module owns the full selector engine).
+ */
+#ifndef CB_DOM_QUERY_HP
+#define CB_DOM_QUERY_HP
+
+#include "../include/cb_base.hp"
+#include "../include/cb_dom.hp"
+
+/* 1 when `node` is an element matching `selector` (first match in a comma
+ * list wins), 0 otherwise. */
+int cb_dom_matches_selector(const CbDom *dom, uint32_t node, const char *selector);
+
+/* Collects every matching element under `root` (including `root` itself) in
+ * document order. The caller owns `out`. */
+void cb_dom_query_selector(const CbDom *dom, uint32_t root, const char *selector, CbNodeList *out);
+
+/* Document-order first match, or CB_NODE_NONE. */
+uint32_t cb_dom_query_first(const CbDom *dom, uint32_t root, const char *selector);
+
+/* innerText-style text: skips script/style/template/head content and puts a
+ * newline around block-level elements. textContent is cb_dom_text_content. */
+void cb_dom_inner_text(const CbDom *dom, uint32_t node, CbBuf *out);
+
+#endif /* CB_DOM_QUERY_HP */
