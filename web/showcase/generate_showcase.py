@@ -269,6 +269,16 @@ PROJECTS = [
         "run": "cd apps/cplus-browser-agent && ./build.sh && ./bin/cplus-browser-agent html https://example.com",
     },
     {
+        "id": "cplus-browser",
+        "name": "cplus-browser",
+        "category": "CLI & devtools",
+        "summary": "Tiny browser engine in Modern C+, ported from Falco: HTML parser, CSS cascade, layout (block/inline/flex/grid/table/float), software canvas, SVG, fonts, JS and HTTP — headless PNG render plus an interactive window.",
+        "dir": "apps/cplus-browser",
+        "screenshot": "docs/screenshots/cplus-browser/fixture-render.png",
+        "reason": "Native C+ CLI binary with no WASM build; run it from a terminal.",
+        "run": "cd apps/cplus-browser && ./build.sh && ./bin/cplus-browser render https://example.com -o page.png",
+    },
+    {
         "id": "cody",
         "name": "cody",
         "category": "Desktop apps",

@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Floats and positioning</title>
+<style>
+  body { margin: 16px; background: #ffffff; color: #24292f; }
+  .float-left { float: left; width: 110px; height: 70px; background: #ddf4ff; border: 1px solid #54aeff; margin-right: 10px; padding: 6px; }
+  .float-right { float: right; width: 90px; height: 50px; background: #ffebe9; border: 1px solid #cf222e; margin-left: 10px; padding: 6px; }
+  .clear { clear: both; }
+  .relative-wrap { position: relative; height: 160px; border: 1px solid #d0d7de; margin-top: 16px; background: #f6f8fa; }
+  .abs { position: absolute; top: 20px; left: 30px; width: 140px; height: 50px; background: #dafbe1; border: 1px solid #4ac26b; padding: 6px; }
+  .abs2 { position: absolute; bottom: 16px; right: 16px; width: 110px; height: 40px; background: #fff8c5; border: 1px solid #d4a72c; padding: 6px; }
+  .rel { position: relative; top: 8px; left: 12px; display: inline-block; background: #fbefff; border: 1px solid #c297ff; padding: 6px; }
+</style>
+</head>
+<body>
+  <div class="float-left">left float</div>
+  <div class="float-right">right float</div>
+  <p>Text flows between two floats and wraps around them when the container is wide enough to show the effect.</p>
+  <div class="clear"></div>
+  <div class="relative-wrap">
+    <div class="abs">absolute top-left</div>
+    <div class="abs2">absolute bottom-right</div>
+  </div>
+  <div class="rel">relatively offset inline-block</div>
+</body>
+</html>

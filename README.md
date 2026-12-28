@@ -2,7 +2,7 @@
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![C+](https://img.shields.io/badge/C%2B-v0.4.0--alpha-6e40c9.svg)
-![Projects: 79](https://img.shields.io/badge/projects-79-brightgreen.svg)
+![Projects: 81](https://img.shields.io/badge/projects-81-brightgreen.svg)
 
 ![Release: v2.0.0](https://img.shields.io/badge/release-v2.0.0-blue.svg)
 ![Platform: macOS arm64 release | Linux and Windows source](https://img.shields.io/badge/platform-macOS%20release%20%7C%20Linux%20%26%20Windows%20source-lightgrey.svg)
@@ -13,9 +13,9 @@ supported patterns (experimental alpha; **not memory-safe in every situation**)
 from [haseeb-heaven/c-plus](https://github.com/haseeb-heaven/c-plus). See
 [Safety guarantees](#safety-guarantees) below.
 
-Every project here is a real, working implementation, not a stub. All 79
+Every project here is a real, working implementation, not a stub. All 81
 projects ship an end-to-end test suite, a measured benchmark and screenshots,
-and 78 of them commit a release build under `dist/` (`cmemprof` is built by its
+and 80 of them commit a release build under `dist/` (`cmemprof` is built by its
 `build.sh`). See [Platform support](docs/PLATFORM_SUPPORT_MATRIX.md) for the
 per-project matrix.
 
@@ -138,7 +138,7 @@ probes behind it.
   checks and a static analyser on top of C, and still compiles through the host
   Clang/LLVM backend to native binaries. It is a pragmatic step up from C, not
   a borrow-checked language — see [Safety guarantees](#safety-guarantees).
-- **Built for real apps, not just demos.** These 78 projects exercise the
+- **Built for real apps, not just demos.** These 81 projects exercise the
   language across parsers, databases, servers, TUIs, native macOS apps, games
   and WebAssembly — with numbers to prove they hold up.
 - **Optional zero-heap stdlib.** When you want C++-style containers
@@ -162,12 +162,12 @@ The benchmark harness is [`benchmarks/cli-ports/`](benchmarks/cli-ports/README.m
 
 ## Projects & screenshots
 
-80 projects — 73 under `apps/` and 7 under `games/`. Every card links to the
+81 projects — 74 under `apps/` and 7 under `games/`. Every card links to the
 project README and shows its screenshot (when one exists) beside the one-line
 description and headline benchmark verdict (full numbers in
-[Benchmarks](#benchmarks)). All 80 ship an end-to-end test suite and a measured
-benchmark; 79 commit a macOS release build under `dist/` (`cmemprof` builds
-through its `build.sh`), and 79 have screenshots (`cplus-browser-agent` adds its
+[Benchmarks](#benchmarks)). All 81 ship an end-to-end test suite and a measured
+benchmark; 80 commit a macOS release build under `dist/` (`cmemprof` builds
+through its `build.sh`), and 80 have screenshots (`cplus-browser-agent` adds its
 window capture with the Wave 1 paint stream).
 
 ### Languages, parsers & compilers
@@ -245,6 +245,7 @@ window capture with the Wave 1 paint stream).
 | **[apps/mu](apps/mu/README.md)** — Thin LLM HTTP/SSE streaming CLI chat client<br><sub>Cold start --version · **C+ faster 6.0x**</sub> | <img src="docs/screenshots/mu/mu-terminal.png" width="360" alt="mu screenshot"> |
 | **[apps/macos-computer-use](apps/macos-computer-use/README.md)** — macOS Accessibility / CoreGraphics automation CLI<br><sub>Full-display screenshot · **C+ slower 1.1x**</sub> | <img src="docs/screenshots/macos-computer-use/cli-terminal.png" width="360" alt="macos-computer-use screenshot"> |
 | **[apps/cplus-browser-agent](apps/cplus-browser-agent/README.md)** — Headless browser and static scraper in Modern C+ (port of Blood blood-browser): HTTP/1.1 fetch, HTML parser, CSS cascade, layout and paint, PNG screenshot, text / links / metadata / markdown extraction<br><sub>14-page html + text + crawl vs blood-browser · **C+ slower 1.9x**</sub> | |
+| **[apps/cplus-browser](apps/cplus-browser/README.md)** — Tiny browser engine in Modern C+ (port of Falco): HTML parser, CSS cascade, layout (block/inline/flex/grid/table/float), software canvas, SVG, fonts, JS and HTTP — headless PNG render + interactive window<br><sub>14-page render to PNG vs Falco · **C+ slower 10.7x**</sub> | <img src="docs/screenshots/cplus-browser/fixture-render.png" width="360" alt="cplus-browser fixture render screenshot"> |
 
 ### Editors, IDEs & desktop apps
 
@@ -374,6 +375,7 @@ table, method and baseline details.
 | **[cpg](benchmarks/cpg/results.md)** | 5,000-row aggregate scan | 0.000214 | 0.00126 | C+ slower 5.9x |
 | **[cpip](benchmarks/cpip/results.md)** | Install 3.74 MB wheel, warm cache | 0.083 | 0.060 | C+ faster 1.4x |
 | **[cplus-anything](benchmarks/cplus-anything/results.md)** | Scan 120-file Python tree | 0.009 | 0.031 | C+ slower 3.4x |
+| **[cplus-browser](benchmarks/cplus-browser/results.md)** | 14-page render to PNG vs Falco | 0.3287 | 3.5148 | C+ slower 10.7x |
 | **[cplus-browser-agent](benchmarks/cplus-browser-agent/results.md)** | 14-page html + text + crawl vs blood-browser | 0.1755 | 0.3282 | C+ slower 1.9x |
 | **[cplusdb](benchmarks/cplusdb/results.md)** | Stage 200 records | 5.06 | 23.0 | C+ slower 4.5x |
 | **[cpm](benchmarks/cpm/results.md)** | Resolve 250-package registry | 0.0464 | 0.00940 | C+ faster 4.9x |
