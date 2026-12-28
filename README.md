@@ -245,7 +245,7 @@ window capture with the Wave 1 paint stream).
 | **[apps/mu](apps/mu/README.md)** — Thin LLM HTTP/SSE streaming CLI chat client<br><sub>Cold start --version · **C+ faster 6.0x**</sub> | <img src="docs/screenshots/mu/mu-terminal.png" width="360" alt="mu screenshot"> |
 | **[apps/macos-computer-use](apps/macos-computer-use/README.md)** — macOS Accessibility / CoreGraphics automation CLI<br><sub>Full-display screenshot · **C+ slower 1.1x**</sub> | <img src="docs/screenshots/macos-computer-use/cli-terminal.png" width="360" alt="macos-computer-use screenshot"> |
 | **[apps/cplus-browser-agent](apps/cplus-browser-agent/README.md)** — Headless browser and static scraper in Modern C+ (port of Blood blood-browser): HTTP/1.1 fetch, HTML parser, CSS cascade, layout and paint, PNG screenshot, text / links / metadata / markdown extraction<br><sub>14-page html + text + crawl vs blood-browser · **C+ slower 1.9x**</sub> | |
-| **[apps/cplus-browser](apps/cplus-browser/README.md)** — Tiny browser engine in Modern C+ (port of Falco): HTML parser, CSS cascade, layout (block/inline/flex/grid/table/float), software canvas, SVG, fonts, JS and HTTP — headless PNG render + interactive window<br><sub>14-page render to PNG vs Falco · **C+ slower 10.7x**</sub> | <img src="docs/screenshots/cplus-browser/fixture-render.png" width="360" alt="cplus-browser fixture render screenshot"> |
+| **[apps/cplus-browser](apps/cplus-browser/README.md)** — Tiny browser engine in Modern C+ (port of Falco): HTML parser, CSS cascade, layout (block/inline/flex/grid/table/float), software canvas, SVG, fonts, JS and HTTP — headless PNG render + interactive window<br><sub>14-page render to PNG vs Falco · **C+ slower 9.1x**</sub> | <img src="docs/screenshots/cplus-browser/fixture-render.png" width="360" alt="cplus-browser fixture render screenshot"> |
 
 ### Editors, IDEs & desktop apps
 
@@ -375,7 +375,7 @@ table, method and baseline details.
 | **[cpg](benchmarks/cpg/results.md)** | 5,000-row aggregate scan | 0.000214 | 0.00126 | C+ slower 5.9x |
 | **[cpip](benchmarks/cpip/results.md)** | Install 3.74 MB wheel, warm cache | 0.083 | 0.060 | C+ faster 1.4x |
 | **[cplus-anything](benchmarks/cplus-anything/results.md)** | Scan 120-file Python tree | 0.009 | 0.031 | C+ slower 3.4x |
-| **[cplus-browser](benchmarks/cplus-browser/results.md)** | 14-page render to PNG vs Falco | 0.3287 | 3.5148 | C+ slower 10.7x |
+| **[cplus-browser](benchmarks/cplus-browser/results.md)** | 14-page render to PNG vs Falco | 0.3248 | 2.9442 | C+ slower 9.1x |
 | **[cplus-browser-agent](benchmarks/cplus-browser-agent/results.md)** | 14-page html + text + crawl vs blood-browser | 0.1755 | 0.3282 | C+ slower 1.9x |
 | **[cplusdb](benchmarks/cplusdb/results.md)** | Stage 200 records | 5.06 | 23.0 | C+ slower 4.5x |
 | **[cpm](benchmarks/cpm/results.md)** | Resolve 250-package registry | 0.0464 | 0.00940 | C+ faster 4.9x |
