@@ -37,7 +37,7 @@ for arg in "$@"; do
 done
 
 SRC_DIR="$PROJECT_DIR/src"
-MODULES=(base cli dom html css style layout paint fonts canvas png svg image net)
+MODULES=(base cli dom html css style layout paint fonts canvas png svg image net window)
 
 mod_deps() {
   case "$1" in
@@ -47,9 +47,32 @@ mod_deps() {
     paint) echo "dom style layout canvas fonts image" ;;
     png|svg) echo "canvas" ;;
     image) echo "canvas net" ;;
+    window) echo "dom html css style layout paint canvas fonts net png" ;;
     *) echo "" ;;
   esac
 }
+
+# SDL3 drives the interactive window module.  Locate it via pkg-config or the
+# usual Homebrew / /usr/local prefixes; without SDL3 the window module is
+# simply left out (the `open` command falls back to its exit-4 message).
+SDL3_CFLAGS=()
+SDL3_LIBS=()
+HAVE_SDL3=0
+if [ -d "$SRC_DIR/window" ]; then
+  if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists sdl3 2>/dev/null; then
+    HAVE_SDL3=1
+    for tok in $(pkg-config --cflags sdl3); do SDL3_CFLAGS+=("$tok"); done
+    for tok in $(pkg-config --libs sdl3); do SDL3_LIBS+=("$tok"); done
+  elif [ -f "/opt/homebrew/include/SDL3/SDL.h" ]; then
+    HAVE_SDL3=1
+    SDL3_CFLAGS+=("-I/opt/homebrew/include")
+    SDL3_LIBS+=("-L/opt/homebrew/lib" "-lSDL3" "-Wl,-rpath,/opt/homebrew/lib")
+  elif [ -f "/usr/local/include/SDL3/SDL.h" ]; then
+    HAVE_SDL3=1
+    SDL3_CFLAGS+=("-I/usr/local/include")
+    SDL3_LIBS+=("-L/usr/local/lib" "-lSDL3" "-Wl,-rpath,/usr/local/lib")
+  fi
+fi
 
 # Resolve the linkable module subset: a module is enabled when its directory
 # has .cp sources and every dependency is enabled.
@@ -70,6 +93,9 @@ while [ "$changed" = "1" ]; do
       files+=("$f")
     done
     [ "${#files[@]}" -gt 0 ] || continue
+    if [ "$mod" = "window" ] && [ "$HAVE_SDL3" != "1" ]; then
+      continue
+    fi
     ok=1
     for dep in $(mod_deps "$mod"); do
       case "$ENABLED" in *" $dep "*) ;; *) ok=0 ;; esac
@@ -115,6 +141,9 @@ done
 if [ "${#SKIPPED[@]}" -gt 0 ]; then
   echo "waiting on modules (dependencies not present): ${SKIPPED[*]}" >&2
 fi
+if [ -d "$SRC_DIR/window" ] && ! has_module window && [ "$HAVE_SDL3" != "1" ]; then
+  echo "note: window module disabled (SDL3 not found; install sdl3 with 'brew install sdl3')" >&2
+fi
 
 # The render pipeline needs HTML/DOM/CSS/style/layout/paint/canvas/PNG + net.
 PIPELINE_OK=1
@@ -136,12 +165,25 @@ if has_module image && [ -f "$SRC_DIR/image/fc_stb_shim.c" ]; then
 fi
 
 # Optional C shims (e.g. CoreText font lookup, SDL3) when present.
+# The SDL3 shim is compiled only when the window module is enabled.
 shopt -s nullglob
 shims=("$PROJECT_DIR"/shims/*.c)
 shopt -u nullglob
-if [ "${#shims[@]}" -gt 0 ] && { has_module fonts || has_module window; }; then
-  SOURCES+=("${shims[@]}")
-fi
+for s in "${shims[@]}"; do
+  case "$(basename "$s")" in
+    fc_window_sdl.c)
+      if has_module window; then
+        SOURCES+=("$s")
+        EXTRA_INCLUDES+=("${SDL3_CFLAGS[@]}")
+      fi
+      ;;
+    *)
+      if has_module fonts || has_module window; then
+        SOURCES+=("$s")
+      fi
+      ;;
+  esac
+done
 
 # System libraries for the modules that need them.
 LDFLAGS=()
@@ -165,6 +207,9 @@ if has_module fonts; then
   if [ "$(uname -s)" = "Darwin" ]; then
     LDFLAGS+=("-framework" "CoreText" "-framework" "CoreFoundation")
   fi
+fi
+if has_module window && [ "$HAVE_SDL3" = "1" ]; then
+  LDFLAGS+=("${SDL3_LIBS[@]}")
 fi
 
 mkdir -p "$PROJECT_DIR/bin"

@@ -121,16 +121,34 @@ def test_selftest_runs_and_lists_modules():
 
 # ----------------------------------------------------------------- open ----
 
+def _window_wired():
+    return run_cli("--selftest", "--module", "window").returncode == 0
+
+
+def _run_failing_display(*args):
+    ensure_built()
+    env = os.environ.copy()
+    env["SDL_VIDEODRIVER"] = "definitely-no-such-driver"
+    return subprocess.run([BIN, *args], capture_output=True, text=True, env=env)
+
+
 def test_open_reports_window_stub_or_display_error():
-    p = run_cli("open", HELLO)
-    assert p.returncode == 4
-    if _is_stub():
+    if _window_wired():
+        p = _run_failing_display("open", HELLO)
+        assert p.returncode == 4
+        assert "window failed" in p.stderr or "no display" in p.stderr
+    else:
+        p = run_cli("open", HELLO)
+        assert p.returncode == 4
         assert "Wave 2" in p.stderr
     assert "open" not in p.stdout
 
 
 def test_window_flag_is_open():
-    p = run_cli("--window", HELLO)
+    if _window_wired():
+        p = _run_failing_display("--window", HELLO)
+    else:
+        p = run_cli("--window", HELLO)
     assert p.returncode == 4
 
 
