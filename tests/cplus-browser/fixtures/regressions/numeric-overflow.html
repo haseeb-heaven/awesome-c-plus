@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Numeric Overflow</title>
+<style>
+  body { margin: 16px; background: #ffffff; color: #1f2328; font-family: Helvetica, Arial, sans-serif; }
+  .z-high { position: relative; z-index: 99999999999; }
+  .z-low { position: relative; z-index: -99999999999; }
+  .grow { display: flex; flex-grow: 99999999999; }
+  p { font-size: 16px; margin: 0 0 8px 0; }
+</style>
+</head>
+<body>
+  <div class="z-high"><p>Huge positive z-index</p></div>
+  <div class="z-low"><p>Huge negative z-index</p></div>
+  <div class="grow"><p>Huge flex-grow</p></div>
+</body>
+</html>

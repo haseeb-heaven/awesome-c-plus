@@ -8,10 +8,12 @@ Zero network: only local fixture files are used.
 
 Run: python3 -m pytest tests/cplus-browser/test_window.py
 """
+import http.server
 import os
 import struct
 import subprocess
 import sys
+import threading
 import zlib
 
 import pytest
@@ -156,6 +158,56 @@ def test_headless_window_handles_links_and_scroll_fixture():
                 env={"SDL_VIDEODRIVER": "dummy", "CPLUS_BROWSER_MAX_FRAMES": "1"})
     assert p.returncode == 0, p.stderr
     assert "after 1 frame" in p.stderr
+
+
+class _PageHandler(http.server.BaseHTTPRequestHandler):
+    BODY = (b"<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>remote</title>"
+            b"<style>body{margin:0;background:#ddeeff;}h1{color:#112233;}</style></head>"
+            b"<body><h1>Remote page</h1></body></html>")
+
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(self.BODY)))
+        self.end_headers()
+        self.wfile.write(self.BODY)
+
+    def log_message(self, fmt, *args):
+        pass
+
+
+@pytest.fixture(scope="module")
+def page_url():
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _PageHandler)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield "http://127.0.0.1:%d/page.html" % srv.server_address[1]
+    srv.shutdown()
+    srv.server_close()
+
+
+def test_headless_window_opens_http_url(page_url, tmp_path):
+    """The window's network fetch path must hand the full body to the renderer."""
+    require_window()
+    out = tmp_path / "frame.png"
+    p = run_cli("open", page_url, "--width", "640", "--height", "480",
+                env={"SDL_VIDEODRIVER": "dummy", "CPLUS_BROWSER_MAX_FRAMES": "1",
+                     "CPLUS_BROWSER_DUMP_FRAME": str(out)})
+    assert p.returncode == 0, p.stderr
+    assert "failed to fetch" not in p.stderr
+    assert "failed to render" not in p.stderr
+    assert "window closed after 1 frame" in p.stderr
+    assert out.is_file()
+    pixels = _decode_rgba_png(out.read_bytes())
+    page_has_ink = False
+    for y in range(40, 458, 4):
+        for x in range(0, 640, 4):
+            if _px(pixels, 640, x, y) != (255, 255, 255):
+                page_has_ink = True
+                break
+        if page_has_ink:
+            break
+    assert page_has_ink
 
 
 def _decode_rgba_png(data):

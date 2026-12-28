@@ -527,6 +527,8 @@ static uint32_t fc_style_border_width_value(const char *v, float font_size, floa
         return 0u;
     if (px < 0.0f)
         px = 0.0f;
+    if (px > 16384.0f)
+        px = 16384.0f;
     return (uint32_t)(px + 0.5f);
 }
 
@@ -981,8 +983,13 @@ void fc_style_apply_value(fc_intern *t, fc_computed *s, const fc_computed *paren
             s->z_index = 0;
             return;
         }
-        if (fc_style_number_value(value, &n) == 0)
+        if (fc_style_number_value(value, &n) == 0 && n == n) {
+            if (n > 2147483520.0f)
+                n = 2147483520.0f;
+            else if (n < -2147483648.0f)
+                n = -2147483648.0f;
             s->z_index = (int32_t)n;
+        }
         return;
     }
     {
@@ -1243,8 +1250,11 @@ void fc_style_apply_value(fc_intern *t, fc_computed *s, const fc_computed *paren
             s->flex_grow = 0u;
             return;
         }
-        if (fc_style_number_value(value, &n) == 0 && n >= 0.0f)
+        if (fc_style_number_value(value, &n) == 0 && n >= 0.0f) {
+            if (n > 4294967040.0f)
+                n = 4294967040.0f;
             s->flex_grow = (uint32_t)(n + 0.5f);
+        }
         return;
     }
     if (strcmp(prop, "flex-shrink") == 0)
