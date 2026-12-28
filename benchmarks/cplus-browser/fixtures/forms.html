@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Forms</title>
+<style>
+  body { margin: 16px; background: #ffffff; color: #24292f; }
+  label { display: block; margin: 10px 0 4px 0; font-size: 13px; color: #57606a; }
+  input[type="text"], input[type="email"], input[type="password"], textarea { width: 260px; padding: 6px; border: 1px solid #d0d7de; font-size: 14px; }
+  button { padding: 8px 14px; background: #1f883d; color: #ffffff; border: 1px solid #1a7f37; margin-top: 12px; }
+  .row { margin: 8px 0; }
+</style>
+</head>
+<body>
+  <h1>Sign in</h1>
+  <label>Name</label>
+  <input type="text" name="name" value="Ada Lovelace">
+  <label>Email</label>
+  <input type="email" name="email" value="ada@example.com">
+  <label>Password</label>
+  <input type="password" name="pw" value="secret">
+  <label>Notes</label>
+  <textarea name="notes" rows="3">Static form fixture.</textarea>
+  <div class="row">
+    <input type="checkbox" name="remember" checked> <span>Remember me</span>
+  </div>
+  <button type="submit">Continue</button>
+</body>
+</html>

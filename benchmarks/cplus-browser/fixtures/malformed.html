@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Malformed HTML</title>
+<style>
+  body { margin: 16px; background: #ffffff; color: #24292f; }
+  p { margin: 6px 0; }
+  b { color: #0969da; }
+</style>
+</head>
+<body>
+  <h1>Malformed markup recovery
+  <p>Unclosed paragraph with <b>bold text
+  <p>A second paragraph <i>italic
+  <ul>
+    <li>Item one
+    <li>Item two
+  </ul>
+  <div><span>Nested without closing span</div>
+  <table>
+    <tr><td>cell one<td>cell two
+  </table>
+</body>
+</html>

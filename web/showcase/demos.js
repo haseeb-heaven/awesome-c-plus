@@ -73,6 +73,18 @@ window.CPLUS_DEMOS = [
     "wasm": "cpip"
   },
   {
+    "id": "cplus-browser",
+    "name": "cplus-browser",
+    "category": "CLI & devtools",
+    "summary": "Tiny browser engine in Modern C+, ported from Falco: HTML parser, CSS cascade, layout (block/inline/flex/grid/table/float), software canvas, SVG, fonts, JS and HTTP \u2014 headless PNG render plus an interactive window.",
+    "source": "apps/cplus-browser",
+    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/cplus-browser/README.md",
+    "run": "cd apps/cplus-browser && ./build.sh && ./bin/cplus-browser render https://example.com -o page.png",
+    "mode": "local",
+    "screenshot": "shots/fixture-render.png",
+    "reason": "Native C+ CLI binary with no WASM build; run it from a terminal."
+  },
+  {
     "id": "cplus-browser-agent",
     "name": "cplus-browser-agent",
     "category": "CLI & devtools",
