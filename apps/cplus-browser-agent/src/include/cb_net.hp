@@ -1,0 +1,142 @@
+/* cb_net.hp — URL parsing/resolution, HTTP/1.1 client over POSIX sockets +
+ * OpenSSL (TLS), redirects, cookies, content decoding (gzip/deflate/br).
+ *
+ * Owner: src/net/ — Wave 1, stream W1-9 (net + cli).
+ * This is the ONLY module allowed to touch sockets or the filesystem, per the
+ * capability split in docs/plans/blood-browser-port.md §3.2. Page-side code
+ * (html/css/layout/paint/extract) never takes a URL that could open a
+ * socket; it only resolves strings.
+ *
+ * Wave 1 scope: GET (and POST body), HTTP/1.1, TLS via OpenSSL, redirects
+ * (301/302/303/307/308), chunked transfer, gzip/deflate/brotli bodies,
+ * cookies (-b, --cookie-file, --cookie-jar), custom headers, User-Agent,
+ * Accept-Language, --insecure, --timeout. HTTP/2, cache and proxy are
+ * Wave 2; their fields/declarations are present but return a clear
+ * unsupported error until implemented.
+ */
+#ifndef CB_NET_HP
+#define CB_NET_HP
+
+#include <stddef.h>
+#include <stdint.h>
+#include "cb_base.hp"
+
+/* Error codes returned by cb_http_fetch / cb_net_read_file. Keep in sync
+ * with CLI exit codes: CB_NET_ERR_TIMEOUT -> exit 5, others -> exit 4 (or 3
+ * for file reads). */
+typedef enum CbNetError {
+    CB_NET_OK = 0,
+    CB_NET_ERR_URL = 1,
+    CB_NET_ERR_DNS = 2,
+    CB_NET_ERR_CONNECT = 3,
+    CB_NET_ERR_TLS = 4,
+    CB_NET_ERR_SEND = 5,
+    CB_NET_ERR_RECV = 6,
+    CB_NET_ERR_TIMEOUT = 7,
+    CB_NET_ERR_TOO_MANY_REDIRECTS = 8,
+    CB_NET_ERR_HTTP = 9,
+    CB_NET_ERR_DECODE = 10,
+    CB_NET_ERR_UNSUPPORTED = 11,
+    CB_NET_ERR_IO = 12,
+    CB_NET_ERR_OOM = 13
+} CbNetError;
+
+typedef struct CbUrl {
+    char *scheme; /* "http" or "https" (lowercase) */
+    char *host;   /* hostname, IPv6 without brackets */
+    uint16_t port;/* explicit or scheme default */
+    char *path;   /* starts with '/', "" is normalised to "/" */
+    char *query;  /* without leading '?', NULL when absent */
+    char *fragment; /* without leading '#', NULL when absent */
+    char *userinfo; /* "user:pass" or NULL */
+} CbUrl;
+
+typedef struct CbHttpOpts {
+    const char *method;          /* "GET" (default) or "POST" */
+    const char *body;            /* request body bytes, NULL when none */
+    size_t body_len;
+    const char *user_agent;      /* NULL == default cplus-browser-agent/<ver> */
+    const char *accept_language; /* NULL == none */
+    const char **headers;        /* "Name: value" strings, borrowed */
+    uint32_t header_count;
+    int insecure;                /* 1 == skip TLS verification */
+    int timeout_ms;              /* total request timeout; 0 == 30000 */
+    int follow_redirects;        /* 1 == follow 3xx (default 1) */
+    int max_redirects;           /* 0 == 20 */
+    const char *proxy;           /* Wave 2: not yet implemented */
+    int sync;                    /* accepted, no-op for in-memory fetch */
+} CbHttpOpts;
+
+typedef struct CbHttpHeader {
+    char *name;
+    char *value;
+} CbHttpHeader;
+
+typedef struct CbHttpResponse {
+    int status;           /* final HTTP status code */
+    char *final_url;      /* URL after redirects */
+    char *content_type;   /* Content-Type header value or NULL */
+    CbHttpHeader *headers;
+    uint32_t header_count;
+    unsigned char *body;  /* decoded body bytes (owned) */
+    size_t body_len;
+    int truncated;        /* reserved */
+} CbHttpResponse;
+
+void cb_http_opts_init(CbHttpOpts *opts);
+
+/* URL helpers. cb_url_parse returns CB_NET_OK or CB_NET_ERR_URL.
+ * cb_url_resolve resolves `href` against the absolute `base` (RFC 3986
+ * subset) and appends the absolute URL to `out` (cleared first). */
+CbNetError cb_url_parse(CbUrl *url, const char *text);
+void cb_url_drop(CbUrl *url);
+CbNetError cb_url_resolve(const CbUrl *base, const char *href, CbBuf *out);
+/* "http://host:port/path?query" into `out` (cleared first). */
+void cb_url_to_string(const CbUrl *url, CbBuf *out);
+
+/* Cookie jar. `cb_cookie_jar_load_netscape` reads a Netscape cookie file or
+ * name=value lines; `cb_cookie_jar_load_json` reads a JSON object/array. */
+typedef struct CbCookie {
+    char *name;
+    char *value;
+    char *domain;
+    char *path;
+    int secure;
+    int64_t expires_unix;
+    int http_only;
+} CbCookie;
+
+typedef struct CbCookieJar {
+    CbCookie *cookies;
+    uint32_t count;
+    uint32_t capacity;
+} CbCookieJar;
+
+void cb_cookie_jar_init(CbCookieJar *jar);
+void cb_cookie_jar_drop(CbCookieJar *jar);
+/* Adds "a=b" or `name=value; ...` pairs from a CLI -b value. */
+CbNetError cb_cookie_jar_add_pair(CbCookieJar *jar, const char *text);
+CbNetError cb_cookie_jar_load_file(CbCookieJar *jar, const char *path);
+CbNetError cb_cookie_jar_save_file(const CbCookieJar *jar, const char *path, int json);
+/* Builds the Cookie header value for `url` into `out` (cleared first). */
+int cb_cookie_jar_header(const CbCookieJar *jar, const CbUrl *url, CbBuf *out);
+
+/* Fetch. `jar` (optional) supplies and receives cookies; `wg` (optional)
+ * holds a request group of headers/UA applied to every request. On success
+ * returns CB_NET_OK and fills `resp` (call cb_http_response_drop). On error
+ * `resp` is zeroed and `err` (optional, >= 128 bytes) receives a message. */
+CbNetError cb_http_fetch(const char *url, const CbHttpOpts *opts, CbCookieJar *jar,
+                         CbHttpResponse *resp, char *err, size_t err_len);
+void cb_http_response_drop(CbHttpResponse *resp);
+
+/* Decode a response body according to Content-Encoding ("gzip", "deflate",
+ * "br", "identity", or a comma-separated chain). Appends to `out` (cleared
+ * first). Returns CB_NET_OK or CB_NET_ERR_DECODE / CB_NET_ERR_UNSUPPORTED. */
+CbNetError cb_net_decode_body(const char *content_encoding, const unsigned char *in, size_t in_len,
+                              CbBuf *out);
+
+/* Local file read (the only file access outside the CLI). Returns
+ * CB_NET_OK on success. */
+CbNetError cb_net_read_file(const char *path, CbBuf *out);
+
+#endif /* CB_NET_HP */

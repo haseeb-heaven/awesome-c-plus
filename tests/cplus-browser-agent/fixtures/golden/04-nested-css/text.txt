@@ -1,0 +1,3 @@
+Nested boxes with an external stylesheet.
+
+Plain paragraph inside the inner box.

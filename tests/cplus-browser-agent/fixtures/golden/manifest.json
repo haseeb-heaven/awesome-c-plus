@@ -1,0 +1,859 @@
+{
+  "pages": {
+    "01-article": {
+      "source": "fixtures/pages/01-article.html",
+      "source_sha256": "6d81417e226d4c5c36d159c1eafdf415b6a80ca11503baa806d6f6e5ceea7bd9",
+      "outputs": [
+        {
+          "command": "html",
+          "file": "dom.html",
+          "sha256": "52d06f35766dae3a334c05fcbc550df88e8f656c63e82959aa716baeef6a026e",
+          "bytes": 639,
+          "argv": [
+            "html",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/01-article.html"
+          ]
+        },
+        {
+          "command": "text",
+          "file": "text.txt",
+          "sha256": "90be4e297aff608695df9e147d37e5dd2ec10f952bf35fbf2e0acb38dabaf83c",
+          "bytes": 173,
+          "argv": [
+            "text",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/01-article.html"
+          ]
+        },
+        {
+          "command": "links",
+          "file": "links.json",
+          "sha256": "03e1c8ac7d116385eaab0c26101f45e2dbd61c44218cc6cdff6ec3fb992b9f75",
+          "bytes": 107,
+          "argv": [
+            "links",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/01-article.html"
+          ]
+        },
+        {
+          "command": "metadata",
+          "file": "meta.json",
+          "sha256": "2c939b496190b7fa55cf4b9e373593253dc5241bbf9ce7bedabdce08fb511789",
+          "bytes": 222,
+          "argv": [
+            "metadata",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/01-article.html"
+          ]
+        },
+        {
+          "command": "markdown",
+          "file": "md.md",
+          "sha256": "c336f7236eb626fbc4ae4cf6d612dfaffce80d55b079bde8c5ba2f404abc2440",
+          "bytes": 240,
+          "argv": [
+            "markdown",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/01-article.html"
+          ]
+        },
+        {
+          "command": "tables",
+          "file": "tables.csv",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "bytes": 0,
+          "argv": [
+            "tables",
+            "--format",
+            "csv",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/01-article.html"
+          ]
+        },
+        {
+          "command": "extract",
+          "file": "extract.json",
+          "sha256": "e08770db7ceb97de6a9d442bfcc9493d9f408197f5d1820c187a398e99359aab",
+          "bytes": 287,
+          "argv": [
+            "extract",
+            "--spec",
+            "<spec.json>",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/01-article.html"
+          ]
+        },
+        {
+          "command": "screenshot",
+          "file": "shot.png",
+          "sha256": "70ad6a0f3eecc53e8272c311d545b7357ec26474043fcb198c28440abf79f928",
+          "bytes": 26159,
+          "viewport": "640x500",
+          "argv": [
+            "screenshot",
+            "--viewport",
+            "640x500",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/01-article.html",
+            "-o",
+            "/Users/haseeb-mir/.capy/worktrees/jam_01MAXBVGE9T9DDJHJ97EQJPKTK/tests/cplus-browser-agent/fixtures/golden/01-article/shot.png"
+          ]
+        }
+      ]
+    },
+    "02-tables": {
+      "source": "fixtures/pages/02-tables.html",
+      "source_sha256": "6110e1218c31f8e0494b4ab9e06b6ca81e16110d624a052b13682df26d38a9de",
+      "outputs": [
+        {
+          "command": "html",
+          "file": "dom.html",
+          "sha256": "144585774b594525566a230703d9f79f8da708d62daae8cd21d6d9be2d45d413",
+          "bytes": 433,
+          "argv": [
+            "html",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/02-tables.html"
+          ]
+        },
+        {
+          "command": "text",
+          "file": "text.txt",
+          "sha256": "e97ca2b0a1eab636af3bcfee838781937d537fe5b3d96f0b72efef60ec33d064",
+          "bytes": 61,
+          "argv": [
+            "text",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/02-tables.html"
+          ]
+        },
+        {
+          "command": "links",
+          "file": "links.json",
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "bytes": 2,
+          "argv": [
+            "links",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/02-tables.html"
+          ]
+        },
+        {
+          "command": "metadata",
+          "file": "meta.json",
+          "sha256": "7cfb1049b549861697f3b78c77e67c79ec8fb98fd74120e6a019a6eb601ee264",
+          "bytes": 221,
+          "argv": [
+            "metadata",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/02-tables.html"
+          ]
+        },
+        {
+          "command": "markdown",
+          "file": "md.md",
+          "sha256": "a1ace78830d8fd67425806274548bb50506dca92b6f4920c1fa6fc8d8e7f24af",
+          "bytes": 136,
+          "argv": [
+            "markdown",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/02-tables.html"
+          ]
+        },
+        {
+          "command": "tables",
+          "file": "tables.csv",
+          "sha256": "c1c8b3bf37bb82d363fe99ea8473c3cba5e6025a64835d34e9003e8b3bba380b",
+          "bytes": 63,
+          "argv": [
+            "tables",
+            "--format",
+            "csv",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/02-tables.html"
+          ]
+        },
+        {
+          "command": "extract",
+          "file": "extract.json",
+          "sha256": "893037fadb4cd0373c00cd6e1a217be860874473c30f6bf9d00e7d62a4680307",
+          "bytes": 63,
+          "argv": [
+            "extract",
+            "--spec",
+            "<spec.json>",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/02-tables.html"
+          ]
+        },
+        {
+          "command": "screenshot",
+          "file": "shot.png",
+          "sha256": "5f8f86ab3c41b8a1037b7dbb02bc1f3190862c7e7fea49d901442aac59316ad3",
+          "bytes": 13851,
+          "viewport": "640x500",
+          "argv": [
+            "screenshot",
+            "--viewport",
+            "640x500",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/02-tables.html",
+            "-o",
+            "/Users/haseeb-mir/.capy/worktrees/jam_01MAXBVGE9T9DDJHJ97EQJPKTK/tests/cplus-browser-agent/fixtures/golden/02-tables/shot.png"
+          ]
+        }
+      ]
+    },
+    "03-links-meta": {
+      "source": "fixtures/pages/03-links-meta.html",
+      "source_sha256": "9bc2ae62f4e10e8eb87fc66e0ca0eac6d25a283aa90e117fea9c38df6619cf71",
+      "outputs": [
+        {
+          "command": "html",
+          "file": "dom.html",
+          "sha256": "c2f66089b726171ed02217e971bbbbba072d0152fd5d18fd4d834ceb3728fdf1",
+          "bytes": 1045,
+          "argv": [
+            "html",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/03-links-meta.html"
+          ]
+        },
+        {
+          "command": "text",
+          "file": "text.txt",
+          "sha256": "f7f9a26229af69dbd2c1366318e69969ecbd998cc033d5b62c1f7b9e9598a97d",
+          "bytes": 72,
+          "argv": [
+            "text",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/03-links-meta.html"
+          ]
+        },
+        {
+          "command": "links",
+          "file": "links.json",
+          "sha256": "8b9950a2a91819d6ad8b0df5dd90ad9ffade2372e91a442e6145883a26ac23e5",
+          "bytes": 532,
+          "argv": [
+            "links",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/03-links-meta.html"
+          ]
+        },
+        {
+          "command": "metadata",
+          "file": "meta.json",
+          "sha256": "78e6f66e20233a621cca4376ffe37f064a00d14c64aecf52e59dc5964edb3413",
+          "bytes": 633,
+          "argv": [
+            "metadata",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/03-links-meta.html"
+          ]
+        },
+        {
+          "command": "markdown",
+          "file": "md.md",
+          "sha256": "08a4f3944cb3b5db53d5e64e0453e27616146bcb1a0561922bc6e496029a94a2",
+          "bytes": 321,
+          "argv": [
+            "markdown",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/03-links-meta.html"
+          ]
+        },
+        {
+          "command": "tables",
+          "file": "tables.csv",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "bytes": 0,
+          "argv": [
+            "tables",
+            "--format",
+            "csv",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/03-links-meta.html"
+          ]
+        },
+        {
+          "command": "extract",
+          "file": "extract.json",
+          "sha256": "e2b9b0686c6a5926b7d981abe009e076a7cd240cc43a7420b4d63513db7826a5",
+          "bytes": 175,
+          "argv": [
+            "extract",
+            "--spec",
+            "<spec.json>",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/03-links-meta.html"
+          ]
+        },
+        {
+          "command": "screenshot",
+          "file": "shot.png",
+          "sha256": "f3c682a5946b38df31271727e49813da1a50213f40ca492824663f1d24c24bd7",
+          "bytes": 14481,
+          "viewport": "640x500",
+          "argv": [
+            "screenshot",
+            "--viewport",
+            "640x500",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/03-links-meta.html",
+            "-o",
+            "/Users/haseeb-mir/.capy/worktrees/jam_01MAXBVGE9T9DDJHJ97EQJPKTK/tests/cplus-browser-agent/fixtures/golden/03-links-meta/shot.png"
+          ]
+        }
+      ]
+    },
+    "04-nested-css": {
+      "source": "fixtures/pages/04-nested-css.html",
+      "source_sha256": "b38b688b0a83c2a8570c9dca0b66395ce4a2fdb069804704752aaa86961cbcc1",
+      "outputs": [
+        {
+          "command": "html",
+          "file": "dom.html",
+          "sha256": "3ba920e5fcac5a6709031a395b0504ff4adecfb1dd63db76f7e3e1175b82ad56",
+          "bytes": 620,
+          "argv": [
+            "html",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/04-nested-css.html"
+          ]
+        },
+        {
+          "command": "text",
+          "file": "text.txt",
+          "sha256": "bf35ef6663fb1871ed0ef9f6e4822f210aece067c4dd8911dade6fb681c4b903",
+          "bytes": 80,
+          "argv": [
+            "text",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/04-nested-css.html"
+          ]
+        },
+        {
+          "command": "links",
+          "file": "links.json",
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "bytes": 2,
+          "argv": [
+            "links",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/04-nested-css.html"
+          ]
+        },
+        {
+          "command": "metadata",
+          "file": "meta.json",
+          "sha256": "7358e8bf432ec53fe8db8d099795721e0bd52e75e3f353775d1046a3aa780bbe",
+          "bytes": 225,
+          "argv": [
+            "metadata",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/04-nested-css.html"
+          ]
+        },
+        {
+          "command": "markdown",
+          "file": "md.md",
+          "sha256": "d8f7e935a76451d215f062f7bba05c1231cde34baa7202636bda50b7c6a1d899",
+          "bytes": 132,
+          "argv": [
+            "markdown",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/04-nested-css.html"
+          ]
+        },
+        {
+          "command": "tables",
+          "file": "tables.csv",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "bytes": 0,
+          "argv": [
+            "tables",
+            "--format",
+            "csv",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/04-nested-css.html"
+          ]
+        },
+        {
+          "command": "extract",
+          "file": "extract.json",
+          "sha256": "1397065a81c4ca7dac62288cebb31e7a76aff07b43be6e34947eb81a8c69f71f",
+          "bytes": 142,
+          "argv": [
+            "extract",
+            "--spec",
+            "<spec.json>",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/04-nested-css.html"
+          ]
+        },
+        {
+          "command": "screenshot",
+          "file": "shot.png",
+          "sha256": "c48821a10f2c11b047dc9cf78dd8c5c1823a84733919ffa7d81a9bcf1a31634f",
+          "bytes": 20828,
+          "viewport": "640x500",
+          "argv": [
+            "screenshot",
+            "--viewport",
+            "640x500",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/04-nested-css.html",
+            "-o",
+            "/Users/haseeb-mir/.capy/worktrees/jam_01MAXBVGE9T9DDJHJ97EQJPKTK/tests/cplus-browser-agent/fixtures/golden/04-nested-css/shot.png"
+          ]
+        }
+      ]
+    },
+    "05-entities-unicode": {
+      "source": "fixtures/pages/05-entities-unicode.html",
+      "source_sha256": "6f46991cfc66d80ae7f140a7c1e640f2292a784c90d985dd6d33f8e8e282b1a1",
+      "outputs": [
+        {
+          "command": "html",
+          "file": "dom.html",
+          "sha256": "7c906584058409cc82c0a476cd49c4090847183f9208af7ba8403c1f249e94b7",
+          "bytes": 350,
+          "argv": [
+            "html",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/05-entities-unicode.html"
+          ]
+        },
+        {
+          "command": "text",
+          "file": "text.txt",
+          "sha256": "d8918d6dae8e3619ad3298d272cae1449f5251579cc231cefc3c38e7f219b612",
+          "bytes": 110,
+          "argv": [
+            "text",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/05-entities-unicode.html"
+          ]
+        },
+        {
+          "command": "links",
+          "file": "links.json",
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "bytes": 2,
+          "argv": [
+            "links",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/05-entities-unicode.html"
+          ]
+        },
+        {
+          "command": "metadata",
+          "file": "meta.json",
+          "sha256": "6f1273bb203ef9032cd8e5ef7f39c5ea12234c4750360c506d2ae67fccda1021",
+          "bytes": 226,
+          "argv": [
+            "metadata",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/05-entities-unicode.html"
+          ]
+        },
+        {
+          "command": "markdown",
+          "file": "md.md",
+          "sha256": "f85e491a8901b251efa09403c4901b1f778efdebf75db1af3717be209c47ffba",
+          "bytes": 114,
+          "argv": [
+            "markdown",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/05-entities-unicode.html"
+          ]
+        },
+        {
+          "command": "tables",
+          "file": "tables.csv",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "bytes": 0,
+          "argv": [
+            "tables",
+            "--format",
+            "csv",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/05-entities-unicode.html"
+          ]
+        },
+        {
+          "command": "extract",
+          "file": "extract.json",
+          "sha256": "23a753fa1d9a3731dbb51adb01261996950fec8be682478d73ca5369e80f089e",
+          "bytes": 171,
+          "argv": [
+            "extract",
+            "--spec",
+            "<spec.json>",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/05-entities-unicode.html"
+          ]
+        },
+        {
+          "command": "screenshot",
+          "file": "shot.png",
+          "sha256": "57a26f769db361c7c38fb98f2617831157d3a525f2312910c33e27f093672719",
+          "bytes": 17391,
+          "viewport": "640x500",
+          "argv": [
+            "screenshot",
+            "--viewport",
+            "640x500",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/05-entities-unicode.html",
+            "-o",
+            "/Users/haseeb-mir/.capy/worktrees/jam_01MAXBVGE9T9DDJHJ97EQJPKTK/tests/cplus-browser-agent/fixtures/golden/05-entities-unicode/shot.png"
+          ]
+        }
+      ]
+    },
+    "06-flex-layout": {
+      "source": "fixtures/pages/06-flex-layout.html",
+      "source_sha256": "35b0a71a8aa626191621a118bec6a8e3fd969942ffa791357b824d8b274cc2e2",
+      "outputs": [
+        {
+          "command": "html",
+          "file": "dom.html",
+          "sha256": "e62ab4deec4e11fa5cb9961f14cd979c8f84b43305367ac3e51c0f32ac8467bf",
+          "bytes": 508,
+          "argv": [
+            "html",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/06-flex-layout.html"
+          ]
+        },
+        {
+          "command": "text",
+          "file": "text.txt",
+          "sha256": "0e103bf76de9c9b9dc7f796a282c6f7453620e2d5480aad93051de60c3b01b6e",
+          "bytes": 13,
+          "argv": [
+            "text",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/06-flex-layout.html"
+          ]
+        },
+        {
+          "command": "links",
+          "file": "links.json",
+          "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "bytes": 2,
+          "argv": [
+            "links",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/06-flex-layout.html"
+          ]
+        },
+        {
+          "command": "metadata",
+          "file": "meta.json",
+          "sha256": "970e461a099357db800a2cea9f32d0e55952b685b6565fe65439bbc106521f25",
+          "bytes": 226,
+          "argv": [
+            "metadata",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/06-flex-layout.html"
+          ]
+        },
+        {
+          "command": "markdown",
+          "file": "md.md",
+          "sha256": "a4e5ac795b75124b660104c2f36a7df9aa9fa27ee9966eca91fd9e390e865fea",
+          "bytes": 16,
+          "argv": [
+            "markdown",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/06-flex-layout.html"
+          ]
+        },
+        {
+          "command": "tables",
+          "file": "tables.csv",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "bytes": 0,
+          "argv": [
+            "tables",
+            "--format",
+            "csv",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/06-flex-layout.html"
+          ]
+        },
+        {
+          "command": "extract",
+          "file": "extract.json",
+          "sha256": "a6f65ee3b82c6cba8e4a68ffc219339f8d8eaed8b603b2f5c55b086eb9f66a89",
+          "bytes": 59,
+          "argv": [
+            "extract",
+            "--spec",
+            "<spec.json>",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/06-flex-layout.html"
+          ]
+        },
+        {
+          "command": "screenshot",
+          "file": "shot.png",
+          "sha256": "7ced7fc508302246377ee55acd4dc8fff8e88f9b28f5564c3d6a3b496573c327",
+          "bytes": 8780,
+          "viewport": "640x500",
+          "argv": [
+            "screenshot",
+            "--viewport",
+            "640x500",
+            "--no-javascript",
+            "--clock-ms",
+            "0",
+            "--seed",
+            "cplus-browser-agent",
+            "http://127.0.0.1:17443/pages/06-flex-layout.html",
+            "-o",
+            "/Users/haseeb-mir/.capy/worktrees/jam_01MAXBVGE9T9DDJHJ97EQJPKTK/tests/cplus-browser-agent/fixtures/golden/06-flex-layout/shot.png"
+          ]
+        }
+      ]
+    }
+  },
+  "tool": "tests/cplus-browser-agent/tools/capture_goldens.py",
+  "generated_by": "cplus-browser-agent Wave 0",
+  "captured_at": "2026-12-28T03:51:15Z",
+  "upstream": {
+    "repo": "https://github.com/context-dot-dev/blood-browser",
+    "release_tag": "v0.1.1",
+    "release_tag_commit": "e10f75252b1e7b4317a4c102a86fdd6ffe5cbeb2",
+    "plan_pinned_commit": "7930f96",
+    "note": "docs/plans/blood-browser-port.md pins 7930f96; the published v0.1.1 GitHub tag resolves to e10f752. Goldens were captured with the v0.1.1 release binary blood-browser-macos-arm64.",
+    "release_asset": "blood-browser-macos-arm64.gz",
+    "release_asset_sha256": "2d508b1d5e221196461ce174948debb32d02461e9aff038a359c37355ff5b34b",
+    "binary_version": "blood-browser 0.1.1",
+    "binary_sha256": "b02733ea2353360679869e22c37fc060a695b22767d3a3339894ea3abcf9133f"
+  },
+  "capture": {
+    "viewport": "640x500",
+    "common_flags": [
+      "--no-javascript",
+      "--clock-ms",
+      "0",
+      "--seed",
+      "cplus-browser-agent"
+    ],
+    "extract_spec": {
+      "title": "h1",
+      "paragraphs": {
+        "selector": "p",
+        "all": true
+      },
+      "first_link": {
+        "selector": "a",
+        "attr": "href",
+        "absolute": true
+      },
+      "items": {
+        "selector": "li",
+        "all": true,
+        "fields": {
+          "text": {}
+        }
+      }
+    },
+    "server": "loopback 127.0.0.1:17443 (no external network)",
+    "os": "Darwin arm64"
+  }
+}

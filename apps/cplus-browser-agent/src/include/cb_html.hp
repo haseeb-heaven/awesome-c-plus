@@ -1,0 +1,69 @@
+/* cb_html.hp — encoding sniff/decode, HTML tokenizer + tree builder,
+ * fragment parsing, serializer and XML serialization.
+ *
+ * Owner: src/html/ — Wave 1, stream W1-2 (dom + html).
+ * Consumers: cli (page load), extract, dom helpers, tests (html5lib hook).
+ *
+ * The tree builder never touches the network or the filesystem: it receives
+ * a byte buffer and an optional base URL string. All output lands in a CbDom
+ * whose intern table owns every string.
+ */
+#ifndef CB_HTML_HP
+#define CB_HTML_HP
+
+#include <stddef.h>
+#include <stdint.h>
+#include "cb_base.hp"
+#include "cb_dom.hp"
+
+typedef struct CbHtmlOpts {
+    int scripting;        /* 1 == "scripting flag" enabled for noscript etc. */
+    const char *encoding; /* forced encoding name, NULL == sniff from BOM/meta */
+    const char *base_url; /* stored on dom->source_url when non-NULL */
+    int drop_doctype;     /* 1 drops the DOCTYPE node (fragment mode) */
+    int max_depth;        /* 0 == default limit (512) */
+} CbHtmlOpts;
+
+void cb_html_opts_init(CbHtmlOpts *opts);
+
+/* Parse a full document. Returns 0 on success, -1 when the parse failed
+ * catastrophically (out of memory). Malformed markup still parses with the
+ * HTML recovery rules and returns 0. `dom` must already be initialised with
+ * cb_dom_init(); its existing tree is cleared first. */
+int cb_html_parse(CbDom *dom, const char *bytes, size_t len, const CbHtmlOpts *opts);
+
+/* Parse `bytes` as the innerHTML of `context` (an element node id, or
+ * CB_NODE_NONE for a <body> context). Children are appended to `context`
+ * when it is a node, otherwise to dom->root. */
+int cb_html_parse_fragment(CbDom *dom, uint32_t context, const char *bytes, size_t len,
+                           const CbHtmlOpts *opts);
+
+/* Encoding. cb_html_sniff_encoding returns the canonical WHATWG label for a
+ * byte stream (BOM, then <meta charset>, then default "windows-1252"); the
+ * returned pointer is static. cb_html_decode converts `bytes` to UTF-8 into
+ * `out` (which is cleared first). Returns 0 on success. */
+CPLUS_NULLABLE const char *cb_html_sniff_encoding(const char *bytes, size_t len);
+int cb_html_decode(const char *bytes, size_t len, const char *encoding, CbBuf *out);
+/* Normalises an encoding label ("latin1" -> "windows-1252"); NULL when
+ * unknown. Returned pointer is static. */
+CPLUS_NULLABLE const char *cb_html_encoding_canonical(const char *label);
+
+/* Serialization. cb_html_serialize writes the HTML serialization of `node`
+ * (element, text, comment, doctype, or the whole subtree of a document).
+ * cb_html_serialize_children writes only the children of `node`.
+ * cb_html_serialize_xml writes well-formed XML (self-closing non-void
+ * elements, escaped attribute/text content). All append to `out`. */
+void cb_html_serialize(const CbDom *dom, uint32_t node, CbBuf *out);
+void cb_html_serialize_children(const CbDom *dom, uint32_t node, CbBuf *out);
+void cb_html_serialize_xml(const CbDom *dom, uint32_t node, CbBuf *out);
+
+/* Escaping helpers (text and attribute-value contexts). */
+void cb_html_escape_text(CbBuf *out, const char *s, size_t len);
+void cb_html_escape_attr(CbBuf *out, const char *s, size_t len);
+
+/* Named/numeric character reference decoding used by the tokenizer. Appends
+ * the decoded UTF-8 to `out` and returns the number of input bytes consumed
+ * (0 when `s` does not start with '&'). */
+size_t cb_html_decode_entity(const char *s, size_t len, CbBuf *out);
+
+#endif /* CB_HTML_HP */

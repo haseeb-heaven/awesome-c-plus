@@ -1,0 +1,181 @@
+/* cb_base.hp — shared value types, arenas and string interning.
+ *
+ * Frozen contract for every cplus-browser-agent module (Wave 0).
+ * Owners:
+ *   src/base/cb_base.cp          — Wave 1, stream W1-1 (base + raster)
+ *   all other cb_* headers       — one module each (see docs/plans/blood-browser-port.md)
+ *
+ * Data model (same shape as upstream blood-browser):
+ *   - arenas and uint32_t indexes, never owning raw pointers across modules
+ *   - interned strings for tag, attribute, CSS property and keyword names
+ *   - every type is plain C+ struct (no hidden C++ state); explicit *_init /
+ *     *_drop pairs own their memory
+ *
+ * Include order: cb_base.hp first in every other header.
+ */
+#ifndef CB_BASE_HP
+#define CB_BASE_HP
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <cplus/cplus.h>
+
+#define CB_VERSION "0.1.0"
+#define CB_NAME "cplus-browser-agent"
+#define CB_VERSION_BANNER "cplus-browser-agent 0.1.0"
+#define CB_UPSTREAM_PIN "context-dot-dev/blood-browser v0.1.1"
+
+#define CB_NODE_NONE ((uint32_t)0)
+#define CB_INTERN_NONE ((uint32_t)0)
+#define CB_INDEX_NONE ((uint32_t)0)
+
+/* ------------------------------------------------------------------ */
+/* Geometry and colour                                                 */
+/* ------------------------------------------------------------------ */
+
+typedef struct CbPoint {
+    float x;
+    float y;
+} CbPoint;
+
+typedef struct CbSize {
+    float w;
+    float h;
+} CbSize;
+
+/* Axis-aligned rectangle. x,y is the top-left corner; w,h are >= 0. */
+typedef struct CbRect {
+    float x;
+    float y;
+    float w;
+    float h;
+} CbRect;
+
+/* Four edges in CSS order: top, right, bottom, left. */
+typedef struct CbEdge {
+    float top;
+    float right;
+    float bottom;
+    float left;
+} CbEdge;
+
+/* Straight (non-premultiplied) sRGB colour, components in 0.0 .. 1.0. */
+typedef struct CbColor {
+    float r;
+    float g;
+    float b;
+    float a;
+} CbColor;
+
+/* 2x3 affine matrix for row vectors: [x y 1] * M.
+ *   x' = x*a + y*c + e
+ *   y' = x*b + y*d + f
+ */
+typedef struct CbAffine {
+    float a;
+    float b;
+    float c;
+    float d;
+    float e;
+    float f;
+} CbAffine;
+
+CbRect cb_rect_make(float x, float y, float w, float h);
+CbRect cb_rect_empty(void);
+int cb_rect_is_empty(const CbRect *r);
+int cb_rect_contains(const CbRect *r, float x, float y);
+CbRect cb_rect_intersect(const CbRect *a, const CbRect *b);
+CbColor cb_color_rgba8(uint8_t r, uint8_t g, uint8_t b, uint8_t a);
+CbColor cb_color_transparent(void);
+CbAffine cb_affine_identity(void);
+CbAffine cb_affine_mul(const CbAffine *lhs, const CbAffine *rhs);
+CbAffine cb_affine_translate(float tx, float ty);
+CbAffine cb_affine_scale(float sx, float sy);
+
+/* ------------------------------------------------------------------ */
+/* Growable byte arena                                                 */
+/* ------------------------------------------------------------------ */
+
+/* Bump allocator over a single malloc-backed block. `data` is reallocated
+ * (doubling) when an allocation does not fit, so a pointer handed out by
+ * cb_arena_alloc is valid until the next cb_arena_alloc/cb_arena_drop only
+ * if the arena never grew; callers that need stable pointers across growth
+ * should use indexes (the convention everywhere else in this codebase).
+ * Alignment must be a power of two (1, 2, 4, 8, 16). */
+typedef struct CbArena {
+    unsigned char *data;
+    size_t capacity;
+    size_t used;
+    size_t high_water;
+    size_t allocations;
+} CbArena;
+
+/* Returns 0 on success, -1 when the initial block cannot be allocated. */
+int cb_arena_init(CbArena *a, size_t initial_capacity);
+CPLUS_NULLABLE void *cb_arena_alloc(CbArena *a, size_t size, size_t alignment);
+void cb_arena_reset(CbArena *a);
+void cb_arena_drop(CbArena *a);
+size_t cb_arena_used(const CbArena *a);
+size_t cb_arena_capacity(const CbArena *a);
+
+/* ------------------------------------------------------------------ */
+/* Interned strings                                                    */
+/* ------------------------------------------------------------------ */
+
+/* A CbIntern maps byte strings to non-zero uint32_t ids. Id 0 is the empty
+ * string: cb_intern_str(in, 0) == "" and cb_intern_len(in, 0) == 0.
+ * Interned bytes live in `bytes` for the lifetime of the table. Strings are
+ * compared by id; the table never frees individual entries (clear() resets
+ * everything). Ids are handed out 1, 2, 3, ... in first-seen order. */
+typedef struct CbInternSlot {
+    uint32_t hash;
+    uint32_t id;
+} CbInternSlot;
+
+typedef struct CbIntern {
+    CbArena bytes;        /* NUL-terminated string bytes */
+    uint32_t *entries;    /* id -> byte offset in `bytes` (index 0 unused) */
+    uint32_t entry_capacity;
+    CbInternSlot *slots;  /* open addressing, power-of-two capacity */
+    uint32_t slot_capacity;
+    uint32_t slot_count;
+    uint32_t count;       /* number of interned strings; valid ids are 1..count */
+} CbIntern;
+
+int cb_intern_init(CbIntern *in, size_t initial_bytes);
+void cb_intern_drop(CbIntern *in);
+void cb_intern_clear(CbIntern *in);
+uint32_t cb_intern_get(CbIntern *in, const char *s);
+uint32_t cb_intern_getn(CbIntern *in, const char *s, size_t len);
+CPLUS_NULLABLE const char *cb_intern_str(const CbIntern *in, uint32_t id);
+uint32_t cb_intern_len(const CbIntern *in, uint32_t id);
+uint32_t cb_intern_count(const CbIntern *in);
+
+/* ------------------------------------------------------------------ */
+/* Growable byte buffer (output sink)                                  */
+/* ------------------------------------------------------------------ */
+
+/* Always NUL-terminated after cb_buf_append/puts/putc when the allocation
+ * succeeds. `len` excludes the terminator. Used by html serialize, extract
+ * output, raster image encoders and the CLI emitter. */
+typedef struct CbBuf {
+    char *data;
+    size_t len;
+    size_t cap;
+} CbBuf;
+
+void cb_buf_init(CbBuf *b);
+void cb_buf_drop(CbBuf *b);
+void cb_buf_clear(CbBuf *b);
+int cb_buf_reserve(CbBuf *b, size_t extra);
+int cb_buf_append(CbBuf *b, const char *s, size_t len);
+int cb_buf_puts(CbBuf *b, const char *s);
+int cb_buf_putc(CbBuf *b, char c);
+const char *cb_buf_cstr(const CbBuf *b);
+const char *cb_buf_data(const CbBuf *b);
+size_t cb_buf_len(const CbBuf *b);
+/* Appends `s` as a JSON string literal (with surrounding quotes). */
+int cb_buf_append_json_string(CbBuf *b, const char *s, size_t len);
+
+#endif /* CB_BASE_HP */

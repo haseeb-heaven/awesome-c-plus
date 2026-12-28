@@ -1,0 +1,130 @@
+/* cb_layout.hp — box tree and layout: block flow, inline formatting, line
+ * breaking, basic flex, positioned and replaced boxes, viewport sizing and
+ * full-page height.
+ *
+ * Owner: src/layout/ — Wave 1, stream W1-6 (layout). Wave 1 files: box,
+ * block, inline, flex, pos. Wave 2 adds grid, table, floats, counters.
+ *
+ * Boxes form an arena (`CbLayout.boxes`) addressed by uint32_t; every box
+ * maps back to a DOM node via box->node and every DOM node to its first box
+ * via CbLayout.node_box (indexed by node id, CB_INDEX_NONE when absent).
+ * Rects are in CSS px relative to the page origin (viewport top-left);
+ * children are not translated by their parent — every box carries its
+ * absolute position.
+ */
+#ifndef CB_LAYOUT_HP
+#define CB_LAYOUT_HP
+
+#include <stddef.h>
+#include <stdint.h>
+#include "cb_base.hp"
+#include "cb_dom.hp"
+#include "cb_css.hp"
+#include "cb_fonts.hp"
+#include "cb_raster.hp"
+
+typedef struct CbViewport {
+    float width;
+    float height;
+    float dpr;
+} CbViewport;
+
+typedef enum CbBoxType {
+    CB_BOX_NONE = 0,
+    CB_BOX_BLOCK = 1,
+    CB_BOX_INLINE = 2,
+    CB_BOX_INLINE_BLOCK = 3,
+    CB_BOX_FLEX = 4,
+    CB_BOX_FLEX_ITEM = 5,
+    CB_BOX_TEXT = 6,
+    CB_BOX_IMAGE = 7,
+    CB_BOX_REPLACED = 8,
+    CB_BOX_ANONYMOUS = 9,
+    CB_BOX_ABSOLUTE = 10,
+    CB_BOX_FIXED = 11,
+    CB_BOX_GRID = 12,
+    CB_BOX_TABLE = 13,
+    CB_BOX_TABLE_ROW = 14,
+    CB_BOX_TABLE_CELL = 15
+} CbBoxType;
+
+/* CbBox.flags bits. */
+#define CB_BOX_F_OUT_OF_FLOW ((uint32_t)1u)
+#define CB_BOX_F_TEXT_WRAPPED ((uint32_t)2u)
+#define CB_BOX_F_COLLAPSED ((uint32_t)4u)
+
+typedef struct CbTextRun {
+    uint32_t box;    /* owning CbBox index */
+    uint32_t node;   /* DOM text node id */
+    uint32_t text;   /* interned text run for wrapped lines, 0 == whole node */
+    float x;         /* baseline origin, CSS px */
+    float y;
+    float width;
+    float height;
+    float baseline;
+    CbFontId font;
+    float size_px;
+    uint32_t color_prop_node; /* node id used for style lookups */
+} CbTextRun;
+
+typedef struct CbBox {
+    uint32_t type;     /* CbBoxType */
+    uint32_t flags;
+    uint32_t node;     /* DOM node id, CB_NODE_NONE for anonymous boxes */
+    uint32_t parent;   /* box index, CB_INDEX_NONE for the root */
+    uint32_t first_child;
+    uint32_t last_child;
+    uint32_t next_sibling;
+    uint32_t prev_sibling;
+    uint32_t child_count;
+    CbRect rect;       /* border box, absolute page coordinates */
+    CbRect content;    /* content box (rect minus border + padding) */
+    CbEdge margin;
+    CbEdge border;
+    CbEdge padding;
+    float scroll_height; /* content overflow height for full-page sizing */
+    uint32_t text_run_offset; /* for CB_BOX_TEXT: index into CbLayout.runs */
+    uint32_t text_run_count;
+} CbBox;
+
+typedef struct CbLayout {
+    CbBox *boxes;
+    uint32_t box_count;
+    uint32_t box_capacity;
+    uint32_t root; /* root box index, CB_INDEX_NONE when empty */
+    CbTextRun *runs;
+    uint32_t run_count;
+    uint32_t run_capacity;
+    uint32_t *node_box; /* node id -> first box index, sized to dom->node_count */
+    uint32_t node_box_count;
+    float page_width;
+    float page_height;
+    float full_height; /* document height for --full-page */
+    CbViewport viewport;
+} CbLayout;
+
+void cb_viewport_init(CbViewport *vp, float width, float height, float dpr);
+
+void cb_layout_init(CbLayout *layout);
+void cb_layout_drop(CbLayout *layout);
+void cb_layout_clear(CbLayout *layout);
+/* Lay out `dom` with computed `styles` and the given font database.
+ * `load_image` (optional) resolves an image URL into decoded pixels for
+ * replaced boxes; pass NULL to lay images out with their intrinsic-less
+ * default size. Returns 0 on success. */
+typedef int (*CbImageLoader)(void *ctx, const char *url, const CbImage *out_image, uint32_t *w,
+                             uint32_t *h);
+int cb_layout_compute(CbLayout *layout, const CbDom *dom, const CbStyleTable *styles,
+                      const CbViewport *viewport, CbFontDb *fonts, CbImageLoader load_image,
+                      void *loader_ctx);
+
+/* Lookups used by paint and extract. */
+CPLUS_NULLABLE const CbBox *cb_layout_box(const CbLayout *layout, uint32_t box_index);
+CPLUS_NULLABLE const CbBox *cb_layout_box_for_node(const CbLayout *layout, uint32_t node);
+uint32_t cb_layout_box_index_for_node(const CbLayout *layout, uint32_t node);
+CPLUS_NULLABLE const CbTextRun *cb_layout_run(const CbLayout *layout, uint32_t index);
+float cb_layout_full_height(const CbLayout *layout);
+/* Hit test: deepest box containing (x, y) in page coordinates. */
+uint32_t cb_layout_hit_test(const CbLayout *layout, float x, float y);
+
+#endif /* CB_LAYOUT_HP */
