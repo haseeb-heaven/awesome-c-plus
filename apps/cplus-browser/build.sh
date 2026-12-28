@@ -101,6 +101,12 @@ fi
 if has_module NET; then
   LDFLAGS+=("-lssl" "-lcrypto" "-lbrotlidec" "-lbrotlicommon")
 fi
+if has_module FONTS; then
+  LDFLAGS+=("-lm")
+  if [ "$(uname -s)" = "Darwin" ]; then
+    LDFLAGS+=("-framework" "CoreText" "-framework" "CoreFoundation")
+  fi
+fi
 
 mkdir -p "$PROJECT_DIR/bin"
 "$CPLUS" "$MODE" --no-werror --sanitize=none -I "$PROJECT_DIR/src/include" \
