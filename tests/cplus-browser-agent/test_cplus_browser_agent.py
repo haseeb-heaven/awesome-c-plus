@@ -1,8 +1,9 @@
-"""End-to-end tests for the cplus-browser-agent Wave 0 scaffold.
+"""End-to-end tests for the cplus-browser-agent CLI contract.
 
-These tests build the C+ stub binary (when stale or missing) and verify the
-honest Wave 0 CLI contract: help/version/doctor/selftest are real, every
-Wave 1+ command reports "not implemented yet" with exit 1, unknown commands
+These tests build the C+ binary (when stale or missing) and verify the CLI
+contract: help/version/doctor/selftest are real, the Wave 1 commands are
+implemented and produce HTML/text/JSON/PNG output (extract requires --spec),
+Wave 2+ commands report "not implemented yet" with exit 1, unknown commands
 exit 2, the frozen cb_* headers are present, and the committed golden corpus
 matches its manifest. Zero external network.
 """
@@ -85,6 +86,14 @@ def run(binary: Path, *args: str) -> subprocess.CompletedProcess:
     )
 
 
+def run_bytes(binary: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [str(binary), *args],
+        capture_output=True,
+        timeout=30,
+    )
+
+
 def test_version_command(binary: Path) -> None:
     proc = run(binary, "version")
     assert proc.returncode == 0
@@ -140,14 +149,51 @@ def test_doctor_reports_honest_state(binary: Path) -> None:
     assert "platform:" in out
 
 
-@pytest.mark.parametrize("command", WAVE1_COMMANDS)
-def test_wave1_command_reports_not_implemented(binary: Path, command: str) -> None:
-    proc = run(binary, command, "--html", "<p>hi</p>")
-    if proc.returncode == 0:
-        return  # module has landed in this build (Wave 1 integration)
-    assert proc.returncode == 1
-    assert "not implemented yet" in proc.stderr
-    assert "Wave 1" in proc.stderr
+WAVE1_SAMPLE_HTML = '<title>Hi</title><p>hi <a href="https://example.test/a">A</a></p>'
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("html", ["<html>", "<title>Hi</title>", "<p>hi "]),
+        ("text", ["hi A"]),
+        ("links", ['"url":"https://example.test/a"', '"text":"A"', '"internal":false']),
+        ("metadata", ['"title":"Hi"', '"description":""', '"open_graph":{}']),
+        ("markdown", ["hi [A](https://example.test/a)"]),
+        ("tables", ["[]"]),
+    ],
+)
+def test_wave1_text_commands_emit_their_output(
+    binary: Path, command: str, expected: list[str]
+) -> None:
+    proc = run(binary, command, "--html", WAVE1_SAMPLE_HTML)
+    assert proc.returncode == 0, proc.stderr
+    for needle in expected:
+        assert needle in proc.stdout, (command, needle, proc.stdout[:300])
+
+
+def test_wave1_extract_without_spec_is_usage_error(binary: Path) -> None:
+    proc = run(binary, "extract", "--html", "<h1>Hi</h1>")
+    assert proc.returncode == 2
+    assert "extract needs --spec JSON" in proc.stderr
+    assert proc.stdout == ""
+
+
+def test_wave1_extract_applies_spec(binary: Path) -> None:
+    spec = '{"title":"h1","paragraphs":{"selector":"p","all":true}}'
+    proc = run(binary, "extract", "--html", "<h1>Hi</h1><p>Hello</p>", "--spec", spec)
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout) == {"title": "Hi", "paragraphs": ["Hello"]}
+
+
+def test_wave1_screenshot_returns_png_bytes(binary: Path) -> None:
+    proc = run_bytes(binary, "screenshot", "--html", "<p>hi</p>")
+    assert proc.returncode == 0, proc.stderr[-500:]
+    out = proc.stdout
+    assert out.startswith(b"\x89PNG\r\n\x1a\n"), out[:16]
+    assert b"IHDR" in out[:32]
+    assert out.endswith(b"IEND\xaeB`\x82")
+    assert len(out) > 200
 
 
 @pytest.mark.parametrize("command", LATER_COMMANDS)
