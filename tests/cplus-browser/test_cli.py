@@ -8,6 +8,7 @@ file -> PNG render.  Zero network: only local fixture files are used.
 
 Run: python3 -m pytest tests/cplus-browser/test_cli.py
 """
+import hashlib
 import os
 import shutil
 import struct
@@ -203,6 +204,26 @@ def test_render_writes_png_when_pipeline_is_wired():
         assert p2.returncode == 0, p2.stderr
         with open(out, "rb") as a, open(out2, "rb") as b:
             assert a.read() == b.read()
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def test_render_is_byte_deterministic_across_runs():
+    stub = _is_stub()
+    td = tempfile.mkdtemp(prefix="cplus-browser-det-")
+    try:
+        digests = []
+        for i in range(4):
+            out = os.path.join(td, f"hello{i}.png")
+            p = run_cli("render", HELLO, "--width", "800", "--height", "600",
+                        "--bg", "0xFFFFFF", "-o", out)
+            if stub:
+                assert p.returncode == 3
+                return
+            assert p.returncode == 0, p.stderr
+            with open(out, "rb") as fh:
+                digests.append(hashlib.sha256(fh.read()).hexdigest())
+        assert len(set(digests)) == 1, digests
     finally:
         shutil.rmtree(td, ignore_errors=True)
 

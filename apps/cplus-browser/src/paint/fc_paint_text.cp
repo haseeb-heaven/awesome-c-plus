@@ -90,7 +90,7 @@ void fc_paint_text_at(fc_paint_ctx *ctx, float x, float baseline,
         if (fc_fonts_glyph(ctx->fonts, font, glyphs[i], font_size, &bmp) == 0) {
             if (bmp.alpha != (unsigned char *)0 && bmp.w > 0u && bmp.h > 0u) {
                 int32_t gx = (int32_t)floorf(pen_x + 0.5f) + bmp.left;
-                int32_t gy = (int32_t)floorf(baseline + 0.5f) - bmp.top;
+                int32_t gy = (int32_t)floorf(baseline + 0.5f) + bmp.top;
                 fc_canvas_draw_alpha(ctx->canvas, gx, gy, bmp.w, bmp.h, bmp.alpha, color);
             }
             fc_fonts_bitmap_drop(&bmp);
