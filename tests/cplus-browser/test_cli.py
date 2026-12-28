@@ -26,7 +26,7 @@ HELLO = os.path.join(PAGES, "hello.html")
 def ensure_built():
     if os.path.isfile(BIN) and os.access(BIN, os.X_OK):
         return
-    subprocess.run(["bash", os.path.join(APP, "build.sh"), "--debug"], check=True)
+    subprocess.run(["bash", os.path.join(APP, "build.sh"), "--release"], check=True)
 
 
 def run_cli(*args):
