@@ -75,15 +75,15 @@ def test_selftest_passes():
     assert p.returncode == 0, p.stderr
     assert "fc_base: PASS (0 failures)" in p.stderr
     assert "selftest: PASS" in p.stderr
-    assert "fc_dom       Wave 1" in p.stderr
+    assert "fc_dom" in p.stderr
     assert "fc_js        Wave 2" in p.stderr
 
 
-def test_render_stub_is_explicit_and_exits_3():
-    p = run_cli("render", "page.html", "-o", "/tmp/never.png")
-    assert p.returncode == 3
-    assert "Wave 0 scaffold" in p.stderr
-    assert "page.html" in p.stderr
+def test_render_missing_input_exits_2():
+    p = run_cli("render", "/nonexistent/page.html", "-o", "/tmp/never.png")
+    assert p.returncode == 2
+    assert "failed to read" in p.stderr
+    assert "/nonexistent/page.html" in p.stderr
 
 
 def test_open_stub_is_explicit_and_exits_4():
@@ -103,12 +103,23 @@ def test_invalid_usage_exits_1():
 
 
 def test_default_render_subcommand_and_options_parse():
-    p = run_cli("hello.html", "--width", "640", "--height", "480",
-                "--bg", "0x112233", "-o", "out.png")
-    assert p.returncode == 3
-    assert "640x480" in p.stderr
-    assert "out.png" in p.stderr
-    assert "hello.html" in p.stderr
+    missing = run_cli("/nonexistent/hello.html", "--width", "640", "--height", "480",
+                      "--bg", "0x112233", "-o", "out.png")
+    assert missing.returncode == 2
+    td = tempfile.mkdtemp(prefix="cplus-browser-scaffold-")
+    try:
+        out = os.path.join(td, "out.png")
+        p = run_cli(os.path.join(PAGES, "hello.html"), "--width", "640", "--height", "480",
+                    "--bg", "0x112233", "-o", out)
+        assert p.returncode == 0, p.stderr
+        assert "640x480" in p.stderr
+        assert out in p.stderr
+        with open(out, "rb") as fh:
+            head = fh.read(24)
+        assert head[:8] == b"\x89PNG\r\n\x1a\n"
+        assert struct.unpack(">II", head[16:24]) == (640, 480)
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
 
 
 def test_dist_binary_matches_bin():
