@@ -6,15 +6,18 @@ same 14 fixture pages.
 
 - Machine: Apple Silicon MacBook Pro, Apple M2 (arm64), macOS 27.2.1
 - C+ build: C+ 0.4.0-alpha release build, `cplus-browser 0.1.0 (Falco 1.0.0 port, C+ 0.4.0)`
-  (`apps/cplus-browser/dist/cplus-browser-macos-arm64`, 666,352 bytes)
+  (`apps/cplus-browser/dist/cplus-browser-macos-arm64`, 683,648 bytes)
 - Baseline: upstream `falco 1.0.0` (`poxk/Falco`, commit `f0b4028`, the
   `legacy-html-parser` patched build used for the golden corpus,
   `~/.capy/work/falco-upstream/target/release/falco`, 6,858,288 bytes,
   SHA-256 `249e9381a0359561afe9c744d90bd8c797be1c3ea56a8684fce274da97061fd2`)
-- Measured: 2026-12-28 (08:09 UTC) with
+- Measured: 2026-12-28 (10:12 UTC) with
   `python3 benchmarks/cplus-browser/bench.py --reps 15`
-  (shared laptop load average 4.48 / 4.22 / 4.48 before, 4.44 / 4.22 / 4.47
-  mid-run, 3.52 / 4.00 / 4.37 after — other work was running during the run)
+  (shared laptop load average 8.28 / 6.65 / 7.17 before and mid-run,
+  8.51 / 6.96 / 7.26 after — other work was running during the run)
+- Changes since the previous measurement (`C+ slower 10.7x`): #170 layout
+  fidelity, #171 glyph placement + deterministic font selection, #172 inline
+  SVG painting; `develop` at `0d23c5e`.
 
 ## Method
 
@@ -45,75 +48,101 @@ child processes of one run, CPU time is the sum of user + system time.
 | Check | Result |
 | --- | --- |
 | PNG outputs valid | 14/14 Falco, 14/14 cplus-browser |
-| Painted (non-blank) PNGs | 14/14 Falco, 13/14 cplus-browser (`svg.html` is blank) |
-| Viewport dimensions | 8/14 identical; 6 pages differ in height (below) |
+| Painted (non-blank) PNGs | 14/14 Falco, 14/14 cplus-browser |
+| Viewport dimensions | 14/14 identical to the golden Falco PNGs (was 8/14) |
 | cplus-browser determinism (`selectors.html`) | byte-identical SHA-256 across two renders |
 
-The 6 height differences at the same `--width 800 --height 600` arguments:
-flex.html 802 vs 600, forms.html 611 vs 625, grid.html 600 vs 654, nested-lists.html 600 vs 622, table.html 654 vs 888, typography.html 600 vs 686. Upstream grows the canvas when page content is taller than the
-viewport; `cplus-browser` currently keeps the viewport height on most pages
-(and overshoots on `flex.html`). This is the known layout-fidelity gap tracked
-separately from this benchmark. `svg.html` renders a valid 800x600 PNG with 0
-non-white pixels in `cplus-browser` (upstream paints the inline SVG), so this
-build has a paint gap on the inline-SVG fixture.
+All six previously mismatched canvases now match the golden Falco dimensions
+(`flex.html` 800x600, `forms.html` 800x625, `grid.html` 800x654,
+`nested-lists.html` 800x622, `table.html` 800x888, `typography.html` 800x686),
+and `svg.html` now paints its inline shapes (28,030 non-white pixels vs 28,878
+in the golden).
 
-The outputs are not byte-identical between the two engines (different layout,
-font rasterization and PNG encoders): upstream writes 1.9–2.8 MB PNGs per page
-while `cplus-browser` writes 14–50 KB PNGs. The benchmark measures end-to-end
-render-to-PNG wall time and does not score pixel similarity.
+Pixel and bounding-box comparison against the golden PNGs (outputs decoded to
+RGB and compared pixel-by-pixel; bbox is the bounding box of non-white pixels):
+
+| Page | Golden dims | C+ dims | Non-white px (golden / C+) | Bbox (golden) | Bbox (C+) | Max edge delta | Exact px match | Within ±16 |
+| --- | --- | --- | ---: | --- | --- | ---: | ---: | ---: |
+| box-model.html | 800x600 | 800x600 | 279,922 / 221,851 | 0,0–799,455 | 0,0–799,385 | 70 | 78.6% | 78.7% |
+| entities-unicode.html | 800x600 | 800x600 | 11,262 / 10,099 | 16,59–741,476 | 16,67–573,458 | 168 | 96.3% | 96.7% |
+| flex.html | 800x600 | 800x600 | 192,741 / 191,996 | 15,16–784,427 | 16,16–799,427 | 15 | 97.5% | 97.7% |
+| floats-position.html | 800x600 | 800x600 | 177,577 / 173,750 | 16,16–783,491 | 16,16–795,351 | 140 | 42.1% | 86.2% |
+| forms.html | 800x625 | 800x625 | 43,032 / 43,777 | 16,59–783,608 | 16,67–783,608 | 8 | 96.8% | 97.5% |
+| gradient-shadow.html | 800x600 | 800x600 | 103,847 / 103,771 | 20,20–409,509 | 4,20–399,499 | 16 | 76.8% | 85.3% |
+| grid.html | 800x654 | 800x654 | 253,910 / 257,291 | 16,16–705,638 | 16,16–695,637 | 10 | 92.2% | 92.3% |
+| hello.html | 800x600 | 800x600 | 5,007 / 5,282 | 24,25–445,111 | 24,33–453,115 | 8 | 98.3% | 98.4% |
+| malformed.html | 800x600 | 800x600 | 20,262 / 27,201 | 16,59–799,387 | 16,67–564,469 | 235 | 91.3% | 91.7% |
+| nested-lists.html | 800x622 | 800x622 | 18,656 / 18,726 | 18,59–187,601 | 18,67–194,601 | 8 | 97.3% | 97.6% |
+| selectors.html | 800x600 | 800x600 | 59,649 / 59,510 | 16,16–783,523 | 16,16–783,523 | 0 | 98.0% | 98.2% |
+| svg.html | 800x600 | 800x600 | 28,878 / 28,030 | 26,26–349,207 | 27,27–348,206 | 1 | 99.8% | 99.8% |
+| table.html | 800x888 | 800x888 | 387,558 / 387,398 | 16,22–495,855 | 16,22–495,855 | 0 | 95.8% | 96.0% |
+| typography.html | 800x686 | 800x686 | 490,960 / 490,960 | 20,20–779,665 | 20,20–779,665 | 0 | 95.6% | 96.4% |
+
+Across the 14 pages, 89.7% of pixels are byte-identical to the golden
+Falco render on average (range 42.1%–99.8%), and 93.8% are within
+±16/255 per channel (range 78.7%–99.8%). 4/14 bounding boxes match within
+2 px; 10/14 within 16 px; the larger deltas (`entities-unicode.html`,
+`floats-position.html`, `malformed.html`, `box-model.html`) reflect remaining
+text-wrap and box-geometry differences, not canvas dimensions.
+
+The outputs are still not byte-identical between the two engines (different
+font rasterization, anti-aliasing and PNG encoders): upstream writes 1.9–2.8
+MB PNGs per page while `cplus-browser` writes 14–50 KB PNGs. The benchmark
+measures end-to-end render-to-PNG wall time alongside the parity numbers
+above.
 
 ## Results
 
 | Workload | Work | Falco (s) | cplus-browser (s) | Verdict |
 | --- | --- | ---: | ---: | --- |
-| render | 14 pages at 800x600 to PNG | 0.3287 | 3.5148 | C+ slower 10.7x |
+| render | 14 pages at 800x600 to PNG | 0.3248 | 2.9442 | C+ slower 9.1x |
 
 Per-page medians (ms, 15 runs each):
 
 | Page | Falco (ms) | cplus-browser (ms) | C+ PNG dims | Non-white px (Falco / C+) |
 | --- | ---: | ---: | --- | ---: |
-| box-model.html | 22.8 | 244.2 | 800x600 | 279,922 / 222,213 |
-| entities-unicode.html | 23.0 | 272.1 | 800x600 | 11,262 / 10,112 |
-| flex.html | 22.8 | 294.7 | 800x802 (Falco 800x600) | 192,741 / 181,311 |
-| floats-position.html | 22.9 | 262.5 | 800x600 | 177,577 / 156,067 |
-| forms.html | 23.0 | 245.5 | 800x611 (Falco 800x625) | 43,032 / 2,872 |
-| gradient-shadow.html | 23.2 | 251.7 | 800x600 | 103,847 / 103,769 |
-| grid.html | 24.1 | 276.1 | 800x600 (Falco 800x654) | 253,910 / 101,683 |
-| hello.html | 21.7 | 248.7 | 800x600 | 5,007 / 5,250 |
-| malformed.html | 22.7 | 262.2 | 800x600 | 20,262 / 27,073 |
-| nested-lists.html | 23.0 | 266.8 | 800x600 (Falco 800x622) | 18,656 / 18,723 |
-| selectors.html | 22.9 | 259.7 | 800x600 | 59,649 / 58,780 |
-| svg.html | 22.5 | 68.3 | 800x600 | 28,878 / 0 |
-| table.html | 28.7 | 273.4 | 800x654 (Falco 800x888) | 387,558 / 178,649 |
-| typography.html | 24.4 | 278.4 | 800x600 (Falco 800x686) | 490,960 / 231,040 |
+| box-model.html | 21.0 | 227.5 | 800x600 | 279,922 / 221,851 |
+| entities-unicode.html | 20.1 | 221.3 | 800x600 | 11,262 / 10,099 |
+| flex.html | 21.0 | 230.0 | 800x600 | 192,741 / 191,996 |
+| floats-position.html | 22.3 | 213.0 | 800x600 | 177,577 / 173,750 |
+| forms.html | 21.6 | 209.1 | 800x625 | 43,032 / 43,777 |
+| gradient-shadow.html | 21.5 | 202.7 | 800x600 | 103,847 / 103,771 |
+| grid.html | 23.3 | 222.1 | 800x654 | 253,910 / 257,291 |
+| hello.html | 20.3 | 205.1 | 800x600 | 5,007 / 5,282 |
+| malformed.html | 20.7 | 217.3 | 800x600 | 20,262 / 27,201 |
+| nested-lists.html | 22.2 | 216.5 | 800x622 | 18,656 / 18,726 |
+| selectors.html | 21.1 | 207.1 | 800x600 | 59,649 / 59,510 |
+| svg.html | 23.6 | 50.8 | 800x600 | 28,878 / 28,030 |
+| table.html | 29.2 | 240.5 | 800x888 | 387,558 / 387,398 |
+| typography.html | 22.7 | 238.0 | 800x686 | 490,960 / 490,960 |
 
 ## Resources
 
 | Metric | Falco | cplus-browser |
 | --- | ---: | ---: |
-| Release binary | 6.5 MiB (6,858,288 bytes) | 0.64 MiB (666,352 bytes) |
-| Peak RSS — 14-page render | 25.2 MB | 299.1 MB |
-| CPU time — 14-page render | 0.2807 s | 3.0227 s |
+| Release binary | 6.5 MiB (6,858,288 bytes) | 0.65 MiB (683,648 bytes) |
+| Peak RSS — 14-page render | 25.2 MB | 250.1 MB |
+| CPU time — 14-page render | 0.2333 s | 2.4437 s |
 | PNG size per 800x600 page | 1.9–2.8 MB | 14–50 KB |
 
 ## Verdict
 
 **cplus-browser is slower than upstream Falco on this Mac in this render
-workload: C+ slower 10.7x (0.3287 s vs 3.5148 s for 14 pages, about 23.5 ms vs
-251 ms per page).** Peak RSS is about 12x higher (299.1 MB vs 25.2 MB), largely
+workload: C+ slower 9.1x (0.3248 s vs 2.9442 s for 14 pages, about 23.2 ms vs
+210 ms per page).** Peak RSS is about 9.9x higher (250.1 MB vs 25.2 MB), largely
 because each fresh process loads and scans fonts, and the compiled binary is
-10.3x smaller on disk (0.64 MiB vs 6.5 MiB). Each page is a fresh process, so
+10.0x smaller on disk (0.65 MiB vs 6.5 MiB). Each page is a fresh process, so
 process startup is a large share of the per-page wall time on both sides.
 
 ### Caveats
 
-- This compares render-to-PNG cost, not pixel-identical output: 6 fixtures
-  differ in canvas height and `svg.html` renders blank in `cplus-browser`
-  (see Output parity). The numbers should be read alongside those
-  layout-fidelity gaps.
 - Timings are CLI wall time on a shared laptop also running other work: load
-  average was 3.5–4.5 during the run. Medians of 15 runs; individual Falco
-  run totals ranged 0.321–0.349 s and cplus-browser totals 3.489–3.587 s.
+  average was 6.7–8.5 during the run (higher than the previous run's 3.5–4.5).
+  Medians of 15 runs; individual Falco run totals ranged 0.248–0.404 s and
+  cplus-browser totals 2.722–3.518 s.
+- This compares render-to-PNG cost, not pixel-identical output: canvas
+  dimensions match all 14 goldens and every page paints, but per-page pixel
+  agreement averages 89.7% exact (see Output parity).
 - The baseline is the patched upstream `falco 1.0.0` build (`f0b4028` with
   `legacy-html-parser`, matching the golden corpus); the patch only restores
   HTML parsing for non-SVG pages so upstream renders the fixtures non-blank.
@@ -128,22 +157,22 @@ process startup is a large share of the per-page wall time on both sides.
     "processor": "arm",
     "cpu_brand": "Apple M2",
     "load_avg_before": [
-      4.48,
-      4.22,
-      4.48
+      8.28,
+      6.65,
+      7.17
     ],
     "load_avg_mid": [
-      4.44,
-      4.22,
-      4.47
+      8.28,
+      6.65,
+      7.17
     ],
     "load_avg_after": [
-      3.52,
-      4.0,
-      4.37
+      8.51,
+      6.96,
+      7.26
     ]
   },
-  "date": "2026-12-28T08:07:05Z",
+  "date": "2026-12-28T10:12:05Z",
   "viewport": {
     "width": 800,
     "height": 600
@@ -154,9 +183,9 @@ process startup is a large share of the per-page wall time on both sides.
     "binary_bytes": 6858288
   },
   "cplus": {
-    "path": "/Users/haseeb-mir/.capy/worktrees/jam_01MAXTEQVZC9MSVE0CZAMV11KT/repo/apps/cplus-browser/dist/cplus-browser-macos-arm64",
+    "path": "/Users/haseeb-mir/.capy/worktrees/jam_01MAY1GN4RCNVGXE354SD0R99S/apps/cplus-browser/dist/cplus-browser-macos-arm64",
     "version": "cplus-browser 0.1.0 (Falco 1.0.0 port, C+ 0.4.0)",
-    "binary_bytes": 666352
+    "binary_bytes": 683648
   },
   "fixtures": {
     "pages": 14
@@ -181,10 +210,10 @@ process startup is a large share of the per-page wall time on both sides.
             800,
             600
           ],
-          "bytes": 19312,
-          "sha256": "4a5df4940914aac04fd1946a7f97d1b99e1ae144898b335235ce94e4ff74d095",
-          "nonwhite": 222213,
-          "dark": 412,
+          "bytes": 19610,
+          "sha256": "147ea51881a2ebd899f400bae61cf521802123e01d8d83947a0b0b8cce1cca7e",
+          "nonwhite": 221851,
+          "dark": 482,
           "blank": false
         },
         "dims_match": true
@@ -207,9 +236,9 @@ process startup is a large share of the per-page wall time on both sides.
             800,
             600
           ],
-          "bytes": 31751,
-          "sha256": "acad200c0370091a765957abf39ee97d0e7e5a0fa5f70684202453fd31529ce6",
-          "nonwhite": 10112,
+          "bytes": 30715,
+          "sha256": "3c3e17a01489a34a03c91d9f284ba72ae9276403d83dba6d044bb25636cdaec6",
+          "nonwhite": 10099,
           "dark": 3624,
           "blank": false
         },
@@ -231,15 +260,15 @@ process startup is a large share of the per-page wall time on both sides.
         "cplus": {
           "dims": [
             800,
-            802
+            600
           ],
-          "bytes": 32111,
-          "sha256": "63f9b5b34dc6127553a603814ef01308f9ba1630b91e4c39dc903d73fa8d85b1",
-          "nonwhite": 181311,
-          "dark": 1266,
+          "bytes": 22107,
+          "sha256": "82c70995ed7a1f7decfea651668c66e5dad71e948e8eeded0dde62cb6717ca1b",
+          "nonwhite": 191996,
+          "dark": 912,
           "blank": false
         },
-        "dims_match": false
+        "dims_match": true
       },
       {
         "page": "floats-position.html",
@@ -259,10 +288,10 @@ process startup is a large share of the per-page wall time on both sides.
             800,
             600
           ],
-          "bytes": 32212,
-          "sha256": "3c7c228562181394c789003ad92efb2a28577d75fd64a68159e0c98f600d2d89",
-          "nonwhite": 156067,
-          "dark": 1830,
+          "bytes": 31331,
+          "sha256": "c869e5eb8094092973bacf3a7024adc828e0645d0d950565f0810f20cd00a21a",
+          "nonwhite": 173750,
+          "dark": 1978,
           "blank": false
         },
         "dims_match": true
@@ -283,15 +312,15 @@ process startup is a large share of the per-page wall time on both sides.
         "cplus": {
           "dims": [
             800,
-            611
+            625
           ],
-          "bytes": 20467,
-          "sha256": "4429428baf4f0964404be04898449148087486cb505cffb06087d4ed3a739b5d",
-          "nonwhite": 2872,
-          "dark": 978,
+          "bytes": 28121,
+          "sha256": "f679387cea2a295f6b9f2b08f0e92eeafc206470a48266715d9e4fc81453b953",
+          "nonwhite": 43777,
+          "dark": 1294,
           "blank": false
         },
-        "dims_match": false
+        "dims_match": true
       },
       {
         "page": "gradient-shadow.html",
@@ -311,9 +340,9 @@ process startup is a large share of the per-page wall time on both sides.
             800,
             600
           ],
-          "bytes": 45536,
-          "sha256": "821b389a0ff54d8e087b7cf63d5c158936487bf88b6a024de7a54d211a90e975",
-          "nonwhite": 103769,
+          "bytes": 45189,
+          "sha256": "97e2e1c74bc7b720e6fa94f6731281ac4b09ebd62fa02df94a3d18f9af65510b",
+          "nonwhite": 103771,
           "dark": 201,
           "blank": false
         },
@@ -335,15 +364,15 @@ process startup is a large share of the per-page wall time on both sides.
         "cplus": {
           "dims": [
             800,
-            600
+            654
           ],
-          "bytes": 27410,
-          "sha256": "f817cfc0d60e91a81129c8dcfcae90348d3b17bf0276fec681618acfeb39a92a",
-          "nonwhite": 101683,
+          "bytes": 25533,
+          "sha256": "537034254a9aff356a770edb2b502d1a8c23c749f76121850e81ca5e9ca91c9e",
+          "nonwhite": 257291,
           "dark": 1005,
           "blank": false
         },
-        "dims_match": false
+        "dims_match": true
       },
       {
         "page": "hello.html",
@@ -363,10 +392,10 @@ process startup is a large share of the per-page wall time on both sides.
             800,
             600
           ],
-          "bytes": 22350,
-          "sha256": "3171add32e6e9f0b79d322fac9e19fc07198017fbd260d33d10791214f9e8bbe",
-          "nonwhite": 5250,
-          "dark": 823,
+          "bytes": 21301,
+          "sha256": "c3e855414f2e14ebc339fe54fb41604f63a9e8019f8e72217b18f6865f60b537",
+          "nonwhite": 5282,
+          "dark": 606,
           "blank": false
         },
         "dims_match": true
@@ -389,10 +418,10 @@ process startup is a large share of the per-page wall time on both sides.
             800,
             600
           ],
-          "bytes": 49998,
-          "sha256": "4f3850b8d1cd8b6445a11b2d31679a12478da2b7a3267b5014b7328bbc6bf519",
-          "nonwhite": 27073,
-          "dark": 6323,
+          "bytes": 48852,
+          "sha256": "b0476e65004f0e4537ab9fad74aca446564f353efb1cc2f0371753d8c081ca61",
+          "nonwhite": 27201,
+          "dark": 6384,
           "blank": false
         },
         "dims_match": true
@@ -413,15 +442,15 @@ process startup is a large share of the per-page wall time on both sides.
         "cplus": {
           "dims": [
             800,
-            600
+            622
           ],
-          "bytes": 30460,
-          "sha256": "dccb4c0ad6b6bdda40d72821bf5f9cba78320c0178aa99affe3e8acf28ad912d",
-          "nonwhite": 18723,
-          "dark": 2427,
+          "bytes": 30267,
+          "sha256": "b7dacb2fc6297147043ff9167c96b34830b510e1ba2c9df2867cdf72af9dea72",
+          "nonwhite": 18726,
+          "dark": 2440,
           "blank": false
         },
-        "dims_match": false
+        "dims_match": true
       },
       {
         "page": "selectors.html",
@@ -441,10 +470,10 @@ process startup is a large share of the per-page wall time on both sides.
             800,
             600
           ],
-          "bytes": 28251,
-          "sha256": "64d5a4cc13d8ef1d3fb9b37aea45ff22b9f4c0b8a668fc76558fba818e485f6d",
-          "nonwhite": 58780,
-          "dark": 1337,
+          "bytes": 28281,
+          "sha256": "5fc4187be15da1de20151784e6ef5834483f610c27d9416b1bc48867bd86e6d1",
+          "nonwhite": 59510,
+          "dark": 1102,
           "blank": false
         },
         "dims_match": true
@@ -467,11 +496,11 @@ process startup is a large share of the per-page wall time on both sides.
             800,
             600
           ],
-          "bytes": 13720,
-          "sha256": "6722d39b183e9b2cfc03771f08657e32080d0d6b9b04eed7107a42d8500abe68",
-          "nonwhite": 0,
-          "dark": 0,
-          "blank": true
+          "bytes": 14776,
+          "sha256": "f3a9f8bdfc95448514ce14d31d021b6716cbcbf6fbee6f9898f4c9112109c28f",
+          "nonwhite": 28030,
+          "dark": 756,
+          "blank": false
         },
         "dims_match": true
       },
@@ -491,15 +520,15 @@ process startup is a large share of the per-page wall time on both sides.
         "cplus": {
           "dims": [
             800,
-            654
+            888
           ],
-          "bytes": 35706,
-          "sha256": "95cedfeb8ebe6ad33daf51de5d2181bd5d3185aa40a7c0d0d7a942fc6e7370ac",
-          "nonwhite": 178649,
-          "dark": 1250,
+          "bytes": 43736,
+          "sha256": "a62f66873e8d0966832f14cf6fd2d08333ca739fffe9f8e2d017637467c870c0",
+          "nonwhite": 387398,
+          "dark": 1871,
           "blank": false
         },
-        "dims_match": false
+        "dims_match": true
       },
       {
         "page": "typography.html",
@@ -517,121 +546,112 @@ process startup is a large share of the per-page wall time on both sides.
         "cplus": {
           "dims": [
             800,
-            600
+            686
           ],
-          "bytes": 37545,
-          "sha256": "fea89a922b55f81f1a66ff8c63346ee731e9cc976d1c1cf7ca8a043e63385fc1",
-          "nonwhite": 231040,
+          "bytes": 39483,
+          "sha256": "8749a07ea55b18bd1ff7ad1bd0aa2aecabe771b5353829ac6c72433ec6fc2c8f",
+          "nonwhite": 490960,
           "dark": 1002,
           "blank": false
         },
-        "dims_match": false
+        "dims_match": true
       }
     ],
-    "dims_match": 8,
-    "dims_mismatch_pages": [
-      "flex.html",
-      "forms.html",
-      "grid.html",
-      "nested-lists.html",
-      "table.html",
-      "typography.html"
-    ],
-    "cplus_blank_pages": [
-      "svg.html"
-    ]
+    "dims_match": 14,
+    "dims_mismatch_pages": [],
+    "cplus_blank_pages": []
   },
   "determinism": {
     "page": "selectors.html",
     "identical": true,
-    "sha256": "64d5a4cc13d8ef1d3fb9b37aea45ff22b9f4c0b8a668fc76558fba818e485f6d"
+    "sha256": "5fc4187be15da1de20151784e6ef5834483f610c27d9416b1bc48867bd86e6d1"
   },
   "workloads": {
     "render": {
       "falco": {
         "reps": 15,
         "pages": 14,
-        "wall_s": 0.3287,
+        "wall_s": 0.3248,
         "wall_s_all": [
-          0.339,
-          0.3273,
-          0.3259,
-          0.3356,
-          0.3287,
-          0.3377,
-          0.3365,
-          0.3261,
-          0.3285,
-          0.3488,
-          0.3315,
-          0.329,
-          0.3212,
-          0.3231,
-          0.3226
+          0.347,
+          0.3741,
+          0.3819,
+          0.4038,
+          0.3391,
+          0.2503,
+          0.2636,
+          0.2645,
+          0.2728,
+          0.3248,
+          0.2477,
+          0.3138,
+          0.3536,
+          0.3204,
+          0.3248
         ],
         "peak_rss_mb": 25.2,
-        "cpu_s": 0.2807,
+        "cpu_s": 0.2333,
         "per_page_median_ms": {
-          "box-model.html": 22.8,
-          "entities-unicode.html": 23.0,
-          "flex.html": 22.8,
-          "floats-position.html": 22.9,
-          "forms.html": 23.0,
-          "gradient-shadow.html": 23.2,
-          "grid.html": 24.1,
-          "hello.html": 21.7,
-          "malformed.html": 22.7,
-          "nested-lists.html": 23.0,
-          "selectors.html": 22.9,
-          "svg.html": 22.5,
-          "table.html": 28.7,
-          "typography.html": 24.4
+          "box-model.html": 21.0,
+          "entities-unicode.html": 20.1,
+          "flex.html": 21.0,
+          "floats-position.html": 22.3,
+          "forms.html": 21.6,
+          "gradient-shadow.html": 21.5,
+          "grid.html": 23.3,
+          "hello.html": 20.3,
+          "malformed.html": 20.7,
+          "nested-lists.html": 22.2,
+          "selectors.html": 21.1,
+          "svg.html": 23.6,
+          "table.html": 29.2,
+          "typography.html": 22.7
         }
       },
       "cplus": {
         "reps": 15,
         "pages": 14,
-        "wall_s": 3.5148,
+        "wall_s": 2.9442,
         "wall_s_all": [
-          3.5871,
-          3.5023,
-          3.504,
-          3.5415,
-          3.5016,
-          3.4983,
-          3.5554,
-          3.5042,
-          3.5148,
-          3.5326,
-          3.5671,
-          3.5055,
-          3.5398,
-          3.5401,
-          3.4885
+          2.9442,
+          2.9803,
+          3.5182,
+          3.293,
+          3.2942,
+          3.0507,
+          3.0792,
+          2.8546,
+          2.7218,
+          2.7315,
+          2.7766,
+          3.3279,
+          2.8534,
+          2.7655,
+          2.8201
         ],
-        "peak_rss_mb": 299.1,
-        "cpu_s": 3.0227,
+        "peak_rss_mb": 250.1,
+        "cpu_s": 2.4437,
         "per_page_median_ms": {
-          "box-model.html": 244.2,
-          "entities-unicode.html": 272.1,
-          "flex.html": 294.7,
-          "floats-position.html": 262.5,
-          "forms.html": 245.5,
-          "gradient-shadow.html": 251.7,
-          "grid.html": 276.1,
-          "hello.html": 248.7,
-          "malformed.html": 262.2,
-          "nested-lists.html": 266.8,
-          "selectors.html": 259.7,
-          "svg.html": 68.3,
-          "table.html": 273.4,
-          "typography.html": 278.4
+          "box-model.html": 227.5,
+          "entities-unicode.html": 221.3,
+          "flex.html": 230.0,
+          "floats-position.html": 213.0,
+          "forms.html": 209.1,
+          "gradient-shadow.html": 202.7,
+          "grid.html": 222.1,
+          "hello.html": 205.1,
+          "malformed.html": 217.3,
+          "nested-lists.html": 216.5,
+          "selectors.html": 207.1,
+          "svg.html": 50.8,
+          "table.html": 240.5,
+          "typography.html": 238.0
         }
       },
-      "ratio": 0.094,
-      "verdict": "C+ slower 10.7x"
+      "ratio": 0.11,
+      "verdict": "C+ slower 9.1x"
     }
   },
-  "overall": "C+ slower 10.7x"
+  "overall": "C+ slower 9.1x"
 }
 ```
