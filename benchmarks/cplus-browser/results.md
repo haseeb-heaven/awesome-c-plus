@@ -6,18 +6,20 @@ same 14 fixture pages.
 
 - Machine: Apple Silicon MacBook Pro, Apple M2 (arm64), macOS 27.2.1
 - C+ build: C+ 0.4.0-alpha release build, `cplus-browser 0.1.0 (Falco 1.0.0 port, C+ 0.4.0)`
-  (`apps/cplus-browser/dist/cplus-browser-macos-arm64`, 683,648 bytes)
+  (`apps/cplus-browser/dist/cplus-browser-macos-arm64`, 720,944 bytes)
 - Baseline: upstream `falco 1.0.0` (`poxk/Falco`, commit `f0b4028`, the
   `legacy-html-parser` patched build used for the golden corpus,
   `~/.capy/work/falco-upstream/target/release/falco`, 6,858,288 bytes,
   SHA-256 `249e9381a0359561afe9c744d90bd8c797be1c3ea56a8684fce274da97061fd2`)
-- Measured: 2026-12-28 (10:12 UTC) with
+- Measured: 2026-12-28 (12:25 UTC) with
   `python3 benchmarks/cplus-browser/bench.py --reps 15`
-  (shared laptop load average 8.28 / 6.65 / 7.17 before and mid-run,
-  8.51 / 6.96 / 7.26 after — other work was running during the run)
-- Changes since the previous measurement (`C+ slower 10.7x`): #170 layout
-  fidelity, #171 glyph placement + deterministic font selection, #172 inline
-  SVG painting; `develop` at `0d23c5e`.
+  (shared laptop load average 10.33 / 9.72 / 9.82 before, 11.77 / 10.06 / 9.94
+  mid-run, 11.62 / 10.12 / 9.97 after — other work was running during the run)
+- Changes since the previous measurement (`C+ slower 9.1x`, #173): #174
+  interactive SDL3 window + browser chrome, #175 performance pass (fonts
+  mmap'd, directory font scan, hash glyph cache, fast PNG encode), #176
+  real-site fixes (network URL window fetch + numeric clamps); `develop` at
+  `7c670e0`.
 
 ## Method
 
@@ -49,14 +51,15 @@ child processes of one run, CPU time is the sum of user + system time.
 | --- | --- |
 | PNG outputs valid | 14/14 Falco, 14/14 cplus-browser |
 | Painted (non-blank) PNGs | 14/14 Falco, 14/14 cplus-browser |
-| Viewport dimensions | 14/14 identical to the golden Falco PNGs (was 8/14) |
+| Viewport dimensions | 14/14 identical to the golden Falco PNGs |
 | cplus-browser determinism (`selectors.html`) | byte-identical SHA-256 across two renders |
 
-All six previously mismatched canvases now match the golden Falco dimensions
+The six previously mismatched canvases still match the golden Falco dimensions
 (`flex.html` 800x600, `forms.html` 800x625, `grid.html` 800x654,
 `nested-lists.html` 800x622, `table.html` 800x888, `typography.html` 800x686),
-and `svg.html` now paints its inline shapes (28,030 non-white pixels vs 28,878
-in the golden).
+and `svg.html` paints its inline shapes (28,030 non-white pixels vs 28,878
+in the golden). The #175 performance pass and #176 fixes did not change any
+rendered output: the parity numbers below are identical to the #173 run.
 
 Pixel and bounding-box comparison against the golden PNGs (outputs decoded to
 RGB and compared pixel-by-pixel; bbox is the bounding box of non-white pixels):
@@ -87,7 +90,7 @@ text-wrap and box-geometry differences, not canvas dimensions.
 
 The outputs are still not byte-identical between the two engines (different
 font rasterization, anti-aliasing and PNG encoders): upstream writes 1.9–2.8
-MB PNGs per page while `cplus-browser` writes 14–50 KB PNGs. The benchmark
+MB PNGs per page while `cplus-browser` writes 14–49 KB PNGs. The benchmark
 measures end-to-end render-to-PNG wall time alongside the parity numbers
 above.
 
@@ -95,51 +98,53 @@ above.
 
 | Workload | Work | Falco (s) | cplus-browser (s) | Verdict |
 | --- | --- | ---: | ---: | --- |
-| render | 14 pages at 800x600 to PNG | 0.3248 | 2.9442 | C+ slower 9.1x |
+| render | 14 pages at 800x600 to PNG | 0.3826 | 0.9365 | C+ slower 2.4x |
 
 Per-page medians (ms, 15 runs each):
 
 | Page | Falco (ms) | cplus-browser (ms) | C+ PNG dims | Non-white px (Falco / C+) |
 | --- | ---: | ---: | --- | ---: |
-| box-model.html | 21.0 | 227.5 | 800x600 | 279,922 / 221,851 |
-| entities-unicode.html | 20.1 | 221.3 | 800x600 | 11,262 / 10,099 |
-| flex.html | 21.0 | 230.0 | 800x600 | 192,741 / 191,996 |
-| floats-position.html | 22.3 | 213.0 | 800x600 | 177,577 / 173,750 |
-| forms.html | 21.6 | 209.1 | 800x625 | 43,032 / 43,777 |
-| gradient-shadow.html | 21.5 | 202.7 | 800x600 | 103,847 / 103,771 |
-| grid.html | 23.3 | 222.1 | 800x654 | 253,910 / 257,291 |
-| hello.html | 20.3 | 205.1 | 800x600 | 5,007 / 5,282 |
-| malformed.html | 20.7 | 217.3 | 800x600 | 20,262 / 27,201 |
-| nested-lists.html | 22.2 | 216.5 | 800x622 | 18,656 / 18,726 |
-| selectors.html | 21.1 | 207.1 | 800x600 | 59,649 / 59,510 |
-| svg.html | 23.6 | 50.8 | 800x600 | 28,878 / 28,030 |
-| table.html | 29.2 | 240.5 | 800x888 | 387,558 / 387,398 |
-| typography.html | 22.7 | 238.0 | 800x686 | 490,960 / 490,960 |
+| box-model.html | 25.4 | 70.5 | 800x600 | 279,922 / 221,851 |
+| entities-unicode.html | 27.0 | 70.7 | 800x600 | 11,262 / 10,099 |
+| flex.html | 27.7 | 65.3 | 800x600 | 192,741 / 191,996 |
+| floats-position.html | 26.9 | 68.3 | 800x600 | 177,577 / 173,750 |
+| forms.html | 26.3 | 69.3 | 800x625 | 43,032 / 43,777 |
+| gradient-shadow.html | 25.5 | 68.8 | 800x600 | 103,847 / 103,771 |
+| grid.html | 26.2 | 70.4 | 800x654 | 253,910 / 257,291 |
+| hello.html | 24.4 | 61.6 | 800x600 | 5,007 / 5,282 |
+| malformed.html | 25.6 | 66.2 | 800x600 | 20,262 / 27,201 |
+| nested-lists.html | 24.5 | 61.5 | 800x622 | 18,656 / 18,726 |
+| selectors.html | 24.7 | 65.0 | 800x600 | 59,649 / 59,510 |
+| svg.html | 26.1 | 39.4 | 800x600 | 28,878 / 28,030 |
+| table.html | 31.7 | 80.9 | 800x888 | 387,558 / 387,398 |
+| typography.html | 27.3 | 71.9 | 800x686 | 490,960 / 490,960 |
 
 ## Resources
 
 | Metric | Falco | cplus-browser |
 | --- | ---: | ---: |
-| Release binary | 6.5 MiB (6,858,288 bytes) | 0.65 MiB (683,648 bytes) |
-| Peak RSS — 14-page render | 25.2 MB | 250.1 MB |
-| CPU time — 14-page render | 0.2333 s | 2.4437 s |
-| PNG size per 800x600 page | 1.9–2.8 MB | 14–50 KB |
+| Release binary | 6.5 MiB (6,858,288 bytes) | 0.69 MiB (720,944 bytes) |
+| Peak RSS — 14-page render | 25.2 MB | 26.2 MB |
+| CPU time — 14-page render | 0.2603 s | 0.8097 s |
+| PNG size per 800x600 page | 1.9–2.8 MB | 14–49 KB |
 
 ## Verdict
 
 **cplus-browser is slower than upstream Falco on this Mac in this render
-workload: C+ slower 9.1x (0.3248 s vs 2.9442 s for 14 pages, about 23.2 ms vs
-210 ms per page).** Peak RSS is about 9.9x higher (250.1 MB vs 25.2 MB), largely
-because each fresh process loads and scans fonts, and the compiled binary is
-10.0x smaller on disk (0.65 MiB vs 6.5 MiB). Each page is a fresh process, so
+workload: C+ slower 2.4x (0.3826 s vs 0.9365 s for 14 pages, about
+27.3 ms vs 66.9 ms per page).** The #175 performance pass cut
+render time from 2.9442 s to 0.9365 s and peak RSS from 250.1 MB to
+26.2 MB, so memory is now on par with Falco (25.2 MB) and the compiled binary is
+9.5x smaller on disk (0.69 MiB vs 6.5 MiB). Each page is a fresh process, so
 process startup is a large share of the per-page wall time on both sides.
 
 ### Caveats
 
 - Timings are CLI wall time on a shared laptop also running other work: load
-  average was 6.7–8.5 during the run (higher than the previous run's 3.5–4.5).
-  Medians of 15 runs; individual Falco run totals ranged 0.248–0.404 s and
-  cplus-browser totals 2.722–3.518 s.
+  average was 9.7–11.8 during the run (higher than the previous run's
+  6.7–8.5). Medians of 15 runs; individual Falco run totals ranged
+  0.3415–0.4723 s and cplus-browser totals
+  0.8744–1.0671 s.
 - This compares render-to-PNG cost, not pixel-identical output: canvas
   dimensions match all 14 goldens and every page paints, but per-page pixel
   agreement averages 89.7% exact (see Output parity).
@@ -157,22 +162,22 @@ process startup is a large share of the per-page wall time on both sides.
     "processor": "arm",
     "cpu_brand": "Apple M2",
     "load_avg_before": [
-      8.28,
-      6.65,
-      7.17
+      10.33,
+      9.72,
+      9.82
     ],
     "load_avg_mid": [
-      8.28,
-      6.65,
-      7.17
+      11.77,
+      10.06,
+      9.94
     ],
     "load_avg_after": [
-      8.51,
-      6.96,
-      7.26
+      11.62,
+      10.12,
+      9.97
     ]
   },
-  "date": "2026-12-28T10:12:05Z",
+  "date": "2026-12-28T12:25:50Z",
   "viewport": {
     "width": 800,
     "height": 600
@@ -183,9 +188,9 @@ process startup is a large share of the per-page wall time on both sides.
     "binary_bytes": 6858288
   },
   "cplus": {
-    "path": "/Users/haseeb-mir/.capy/worktrees/jam_01MAY1GN4RCNVGXE354SD0R99S/apps/cplus-browser/dist/cplus-browser-macos-arm64",
+    "path": "/Users/haseeb-mir/.capy/worktrees/jam_01MAY9B8QK67E3MMRQT0XPF5HY/repo/apps/cplus-browser/dist/cplus-browser-macos-arm64",
     "version": "cplus-browser 0.1.0 (Falco 1.0.0 port, C+ 0.4.0)",
-    "binary_bytes": 683648
+    "binary_bytes": 720944
   },
   "fixtures": {
     "pages": 14
@@ -571,87 +576,87 @@ process startup is a large share of the per-page wall time on both sides.
       "falco": {
         "reps": 15,
         "pages": 14,
-        "wall_s": 0.3248,
+        "wall_s": 0.3826,
         "wall_s_all": [
-          0.347,
-          0.3741,
-          0.3819,
-          0.4038,
-          0.3391,
-          0.2503,
-          0.2636,
-          0.2645,
-          0.2728,
-          0.3248,
-          0.2477,
-          0.3138,
-          0.3536,
-          0.3204,
-          0.3248
+          0.4232,
+          0.4723,
+          0.422,
+          0.4004,
+          0.3826,
+          0.344,
+          0.3493,
+          0.3548,
+          0.3415,
+          0.3466,
+          0.4423,
+          0.4456,
+          0.3941,
+          0.3785,
+          0.3686
         ],
         "peak_rss_mb": 25.2,
-        "cpu_s": 0.2333,
+        "cpu_s": 0.2603,
         "per_page_median_ms": {
-          "box-model.html": 21.0,
-          "entities-unicode.html": 20.1,
-          "flex.html": 21.0,
-          "floats-position.html": 22.3,
-          "forms.html": 21.6,
-          "gradient-shadow.html": 21.5,
-          "grid.html": 23.3,
-          "hello.html": 20.3,
-          "malformed.html": 20.7,
-          "nested-lists.html": 22.2,
-          "selectors.html": 21.1,
-          "svg.html": 23.6,
-          "table.html": 29.2,
-          "typography.html": 22.7
+          "box-model.html": 25.4,
+          "entities-unicode.html": 27.0,
+          "flex.html": 27.7,
+          "floats-position.html": 26.9,
+          "forms.html": 26.3,
+          "gradient-shadow.html": 25.5,
+          "grid.html": 26.2,
+          "hello.html": 24.4,
+          "malformed.html": 25.6,
+          "nested-lists.html": 24.5,
+          "selectors.html": 24.7,
+          "svg.html": 26.1,
+          "table.html": 31.7,
+          "typography.html": 27.3
         }
       },
       "cplus": {
         "reps": 15,
         "pages": 14,
-        "wall_s": 2.9442,
+        "wall_s": 0.9365,
         "wall_s_all": [
-          2.9442,
-          2.9803,
-          3.5182,
-          3.293,
-          3.2942,
-          3.0507,
-          3.0792,
-          2.8546,
-          2.7218,
-          2.7315,
-          2.7766,
-          3.3279,
-          2.8534,
-          2.7655,
-          2.8201
+          1.0212,
+          0.8744,
+          0.8749,
+          0.9047,
+          0.9158,
+          1.0671,
+          0.9163,
+          0.9365,
+          1.0242,
+          1.0558,
+          1.0619,
+          0.8979,
+          0.8953,
+          0.9752,
+          0.9438
         ],
-        "peak_rss_mb": 250.1,
-        "cpu_s": 2.4437,
+        "peak_rss_mb": 26.2,
+        "cpu_s": 0.8097,
         "per_page_median_ms": {
-          "box-model.html": 227.5,
-          "entities-unicode.html": 221.3,
-          "flex.html": 230.0,
-          "floats-position.html": 213.0,
-          "forms.html": 209.1,
-          "gradient-shadow.html": 202.7,
-          "grid.html": 222.1,
-          "hello.html": 205.1,
-          "malformed.html": 217.3,
-          "nested-lists.html": 216.5,
-          "selectors.html": 207.1,
-          "svg.html": 50.8,
-          "table.html": 240.5,
-          "typography.html": 238.0
+          "box-model.html": 70.5,
+          "entities-unicode.html": 70.7,
+          "flex.html": 65.3,
+          "floats-position.html": 68.3,
+          "forms.html": 69.3,
+          "gradient-shadow.html": 68.8,
+          "grid.html": 70.4,
+          "hello.html": 61.6,
+          "malformed.html": 66.2,
+          "nested-lists.html": 61.5,
+          "selectors.html": 65.0,
+          "svg.html": 39.4,
+          "table.html": 80.9,
+          "typography.html": 71.9
         }
       },
-      "ratio": 0.11,
-      "verdict": "C+ slower 9.1x"
+      "ratio": 0.409,
+      "verdict": "C+ slower 2.4x"
     }
   },
-  "overall": "C+ slower 9.1x"
+  "overall": "C+ slower 2.4x"
 }
 ```
