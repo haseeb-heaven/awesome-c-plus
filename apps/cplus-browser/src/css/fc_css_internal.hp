@@ -1,0 +1,204 @@
+/* fc_css_internal.hp — internal contract shared by the fc_css translation
+ * units (tokenizer, parser, selector engine, media queries, values, UA sheet).
+ *
+ * The public frozen surface is ../include/fc_css.hp.  Everything here is
+ * private to src/css/: the token stream, the compiled selector layout stored
+ * inside fc_stylesheet.selectors, and small helpers the style cascade
+ * (Wave 1-4) may call for inline styles and the UA sheet.
+ */
+#ifndef FC_CSS_INTERNAL_HP
+#define FC_CSS_INTERNAL_HP
+
+#include <stdint.h>
+#include "../include/fc_css.hp"
+
+/* ---- CSS tokens (CSS Syntax Level 3 subset) ---- */
+enum {
+    FC_TOK_EOF = 0,
+    FC_TOK_WS,
+    FC_TOK_IDENT,
+    FC_TOK_FUNCTION,
+    FC_TOK_AT_KEYWORD,
+    FC_TOK_HASH,
+    FC_TOK_STRING,
+    FC_TOK_URL,
+    FC_TOK_NUMBER,
+    FC_TOK_PERCENTAGE,
+    FC_TOK_DIMENSION,
+    FC_TOK_COLON,
+    FC_TOK_SEMICOLON,
+    FC_TOK_COMMA,
+    FC_TOK_LBRACK,
+    FC_TOK_RBRACK,
+    FC_TOK_LPAREN,
+    FC_TOK_RPAREN,
+    FC_TOK_LBRACE,
+    FC_TOK_RBRACE,
+    FC_TOK_CDO,
+    FC_TOK_CDC,
+    FC_TOK_BAD_STRING,
+    FC_TOK_BAD_URL,
+    FC_TOK_DELIM
+};
+
+typedef struct fc_css_tok {
+    uint32_t kind;
+    uint32_t off;      /* offset of the raw token in the source */
+    uint32_t len;      /* raw token length (FUNCTION excludes its '(') */
+    float num;         /* numeric part for NUMBER/PERCENTAGE/DIMENSION */
+    uint32_t unit_off; /* unit span for DIMENSION */
+    uint32_t unit_len;
+    uint32_t hash_id;  /* HASH: 1 when the name is ID-like */
+} fc_css_tok;
+
+typedef struct fc_css_lexer {
+    const char *src;
+    uint32_t len;
+    uint32_t pos;
+} fc_css_lexer;
+
+void fc_css_lexer_init(fc_css_lexer *lx, const char *src, uint32_t len);
+int fc_css_lexer_next(fc_css_lexer *lx, fc_css_tok *out);
+int fc_css_token_count(const char *src, uint32_t len);
+int fc_css_unescape(const char *s, uint32_t len, char *out, uint32_t cap);
+
+/* ---- compiled selectors (stored in fc_stylesheet.selectors) ---- */
+enum {
+    FC_SIMPLE_UNIVERSAL = 0,
+    FC_SIMPLE_TAG = 1,
+    FC_SIMPLE_CLASS = 2,
+    FC_SIMPLE_ID = 3,
+    FC_SIMPLE_ATTR = 4,
+    FC_SIMPLE_PSEUDO = 5,
+    FC_SIMPLE_PSEUDO_ELEMENT = 6
+};
+
+enum {
+    FC_ATTR_PRESENT = 0,
+    FC_ATTR_EQUALS = 1,
+    FC_ATTR_INCLUDES = 2,  /* ~= */
+    FC_ATTR_DASHMATCH = 3, /* |= */
+    FC_ATTR_PREFIX = 4,    /* ^= */
+    FC_ATTR_SUFFIX = 5,    /* $= */
+    FC_ATTR_SUBSTRING = 6  /* *= */
+};
+
+/* OR-ed into fc_sel_simple.op for `[attr=value i]` */
+#define FC_ATTR_CI_FLAG 0x100u
+
+enum {
+    FC_PSEUDO_UNKNOWN = 0,
+    FC_PSEUDO_ROOT = 1,
+    FC_PSEUDO_EMPTY = 2,
+    FC_PSEUDO_FIRST_CHILD = 3,
+    FC_PSEUDO_LAST_CHILD = 4,
+    FC_PSEUDO_ONLY_CHILD = 5,
+    FC_PSEUDO_FIRST_OF_TYPE = 6,
+    FC_PSEUDO_LAST_OF_TYPE = 7,
+    FC_PSEUDO_ONLY_OF_TYPE = 8,
+    FC_PSEUDO_NTH_CHILD = 9,
+    FC_PSEUDO_NTH_LAST_CHILD = 10,
+    FC_PSEUDO_NTH_OF_TYPE = 11,
+    FC_PSEUDO_NTH_LAST_OF_TYPE = 12,
+    FC_PSEUDO_IS = 13,
+    FC_PSEUDO_WHERE = 14,
+    FC_PSEUDO_NOT = 15,
+    FC_PSEUDO_HAS = 16,
+    FC_PSEUDO_HOVER = 17,
+    FC_PSEUDO_ACTIVE = 18,
+    FC_PSEUDO_FOCUS = 19,
+    FC_PSEUDO_FOCUS_VISIBLE = 20,
+    FC_PSEUDO_FOCUS_WITHIN = 21,
+    FC_PSEUDO_VISITED = 22,
+    FC_PSEUDO_TARGET = 23,
+    FC_PSEUDO_CHECKED = 24,
+    FC_PSEUDO_DISABLED = 25,
+    FC_PSEUDO_ENABLED = 26,
+    FC_PSEUDO_REQUIRED = 27,
+    FC_PSEUDO_OPTIONAL = 28,
+    FC_PSEUDO_READ_ONLY = 29,
+    FC_PSEUDO_READ_WRITE = 30,
+    FC_PSEUDO_VALID = 31,
+    FC_PSEUDO_INVALID = 32,
+    FC_PSEUDO_LANG = 33,
+    FC_PSEUDO_DIR = 34,
+    FC_PSEUDO_LINK = 35,
+    FC_PSEUDO_ANY_LINK = 36,
+    FC_PSEUDO_PLACEHOLDER_SHOWN = 37,
+    FC_PSEUDO_SCOPE = 38,
+    FC_PSEUDO_DEFINED = 39
+};
+
+enum {
+    FC_COMB_DESCENDANT = 0,
+    FC_COMB_CHILD = 1,
+    FC_COMB_ADJACENT = 2,
+    FC_COMB_GENERAL = 3
+};
+
+/* One simple selector.  `name_off/name_len` address fc_stylesheet.text;
+ * attribute values and pseudo arguments use value_off/value_len; nested
+ * selector lists (:is/:where/:not/:has and `of S`) point at fc_sel arrays in
+ * fc_stylesheet.selectors. */
+typedef struct fc_sel_simple {
+    uint32_t kind;
+    uint32_t name_off;
+    uint32_t name_len;
+    uint32_t op;
+    uint32_t value_off;
+    uint32_t value_len;
+    uint32_t list_off;
+    uint32_t list_count;
+    int32_t nth_a;
+    int32_t nth_b;
+    uint32_t nth_of_off;
+    uint32_t nth_of_count;
+} fc_sel_simple;
+
+/* One compound selector plus the combinator connecting it to the part on its
+ * left.  For a relative selector (:has argument) part 0's combinator is the
+ * leading combinator relative to the anchor. */
+typedef struct fc_sel_part {
+    uint32_t simple_off;
+    uint32_t simple_count;
+    uint32_t combinator;
+} fc_sel_part;
+
+/* One complex selector.  A selector list is a contiguous array of fc_sel
+ * entries in fc_stylesheet.selectors (selector_off points at the first). */
+typedef struct fc_sel {
+    uint32_t part_off;
+    uint32_t part_count;
+    fc_specificity spec;
+} fc_sel;
+
+/* ---- helpers shared across the css translation units ---- */
+uint32_t fc_css_text_store(fc_arena *text, const char *s, uint32_t len);
+int fc_css_ieq_n(const char *a, const char *b, uint32_t n);
+int fc_css_ieq(const char *a, const char *b);
+int fc_css_selector_specificity(const fc_stylesheet *sheet, uint32_t selector_off,
+                               fc_specificity *out_spec);
+/* Match a compiled selector list (offset + count as returned by
+ * fc_css_compile_selector / a rule's selector_off + selector_count).  Returns
+ * 1 when any selector matches; out_spec receives the specificity of the most
+ * specific matching selector. */
+int fc_css_selector_match_list(const fc_stylesheet *sheet, uint32_t selector_off,
+                               uint32_t selector_count, const fc_document *doc,
+                               fc_node_id node, fc_specificity *out_spec);
+uint32_t fc_css_selector_stride(void);
+int fc_css_compile_selector_list(fc_stylesheet *sheet, const char *text, uint32_t len,
+                                 uint32_t *out_off, uint32_t *out_count, int relative);
+int fc_css_parse_decl_list(fc_stylesheet *sheet, fc_intern *intern, const char *src, uint32_t len,
+                           uint32_t origin, uint32_t *out_off, uint32_t *out_count);
+void fc_css_set_origin(fc_stylesheet *sheet, uint32_t origin);
+int fc_css_color_value(const char *s, fc_color *out);
+int fc_css_parse_supports(const char *prelude, uint32_t len);
+
+/* UA stylesheet (fc_css_ua.cp) */
+const char *fc_css_ua_text(void);
+int fc_css_ua_attach(fc_intern *t, fc_stylesheet *sheet, uint32_t vw, uint32_t vh);
+
+/* Built-in module self-test (fc_css_parse.cp) */
+int fc_css_selftest(void);
+
+#endif /* FC_CSS_INTERNAL_HP */

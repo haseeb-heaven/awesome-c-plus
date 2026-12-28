@@ -1,0 +1,58 @@
+/* fc_paint_internal.hp — internal helpers shared by the paint module TUs.
+ * Not part of the frozen contract (src/include/fc_*.hp). */
+#ifndef FC_PAINT_INTERNAL_HP
+#define FC_PAINT_INTERNAL_HP
+
+#include <stdint.h>
+#include "../include/fc_paint.hp"
+
+enum {
+    FC_PAINT_GRADIENT_NONE = 0,
+    FC_PAINT_GRADIENT_LINEAR = 1,
+    FC_PAINT_GRADIENT_RADIAL = 2
+};
+
+#define FC_PAINT_MAX_STOPS 8u
+
+typedef struct fc_paint_gradient {
+    uint32_t kind;                       /* FC_PAINT_GRADIENT_* */
+    float angle;                         /* CSS degrees (0 = up) */
+    fc_gradient_stop stops[FC_PAINT_MAX_STOPS];
+    uint32_t count;
+} fc_paint_gradient;
+
+/* Resolve an interned string id against the paint context's intern table. */
+const char *fc_paint_intern_str(const fc_paint_ctx *ctx, uint32_t id);
+
+/* Parse "linear-gradient(...)" / "radial-gradient(...)" into stops. */
+int fc_paint_parse_gradient(const char *spec, fc_paint_gradient *out);
+
+/* Multiply a colour's alpha by an element opacity clamp. */
+fc_color fc_paint_scale_alpha(fc_color c, float opacity);
+
+/* Draw a single text run (baseline-anchored) with the context font DB. */
+void fc_paint_text_at(fc_paint_ctx *ctx, float x, float baseline,
+                      const char *text, uint32_t len,
+                      const fc_computed *st, fc_color color);
+
+/* Paint an image bitmap over a rect (nearest-neighbour scaled). */
+void fc_paint_draw_bitmap(fc_paint_ctx *ctx, const fc_bitmap *bmp,
+                          const fc_rect *r, float alpha);
+
+/* Load + draw a url() background image inside a rect. */
+int fc_paint_draw_background_image(fc_paint_ctx *ctx, const char *url,
+                                   const fc_rect *r, float opacity);
+
+/* Vertical baseline for a single-line text box at `top` and height `box_h`. */
+float fc_paint_baseline(const fc_font_db *db, fc_font_id font, float font_size,
+                        float top, float box_h);
+
+/* Paint the default appearance of input/button/textarea/select.  Returns 1
+ * when it handled the box (children still traverse for buttons). */
+int fc_paint_form_control(fc_paint_ctx *ctx, const fc_box *box,
+                          const fc_computed *st);
+
+/* Self-test entry point (called from the CLI --selftest wiring). */
+int fc_paint_selftest(void);
+
+#endif /* FC_PAINT_INTERNAL_HP */

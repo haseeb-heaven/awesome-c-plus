@@ -1,0 +1,70 @@
+/* fc_style_internal.hp — private helpers for the fc_style cascade module. */
+#ifndef FC_STYLE_INTERNAL_HP
+#define FC_STYLE_INTERNAL_HP
+
+#include <stdint.h>
+#include "../include/fc_base.hp"
+#include "../include/fc_dom.hp"
+#include "../include/fc_css.hp"
+#include "../include/fc_style.hp"
+
+#define FC_STYLE_MAX_TOKENS 24
+#define FC_STYLE_TOKEN_BUF 1024
+
+typedef struct fc_style_tokens {
+    char buf[FC_STYLE_TOKEN_BUF];
+    uint32_t off[FC_STYLE_MAX_TOKENS];
+    uint32_t len[FC_STYLE_MAX_TOKENS];
+    uint32_t count;
+} fc_style_tokens;
+
+typedef struct fc_style_cand {
+    uint32_t prop_id;
+    uint32_t value_id;
+    uint32_t important;
+    uint32_t origin;
+    uint32_t spec_a;
+    uint32_t spec_b;
+    uint32_t spec_c;
+    uint32_t order;
+    uint32_t sub;
+} fc_style_cand;
+
+typedef struct fc_style_cand_list {
+    fc_style_cand *items;
+    uint32_t len;
+    uint32_t cap;
+} fc_style_cand_list;
+
+/* values */
+void fc_style_default(fc_computed *s, fc_intern *t);
+void fc_style_inherit(fc_computed *s, const fc_computed *parent);
+int fc_style_keyword_eq(const char *value, const char *keyword);
+void fc_style_lower_copy(const char *src, char *dst, uint32_t cap);
+int fc_style_color_value(const char *value, fc_color *out);
+int fc_style_length_px(const char *value, float font_size, float root_size,
+                       float vw, float vh, float *out_px);
+int fc_style_number_value(const char *value, float *out);
+int fc_style_split_tokens(const char *value, fc_style_tokens *out);
+uint32_t fc_style_color_id(fc_intern *t, const fc_color *c);
+void fc_style_apply_value(fc_intern *t, fc_computed *s, const fc_computed *parent,
+                          const char *prop, const char *value, uint32_t vw, uint32_t vh,
+                          float root_size);
+const char *fc_style_prop_order(uint32_t index);
+
+/* cascade */
+int fc_style_cand_add(fc_style_cand_list *list, const fc_style_cand *c);
+void fc_style_cand_free(fc_style_cand_list *list);
+void fc_style_collect_sheet(fc_style_cand_list *list, fc_intern *t,
+                            const fc_stylesheet *sheet, const fc_document *doc,
+                            fc_node_id node, uint32_t origin, uint32_t vw, uint32_t vh,
+                            uint32_t *order_counter);
+void fc_style_collect_inline(fc_style_cand_list *list, fc_intern *t,
+                             const char *style_text, uint32_t vw, uint32_t vh,
+                             uint32_t *order_counter);
+void fc_style_sort_candidates(fc_style_cand_list *list);
+
+/* UA stylesheet */
+const char *fc_style_ua_css(void);
+
+#endif /* FC_STYLE_INTERNAL_HP */
