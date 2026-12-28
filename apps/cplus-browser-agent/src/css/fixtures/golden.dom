@@ -1,0 +1,10 @@
+html
+  body
+    h1.title "Hello"
+    div#box.card "Box"
+      p.lead "Lead"
+    ul#list
+      li.item "One"
+      li.item "Two"
+    a href=/docs "Docs"
+    span.hidden style=color:blue "Hidden"

@@ -1,0 +1,36 @@
+3 keyword display
+3 len font-size 0 0
+3 color color
+3 len margin-top 0 0
+3 len margin-right 0 0
+3 len margin-bottom 0 0
+3 len margin-left 0 0
+3 raw font-family
+4 len font-size 0 0
+4 number font-weight 0
+4 color color
+4 len margin-top 0 0
+6 len padding-left 0 0
+6 len border-top-width 0 0
+6 keyword border-top-style
+6 color border-top-color
+6 color background-color
+6 len width 400 -1
+6 len width 0 -1
+8 len font-size 0 0
+8 number line-height 0
+8 len line-height 0 0
+8 keyword text-align
+8 number font-weight 0
+8 len margin-top 0 0
+10 keyword list-style-type
+10 len padding-left 0 0
+10 len margin-top 0 0
+11 color color
+11 keyword display
+13 color color
+15 color color
+15 raw text-decoration-line
+17 color color
+17 keyword display
+17 visible visibility
