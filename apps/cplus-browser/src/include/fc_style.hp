@@ -1,0 +1,73 @@
+/* fc_style.hp — frozen contract: cascade, inheritance, UA stylesheet and
+ * computed style per DOM node (Wave 1).
+ *
+ * fc_style_compute() resolves the full cascade for every node in document
+ * order and writes one fc_computed per node into the style arena.  The
+ * cascade orders by (origin, specificity, source order, !important) and
+ * handles layered rules, inheritance and initial values.
+ */
+#ifndef FC_STYLE_HP
+#define FC_STYLE_HP
+
+#include <stdint.h>
+#include "fc_base.hp"
+#include "fc_dom.hp"
+#include "fc_css.hp"
+
+typedef struct fc_computed {
+    uint32_t display;        /* FC_DISPLAY_* */
+    uint32_t position;       /* FC_POS_* */
+    fc_color color;
+    fc_color background_color;
+    uint32_t background_image; /* interned: none|gradient id */
+    float width, height;      /* content-box px, -1 = auto */
+    float min_width, max_width, min_height, max_height;
+    float margin[4];          /* top right bottom left */
+    float padding[4];
+    float border_width[4];
+    fc_color border_color[4];
+    uint32_t border_style[4]; /* 0 none, 1 solid, 2 dashed, 3 dotted */
+    float border_radius;
+    float font_size;
+    float line_height;
+    uint32_t font_weight;
+    uint32_t font_style;
+    uint32_t text_align;
+    uint32_t white_space;
+    uint32_t text_decoration; /* 0 none, 1 underline, 2 line-through */
+    uint32_t overflow;
+    uint32_t visibility;      /* 0 visible, 1 hidden */
+    uint32_t box_sizing;      /* 0 content-box, 1 border-box */
+    float opacity;
+    int32_t z_index;
+    uint32_t flex_direction;
+    uint32_t justify_content;
+    uint32_t align_items;
+    uint32_t flex_wrap;
+    float gap;
+    uint32_t flex_grow;
+    float flex_basis;
+    uint32_t grid_columns_id; /* interned raw track list */
+    uint32_t grid_rows_id;
+    uint32_t float_mode;      /* 0 none, 1 left, 2 right */
+    uint32_t clear;
+    float top, right, bottom, left;
+    float shadow_x, shadow_y, shadow_blur;
+    fc_color shadow_color;
+    uint32_t has_shadow;
+    uint32_t color_id;        /* interned computed text colour */
+} fc_computed;
+
+typedef struct fc_style_set {
+    fc_arena computed;        /* one fc_computed per DOM node slot */
+    uint32_t node_count;
+} fc_style_set;
+
+/* Build the UA stylesheet plus author sheets, then cascade all nodes. */
+int fc_style_compute(fc_style_set *out, fc_document *doc, fc_stylesheet *author,
+                     const char *inline_css, uint32_t viewport_w, uint32_t viewport_h);
+void fc_style_drop(fc_style_set *out);
+const fc_computed *fc_style_for(const fc_style_set *set, fc_node_id node);
+int fc_style_ua_attach(fc_intern *t, fc_stylesheet *sheet, uint32_t vw, uint32_t vh);
+
+#endif /* FC_STYLE_HP */

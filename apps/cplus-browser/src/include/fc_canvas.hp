@@ -1,0 +1,41 @@
+/* fc_canvas.hp — frozen contract: RGBA software canvas and compositing
+ * primitives (Wave 1).  Every drawing call clips to the canvas bounds; alpha
+ * is straight RGBA8 in memory. */
+#ifndef FC_CANVAS_HP
+#define FC_CANVAS_HP
+
+#include <stdint.h>
+#include "fc_base.hp"
+
+typedef struct fc_canvas {
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride;
+    unsigned char *pixels;    /* RGBA8, top-down */
+} fc_canvas;
+
+typedef struct fc_gradient_stop {
+    float t;
+    fc_color color;
+} fc_gradient_stop;
+
+int fc_canvas_init(fc_canvas *c, uint32_t width, uint32_t height, fc_color background);
+void fc_canvas_drop(fc_canvas *c);
+void fc_canvas_clear(fc_canvas *c, fc_color color);
+void fc_canvas_fill_rect(fc_canvas *c, const fc_rect *r, fc_color color);
+void fc_canvas_fill_round_rect(fc_canvas *c, const fc_rect *r, float radius, fc_color color);
+void fc_canvas_stroke_rect(fc_canvas *c, const fc_rect *r, float thickness, fc_color color);
+void fc_canvas_fill_linear_gradient(fc_canvas *c, const fc_rect *r,
+                                    const fc_gradient_stop *stops, uint32_t stop_count,
+                                    float angle_deg);
+void fc_canvas_fill_radial_gradient(fc_canvas *c, const fc_rect *r,
+                                    const fc_gradient_stop *stops, uint32_t stop_count);
+void fc_canvas_fill_shadow(fc_canvas *c, const fc_rect *r, float dx, float dy,
+                           float blur, fc_color color);
+void fc_canvas_blend_rect(fc_canvas *c, const fc_rect *r, fc_color color, float alpha);
+void fc_canvas_blit(fc_canvas *dst, const fc_canvas *src, int32_t dx, int32_t dy, float alpha);
+void fc_canvas_draw_alpha(fc_canvas *c, int32_t x, int32_t y, uint32_t w, uint32_t h,
+                          const unsigned char *alpha, fc_color color);
+void fc_canvas_clip_rect(fc_canvas *c, const fc_rect *r);
+
+#endif /* FC_CANVAS_HP */

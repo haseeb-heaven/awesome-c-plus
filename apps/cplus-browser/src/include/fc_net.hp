@@ -1,0 +1,63 @@
+/* fc_net.hp — frozen contract: HTTP(S) fetch, cookies, redirects, cache,
+ * WebSocket and the local-file reader (Wave 1).  This is the ONLY module
+ * allowed to open sockets or files on behalf of page content.
+ *
+ * Transport: POSIX sockets + OpenSSL TLS 1.2/1.3 (same shape as ccurl),
+ * zlib for gzip/deflate, brotli for Content-Encoding: br. */
+#ifndef FC_NET_HP
+#define FC_NET_HP
+
+#include <stdint.h>
+#include "fc_base.hp"
+
+typedef struct fc_http_header {
+    char *name;
+    char *value;
+} fc_http_header;
+
+typedef struct fc_http_response {
+    int status;
+    unsigned char *body;
+    uint32_t body_len;
+    char content_type[128];
+    char final_url[2048];
+    fc_http_header *headers;
+    uint32_t header_count;
+    int64_t elapsed_ms;
+} fc_http_response;
+
+typedef struct fc_net_opts {
+    const char *user_agent;
+    const char *extra_headers;   /* "Name: value\r\n..." */
+    const char *cookie;          /* raw Cookie header value */
+    int timeout_ms;
+    int follow_redirects;        /* default 1 */
+    int max_redirects;           /* default 10 */
+    int insecure;                /* skip certificate verification */
+    int decompress;              /* gzip/deflate/br, default 1 */
+    int use_cache;
+} fc_net_opts;
+
+typedef struct fc_cookie_jar fc_cookie_jar;
+typedef struct fc_http_cache fc_http_cache;
+
+void fc_net_opts_default(fc_net_opts *opts);
+int fc_net_is_url(const char *s);
+/* GET a URL into resp; returns 0 on success, nonzero error code on failure. */
+int fc_net_fetch(const char *url, const fc_net_opts *opts, fc_cookie_jar *jar, fc_http_response *resp);
+void fc_net_response_drop(fc_http_response *resp);
+/* Read a local file (raw bytes). */
+int fc_net_read_file(const char *path, unsigned char **out, uint32_t *out_len);
+/* URL resolution against a base URL. */
+int fc_net_resolve_url(const char *base, const char *rel, char *out, uint32_t cap);
+/* Cookie jar (RFC 6265 subset). */
+fc_cookie_jar *fc_cookie_jar_new(void);
+void fc_cookie_jar_drop(fc_cookie_jar *jar);
+int fc_cookie_jar_store(fc_cookie_jar *jar, const char *set_cookie_header, const char *url);
+int fc_cookie_jar_header(fc_cookie_jar *jar, const char *url, char *out, uint32_t cap);
+/* gzip/deflate/brotli decompression. */
+int fc_net_inflate_gzip(const unsigned char *in, uint32_t in_len, unsigned char **out, uint32_t *out_len);
+int fc_net_inflate_deflate(const unsigned char *in, uint32_t in_len, unsigned char **out, uint32_t *out_len);
+int fc_net_inflate_brotli(const unsigned char *in, uint32_t in_len, unsigned char **out, uint32_t *out_len);
+
+#endif /* FC_NET_HP */

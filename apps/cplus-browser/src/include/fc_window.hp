@@ -1,0 +1,36 @@
+/* fc_window.hp — frozen contract: live interactive SDL3 window (Wave 2).
+ *
+ * A real browser window: address bar, page viewport, scrollbars, status bar.
+ * Mouse wheel/arrow keys scroll, clicking <a href> navigates, F6/address bar
+ * accepts URLs, Tab/Shift+Tab cycles focus, typing edits inputs, Enter submits
+ * forms, r reloads, Alt+Left/Right navigates history.  Rendering reuses the
+ * Wave 1 pipeline into an offscreen canvas and blits it each frame. */
+#ifndef FC_WINDOW_HP
+#define FC_WINDOW_HP
+
+#include <stdint.h>
+#include "fc_base.hp"
+#include "fc_dom.hp"
+#include "fc_forms.hp"
+
+typedef struct fc_window fc_window;
+
+typedef struct fc_window_opts {
+    const char *title;
+    const char *url;
+    uint32_t width;
+    uint32_t height;
+    uint32_t background_rgba;
+} fc_window_opts;
+
+/* Open the window and run the event loop until quit; returns 0 on success. */
+int fc_window_open(const fc_window_opts *opts);
+/* Headless fallback: returns 0 if a display is available. */
+int fc_window_display_available(void);
+/* Navigation/event-loop hooks shared with the CLI. */
+int fc_window_navigate(fc_window *win, const char *url);
+int fc_window_reload(fc_window *win);
+int fc_window_back(fc_window *win);
+int fc_window_forward(fc_window *win);
+
+#endif /* FC_WINDOW_HP */

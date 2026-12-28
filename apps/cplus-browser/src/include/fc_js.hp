@@ -1,0 +1,51 @@
+/* fc_js.hp — frozen contract: JavaScript engine (Wave 2).
+ *
+ * Value representation: 64-bit tagged value (NaN-boxed double/int/bool/null/
+ * undefined/string/handle).  Pipeline: lexer -> parser (AST arena) ->
+ * bytecode compiler -> register VM, with a baseline JIT for hot loops.
+ * Builtins: Object, Array, String, Number, Math, JSON, Date, RegExp, Map,
+ * Set, Promise, Symbol, BigInt, TypedArray, Proxy, Reflect, generators,
+ * async/await, microtask queue. */
+#ifndef FC_JS_HP
+#define FC_JS_HP
+
+#include <stdint.h>
+#include "fc_base.hp"
+
+typedef uint64_t fc_js_value;
+typedef uint32_t fc_js_object_id;
+
+enum {
+    FC_JS_TAG_UNDEFINED = 0,
+    FC_JS_TAG_NULL = 1,
+    FC_JS_TAG_BOOL = 2,
+    FC_JS_TAG_NUMBER = 3,
+    FC_JS_TAG_STRING = 4,
+    FC_JS_TAG_OBJECT = 5,
+    FC_JS_TAG_SYMBOL = 6,
+    FC_JS_TAG_BIGINT = 7
+};
+
+typedef struct fc_js_vm fc_js_vm;
+typedef struct fc_js_host {
+    void *ctx;
+    void (*console_log)(void *ctx, const char *msg);
+    fc_js_value (*call_host)(void *ctx, fc_js_vm *vm, const char *name, fc_js_value *args, uint32_t argc);
+} fc_js_host;
+
+fc_js_vm *fc_js_vm_new(fc_js_host *host);
+void fc_js_vm_drop(fc_js_vm *vm);
+/* Evaluate a classic script; returns 0 on success and writes the result. */
+int fc_js_eval(fc_js_vm *vm, const char *source, uint32_t len, const char *filename,
+               fc_js_value *out_result);
+/* Drain microtasks + timers up to a deadline in ms. */
+int fc_js_drain(fc_js_vm *vm, int64_t deadline_ms);
+/* Value helpers used by DOM bindings. */
+int fc_js_is_object(fc_js_value v);
+fc_js_value fc_js_make_number(double d);
+fc_js_value fc_js_make_bool(int b);
+fc_js_value fc_js_make_string(fc_js_vm *vm, const char *s, uint32_t len);
+const char *fc_js_to_cstring(fc_js_vm *vm, fc_js_value v);
+void fc_js_throw_type_error(fc_js_vm *vm, const char *msg);
+
+#endif /* FC_JS_HP */

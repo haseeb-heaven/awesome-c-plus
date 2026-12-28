@@ -1,0 +1,34 @@
+/* fc_webapi.hp — frozen contract: Web Platform APIs exposed to scripts
+ * (Wave 2).  Each subsystem owns its state in an fc_webapi_state; all of it
+ * is reachable only through JS globals registered by fc_bindings. */
+#ifndef FC_WEBAPI_HP
+#define FC_WEBAPI_HP
+
+#include <stdint.h>
+#include "fc_base.hp"
+#include "fc_js.hp"
+
+typedef struct fc_webapi_state fc_webapi_state;
+
+int fc_webapi_init(fc_webapi_state **out, fc_js_vm *vm);
+void fc_webapi_drop(fc_webapi_state *st);
+/* Register all available JS globals on the VM global object. */
+int fc_webapi_register(fc_webapi_state *st);
+
+/* Subsystems: crypto (getRandomValues, subtle.digest, randomUUID),
+ * intl (DateTimeFormat, NumberFormat, Collator, ...), temporal, text
+ * encoding, indexeddb, compression streams, workers, message channels,
+ * URLSearchParams, AbortController, CSS Typed OM, Houdini, WebAudio,
+ * service workers, WebRTC, WebGPU, WebCodecs, WebTransport, WebUSB/Serial/
+ * Bluetooth, notifications, gamepad, speech, proxy, MathML, WOFF/WOFF2,
+ * HSTS, DNS. */
+int fc_webapi_crypto_register(fc_webapi_state *st);
+int fc_webapi_intl_register(fc_webapi_state *st);
+int fc_webapi_temporal_register(fc_webapi_state *st);
+int fc_webapi_storage_register(fc_webapi_state *st);
+int fc_webapi_workers_register(fc_webapi_state *st);
+int fc_webapi_audio_register(fc_webapi_state *st);
+int fc_webapi_gpu_register(fc_webapi_state *st);
+int fc_webapi_net_register(fc_webapi_state *st);
+
+#endif /* FC_WEBAPI_HP */

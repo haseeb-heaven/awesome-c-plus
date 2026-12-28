@@ -1,0 +1,99 @@
+/* fc_css.hp — frozen contract: CSS tokenizer, parser, selectors L4, media
+ * queries, values and computed colour/length helpers (Wave 1).
+ *
+ * A stylesheet is an arena of rules; a selector is an arena of compound
+ * selectors; matching is a pure function over (stylesheet, rule, dom node).
+ */
+#ifndef FC_CSS_HP
+#define FC_CSS_HP
+
+#include <stdint.h>
+#include "fc_base.hp"
+#include "fc_dom.hp"
+
+typedef uint32_t fc_rule_id;
+typedef uint32_t fc_selector_id;
+
+enum {
+    FC_DISPLAY_INLINE = 0,
+    FC_DISPLAY_BLOCK = 1,
+    FC_DISPLAY_INLINE_BLOCK = 2,
+    FC_DISPLAY_FLEX = 3,
+    FC_DISPLAY_GRID = 4,
+    FC_DISPLAY_TABLE = 5,
+    FC_DISPLAY_TABLE_ROW = 6,
+    FC_DISPLAY_TABLE_CELL = 7,
+    FC_DISPLAY_NONE = 8,
+    FC_DISPLAY_LIST_ITEM = 9
+};
+
+enum {
+    FC_POS_STATIC = 0,
+    FC_POS_RELATIVE = 1,
+    FC_POS_ABSOLUTE = 2,
+    FC_POS_FIXED = 3
+};
+
+enum {
+    FC_ORIGIN_UA = 0,
+    FC_ORIGIN_USER = 1,
+    FC_ORIGIN_AUTHOR = 2,
+    FC_ORIGIN_INLINE = 3
+};
+
+typedef struct fc_decl {
+    uint32_t prop_id;      /* interned property name */
+    uint32_t value_id;     /* interned raw value */
+    uint32_t important;
+    uint32_t origin;
+} fc_decl;
+
+typedef struct fc_rule {
+    uint32_t selector_off; /* offset into stylesheet->selectors */
+    uint32_t selector_count;
+    uint32_t decl_off;     /* offset into stylesheet->decls */
+    uint32_t decl_count;
+    uint32_t media_off;    /* offset into stylesheet->text for @media prelude */
+    uint32_t media_len;
+    uint32_t order;        /* source order */
+} fc_rule;
+
+typedef struct fc_stylesheet {
+    fc_arena rules;
+    fc_arena selectors;
+    fc_arena decls;
+    fc_arena text;
+    uint32_t rule_count;
+    uint32_t viewport_w;
+    uint32_t viewport_h;
+    fc_intern *intern;
+} fc_stylesheet;
+
+typedef struct fc_specificity {
+    uint32_t a;
+    uint32_t b;
+    uint32_t c;
+} fc_specificity;
+
+/* Parse a CSS source (with viewport for @media evaluation). */
+int fc_css_parse(fc_stylesheet *sheet, fc_intern *intern, const char *css, uint32_t len,
+                 uint32_t viewport_w, uint32_t viewport_h);
+void fc_css_drop(fc_stylesheet *sheet);
+/* Selector engine: returns 1 when the selector matches, with specificity. */
+int fc_css_selector_match(const fc_stylesheet *sheet, uint32_t selector_off,
+                          const fc_document *doc, fc_node_id node,
+                          fc_specificity *out_spec);
+/* Parse a standalone selector list (used by document.querySelector). */
+int fc_css_compile_selector(fc_stylesheet *sheet, const char *selector_text,
+                            uint32_t *out_off, uint32_t *out_count);
+/* @media prelude evaluation against viewport. */
+int fc_css_media_matches(const char *prelude, uint32_t len, uint32_t vw, uint32_t vh);
+/* Value helpers: colours, lengths, gradients, var()/calc(). */
+int fc_css_parse_length(const char *value, float font_size, float root_size,
+                        float viewport_w, float viewport_h, float *out_px);
+int fc_css_has_gradient(const char *value);
+int fc_css_is_keyword(const char *value, const char *keyword);
+/* Unit normalisation for the cascade: lower-case property/value text. */
+uint32_t fc_css_normalize_prop(fc_intern *t, const char *prop, uint32_t len);
+
+#endif /* FC_CSS_HP */

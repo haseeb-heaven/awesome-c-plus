@@ -1,0 +1,34 @@
+/* fc_security.hp — frozen contract: browser security model (Wave 2).
+ *
+ * Origin/same-origin checks, CORS, CSP enforcement, TLS certificate
+ * validation (OpenSSL), permissions, extensions, DevTools protocol JSON,
+ * and the process sandbox.  The sandbox is opt-in (mirrors upstream). */
+#ifndef FC_SECURITY_HP
+#define FC_SECURITY_HP
+
+#include <stdint.h>
+#include "fc_base.hp"
+#include "fc_net.hp"
+
+typedef struct fc_origin {
+    char scheme[16];
+    char host[256];
+    int port;
+} fc_origin;
+
+int fc_origin_parse(const char *url, fc_origin *out);
+int fc_origin_same(const fc_origin *a, const fc_origin *b);
+int fc_cors_check(const char *origin, const fc_http_header *resp_headers, uint32_t count, int credentials);
+
+typedef struct fc_csp fc_csp;
+fc_csp *fc_csp_parse(const char *policy);
+void fc_csp_drop(fc_csp *csp);
+int fc_csp_allows_inline(const fc_csp *csp, const char *nonce);
+int fc_csp_allows_eval(const fc_csp *csp);
+int fc_csp_is_safe_url(const fc_csp *csp, const char *url);
+
+int fc_security_sandbox_apply(void);
+int fc_security_verify_cert(const char *host, const unsigned char *der, uint32_t der_len);
+int fc_security_permission_check(const fc_origin *origin, const char *permission);
+
+#endif /* FC_SECURITY_HP */

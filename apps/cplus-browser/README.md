@@ -1,0 +1,151 @@
+# cplus-browser — a tiny browser engine in C+
+
+`cplus-browser` is the Modern C+ port of [Falco](https://github.com/poxk/Falco)
+(poxk/Falco, MIT, v1.0.0, commit `f0b4028`): a from-scratch browser engine
+that parses HTML, applies CSS, runs JavaScript, loads images and SVG, computes
+layout (block / inline / flex / grid / table / float / absolute), paints to a
+canvas, and writes a PNG or opens a live interactive window.
+
+It is not a wrapper around WebKit, Gecko or Chromium — every module (HTML
+tokenizer, CSS parser, arena DOM, layout engine, software canvas, PNG encoder,
+fonts, JS VM, SVG renderer) is written in C+.
+
+> **Status: Wave 0 scaffold.** This branch ships the plan, the frozen module
+> contract headers (`src/include/fc_*.hp`), the CLI stub, the `fc_base`
+> module (arena, interned strings, colour parsing, rects) and the golden PNG
+> corpus captured from the upstream Falco binary. The Wave 1 static renderer
+> (`render` → real PNG) and Wave 2 (`open` window, JS engine, forms) are the
+> next parallel workstreams — see
+> [docs/plans/falco-port.md](../../docs/plans/falco-port.md).
+
+## Build
+
+Requires C+ 0.4.0-alpha (`c+` on `PATH`, or `CPLUS=/path/to/c+`). Wave 0 has
+no external library dependencies.
+
+```bash
+# macOS / Linux
+bash apps/cplus-browser/build.sh            # --release (default) or --debug
+apps/cplus-browser/bin/cplus-browser --version
+
+# Windows (PowerShell)
+# apps/cplus-browser/build.ps1 — marked unsupported for now (Wave 1 adds
+# OpenSSL/zlib/brotli which need a vcpkg or MSYS2 toolchain); see build.ps1.
+```
+
+`build.sh --release` also copies the binary to
+`apps/cplus-browser/dist/cplus-browser-macos-arm64`.
+
+System dependencies for later waves (not needed in Wave 0): Homebrew
+`openssl@3`, `zlib`, `brotli` (Wave 1) and `sdl3` (Wave 2); Linux
+`libssl-dev zlib1g-dev libbrotli-dev libsdl3-dev`.
+
+## Usage
+
+```
+cplus-browser render <url|file> [OPTIONS]   render a page to a PNG (Wave 1)
+cplus-browser open <url|file> [OPTIONS]     interactive window (Wave 2)
+cplus-browser --selftest                    run built-in module self-tests
+cplus-browser --version | -V
+cplus-browser --help | -h
+
+OPTIONS
+  -o, --out <path>    output PNG path (default: cplus-browser.png)
+  --width <px>        viewport width (default 1200)
+  --height <px>       viewport height (default 800)
+  --bg <hex>          background colour 0xRRGGBBAA (default: 0xFFFFFFFF)
+  --css <path>        external CSS merged above <style> tags
+```
+
+Upstream Falco's flag names are kept, so `cplus-browser page.html --out
+page.png --width 800` works the same way.
+
+```
+$ cplus-browser --version
+cplus-browser 0.1.0 (Falco 1.0.0 port, C+ 0.4.0)
+
+$ cplus-browser --selftest
+fc_base: arena init                         ok
+...
+fc_base: PASS (0 failures)
+```
+
+Exit codes: 0 ok · 1 usage · 2 input/read/fetch · 3 render · 4 window · 5 timeout.
+
+## Module contract (`src/include/fc_*.hp`, frozen in Wave 0)
+
+| Header | Wave | Module |
+| --- | --- | --- |
+| `fc_base.hp` | 0 | arena, interned strings, colours, rects (implemented) |
+| `fc_cli.hp` | 0 | CLI options, commands, exit codes (implemented) |
+| `fc_dom.hp` | 1 | arena DOM tree (`fc_node_id`) |
+| `fc_html.hp` | 1 | HTML5 tokenizer, tree builder, encoding, serializer |
+| `fc_css.hp` | 1 | CSS parser, Selectors 4, media queries, values |
+| `fc_style.hp` | 1 | cascade, UA stylesheet, computed style |
+| `fc_layout.hp` | 1 | box tree: block/inline/flex/grid/table/float/positioned |
+| `fc_canvas.hp` | 1 | RGBA canvas, gradients, shadows, compositing |
+| `fc_fonts.hp` | 1 | sfnt fonts, metrics, glyph rasterizer, shaping |
+| `fc_png.hp` | 1 | PNG encoder + CRC32 |
+| `fc_paint.hp` | 1 | paint tree → canvas |
+| `fc_svg.hp` | 1 | SVG parser + renderer |
+| `fc_image.hp` | 1 | image decoders + loader cache |
+| `fc_net.hp` | 1 | HTTP(S) fetch, cookies, redirects, inflate |
+| `fc_js.hp` | 2 | JavaScript VM (values, lexer, parser, bytecode, eval) |
+| `fc_bindings.hp` | 2 | JS ↔ DOM bindings |
+| `fc_window.hp` | 2 | interactive SDL3 window |
+| `fc_forms.hp` | 2 | form state, focus, editing, submit |
+| `fc_wasm.hp` | 2 | WebAssembly parser/validator/interpreter |
+| `fc_webapi.hp` | 2 | Web Platform APIs |
+| `fc_webruntime.hp` | 2 | event loop, fetch/XHR, WebGL |
+| `fc_security.hp` | 2 | origin/SOP/CORS, CSP, certs, permissions |
+| `fc_media.hp` | 2 | media probe/decode |
+
+Data model: `uint32_t` ids into flat arenas (`fc_arena`), interned string ids
+(`fc_intern`), no raw pointers across module boundaries. `fc_net` is the only
+module allowed to open sockets or files for page content.
+
+## Tests
+
+```bash
+python3 -m pytest tests/cplus-browser
+```
+
+`tests/cplus-browser/test_scaffold.py` checks the CLI contract, that all 23
+frozen headers compile together, and that the 14 golden PNGs match
+`fixtures/golden/manifest.json`. Zero network: fixtures are static files.
+
+Golden PNGs were captured with the upstream Falco binary (v1.0.0, `f0b4028`)
+by `tests/cplus-browser/tools/capture_goldens.py`, which serves
+`fixtures/pages/` on a loopback HTTP server and renders each page at 800×600.
+Rebuild upstream and re-capture with:
+
+```bash
+cd ~/.capy/work/falco-upstream && cargo build --release --no-default-features --features "tls,real-tls"
+python3 tests/cplus-browser/tools/capture_goldens.py
+```
+
+Note: the capture applies `tools/upstream-legacy-parser.patch` to upstream
+before building, because upstream v1.0.0 routes non-SVG pages through its
+unfinished `html::spec` parser, which drops `<body>` and renders blank. The
+manifest records this as `"binary_patch": "legacy-html-parser"`.
+
+## Screenshot
+
+![cplus-browser Wave 0 selftest and CLI](docs/screenshots/cplus-browser/wave0-selftest.png)
+
+Terminal capture: `docs/screenshots/cplus-browser/wave0-selftest.png`
+(relative path from this README:
+`../../docs/screenshots/cplus-browser/wave0-selftest.png`).
+
+## Roadmap
+
+- **Wave 0 (done):** plan, 23 frozen headers, CLI stub, `fc_base`, golden corpus.
+- **Wave 1:** static renderer — html/dom/css/style/layout/paint/canvas/fonts/png/svg/image/net/cli, golden PNG parity.
+- **Wave 2:** JS engine, WASM, SDL3 window, forms, event loop, web APIs, security.
+
+Full inventory, stream ownership, test/benchmark plans and risks:
+[docs/plans/falco-port.md](../../docs/plans/falco-port.md).
+
+## License / notices
+
+The port follows upstream Falco (MIT). See `NOTICE.md` in this folder.

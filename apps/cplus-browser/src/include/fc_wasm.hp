@@ -1,0 +1,23 @@
+/* fc_wasm.hp — frozen contract: WebAssembly parser, validator, interpreter
+ * (Wave 2).  Supports MVP + SIMD + bulk memory + reference types and the
+ * JS WebAssembly API surface. */
+#ifndef FC_WASM_HP
+#define FC_WASM_HP
+
+#include <stdint.h>
+#include "fc_base.hp"
+#include "fc_js.hp"
+
+typedef struct fc_wasm_module fc_wasm_module;
+typedef struct fc_wasm_instance fc_wasm_instance;
+
+fc_wasm_module *fc_wasm_parse(const unsigned char *bytes, uint32_t len);
+void fc_wasm_module_drop(fc_wasm_module *m);
+int fc_wasm_validate(const fc_wasm_module *m);
+fc_wasm_instance *fc_wasm_instantiate(fc_wasm_module *m);
+void fc_wasm_instance_drop(fc_wasm_instance *inst);
+int fc_wasm_call(fc_wasm_instance *inst, const char *name, const fc_js_value *args,
+                 uint32_t argc, fc_js_value *out);
+int fc_wasm_attach_js(fc_js_vm *vm);
+
+#endif /* FC_WASM_HP */

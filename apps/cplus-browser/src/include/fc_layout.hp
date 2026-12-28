@@ -1,0 +1,70 @@
+/* fc_layout.hp — frozen contract: box tree and layout algorithms (Wave 1).
+ *
+ * Layout consumes the DOM and computed styles and produces an arena of boxes
+ * with absolute border-box geometry in CSS pixels.  Wave 1 implements block,
+ * inline, flex, grid, table, float and positioned layout; the box tree is
+ * flattened for paint into a paint-order list.
+ */
+#ifndef FC_LAYOUT_HP
+#define FC_LAYOUT_HP
+
+#include <stdint.h>
+#include "fc_base.hp"
+#include "fc_dom.hp"
+#include "fc_style.hp"
+
+typedef uint32_t fc_box_id;
+
+enum {
+    FC_BOX_BLOCK = 0,
+    FC_BOX_INLINE = 1,
+    FC_BOX_TEXT = 2,
+    FC_BOX_INLINE_BLOCK = 3,
+    FC_BOX_FLEX = 4,
+    FC_BOX_GRID = 5,
+    FC_BOX_TABLE = 6,
+    FC_BOX_TABLE_ROW = 7,
+    FC_BOX_TABLE_CELL = 8,
+    FC_BOX_FLOAT = 9,
+    FC_BOX_REPLACED = 10,
+    FC_BOX_LINE = 11
+};
+
+typedef struct fc_box {
+    uint32_t kind;
+    uint32_t node;           /* fc_node_id in the DOM */
+    uint32_t parent;
+    uint32_t first_child;
+    uint32_t next_sibling;
+    uint32_t prev_sibling;
+    float x, y, w, h;        /* absolute border-box rect */
+    float content_x, content_y, content_w, content_h;
+    float margin[4];
+    float padding[4];
+    float border[4];
+    uint32_t text_off;       /* offset into layout->text for FC_BOX_TEXT */
+    uint32_t text_len;
+    uint32_t fragment_of;    /* inline split original box id */
+    uint32_t src_url_id;     /* interned url for replaced boxes */
+} fc_box;
+
+typedef struct fc_layout {
+    fc_arena boxes;
+    fc_arena text;
+    fc_arena order;          /* paint order: uint32 box ids */
+    uint32_t root;
+    float doc_width;
+    float doc_height;
+    uint32_t viewport_w;
+    uint32_t viewport_h;
+    fc_intern *intern;
+} fc_layout;
+
+int fc_layout_run(fc_layout *out, const fc_document *doc, const fc_style_set *styles,
+                  uint32_t viewport_w, uint32_t viewport_h, fc_intern *intern);
+void fc_layout_drop(fc_layout *out);
+const fc_box *fc_layout_box(const fc_layout *lay, fc_box_id id);
+uint32_t fc_layout_paint_order(const fc_layout *lay, fc_box_id **out_ids);
+float fc_layout_content_height(const fc_layout *lay);
+
+#endif /* FC_LAYOUT_HP */
