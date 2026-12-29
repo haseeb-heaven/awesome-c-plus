@@ -214,7 +214,7 @@ int fc_css_unescape(const char *s, uint32_t len, char *out, uint32_t cap) {
     while (i < len && o + 1u < cap) {
         int c = (int)(unsigned char)s[i];
         if (c != '\\') {
-            out[o] = (char)c;
+            ((unsigned char *)out)[o] = (unsigned char)c;
             o++;
             i++;
             continue;
@@ -239,23 +239,23 @@ int fc_css_unescape(const char *s, uint32_t len, char *out, uint32_t cap) {
                 cp = 0xFFFDu;
             if (cp < 0x80u) {
                 if (o + 1u < cap)
-                    out[o++] = (char)cp;
+                    ((unsigned char *)out)[o++] = (unsigned char)cp;
             } else if (cp < 0x800u) {
                 if (o + 2u < cap) {
-                    out[o++] = (char)(0xC0u | (cp >> 6));
-                    out[o++] = (char)(0x80u | (cp & 0x3Fu));
+                    ((unsigned char *)out)[o++] = (unsigned char)(0xC0u | (cp >> 6));
+                    ((unsigned char *)out)[o++] = (unsigned char)(0x80u | (cp & 0x3Fu));
                 }
             } else if (cp < 0x10000u) {
                 if (o + 3u < cap) {
-                    out[o++] = (char)(0xE0u | (cp >> 12));
-                    out[o++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
-                    out[o++] = (char)(0x80u | (cp & 0x3Fu));
+                    ((unsigned char *)out)[o++] = (unsigned char)(0xE0u | (cp >> 12));
+                    ((unsigned char *)out)[o++] = (unsigned char)(0x80u | ((cp >> 6) & 0x3Fu));
+                    ((unsigned char *)out)[o++] = (unsigned char)(0x80u | (cp & 0x3Fu));
                 }
             } else if (o + 4u < cap) {
-                out[o++] = (char)(0xF0u | (cp >> 18));
-                out[o++] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
-                out[o++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
-                out[o++] = (char)(0x80u | (cp & 0x3Fu));
+                ((unsigned char *)out)[o++] = (unsigned char)(0xF0u | (cp >> 18));
+                ((unsigned char *)out)[o++] = (unsigned char)(0x80u | ((cp >> 12) & 0x3Fu));
+                ((unsigned char *)out)[o++] = (unsigned char)(0x80u | ((cp >> 6) & 0x3Fu));
+                ((unsigned char *)out)[o++] = (unsigned char)(0x80u | (cp & 0x3Fu));
             }
             continue;
         }

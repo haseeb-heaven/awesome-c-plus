@@ -391,7 +391,7 @@ static void p_parse_at_rule(css_parser *p, uint32_t media_off, uint32_t media_le
         int c = (int)(unsigned char)p->src[at_start + i];
         if (c >= 'A' && c <= 'Z')
             c += 32;
-        name[nlen++] = (char)c;
+        ((unsigned char *)name)[nlen++] = (unsigned char)c;
     }
     name[nlen] = '\0';
     p_advance(p);

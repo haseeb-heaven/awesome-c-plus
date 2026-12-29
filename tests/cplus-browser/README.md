@@ -23,6 +23,11 @@ upstream-test coverage map (`upstream_tests.json`); Wave 2 adds
 `test_js.py` (the `--js-run` engine tests and page script execution,
 with fixtures under `fixtures/js/`), `test_forms.py`, `test_window.py`.
 
+`test_crash_hunt.py` holds the real-site crash regressions: the JPEG image
+ownership double free (loopback PNG→JPEG sequence), long `@media` preludes
+(`fixtures/regressions/long-media-query.html`) and non-ASCII JS/CSS byte
+escapes (`fixtures/regressions/js-unicode-bytes.html`).
+
 ## Fixtures and goldens
 
 - `fixtures/pages/*.html` — 14 static pages covering HTML structure,

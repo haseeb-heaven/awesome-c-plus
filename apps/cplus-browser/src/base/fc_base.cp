@@ -402,7 +402,7 @@ int fc_color_parse(const char *s, fc_color *out) {
         char name[32];
         size_t i = 0;
         while (s[i] != '\0' && s[i] != ' ' && s[i] != ';' && s[i] != '\t' && i + 1 < sizeof(name)) {
-            name[i] = (char)tolower((unsigned char)s[i]);
+            ((unsigned char *)name)[i] = (unsigned char)tolower((unsigned char)s[i]);
             i++;
         }
         name[i] = '\0';

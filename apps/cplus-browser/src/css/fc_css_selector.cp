@@ -322,7 +322,7 @@ static int sel_parse_anb(const char *raw, uint32_t len, int32_t *out_a, int32_t 
     for (i = 0u; i < len; i++) {
         int c = (int)(unsigned char)raw[i];
         if (!sel_is_ws(c))
-            buf[n++] = (char)c;
+            ((unsigned char *)buf)[n++] = (unsigned char)c;
     }
     buf[n] = '\0';
     if (n == 0u)

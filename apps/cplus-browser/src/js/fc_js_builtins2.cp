@@ -1001,7 +1001,7 @@ static fc_js_value global_decodeuricomponent(fc_js_vm *vm, fc_js_value t, fc_js_
                 v = v * 16 + hh;
             }
             if (v > 0) {
-                jb_putc(&b, (char)v);
+                jb_putc(&b, (char)(unsigned char)v);
                 i += 2u;
                 continue;
             }
@@ -1490,25 +1490,26 @@ int fc_js_drain(fc_js_vm *vm, int64_t deadline_ms) {
 
 /* UTF-8 encode helper shared with the lexer and JSON parser. */
 uint32_t fcjs_utf8_encode(uint32_t cp, char *out) {
+    unsigned char *dst = (unsigned char *)out;
     if (cp < 0x80u) {
-        out[0] = (char)cp;
+        dst[0] = (unsigned char)cp;
         return 1u;
     }
     if (cp < 0x800u) {
-        out[0] = (char)(0xC0u | (cp >> 6));
-        out[1] = (char)(0x80u | (cp & 0x3Fu));
+        dst[0] = (unsigned char)(0xC0u | (cp >> 6));
+        dst[1] = (unsigned char)(0x80u | (cp & 0x3Fu));
         return 2u;
     }
     if (cp < 0x10000u) {
-        out[0] = (char)(0xE0u | (cp >> 12));
-        out[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
-        out[2] = (char)(0x80u | (cp & 0x3Fu));
+        dst[0] = (unsigned char)(0xE0u | (cp >> 12));
+        dst[1] = (unsigned char)(0x80u | ((cp >> 6) & 0x3Fu));
+        dst[2] = (unsigned char)(0x80u | (cp & 0x3Fu));
         return 3u;
     }
-    out[0] = (char)(0xF0u | (cp >> 18));
-    out[1] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
-    out[2] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
-    out[3] = (char)(0x80u | (cp & 0x3Fu));
+    dst[0] = (unsigned char)(0xF0u | (cp >> 18));
+    dst[1] = (unsigned char)(0x80u | ((cp >> 12) & 0x3Fu));
+    dst[2] = (unsigned char)(0x80u | ((cp >> 6) & 0x3Fu));
+    dst[3] = (unsigned char)(0x80u | (cp & 0x3Fu));
     return 4u;
 }
 

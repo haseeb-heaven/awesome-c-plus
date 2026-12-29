@@ -216,7 +216,7 @@ static int lex_escape(fcjs_lexer *lx, lexbuf *b, int in_template) {
         h2 = hex_val((unsigned char)lx->src[lx->pos + 1u]);
         if (h1 < 0 || h2 < 0) { lex_error(lx, "bad \\x escape"); return -1; }
         lx->pos += 2u;
-        lb_put(b, (char)((h1 << 4) | h2));
+        lb_put(b, (char)(unsigned char)((h1 << 4) | h2));
         return 0;
     }
     case 'u': {

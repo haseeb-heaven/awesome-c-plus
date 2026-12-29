@@ -426,9 +426,16 @@ int fc_image_decode_jpeg(const unsigned char *bytes, uint32_t len, fc_bitmap *ou
             stbi_image_free(pixels);
         return -1;
     }
-    out->width = (uint32_t)w;
-    out->height = (uint32_t)h;
-    out->rgba = pixels;
+    /* stb_image allocates through the C library, which the C+ runtime does
+     * not track; copy into a managed bitmap so fc_image_bitmap_drop releases
+     * a single owned buffer (a raw stb pointer freed from C+ code trips the
+     * runtime's retired-address check when malloc reuses a recent address). */
+    if (fc_image_bitmap_alloc(out, (uint32_t)w, (uint32_t)h) != 0) {
+        stbi_image_free(pixels);
+        return -1;
+    }
+    memcpy(out->rgba, pixels, (size_t)w * (size_t)h * 4u);
+    stbi_image_free(pixels);
     return 0;
 }
 
