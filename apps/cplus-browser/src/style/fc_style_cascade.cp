@@ -641,6 +641,305 @@ void fc_style_collect_sheet(fc_style_cand_list *list, fc_intern *t, const fc_sty
     }
 }
 
+
+static uint32_t idx_hash(const char *s) {
+    uint32_t h = 2166136261u;
+    if (s == (const char *)0)
+        return h;
+    while (*s != '\0') {
+        h ^= (uint32_t)(unsigned char)*s++;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static void idx_table_rehash(fc_style_sheet_index *idx, uint32_t ncap) {
+    uint32_t *nt = (uint32_t *)calloc(ncap, sizeof(uint32_t));
+    uint32_t i;
+    if (nt == (uint32_t *)0)
+        return;
+    for (i = 0; i < idx->bucket_len; i++) {
+        uint32_t h = idx_hash(idx->buckets[i].key) & (ncap - 1u);
+        while (nt[h] != 0u)
+            h = (h + 1u) & (ncap - 1u);
+        nt[h] = i + 1u;
+    }
+    free(idx->table);
+    idx->table = nt;
+    idx->table_cap = ncap;
+}
+
+static fc_style_rule_bucket *idx_bucket_find(fc_style_sheet_index *idx, const char *key) {
+    uint32_t h;
+    if (idx == (fc_style_sheet_index *)0 || idx->table == (uint32_t *)0 || idx->table_cap == 0u)
+        return (fc_style_rule_bucket *)0;
+    h = idx_hash(key) & (idx->table_cap - 1u);
+    while (idx->table[h] != 0u) {
+        uint32_t bi = idx->table[h] - 1u;
+        if (bi < idx->bucket_len && strcmp(idx->buckets[bi].key, key) == 0)
+            return &idx->buckets[bi];
+        h = (h + 1u) & (idx->table_cap - 1u);
+    }
+    return (fc_style_rule_bucket *)0;
+}
+
+static fc_style_rule_bucket *idx_bucket_get(fc_style_sheet_index *idx, const char *key) {
+    fc_style_rule_bucket *b = idx_bucket_find(idx, key);
+    uint32_t h;
+    if (b != (fc_style_rule_bucket *)0)
+        return b;
+    if (idx->bucket_len >= idx->bucket_cap) {
+        uint32_t ncap = idx->bucket_cap == 0u ? 64u : idx->bucket_cap * 2u;
+        fc_style_rule_bucket *nb = (fc_style_rule_bucket *)malloc(
+            (size_t)ncap * sizeof(fc_style_rule_bucket));
+        if (nb == (fc_style_rule_bucket *)0)
+            return (fc_style_rule_bucket *)0;
+        memset(nb, 0, (size_t)ncap * sizeof(fc_style_rule_bucket));
+        if (idx->buckets != (fc_style_rule_bucket *)0) {
+            memcpy(nb, idx->buckets, (size_t)idx->bucket_len * sizeof(fc_style_rule_bucket));
+            free(idx->buckets);
+        }
+        idx->buckets = nb;
+        idx->bucket_cap = ncap;
+    }
+    if (idx->table_cap == 0u || (idx->bucket_len + 1u) * 2u > idx->table_cap)
+        idx_table_rehash(idx, idx->table_cap == 0u ? 128u : idx->table_cap * 2u);
+    b = &idx->buckets[idx->bucket_len];
+    memset(b, 0, sizeof(*b));
+    b->key = (char *)malloc(strlen(key) + 1u);
+    if (b->key == (char *)0)
+        return (fc_style_rule_bucket *)0;
+    strcpy(b->key, key);
+    idx->bucket_len++;
+    h = idx_hash(key) & (idx->table_cap - 1u);
+    while (idx->table[h] != 0u)
+        h = (h + 1u) & (idx->table_cap - 1u);
+    idx->table[h] = idx->bucket_len;
+    return b;
+}
+
+static void idx_rule_push(uint32_t **arr, uint32_t *len, uint32_t *cap, uint32_t rule) {
+    if (*len >= *cap) {
+        uint32_t ncap = *cap == 0u ? 16u : *cap * 2u;
+        uint32_t *na = (uint32_t *)malloc((size_t)ncap * sizeof(uint32_t));
+        uint32_t *old = *arr;
+        if (na == (uint32_t *)0)
+            return;
+        if (old != (uint32_t *)0) {
+            memcpy(na, old, (size_t)(*len) * sizeof(uint32_t));
+            free(old);
+        }
+        *arr = na;
+        *cap = ncap;
+    }
+    (*arr)[(*len)++] = rule;
+}
+
+static void idx_make_key(char *out, uint32_t cap, uint32_t kind, const char *name, uint32_t len) {
+    uint32_t i;
+    char prefix = kind == 2u ? 'i' : (kind == 3u ? 'c' : 't');
+    if (cap < 4u) {
+        if (cap > 0u)
+            out[0] = '\0';
+        return;
+    }
+    out[0] = prefix;
+    out[1] = ':';
+    if (len > cap - 3u)
+        len = cap - 3u;
+    for (i = 0u; i < len; i++) {
+        char ch = name != (const char *)0 ? name[i] : '\0';
+        if (kind == 1u && ch >= 'A' && ch <= 'Z')
+            ch = (char)(ch + 32);
+        out[2u + i] = ch;
+    }
+    out[2u + len] = '\0';
+}
+
+void fc_style_sheet_index_build(fc_style_sheet_index *idx, const fc_stylesheet *sheet,
+                                uint32_t vw, uint32_t vh) {
+    const fc_rule *rules;
+    uint32_t r;
+    if (idx == (fc_style_sheet_index *)0)
+        return;
+    memset(idx, 0, sizeof(*idx));
+    idx->sheet = sheet;
+    if (sheet == (const fc_stylesheet *)0)
+        return;
+    rules = (const fc_rule *)fc_arena_ptr(&sheet->rules, 0);
+    if (rules == (const fc_rule *)0)
+        return;
+    idx->rule_cap = sheet->rules.len / (uint32_t)sizeof(fc_rule);
+    if (idx->rule_cap == 0u)
+        return;
+    idx->active = (uint32_t *)calloc(idx->rule_cap, sizeof(uint32_t));
+    idx->stamp = (uint32_t *)calloc(idx->rule_cap, sizeof(uint32_t));
+    if (idx->active == (uint32_t *)0 || idx->stamp == (uint32_t *)0)
+        return;
+    {
+    uint32_t *act = idx->active;
+    for (r = 0u; r < idx->rule_cap; r++) {
+        const fc_rule *rule = &rules[r];
+        uint32_t s;
+        if (rule->media_len > 0u && rule->media_off != FC_NONE_ID) {
+            const char *prelude = (const char *)fc_arena_ptr(&sheet->text, rule->media_off);
+            if (prelude != (const char *)0 &&
+                fc_css_media_matches(prelude, rule->media_len, vw, vh) == 0)
+                continue;
+        }
+        if (rule->decl_count == 0u || rule->selector_count == 0u)
+            continue;
+        act[r] = 1u;
+        for (s = 0u; s < rule->selector_count; s++) {
+            uint32_t kind = 0u;
+            const char *name = "";
+            uint32_t nlen = 0u;
+            if (fc_css_selector_fast_key(sheet, rule->selector_off + s * fc_css_selector_stride(),
+                                         &kind, &name, &nlen) == 0) {
+                idx_rule_push(&idx->general, &idx->general_len, &idx->general_cap, r);
+            } else {
+                char key[160];
+                fc_style_rule_bucket *b;
+                idx_make_key(key, (uint32_t)sizeof(key), kind, name, nlen);
+                b = idx_bucket_get(idx, key);
+                if (b != (fc_style_rule_bucket *)0)
+                    idx_rule_push(&b->rules, &b->len, &b->cap, r);
+            }
+        }
+    }
+    }
+}
+
+void fc_style_sheet_index_free(fc_style_sheet_index *idx) {
+    uint32_t i;
+    if (idx == (fc_style_sheet_index *)0)
+        return;
+    if (idx->buckets != (fc_style_rule_bucket *)0) {
+        for (i = 0u; i < idx->bucket_len; i++) {
+            free(idx->buckets[i].key);
+            free(idx->buckets[i].rules);
+        }
+        free(idx->buckets);
+    }
+    free(idx->active);
+    free(idx->stamp);
+    free(idx->general);
+    free(idx->table);
+    memset(idx, 0, sizeof(*idx));
+}
+
+static void idx_mark_bucket_key(fc_style_sheet_index *idx, uint32_t mark, uint32_t kind,
+                                const char *name, uint32_t len) {
+    char key[160];
+    fc_style_rule_bucket *b;
+    uint32_t i;
+    if (name == (const char *)0 || len == 0u)
+        return;
+    idx_make_key(key, (uint32_t)sizeof(key), kind, name, len);
+    b = idx_bucket_find(idx, key);
+    if (b == (fc_style_rule_bucket *)0)
+        return;
+    for (i = 0u; i < b->len; i++) {
+        uint32_t r = b->rules[i];
+        if (r < idx->rule_cap) {
+            uint32_t *st = idx->stamp;
+            st[r] = mark;
+        }
+    }
+}
+
+static void idx_mark_node(fc_style_sheet_index *idx, uint32_t mark, const fc_document *doc,
+                          fc_node_id node) {
+    const char *tag;
+    const char *id;
+    const char *cls;
+    uint32_t i;
+    for (i = 0u; i < idx->general_len; i++) {
+        uint32_t r = idx->general[i];
+        if (r < idx->rule_cap) {
+            uint32_t *st = idx->stamp;
+            st[r] = mark;
+        }
+    }
+    if (doc == (const fc_document *)0)
+        return;
+    tag = fc_dom_tag(doc, node);
+    if (tag != (const char *)0)
+        idx_mark_bucket_key(idx, mark, 1u, tag, (uint32_t)strlen(tag));
+    id = fc_dom_get_attr(doc, node, "id");
+    if (id != (const char *)0 && id[0] != '\0')
+        idx_mark_bucket_key(idx, mark, 2u, id, (uint32_t)strlen(id));
+    cls = fc_dom_get_attr(doc, node, "class");
+    if (cls != (const char *)0) {
+        const char *p = cls;
+        while (*p != '\0') {
+            const char *q;
+            while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == '\f')
+                p++;
+            if (*p == '\0')
+                break;
+            q = p;
+            while (*q != '\0' && *q != ' ' && *q != '\t' && *q != '\n' && *q != '\r' && *q != '\f')
+                q++;
+            idx_mark_bucket_key(idx, mark, 3u, p, (uint32_t)(q - p));
+            p = q;
+        }
+    }
+}
+
+void fc_style_collect_sheet_indexed(fc_style_cand_list *list, fc_intern *t,
+                                    fc_style_sheet_index *idx, const fc_document *doc,
+                                    fc_node_id node, uint32_t origin, uint32_t *order_counter) {
+    const fc_rule *rules;
+    uint32_t r;
+    uint32_t mark;
+    if (list == (fc_style_cand_list *)0 || t == (fc_intern *)0 ||
+        idx == (fc_style_sheet_index *)0 || idx->sheet == (const fc_stylesheet *)0 ||
+        doc == (const fc_document *)0 || idx->active == (uint32_t *)0 ||
+        idx->stamp == (uint32_t *)0)
+        return;
+    rules = (const fc_rule *)fc_arena_ptr(&idx->sheet->rules, 0);
+    if (rules == (const fc_rule *)0)
+        return;
+    mark = ++idx->current;
+    if (mark == 0u) {
+        memset(idx->stamp, 0, (size_t)idx->rule_cap * sizeof(uint32_t));
+        mark = ++idx->current;
+    }
+    idx_mark_node(idx, mark, doc, node);
+    {
+    uint32_t *act = idx->active;
+    uint32_t *st = idx->stamp;
+    for (r = 0u; r < idx->rule_cap; r++) {
+        const fc_rule *rule;
+        fc_specificity best = {0u, 0u, 0u};
+        uint32_t d;
+        if (act[r] == 0u || st[r] != mark)
+            continue;
+        rule = &rules[r];
+        if (fc_css_selector_match_list(idx->sheet, rule->selector_off, rule->selector_count, doc,
+                                       node, &best) == 0)
+            continue;
+        for (d = 0u; d < rule->decl_count; d++) {
+            uint32_t di = rule->decl_off + d * (uint32_t)sizeof(fc_decl);
+            const fc_decl *decl;
+            const char *prop;
+            const char *value;
+            uint32_t order;
+            if (di < rule->decl_off || di + (uint32_t)sizeof(fc_decl) > idx->sheet->decls.len)
+                break;
+            decl = (const fc_decl *)fc_arena_ptr(&idx->sheet->decls, di);
+            prop = fc_intern_str(t, decl->prop_id);
+            value = fc_intern_str(t, decl->value_id);
+            order = order_counter != (uint32_t *)0 ? *order_counter : r;
+            fc_style_collect_raw(list, t, prop, value, decl->important, origin, &best, order, 0u, 0u);
+            if (order_counter != (uint32_t *)0)
+                (*order_counter)++;
+        }
+    }
+    }
+}
+
 static int fc_style_cand_cmp(const void *pa, const void *pb) {
     const fc_style_cand *a = (const fc_style_cand *)pa;
     const fc_style_cand *b = (const fc_style_cand *)pb;

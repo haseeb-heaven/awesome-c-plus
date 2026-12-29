@@ -1839,6 +1839,66 @@ uint32_t fc_css_selector_stride(void) {
     return (uint32_t)sizeof(fc_sel);
 }
 
+
+int fc_css_selector_fast_key(const fc_stylesheet *sheet, uint32_t selector_off,
+                             uint32_t *out_kind, const char **out_name, uint32_t *out_len) {
+    const fc_sel *sel;
+    const fc_sel_part *parts;
+    const fc_sel_part *part;
+    const fc_sel_simple *simples;
+    uint32_t i;
+    uint32_t kind = 0u;
+    uint32_t best_off = 0u;
+    uint32_t best_len = 0u;
+    if (out_kind != (uint32_t *)0)
+        *out_kind = 0u;
+    if (out_name != (const char **)0)
+        *out_name = (const char *)0;
+    if (out_len != (uint32_t *)0)
+        *out_len = 0u;
+    if (sheet == (const fc_stylesheet *)0)
+        return 0;
+    sel = (const fc_sel *)fc_arena_ptr(&sheet->selectors, selector_off);
+    if (sel == (const fc_sel *)0 || sel->part_count == 0u)
+        return 0;
+    parts = (const fc_sel_part *)fc_arena_ptr(&sheet->selectors, sel->part_off);
+    if (parts == (const fc_sel_part *)0)
+        return 0;
+    part = &parts[sel->part_count - 1u];
+    simples = (const fc_sel_simple *)fc_arena_ptr(&sheet->selectors, part->simple_off);
+    if (simples == (const fc_sel_simple *)0)
+        return 0;
+    for (i = 0u; i < part->simple_count; i++) {
+        const fc_sel_simple *sp = &simples[i];
+        if (sp->kind == FC_SIMPLE_ID) {
+            kind = 2u;
+            best_off = sp->name_off;
+            best_len = sp->name_len;
+            break;
+        }
+        if (sp->kind == FC_SIMPLE_CLASS && kind != 2u) {
+            if (kind == 0u || kind == 1u) {
+                kind = 3u;
+                best_off = sp->name_off;
+                best_len = sp->name_len;
+            }
+        } else if (sp->kind == FC_SIMPLE_TAG && kind == 0u) {
+            kind = 1u;
+            best_off = sp->name_off;
+            best_len = sp->name_len;
+        }
+    }
+    if (kind == 0u)
+        return 0;
+    if (out_kind != (uint32_t *)0)
+        *out_kind = kind;
+    if (out_name != (const char **)0)
+        *out_name = sheet_text(sheet, best_off, best_len);
+    if (out_len != (uint32_t *)0)
+        *out_len = best_len;
+    return 1;
+}
+
 int fc_css_selector_match_list(const fc_stylesheet *sheet, uint32_t selector_off,
                                uint32_t selector_count, const fc_document *doc,
                                fc_node_id node, fc_specificity *out_spec) {

@@ -621,6 +621,48 @@ int fc_css_selector_match(const fc_stylesheet *sheet, uint32_t selector_off,
     return 1;
 }
 
+uint32_t fc_css_selector_stride(void) {
+    return (uint32_t)sizeof(mk_selector);
+}
+
+int fc_css_selector_fast_key(const fc_stylesheet *sheet, uint32_t selector_off,
+                             uint32_t *out_kind, const char **out_name, uint32_t *out_len) {
+    const mk_selector *sel;
+    const mk_compound *part;
+    if (out_kind != (uint32_t *)0)
+        *out_kind = 0u;
+    if (out_name != (const char **)0)
+        *out_name = (const char *)0;
+    if (out_len != (uint32_t *)0)
+        *out_len = 0u;
+    if (sheet == (const fc_stylesheet *)0 ||
+        selector_off + (uint32_t)sizeof(mk_selector) > sheet->selectors.len)
+        return 0;
+    sel = (const mk_selector *)fc_arena_ptr(&sheet->selectors, selector_off);
+    if (sel == (const mk_selector *)0 || sel->count == 0u)
+        return 0;
+    part = &sel->parts[sel->count - 1u];
+    if (part->has_id) {
+        *out_kind = 2u;
+        *out_name = part->id;
+        *out_len = (uint32_t)strlen(part->id);
+        return 1;
+    }
+    if (part->has_cls) {
+        *out_kind = 3u;
+        *out_name = part->cls;
+        *out_len = (uint32_t)strlen(part->cls);
+        return 1;
+    }
+    if (part->has_tag) {
+        *out_kind = 1u;
+        *out_name = part->tag;
+        *out_len = (uint32_t)strlen(part->tag);
+        return 1;
+    }
+    return 0;
+}
+
 int fc_css_selector_match_list(const fc_stylesheet *sheet, uint32_t selector_off,
                                uint32_t selector_count, const fc_document *doc, fc_node_id node,
                                fc_specificity *out_spec) {

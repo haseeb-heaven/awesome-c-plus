@@ -26,6 +26,10 @@ with fixtures under `fixtures/js/`), `test_forms.py`, `test_window.py`.
 Japanese, Korean, symbols) and checks that fallback glyphs produce distinct
 ink instead of repeated tofu boxes.
 
+`test_perf.py` guards real-page performance: a generated page with 2,000
+nodes and 2,000 CSS rules and the saved Hacker News fixture must render under
+tolerant wall-clock budgets and deterministically.
+
 `test_crash_hunt.py` holds the real-site crash regressions: the JPEG image
 ownership double free (loopback PNG→JPEG sequence), long `@media` preludes
 (`fixtures/regressions/long-media-query.html`) and non-ASCII JS/CSS byte

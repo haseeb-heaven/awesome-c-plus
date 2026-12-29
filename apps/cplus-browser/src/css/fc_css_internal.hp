@@ -186,6 +186,11 @@ int fc_css_selector_match_list(const fc_stylesheet *sheet, uint32_t selector_off
                                uint32_t selector_count, const fc_document *doc,
                                fc_node_id node, fc_specificity *out_spec);
 uint32_t fc_css_selector_stride(void);
+/* Rightmost-compound quick-reject key for a compiled selector: returns 1 and
+ * sets kind (1=tag, 2=id, 3=class) plus name span when the selector requires
+ * a specific tag/id/class on the subject element; 0 otherwise. */
+int fc_css_selector_fast_key(const fc_stylesheet *sheet, uint32_t selector_off,
+                             uint32_t *out_kind, const char **out_name, uint32_t *out_len);
 int fc_css_compile_selector_list(fc_stylesheet *sheet, const char *text, uint32_t len,
                                  uint32_t *out_off, uint32_t *out_count, int relative);
 int fc_css_parse_decl_list(fc_stylesheet *sheet, fc_intern *intern, const char *src, uint32_t len,

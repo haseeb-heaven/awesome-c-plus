@@ -65,6 +65,36 @@ void fc_style_collect_inline(fc_style_cand_list *list, fc_intern *t,
                              uint32_t *order_counter);
 void fc_style_sort_candidates(fc_style_cand_list *list);
 
+typedef struct fc_style_rule_bucket {
+    char *key;
+    uint32_t *rules;
+    uint32_t len;
+    uint32_t cap;
+} fc_style_rule_bucket;
+
+typedef struct fc_style_sheet_index {
+    const fc_stylesheet *sheet;
+    uint32_t rule_cap;
+    uint32_t *active;
+    uint32_t *stamp;
+    uint32_t current;
+    uint32_t *general;
+    uint32_t general_len;
+    uint32_t general_cap;
+    fc_style_rule_bucket *buckets;
+    uint32_t bucket_len;
+    uint32_t bucket_cap;
+    uint32_t *table;
+    uint32_t table_cap;
+} fc_style_sheet_index;
+
+void fc_style_sheet_index_build(fc_style_sheet_index *idx, const fc_stylesheet *sheet,
+                                uint32_t vw, uint32_t vh);
+void fc_style_sheet_index_free(fc_style_sheet_index *idx);
+void fc_style_collect_sheet_indexed(fc_style_cand_list *list, fc_intern *t,
+                                    fc_style_sheet_index *idx, const fc_document *doc,
+                                    fc_node_id node, uint32_t origin, uint32_t *order_counter);
+
 /* UA stylesheet */
 const char *fc_style_ua_css(void);
 

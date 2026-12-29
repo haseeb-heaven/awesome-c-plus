@@ -1326,6 +1326,7 @@ static int fc_image_load_raw(const char *where, fc_bitmap *out) {
         memset(&resp, 0, sizeof(resp));
         fc_net_opts_default(&opts);
         opts.follow_redirects = 1;
+        opts.use_cache = 1;
         rc = fc_net_fetch(where, &opts, (fc_cookie_jar *)0, &resp);
         if (rc != 0 || resp.status < 200 || resp.status >= 300 || resp.body == (unsigned char *)0) {
             fc_net_response_drop(&resp);

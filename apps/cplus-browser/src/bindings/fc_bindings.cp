@@ -2253,6 +2253,7 @@ static void bind_run_script_node(fcjs_bind *bd, fc_node_id node) {
             fc_net_opts nopts;
             fc_http_response resp;
             fc_net_opts_default(&nopts);
+            nopts.use_cache = 1;
             memset(&resp, 0, sizeof(resp));
             if (fc_net_fetch(resolved, &nopts, (fc_cookie_jar *)0, &resp) == 0 &&
                 resp.body != (unsigned char *)0 && resp.body_len > 0u) {
