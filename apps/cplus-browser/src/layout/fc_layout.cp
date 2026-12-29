@@ -1205,11 +1205,22 @@ static void inline_make_frag(fc_lay_ctx *c, fc_box_id orig, fc_box_id line, floa
     const fc_box *ob = box_get(c, orig);
     fc_box *fb;
     fc_box_id fid;
+    uint32_t node;
+    float margin[4];
+    float padding[4];
+    float border[4];
+    int i;
     if (ob == (const fc_box *)0) {
         *out = FC_NONE_ID;
         return;
     }
-    fid = fc_box_new(c, FC_BOX_INLINE, ob->node, line);
+    node = ob->node;
+    for (i = 0; i < 4; i++) {
+        margin[i] = ob->margin[i];
+        padding[i] = ob->padding[i];
+        border[i] = ob->border[i];
+    }
+    fid = fc_box_new(c, FC_BOX_INLINE, node, line);
     if (fid == FC_NONE_ID) {
         *out = FC_NONE_ID;
         return;
@@ -1225,12 +1236,11 @@ static void inline_make_frag(fc_lay_ctx *c, fc_box_id orig, fc_box_id line, floa
         fb->content_y = y;
         fb->content_w = 0.0f;
         fb->content_h = 0.0f;
-        fb->margin[0] = ob->margin[0]; fb->margin[1] = ob->margin[1];
-        fb->margin[2] = ob->margin[2]; fb->margin[3] = ob->margin[3];
-        fb->padding[0] = ob->padding[0]; fb->padding[1] = ob->padding[1];
-        fb->padding[2] = ob->padding[2]; fb->padding[3] = ob->padding[3];
-        fb->border[0] = ob->border[0]; fb->border[1] = ob->border[1];
-        fb->border[2] = ob->border[2]; fb->border[3] = ob->border[3];
+        for (i = 0; i < 4; i++) {
+            fb->margin[i] = margin[i];
+            fb->padding[i] = padding[i];
+            fb->border[i] = border[i];
+        }
     }
     box_append(c, line, fid);
     *out = fid;
@@ -1346,9 +1356,11 @@ static void inline_text_run(fc_inline_state *s, fc_box_id orig, const char * CPL
     float lh_px;
     uint32_t white_space = 0u;
     uint32_t i = 0u;
+    uint32_t node;
     if (ob == (const fc_box *)0 || text == (const char *)0 || len == 0u)
         return;
-    ts = style_at(s->c, ob->node);
+    node = ob->node;
+    ts = style_at(s->c, node);
     fs = st_font_size(ts);
     lh_px = st_line_height_px(ts);
     if (ts != (const fc_computed *)0)
@@ -1398,7 +1410,7 @@ static void inline_text_run(fc_inline_state *s, fc_box_id orig, const char * CPL
                 if (lh_px > s->line_h)
                     s->line_h = lh_px;
                 off = fc_arena_copy(&s->c->lay->text, text + start, i - start);
-                fid = fc_box_new(s->c, FC_BOX_TEXT, ob->node, FC_NONE_ID);
+                fid = fc_box_new(s->c, FC_BOX_TEXT, node, FC_NONE_ID);
                 if (fid != FC_NONE_ID) {
                     float text_h = fs;
                     if (g_fc_layout_standards && lh_px > text_h)
@@ -1445,26 +1457,30 @@ static void inline_atom(fc_inline_state *s, fc_box_id bid) {
     mar_b = fc_marg(st, FC_EDGE_B);
     pad_lr = st->padding[FC_EDGE_L] + st->padding[FC_EDGE_R];
     bor_lr = st_border_edge(st, FC_EDGE_L) + st_border_edge(st, FC_EDGE_R);
-    inline_ensure_line(s);
-    if (st->width >= 0.0f) {
-        float inner = st->width;
-        if (st->box_sizing == 1u)
-            inner = inner - pad_lr - bor_lr;
-        if (inner < 0.0f)
-            inner = 0.0f;
-        outer_w = inner + pad_lr + bor_lr + mar_l + mar_r;
-        force_w = -1.0f;
-    } else if (b->kind == FC_BOX_REPLACED) {
-        outer_w = natural_width(s->c, node_get(s->c, b->node)) + pad_lr + bor_lr + mar_l + mar_r;
-        force_w = -1.0f;
-    } else {
-        float inner = estimate_max_content(s->c, bid, 0);
-        if (inner > s->line_right - s->line_left && s->line_right > s->line_left)
-            inner = s->line_right - s->line_left;
-        if (inner < 0.0f)
-            inner = 0.0f;
-        outer_w = inner + pad_lr + bor_lr + mar_l + mar_r;
-        force_w = inner;
+    {
+        uint32_t kind = b->kind;
+        uint32_t node = b->node;
+        inline_ensure_line(s);
+        if (st->width >= 0.0f) {
+            float inner = st->width;
+            if (st->box_sizing == 1u)
+                inner = inner - pad_lr - bor_lr;
+            if (inner < 0.0f)
+                inner = 0.0f;
+            outer_w = inner + pad_lr + bor_lr + mar_l + mar_r;
+            force_w = -1.0f;
+        } else if (kind == FC_BOX_REPLACED) {
+            outer_w = natural_width(s->c, node_get(s->c, node)) + pad_lr + bor_lr + mar_l + mar_r;
+            force_w = -1.0f;
+        } else {
+            float inner = estimate_max_content(s->c, bid, 0);
+            if (inner > s->line_right - s->line_left && s->line_right > s->line_left)
+                inner = s->line_right - s->line_left;
+            if (inner < 0.0f)
+                inner = 0.0f;
+            outer_w = inner + pad_lr + bor_lr + mar_l + mar_r;
+            force_w = inner;
+        }
     }
     sp = s->pending_space && s->has_content ? inline_space_advance(st_font_size(st)) : 0.0f;
     if (s->has_content && s->cur_x + sp + outer_w > s->line_right + 0.001f) {
@@ -1538,20 +1554,28 @@ static float layout_inline_run(fc_lay_ctx *c, fc_box_id parent,
             const fc_box *ob = box_get(c, it->box);
             fc_inline_open *e;
             fc_box_id frag = FC_NONE_ID;
+            float pad_l = 0.0f, pad_r = 0.0f, bor_l = 0.0f, bor_r = 0.0f;
+            float mar_l = 0.0f, mar_r = 0.0f;
+            if (ob != (const fc_box *)0) {
+                pad_l = ob->padding[FC_EDGE_L];
+                pad_r = ob->padding[FC_EDGE_R];
+                bor_l = ob->border[FC_EDGE_L];
+                bor_r = ob->border[FC_EDGE_R];
+                mar_l = ob->margin[FC_EDGE_L];
+                mar_r = ob->margin[FC_EDGE_R];
+            }
             inline_ensure_line(&s);
             if (s.stack_n >= 64)
                 continue;
             e = &s.stack[s.stack_n];
             memset(e, 0, sizeof(*e));
             e->orig = it->box;
-            if (ob != (const fc_box *)0) {
-                e->pad_l = ob->padding[FC_EDGE_L];
-                e->pad_r = ob->padding[FC_EDGE_R];
-                e->bor_l = ob->border[FC_EDGE_L];
-                e->bor_r = ob->border[FC_EDGE_R];
-                e->mar_l = ob->margin[FC_EDGE_L];
-                e->mar_r = ob->margin[FC_EDGE_R];
-            }
+            e->pad_l = pad_l;
+            e->pad_r = pad_r;
+            e->bor_l = bor_l;
+            e->bor_r = bor_r;
+            e->mar_l = mar_l;
+            e->mar_r = mar_r;
             inline_make_frag(c, it->box, s.line, s.cur_x, s.line_y, &frag);
             e->frag = frag;
             e->start_x = s.cur_x;
@@ -3761,7 +3785,8 @@ static void apply_relative_rec(fc_lay_ctx *c, fc_box_id id) {
     if (b == (const fc_box *)0)
         return;
     st = style_at(c, b->node);
-    if (st != (const fc_computed *)0 && st->position == FC_POS_RELATIVE) {
+    if (st != (const fc_computed *)0 && st->position == FC_POS_RELATIVE &&
+        b->kind != FC_BOX_TEXT) {
         float dx = 0.0f, dy = 0.0f;
         if (st->left >= 0.0f)
             dx = st->left;
