@@ -8,6 +8,7 @@
 #define FC_STYLE_EXT_HP
 
 #include <stdint.h>
+#include "../include/fc_dom.hp"
 
 /* Sentinel stored in fc_computed.margin[] for `margin: auto`.  Layout turns
  * it into the real alignment offset and never uses it as a length. */
@@ -15,5 +16,12 @@
 
 void fc_style_set_standards(int on);
 int fc_style_standards(void);
+
+/* Modern pages (viewport meta, external stylesheets, external scripts) are
+ * laid out with browser semantics.  The static Falco snapshot corpus has
+ * none of those markers and keeps the legacy compatibility layout it was
+ * captured with.  Shared by the CLI render and the interactive window so
+ * both pick the same layout mode for the same document. */
+int fc_style_doc_prefers_standards(const fc_document *doc);
 
 #endif /* FC_STYLE_EXT_HP */

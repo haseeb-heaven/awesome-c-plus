@@ -43,6 +43,7 @@
 #include "../include/fc_css.hp"
 #include "../css/fc_css_internal.hp"
 #include "../include/fc_style.hp"
+#include "../style/fc_style_ext.hp"
 #include "../include/fc_layout.hp"
 #include "../layout/fc_layout_extra.hp"
 #include "../include/fc_paint.hp"
@@ -847,6 +848,7 @@ static int fc_win_render_pipeline(fc_window *win) {
     float content_h;
     uint32_t canvas_h;
     fc_paint_ctx pctx;
+    int standards = 0;
     if (win->subres != (fc_subres_ctx *)0) {
         fc_fonts_flush_aliases();
         fc_subres_drop(cplus_move(win->subres));
@@ -886,10 +888,16 @@ static int fc_win_render_pipeline(fc_window *win) {
     css[n] = '\0';
     css_len = n;
 #endif
+    standards = fc_style_doc_prefers_standards(&win->doc);
+#ifdef FC_HAVE_SUBRES
+    if (win->subres != (fc_subres_ctx *)0 && fc_subres_request_count(win->subres) > 0)
+        standards = 1;
+#endif
     memset(&win->sheet, 0, sizeof(win->sheet));
     memset(&win->styles, 0, sizeof(win->styles));
     memset(&win->layout, 0, sizeof(win->layout));
-    fc_css_set_debug_fidelity(1);
+    fc_style_set_standards(standards);
+    fc_css_set_debug_fidelity(standards == 0 ? 1 : 0);
     win->sheet_ready = 1;
     if (fc_css_parse(&win->sheet, &win->intern, css, css_len,
                      (uint32_t)win->win_w, (uint32_t)vp_h) != 0) {
@@ -913,7 +921,8 @@ static int fc_win_render_pipeline(fc_window *win) {
             fc_subres_apply_fonts(win->subres, &win->fonts);
     }
 #endif
-    fc_layout_set_debug_fidelity(1);
+    fc_layout_set_debug_fidelity(standards == 0 ? 1 : 0);
+    fc_layout_set_standards(standards);
     win->layout_ready = 1;
     if (fc_layout_run(&win->layout, &win->doc, &win->styles,
                       (uint32_t)win->win_w, (uint32_t)vp_h, &win->intern) != 0) {

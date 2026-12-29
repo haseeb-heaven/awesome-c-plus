@@ -18,6 +18,35 @@ int fc_style_standards(void) {
     return g_fc_style_standards;
 }
 
+int fc_style_doc_prefers_standards(const fc_document *doc) {
+    uint32_t count;
+    uint32_t i;
+    if (doc == (const fc_document *)0)
+        return 0;
+    count = fc_dom_count(doc);
+    for (i = 0u; i < count; i++) {
+        const fc_node *n = fc_dom_node(doc, i);
+        const char *tag;
+        if (n == (const fc_node *)0 || n->kind != FC_NODE_ELEMENT)
+            continue;
+        tag = fc_dom_tag(doc, i);
+        if (tag == (const char *)0)
+            continue;
+        if (strcmp(tag, "meta") == 0) {
+            const char *name = fc_dom_get_attr(doc, i, "name");
+            if (name != (const char *)0 && strcmp(name, "viewport") == 0)
+                return 1;
+        } else if (strcmp(tag, "link") == 0) {
+            if (fc_dom_get_attr(doc, i, "href") != (const char *)0)
+                return 1;
+        } else if (strcmp(tag, "script") == 0) {
+            if (fc_dom_get_attr(doc, i, "src") != (const char *)0)
+                return 1;
+        }
+    }
+    return 0;
+}
+
 static const char FC_STYLE_UA_STANDARDS[] =
     "head, title, meta, link, base, script, style, noscript, template { display: none; }\n"
     "html, body, div, section, article, header, footer, main, nav, aside, p, ul, ol, li, "

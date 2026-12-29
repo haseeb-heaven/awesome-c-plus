@@ -227,6 +227,15 @@ layout so the 14 golden fixtures stay byte-identical.
 `tests/cplus-browser/test_realworld.py` covers saved snapshots of Hacker News,
 example.com and a table page.
 
+The interactive window (`open`) uses the same standards gate as `render`:
+the document is inspected after scripts and subresource collection, and the
+same style/CSS/layout mode switches are applied before parsing.  A page in the
+window is therefore pixel-identical to the CLI render for the same viewport
+(the window's page viewport is the frame height minus the 38 px toolbar and
+22 px status bar).  `tests/cplus-browser/test_window_parity.py` locks this in
+by rendering HN, example.com, a table page and a legacy fixture both ways
+headlessly and comparing the frame's page region against the CLI PNG.
+
 ## Font fallback
 
 Text shaping resolves each Unicode scalar through the requested face first;
