@@ -1381,7 +1381,7 @@ static int fetch_file_url(const char *url, fc_http_response *resp) {
 /* In-memory GET response cache (when fc_net_opts.use_cache is set)    */
 /* ------------------------------------------------------------------ */
 
-#define FC_CACHE_SLOTS 64
+#define FC_CACHE_SLOTS 256
 
 typedef struct fc_cache_slot {
     int used;
@@ -1476,6 +1476,22 @@ static void cache_store(const char *url, const fc_http_response *resp) {
     s->body_len = resp->body_len;
     copy_str(s->content_type, sizeof(s->content_type), resp->content_type);
     s->stamp = ++fc_cache_clock;
+}
+
+int fc_net_cache_put(const char *url, const unsigned char *body, uint32_t len,
+                     const char *content_type, const char *final_url) {
+    fc_http_response tmp;
+    if (url == (const char *)0 || *url == '\0' || body == (const unsigned char *)0)
+        return -1;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.status = 200;
+    tmp.body = (unsigned char *)body;
+    tmp.body_len = len;
+    copy_str(tmp.content_type, sizeof(tmp.content_type), content_type);
+    copy_str(tmp.final_url, sizeof(tmp.final_url),
+             final_url != (const char *)0 ? final_url : url);
+    cache_store(url, &tmp);
+    return 0;
 }
 
 /* ------------------------------------------------------------------ */

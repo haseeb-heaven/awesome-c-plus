@@ -23,6 +23,9 @@ typedef struct fc_style_ctx {
     fc_computed *slots;
     uint32_t node_cap;
     int standards;
+    fc_style_sheet_index ua_idx;
+    fc_style_sheet_index extra_idx;
+    fc_style_sheet_index author_idx;
 } fc_style_ctx;
 
 typedef struct fc_style_winners {
@@ -269,14 +272,14 @@ static void fc_style_compute_element(fc_style_ctx *ctx, fc_node_id id, const fc_
     memset(&cands, 0, sizeof(cands));
     ctx->order = 0u;
     if (ctx->ua != (const fc_stylesheet *)0)
-        fc_style_collect_sheet(&cands, ctx->intern, ctx->ua, ctx->doc, id, FC_ORIGIN_UA, ctx->vw,
-                               ctx->vh, &ctx->order);
+        fc_style_collect_sheet_indexed(&cands, ctx->intern, &ctx->ua_idx, ctx->doc, id,
+                                       FC_ORIGIN_UA, &ctx->order);
     if (ctx->extra != (const fc_stylesheet *)0)
-        fc_style_collect_sheet(&cands, ctx->intern, ctx->extra, ctx->doc, id, FC_ORIGIN_AUTHOR,
-                               ctx->vw, ctx->vh, &ctx->order);
+        fc_style_collect_sheet_indexed(&cands, ctx->intern, &ctx->extra_idx, ctx->doc, id,
+                                       FC_ORIGIN_AUTHOR, &ctx->order);
     if (ctx->author != (const fc_stylesheet *)0)
-        fc_style_collect_sheet(&cands, ctx->intern, ctx->author, ctx->doc, id, FC_ORIGIN_AUTHOR,
-                               ctx->vw, ctx->vh, &ctx->order);
+        fc_style_collect_sheet_indexed(&cands, ctx->intern, &ctx->author_idx, ctx->doc, id,
+                                       FC_ORIGIN_AUTHOR, &ctx->order);
     inline_style = fc_style_get_attr(ctx->doc, id, "style");
     if (inline_style != (const char *)0)
         fc_style_collect_inline(&cands, ctx->intern, inline_style, ctx->vw, ctx->vh, &ctx->order);
@@ -396,6 +399,11 @@ int fc_style_compute(fc_style_set *out, fc_document *doc, fc_stylesheet *author,
     ctx.node_cap = count;
     ctx.slots = (fc_computed *)fc_arena_ptr(&out->computed, 0);
     ctx.standards = fc_style_standards();
+    fc_style_sheet_index_build(&ctx.ua_idx, &ua, viewport_w, viewport_h);
+    if (has_extra != 0)
+        fc_style_sheet_index_build(&ctx.extra_idx, &extra, viewport_w, viewport_h);
+    if (author != (fc_stylesheet *)0)
+        fc_style_sheet_index_build(&ctx.author_idx, author, viewport_w, viewport_h);
     for (i = 0; i < count; i++) {
         fc_style_default(&ctx.slots[i], doc->intern);
     }
@@ -411,6 +419,9 @@ int fc_style_compute(fc_style_set *out, fc_document *doc, fc_stylesheet *author,
         }
         (void)slots;
     }
+    fc_style_sheet_index_free(&ctx.ua_idx);
+    fc_style_sheet_index_free(&ctx.extra_idx);
+    fc_style_sheet_index_free(&ctx.author_idx);
     if (has_extra != 0)
         fc_css_drop(&extra);
     fc_css_drop(&ua);

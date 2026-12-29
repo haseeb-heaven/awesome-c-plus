@@ -1,13 +1,19 @@
-/* fc_net_ext.hp — internal extension to fc_net for form POST navigation.
- * Keeps the frozen include/fc_net.hp contract untouched while letting the
- * window send an x-www-form-urlencoded body built by fc_forms. */
+/* fc_net_ext.hp — internal extension to fc_net: form POST navigation and
+ * concurrent prefetch helpers.  Keeps the frozen include/fc_net.hp contract
+ * untouched. */
 #ifndef FC_NET_EXT_HP
 #define FC_NET_EXT_HP
 
+#include <stdint.h>
 #include "../include/fc_net.hp"
 
 int fc_net_fetch_method(const char *url, const fc_net_opts *opts, fc_cookie_jar *jar,
                         const char *method, const unsigned char *body, uint32_t body_len,
                         fc_http_response *resp);
+
+int fc_net_cache_put(const char *url, const unsigned char *body, uint32_t len,
+                     const char *content_type, const char *final_url);
+void fc_net_prefetch_urls(const char **urls, uint32_t count);
+int fc_net_prefetch_available(void);
 
 #endif /* FC_NET_EXT_HP */

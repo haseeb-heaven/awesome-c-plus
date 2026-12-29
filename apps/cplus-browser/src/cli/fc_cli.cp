@@ -12,7 +12,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <stdint.h>
+#include <time.h>
 #include "../include/fc_base.hp"
 #include "../include/fc_cli.hp"
 
@@ -57,6 +59,7 @@
 #endif
 #ifdef FC_HAVE_NET
 #include "../include/fc_net.hp"
+#include "../net/fc_net_ext.hp"
 #endif
 #ifdef FC_HAVE_WINDOW
 #include "../include/fc_window.hp"
@@ -112,6 +115,34 @@ int fc_forms_selftest(void);
 #ifdef FC_SELFTEST_JS
 int fc_js_selftest(void);
 #endif
+
+
+static int fc_prof_checked = 0;
+static int fc_prof_enabled = 0;
+static double fc_prof_prev = 0.0;
+
+static double fc_prof_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static void fc_prof_reset(void) {
+    if (!fc_prof_checked) {
+        const char *e = getenv("CPBROWSER_PROFILE");
+        fc_prof_enabled = (e != (const char *)0 && e[0] != '\0' && e[0] != '0') ? 1 : 0;
+        fc_prof_checked = 1;
+    }
+    fc_prof_prev = fc_prof_now();
+}
+
+static void fc_prof_mark(const char *stage) {
+    if (!fc_prof_enabled)
+        return;
+    double now = fc_prof_now();
+    fprintf(stderr, "[profile] %-12s %7.1f ms\n", stage, (now - fc_prof_prev) * 1000.0);
+    fc_prof_prev = now;
+}
 
 typedef struct fc_cli_ext {
     int full_page;
@@ -758,6 +789,198 @@ static int fc_cli_load_css(
     return 0;
 }
 
+
+#ifdef FC_HAVE_NET
+static void fc_cli_prefetch_add(char **urls, uint32_t *count, uint32_t cap, const char *raw) {
+    char abs[2048];
+    const char *u;
+    uint32_t i;
+    if (raw == (const char *)0 || raw[0] == '\0')
+        return;
+    if (strncasecmp(raw, "data:", 5u) == 0 || strncasecmp(raw, "javascript:", 11u) == 0 ||
+        strncasecmp(raw, "about:", 6u) == 0 || strncasecmp(raw, "blob:", 5u) == 0)
+        return;
+    u = raw;
+    if (strncasecmp(raw, "http://", 7u) != 0 && strncasecmp(raw, "https://", 8u) != 0) {
+        if (strncasecmp(raw, "//", 2u) == 0) {
+            snprintf(abs, sizeof(abs), "https:%s", raw);
+            u = abs;
+        } else if (raw[0] == '/' || raw[0] == '#' || raw[0] == '?') {
+            return;
+        } else {
+            return;
+        }
+    }
+    if (*count >= cap)
+        return;
+    for (i = 0u; i < *count; i++) {
+        if (strcmp(urls[i], u) == 0)
+            return;
+    }
+    {
+        size_t n = strlen(u);
+        char *copy = (char *)malloc(n + 1u);
+        if (copy == (char *)0)
+            return;
+        memcpy(copy, u, n + 1u);
+        urls[*count] = copy;
+        (*count)++;
+    }
+}
+
+static void fc_cli_prefetch_document(const fc_document *doc, const char *input) {
+    char **urls;
+    uint32_t count = 0u;
+    uint32_t cap = 96u;
+    uint32_t i;
+    uint32_t n;
+    char base[2048];
+    int have_base = 0;
+    if (doc == (const fc_document *)0 || fc_net_prefetch_available() == 0)
+        return;
+    if (input != (const char *)0 && fc_net_is_url(input)) {
+        snprintf(base, sizeof(base), "%s", input);
+        have_base = 1;
+    }
+    urls = (char **)malloc((size_t)cap * sizeof(char *));
+    if (urls == (char **)0)
+        return;
+    n = fc_dom_count(doc);
+    for (i = 0u; i < n; i++) {
+        const fc_node *node = fc_dom_node(doc, i);
+        const char *tag;
+        if (node == (const fc_node *)0 || node->kind != FC_NODE_ELEMENT)
+            continue;
+        tag = fc_dom_tag(doc, i);
+        if (tag == (const char *)0)
+            continue;
+        if (strcasecmp(tag, "script") == 0) {
+            const char *src = fc_dom_get_attr(doc, i, "src");
+            if (src != (const char *)0 && src[0] != '\0') {
+                char abs[2048];
+                if (have_base && fc_net_resolve_url(base, src, abs, (uint32_t)sizeof(abs)) == 0)
+                    fc_cli_prefetch_add(urls, &count, cap, abs);
+                else
+                    fc_cli_prefetch_add(urls, &count, cap, src);
+            }
+        } else if (strcasecmp(tag, "link") == 0) {
+            const char *rel = fc_dom_get_attr(doc, i, "rel");
+            const char *href = fc_dom_get_attr(doc, i, "href");
+            if (rel != (const char *)0 && href != (const char *)0 &&
+                strstr(rel, "stylesheet") != (const char *)0) {
+                char abs[2048];
+                if (have_base && fc_net_resolve_url(base, href, abs, (uint32_t)sizeof(abs)) == 0)
+                    fc_cli_prefetch_add(urls, &count, cap, abs);
+                else
+                    fc_cli_prefetch_add(urls, &count, cap, href);
+            }
+        } else if (strcasecmp(tag, "img") == 0) {
+            const char *src = fc_dom_get_attr(doc, i, "src");
+            const char *srcset = fc_dom_get_attr(doc, i, "srcset");
+            char pick[1024];
+            char abs[2048];
+            pick[0] = '\0';
+            if (srcset != (const char *)0 && srcset[0] != '\0') {
+                const char *q = srcset;
+                size_t k = 0u;
+                while (*q == ' ' || *q == '\t' || *q == '\n')
+                    q++;
+                while (*q != '\0' && *q != ',' && *q != ' ' && *q != '\t' && *q != '\n' && k + 1u < sizeof(pick))
+                    pick[k++] = *q++;
+                pick[k] = '\0';
+            }
+            if (pick[0] == '\0' && src != (const char *)0)
+                snprintf(pick, sizeof(pick), "%s", src);
+            if (have_base && fc_net_resolve_url(base, pick, abs, (uint32_t)sizeof(abs)) == 0)
+                fc_cli_prefetch_add(urls, &count, cap, abs);
+            else
+                fc_cli_prefetch_add(urls, &count, cap, pick);
+        } else if (strcasecmp(tag, "source") == 0) {
+            const char *srcset = fc_dom_get_attr(doc, i, "srcset");
+            if (srcset != (const char *)0 && srcset[0] != '\0') {
+                char pick[1024];
+                char abs[2048];
+                const char *q = srcset;
+                size_t k = 0u;
+                while (*q == ' ' || *q == '\t' || *q == '\n')
+                    q++;
+                while (*q != '\0' && *q != ',' && *q != ' ' && *q != '\t' && *q != '\n' && k + 1u < sizeof(pick))
+                    pick[k++] = *q++;
+                pick[k] = '\0';
+                if (pick[0] != '\0') {
+                    if (have_base && fc_net_resolve_url(base, pick, abs, (uint32_t)sizeof(abs)) == 0)
+                        fc_cli_prefetch_add(urls, &count, cap, abs);
+                    else
+                        fc_cli_prefetch_add(urls, &count, cap, pick);
+                }
+            }
+        }
+    }
+    if (count > 1u)
+        fc_net_prefetch_urls((const char **)urls, count);
+    for (i = 0u; i < count; i++)
+        free(urls[i]);
+    free(urls);
+}
+#endif
+
+
+#ifdef FC_HAVE_NET
+static void fc_cli_prefetch_css(const char *css, uint32_t css_len, const char *input) {
+    char **urls;
+    uint32_t count = 0u;
+    uint32_t cap = 96u;
+    uint32_t i;
+    char base[2048];
+    int have_base = 0;
+    if (css == (const char *)0 || css_len == 0u || fc_net_prefetch_available() == 0)
+        return;
+    if (input != (const char *)0 && fc_net_is_url(input)) {
+        snprintf(base, sizeof(base), "%s", input);
+        have_base = 1;
+    }
+    urls = (char **)malloc((size_t)cap * sizeof(char *));
+    if (urls == (char **)0)
+        return;
+    i = 0u;
+    while (i + 4u <= css_len && count < cap) {
+        if ((css[i] == 'u' || css[i] == 'U') && (css[i + 1u] == 'r' || css[i + 1u] == 'R') &&
+            (css[i + 2u] == 'l' || css[i + 2u] == 'L') && css[i + 3u] == '(') {
+            uint32_t a = i + 4u;
+            uint32_t b;
+            char raw[2048];
+            char abs[2048];
+            uint32_t n;
+            while (a < css_len && (css[a] == ' ' || css[a] == '\t' || css[a] == '\n' || css[a] == '\r' || css[a] == '\'' || css[a] == '"'))
+                a++;
+            b = a;
+            while (b < css_len && css[b] != ')' && css[b] != '\'' && css[b] != '"' && css[b] != ' ' && css[b] != '\t' && css[b] != '\n' && css[b] != '\r')
+                b++;
+            n = b - a;
+            if (n > 0u && n < sizeof(raw)) {
+                memcpy(raw, css + a, n);
+                raw[n] = '\0';
+                if (raw[0] != '#' && strncasecmp(raw, "data:", 5u) != 0 &&
+                    strncasecmp(raw, "about:", 6u) != 0) {
+                    if (have_base && fc_net_resolve_url(base, raw, abs, (uint32_t)sizeof(abs)) == 0)
+                        fc_cli_prefetch_add(urls, &count, cap, abs);
+                    else
+                        fc_cli_prefetch_add(urls, &count, cap, raw);
+                }
+            }
+            i = b < css_len ? b + 1u : css_len;
+            continue;
+        }
+        i++;
+    }
+    if (count > 1u)
+        fc_net_prefetch_urls((const char **)urls, count);
+    for (i = 0u; i < count; i++)
+        free(urls[i]);
+    free(urls);
+}
+#endif
+
 static int fc_cli_render_html(const unsigned char *bytes, uint32_t bytes_len,
                               const fc_cli_opts *opts, const char *doc_url) {
     fc_intern intern;
@@ -803,6 +1026,7 @@ static int fc_cli_render_html(const unsigned char *bytes, uint32_t bytes_len,
         fprintf(stderr, "error: failed to decode HTML input\n");
         goto done;
     }
+    fc_prof_mark("html_decode");
     memset(&herr, 0, sizeof(herr));
     if (fc_html_parse(&doc, (const unsigned char *)utf8, utf8_len, (const char *)0, &herr) != 0) {
         fprintf(stderr, "error: HTML parse failed at %u:%u: %s\n",
@@ -810,6 +1034,11 @@ static int fc_cli_render_html(const unsigned char *bytes, uint32_t bytes_len,
                 herr.message != (const char *)0 ? herr.message : "parse error");
         goto done;
     }
+    fc_prof_mark("html_parse");
+#ifdef FC_HAVE_NET
+    fc_cli_prefetch_document(&doc, opts->input);
+#endif
+    fc_prof_mark("prefetch");
 #ifdef FC_HAVE_BINDINGS
     {
         fc_binding_ctx bctx;
@@ -829,6 +1058,7 @@ static int fc_cli_render_html(const unsigned char *bytes, uint32_t bytes_len,
         }
     }
 #endif
+    fc_prof_mark("bindings");
 #ifdef FC_HAVE_SUBRES
     subres = fc_subres_create(opts->width, opts->height);
 #endif
@@ -840,6 +1070,11 @@ static int fc_cli_render_html(const unsigned char *bytes, uint32_t bytes_len,
         fprintf(stderr, "error: failed to assemble CSS\n");
         goto done;
     }
+    fc_prof_mark("css_load");
+#ifdef FC_HAVE_NET
+    fc_cli_prefetch_css(css, css_len, opts->input);
+#endif
+    fc_prof_mark("prefetch_css");
     standards = fc_cli_doc_prefers_standards(&doc);
 #ifdef FC_HAVE_SUBRES
     if (subres != (fc_subres_ctx *)0 && fc_subres_request_count(subres) > 0)
@@ -852,22 +1087,26 @@ static int fc_cli_render_html(const unsigned char *bytes, uint32_t bytes_len,
         fprintf(stderr, "error: CSS parse failed\n");
         goto done;
     }
+    fc_prof_mark("css_parse");
     if (fc_style_compute(&styles, &doc, &sheet, (const char *)0, opts->width, opts->height) != 0) {
         fprintf(stderr, "error: style computation failed\n");
         goto done;
     }
+    fc_prof_mark("style");
 #ifdef FC_HAVE_SUBRES
     if (subres != (fc_subres_ctx *)0) {
         fc_subres_prepare_images(subres, &doc, css != (char *)0 ? css : "", css_len);
         fc_subres_prepare_fonts(subres, css != (char *)0 ? css : "", css_len);
     }
 #endif
+    fc_prof_mark("subres_prep");
     fc_layout_set_debug_fidelity(standards == 0 ? 1 : 0);
     fc_layout_set_standards(standards);
     if (fc_layout_run(&layout, &doc, &styles, opts->width, opts->height, &intern) != 0) {
         fprintf(stderr, "error: layout failed\n");
         goto done;
     }
+    fc_prof_mark("layout");
     content_h = fc_layout_content_height(&layout);
     canvas_h = fc_cli_canvas_height(opts, content_h);
     fc_cli_bg_color(opts->background_rgba, &bg);
@@ -875,10 +1114,12 @@ static int fc_cli_render_html(const unsigned char *bytes, uint32_t bytes_len,
         fprintf(stderr, "error: failed to allocate %ux%u canvas\n", opts->width, canvas_h);
         goto done;
     }
+    fc_prof_mark("canvas_init");
 #ifdef FC_HAVE_FONTS
     if (fc_fonts_init(&fonts) == 0)
         have_fonts = 1;
 #endif
+    fc_prof_mark("fonts_init");
     memset(&pctx, 0, sizeof(pctx));
     pctx.doc = &doc;
     pctx.styles = &styles;
@@ -892,13 +1133,18 @@ static int fc_cli_render_html(const unsigned char *bytes, uint32_t bytes_len,
     pctx.images = (fc_image_cache *)0;
 #endif
     pctx.canvas = &canvas;
+    fc_prof_mark("paint_setup");
     if (fc_paint_render(&pctx) != 0) {
         fprintf(stderr, "error: paint failed\n");
-    } else if (fc_png_write(&canvas, opts->out_path) != 0) {
-        fprintf(stderr, "error: failed to write PNG %s\n", opts->out_path);
     } else {
-        fprintf(stderr, "Rendered to %s (%ux%u)\n", opts->out_path, opts->width, canvas_h);
-        rc = FC_EXIT_OK;
+        fc_prof_mark("paint");
+        if (fc_png_write(&canvas, opts->out_path) != 0) {
+            fprintf(stderr, "error: failed to write PNG %s\n", opts->out_path);
+        } else {
+            fc_prof_mark("png");
+            fprintf(stderr, "Rendered to %s (%ux%u)\n", opts->out_path, opts->width, canvas_h);
+            rc = FC_EXIT_OK;
+        }
     }
 #ifdef FC_HAVE_FONTS
     if (have_fonts) {
@@ -941,6 +1187,7 @@ static int fc_cli_render(const fc_cli_opts *opts) {
     int have_resp = 0;
     int rc = FC_EXIT_RENDER;
 
+    fc_prof_reset();
     if (input == (const char *)0 || *input == '\0') {
         fprintf(stderr, "error: missing input file or URL\n");
         return FC_EXIT_USAGE;
@@ -998,6 +1245,7 @@ static int fc_cli_render(const fc_cli_opts *opts) {
         }
     }
 
+    fc_prof_mark("fetch");
     if (fc_cli_is_svg(bytes, bytes_len)) {
         rc = fc_cli_render_svg(bytes, bytes_len, opts);
         goto out;

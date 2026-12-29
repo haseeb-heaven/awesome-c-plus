@@ -34,7 +34,12 @@ fonts, JS VM, SVG renderer) is written in C+.
 
 Requires C+ 0.4.0-alpha (`c+` on `PATH`, or `CPLUS=/path/to/c+`), plus
 Homebrew `openssl@3`, `zlib`, `brotli` for the render pipeline and `sdl3` for
-the interactive window (`brew install openssl@3 brotli zlib sdl3`).
+the interactive window (`brew install openssl@3 brotli zlib sdl3`).  When
+`libcurl` headers are available (macOS system libcurl; `libcurl4-openssl-dev`
+on Linux) the renderer prefetches page subresources concurrently with a small
+pthread pool; without it the same resources load serially.  Set
+`CPBROWSER_PROFILE=1` to print per-stage timings (fetch, style, layout, paint,
+PNG) on stderr.
 `build.sh` links SDL3 via `pkg-config` (or `/opt/homebrew`), defines
 `FC_HAVE_WINDOW`/`FC_HAVE_SDL3`, and simply builds without the window module
 if SDL3 is missing.

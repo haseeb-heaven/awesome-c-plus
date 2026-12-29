@@ -168,6 +168,21 @@ if has_module image && [ -f "$SRC_DIR/image/fc_stb_shim.c" ]; then
   [ -d "$SDK_DIR/third_party/stb" ] && EXTRA_INCLUDES+=("-I$SDK_DIR/third_party/stb")
 fi
 
+# Optional concurrent prefetch shim (libcurl).  When present the CLI fetches
+# page subresources in parallel into the response cache; otherwise it falls
+# back to the serial fetch path.
+PREFETCH_SHIM="$PROJECT_DIR/shims/fc_prefetch_shim.c"
+HAVE_PREFETCH=0
+if [ -f "$PREFETCH_SHIM" ] && printf '#include <curl/curl.h>\n' | cc -E - >/dev/null 2>&1; then
+  if printf '#include <curl/curl.h>\nint main(void){return 0;}\n' > /tmp/fc_curl_probe.c 2>/dev/null && \
+     cc /tmp/fc_curl_probe.c -lcurl -o /tmp/fc_curl_probe >/dev/null 2>&1; then
+    HAVE_PREFETCH=1
+    SOURCES+=("$PREFETCH_SHIM")
+    DEFINES+=("-D" "FC_HAVE_PREFETCH")
+    rm -f /tmp/fc_curl_probe.c /tmp/fc_curl_probe
+  fi
+fi
+
 # Optional C shims (e.g. CoreText font lookup, SDL3) when present.
 # The SDL3 shim is compiled only when the window module is enabled.
 shopt -s nullglob
@@ -175,6 +190,9 @@ shims=("$PROJECT_DIR"/shims/*.c)
 shopt -u nullglob
 for s in "${shims[@]}"; do
   case "$(basename "$s")" in
+    fc_prefetch_shim.c)
+      continue
+      ;;
     fc_window_sdl.c)
       if has_module window; then
         SOURCES+=("$s")
@@ -191,6 +209,9 @@ done
 
 # System libraries for the modules that need them.
 LDFLAGS=()
+if [ "$HAVE_PREFETCH" = "1" ]; then
+  LDFLAGS+=("-lcurl")
+fi
 BREW_PREFIX="$(brew --prefix 2>/dev/null || true)"
 if has_module net || has_module png; then
   if [ -n "$BREW_PREFIX" ]; then
