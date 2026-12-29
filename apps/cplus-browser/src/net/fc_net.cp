@@ -114,7 +114,7 @@ static void copy_str(char *dst, size_t dstsz, const char *src) {
 
 static void lower_str(char *s) {
     while (*s) {
-        *s = (char)tolower((unsigned char)*s);
+        *((unsigned char *)s) = (unsigned char)tolower((unsigned char)*s);
         s++;
     }
 }
@@ -295,7 +295,7 @@ static int percent_decode(const char *in, size_t len, char *out, size_t cap,
             unsigned v = (unsigned)((hi >= 'a' ? hi - 'a' + 10 : hi - '0') * 16 +
                                     (lo >= 'a' ? lo - 'a' + 10 : lo - '0'));
             if (o + 1 >= cap) return -1;
-            out[o++] = (char)v;
+            out[o++] = (char)(unsigned char)v;
             i += 3;
         } else {
             if (o + 1 >= cap) return -1;

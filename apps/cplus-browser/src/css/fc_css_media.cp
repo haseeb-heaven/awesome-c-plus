@@ -37,7 +37,7 @@ static void m_lower_copy(const char *s, uint32_t len, char *out, uint32_t cap) {
         int c = (int)(unsigned char)s[i];
         if (c >= 'A' && c <= 'Z')
             c += 32;
-        out[n++] = (char)c;
+        ((unsigned char *)out)[n++] = (unsigned char)c;
     }
     out[n] = '\0';
 }
@@ -46,7 +46,7 @@ static int m_prefix_word(const char *s, uint32_t a, uint32_t b, const char *word
     uint32_t wl = (uint32_t)strlen(word);
     if (b - a < wl)
         return 0;
-    if (!fc_css_ieq_n(s + a, word, wl))
+    if (!fc_css_ieq_n(&s[a], word, wl))
         return 0;
     if (b - a == wl)
         return 1;
@@ -100,7 +100,7 @@ static int media_is_feature_name(const char *s, uint32_t a, uint32_t b, uint32_t
     if (b - a >= sizeof(low) || b <= a)
         return 0;
     (void)maxlen;
-    m_lower_copy(s + a, b - a, low, (uint32_t)sizeof(low));
+    m_lower_copy(&s[a], b - a, low, (uint32_t)sizeof(low));
     return strcmp(low, "width") == 0 || strcmp(low, "height") == 0 ||
            strcmp(low, "aspect-ratio") == 0;
 }
@@ -113,11 +113,11 @@ static int media_eval_range_pair(const char *s, uint32_t f0, uint32_t f1, uint32
     char val[80];
     float actual = 0.0f;
     float px = 0.0f;
-    m_lower_copy(s + f0, f1 - f0, fname, (uint32_t)sizeof(fname));
-    m_lower_copy(s + v0, v1 - v0, val, (uint32_t)sizeof(val));
+    m_lower_copy(&s[f0], f1 - f0, fname, (uint32_t)sizeof(fname));
+    m_lower_copy(&s[v0], v1 - v0, val, (uint32_t)sizeof(val));
     if (opb - opa >= sizeof(op))
         return 0;
-    memcpy(op, s + opa, opb - opa);
+    memcpy(op, &s[opa], opb - opa);
     op[opb - opa] = '\0';
     if (invert) {
         if (strcmp(op, ">=") == 0)
@@ -211,7 +211,7 @@ static int media_length_px(const char *s, uint32_t a, uint32_t b, uint32_t vw, u
     float px = 0.0f;
     if (b - a >= sizeof(buf))
         return 0;
-    memcpy(buf, s + a, b - a);
+    memcpy(buf, &s[a], b - a);
     buf[b - a] = '\0';
     if (fc_css_parse_length(buf, 16.0f, 16.0f, (float)vw, (float)vh, &px) != 0)
         return 0;
@@ -235,7 +235,7 @@ static int media_parse_ratio(const char *s, uint32_t a, uint32_t b, float *out) 
         if (buf[i] == '/') {
             char *e = buf;
             num = (float)strtod(buf, &e);
-            den = (float)strtod(buf + i + 1u, &e);
+            den = (float)strtod(&buf[i + 1u], &e);
             seen = 1;
             break;
         }
@@ -299,8 +299,8 @@ static int media_eval_feature(const char *s_outer, uint32_t a, uint32_t b, uint3
         char val[80];
         m_trim(s, &f0, &f1);
         m_trim(s, &v0, &v1);
-        m_lower_copy(s + f0, f1 - f0, fname, (uint32_t)sizeof(fname));
-        m_lower_copy(s + v0, v1 - v0, val, (uint32_t)sizeof(val));
+        m_lower_copy(&s[f0], f1 - f0, fname, (uint32_t)sizeof(fname));
+        m_lower_copy(&s[v0], v1 - v0, val, (uint32_t)sizeof(val));
         if (strcmp(fname, "orientation") == 0) {
             if (strcmp(val, "landscape") == 0)
                 return vw > vh;
@@ -427,7 +427,7 @@ static int media_eval_feature(const char *s_outer, uint32_t a, uint32_t b, uint3
         }
     }
     /* boolean feature: (color), (width), ... */
-    m_lower_copy(s + a, b - a, low, (uint32_t)sizeof(low));
+    m_lower_copy(&s[a], b - a, low, (uint32_t)sizeof(low));
     if (strcmp(low, "color") == 0 || strcmp(low, "width") == 0 || strcmp(low, "height") == 0 ||
         strcmp(low, "grid") == 0)
         return 1;
@@ -586,7 +586,7 @@ static int supports_term(const char *s, uint32_t a, uint32_t b) {
     /* bare function like selector(a > b) */
     for (i = a; i < b; i++) {
         if (s[i] == '(')
-            return fc_css_ieq_n(s + a, "selector", (uint32_t)(i - a)) && (uint32_t)(i - a) == 8u;
+            return fc_css_ieq_n(&s[a], "selector", (uint32_t)(i - a)) && (uint32_t)(i - a) == 8u;
     }
     return 0;
 }

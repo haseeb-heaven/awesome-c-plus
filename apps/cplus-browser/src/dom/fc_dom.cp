@@ -317,7 +317,7 @@ int fc_dom_set_attr(fc_document *doc, fc_node_id node, const char *name, const c
     if (lower == (char *)0)
         return -1;
     for (i = 0; i < (uint32_t)nlen; i++)
-        lower[i] = (char)tolower((unsigned char)name[i]);
+        ((unsigned char *)lower)[i] = (unsigned char)tolower((unsigned char)name[i]);
     lower[nlen] = '\0';
     name_id = fc_intern_put(doc->intern, lower, (uint32_t)nlen);
     free(lower);
@@ -443,7 +443,7 @@ const char *fc_dom_get_attr(const fc_document *doc, fc_node_id node, const char 
         size_t nlen = strlen(name);
         if (nlen < sizeof(lower)) {
             for (i2 = 0; i2 < nlen; i2++)
-                lower[i2] = (char)tolower((unsigned char)name[i2]);
+                ((unsigned char *)lower)[i2] = (unsigned char)tolower((unsigned char)name[i2]);
             lower[nlen] = '\0';
             name_id = fc_intern_id(doc->intern, lower, (uint32_t)nlen);
             if (name_id == FC_NONE_ID)
@@ -486,7 +486,7 @@ int fc_dom_remove_attr(fc_document *doc, fc_node_id node, const char *name) {
     if (nlen >= sizeof(lower))
         return -1;
     for (i2 = 0; i2 < nlen; i2++)
-        lower[i2] = (char)tolower((unsigned char)name[i2]);
+        ((unsigned char *)lower)[i2] = (unsigned char)tolower((unsigned char)name[i2]);
     lower[nlen] = '\0';
     if (doc->intern == (fc_intern *)0)
         return -1;

@@ -39,7 +39,7 @@ uint32_t fc_css_normalize_prop(fc_intern *t, const char *prop, uint32_t len) {
         int c = (int)(unsigned char)prop[i];
         if (c >= 'A' && c <= 'Z')
             c += 32;
-        buf[n++] = (char)c;
+        ((unsigned char *)buf)[n++] = (unsigned char)c;
     }
     buf[n] = '\0';
     return fc_intern_put(t, buf, n);
@@ -58,7 +58,7 @@ int fc_css_is_keyword(const char *value, const char *keyword) {
             break;
         if (c >= 'A' && c <= 'Z')
             c += 32;
-        buf[n++] = (char)c;
+        ((unsigned char *)buf)[n++] = (unsigned char)c;
         p++;
     }
     buf[n] = '\0';
@@ -87,7 +87,7 @@ int fc_css_has_gradient(const char *value) {
             continue;
         if (c >= 'A' && c <= 'Z')
             c += 32;
-        low[n++] = (char)c;
+        ((unsigned char *)low)[n++] = (unsigned char)c;
     }
     low[n] = '\0';
     if (strstr(low, "gradient(") != (char *)0)
@@ -428,7 +428,7 @@ static int val_split_components(const char *inner, char comps[4][64], int *count
         }
         if (ci + 1 >= 64)
             return -1;
-        comps[n][ci++] = (char)c;
+        ((unsigned char *)comps[n])[ci++] = (unsigned char)c;
         p++;
     }
     if (ci > 0) {
@@ -529,7 +529,7 @@ int fc_css_color_value(const char *s, fc_color *out) {
         int c = (int)(unsigned char)*p;
         if (c >= 'A' && c <= 'Z')
             c += 32;
-        low[n++] = (char)c;
+        ((unsigned char *)low)[n++] = (unsigned char)c;
         p++;
     }
     low[n] = '\0';
@@ -567,7 +567,7 @@ int fc_css_color_value(const char *s, fc_color *out) {
             int c = (int)(unsigned char)*q;
             if (c >= 'A' && c <= 'Z')
                 c += 32;
-            inner[k++] = (char)c;
+            ((unsigned char *)inner)[k++] = (unsigned char)c;
             q++;
         }
         inner[k] = '\0';

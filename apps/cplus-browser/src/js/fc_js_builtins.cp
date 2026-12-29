@@ -529,7 +529,7 @@ fc_js_value str_toupper(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac
     (void)a; (void)ac;
     if (buf == (char *)0) return fcjs_str_id(vm, sid);
     for (i = 0; i < len; i++)
-        buf[i] = (char)toupper((unsigned char)s[i]);
+        ((unsigned char *)buf)[i] = (unsigned char)toupper((unsigned char)s[i]);
     buf[len] = '\0';
     {
         fc_js_value r = fcjs_str(vm, buf, len);
@@ -547,7 +547,7 @@ fc_js_value str_tolower(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac
     (void)a; (void)ac;
     if (buf == (char *)0) return fcjs_str_id(vm, sid);
     for (i = 0; i < len; i++)
-        buf[i] = (char)tolower((unsigned char)s[i]);
+        ((unsigned char *)buf)[i] = (unsigned char)tolower((unsigned char)s[i]);
     buf[len] = '\0';
     {
         fc_js_value r = fcjs_str(vm, buf, len);
