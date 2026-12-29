@@ -26,6 +26,13 @@ with fixtures under `fixtures/js/`), `test_forms.py`, `test_window.py`.
 Japanese, Korean, symbols) and checks that fallback glyphs produce distinct
 ink instead of repeated tofu boxes.
 
+`test_window_parity.py` renders the real-world fixtures (Hacker News with its
+external stylesheet, example.com, a table page) over loopback HTTP with both
+`render` and the headless window (`SDL_VIDEODRIVER=dummy` +
+`CPLUS_BROWSER_DUMP_FRAME`) and asserts the window's page region is
+pixel-identical to the CLI render: the window must apply the same standards-mode
+gate as the CLI.
+
 `test_perf.py` guards real-page performance: a generated page with 2,000
 nodes and 2,000 CSS rules and the saved Hacker News fixture must render under
 tolerant wall-clock budgets and deterministically.
