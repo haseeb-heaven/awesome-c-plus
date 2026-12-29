@@ -22,6 +22,9 @@ Wave 1 adds `test_render.py`, `test_net.py`, `test_goldens.py` and the
 upstream-test coverage map (`upstream_tests.json`); Wave 2 adds
 `test_js.py` (the `--js-run` engine tests and page script execution,
 with fixtures under `fixtures/js/`), `test_forms.py`, `test_window.py`.
+`test_font_fallback.py` renders `fixtures/realworld/cjk.html` (Chinese,
+Japanese, Korean, symbols) and checks that fallback glyphs produce distinct
+ink instead of repeated tofu boxes.
 
 ## Fixtures and goldens
 

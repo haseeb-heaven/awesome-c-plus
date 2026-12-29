@@ -40,6 +40,7 @@ HARNESS_TEMPLATE = r'''/* fc_font_test_harness.cp — generated test driver for 
 #include "@@INCLUDE_DIR@@/fc_base.hp"
 #include "@@INCLUDE_DIR@@/fc_fonts.hp"
 #include "@@INCLUDE_DIR@@/../fonts/fc_font_internal.hp"
+#include "@@INCLUDE_DIR@@/../fonts/fc_fonts_fallback.hp"
 
 int main(int argc, char **argv) {
     fc_font_db db;
@@ -192,6 +193,20 @@ int main(int argc, char **argv) {
         printf("%.4f\n", fc_fonts_measure(&db, (fc_font_id)strtoul(argv[2], NULL, 10),
                                           (float)atof(argv[3]), argv[4],
                                           (uint32_t)strtoul(argv[4], NULL, 10)));
+    } else if (strcmp(argv[1], "span") == 0 && argc >= 5) {
+        fc_glyph_span spans[64];
+        uint32_t count = 0, k;
+        if (fc_fonts_shape_span(&db, (fc_font_id)strtoul(argv[2], NULL, 10),
+                                (float)atof(argv[3]), argv[4],
+                                (uint32_t)strlen(argv[4]), spans, 64, &count) != 0) {
+            printf("ERR\n");
+            rc = 1;
+        } else {
+            printf("count %u\n", count);
+            for (k = 0; k < count; k++)
+                printf("%u %u %.4f %u\n", (unsigned)spans[k].font, (unsigned)spans[k].glyph,
+                       spans[k].advance, (unsigned)spans[k].codepoint);
+        }
     } else {
         fprintf(stderr, "unknown command\n");
         rc = 2;
@@ -601,3 +616,37 @@ def test_bad_files_rejected(harness, tmp_path):
                               capture_output=True, text=True)
         assert proc.returncode != 0
         assert proc.stdout.strip() == ""
+
+
+def test_fallback_spans_cjk_symbol_and_cache(harness):
+    """Missing glyphs resolve from a fallback face with that face's metrics."""
+    scan = run(harness, "scan").split()
+    primary = int(scan[0])
+    assert primary > 0 and primary != 0xFFFFFFFF
+
+    def spans(text):
+        out = run(harness, "--scan", "span", primary, 16.0, text).strip().splitlines()
+        assert out[0].startswith("count ")
+        return [l.split() for l in out[1:]]
+
+    rows = spans("A中❤")
+    assert len(rows) == 3
+    a_font, a_gid = int(rows[0][0]), int(rows[0][1])
+    zh_font, zh_gid = int(rows[1][0]), int(rows[1][1])
+    sym_font, sym_gid = int(rows[2][0]), int(rows[2][1])
+    assert a_font == primary and a_gid > 0 and float(rows[0][2]) > 0.0
+    if zh_font == primary:
+        pytest.skip("this host has no CJK-capable outline fallback font")
+    assert int(rows[1][3]) == 0x4E2D
+    assert zh_gid > 0 and zh_font != primary and float(rows[1][2]) > 0.0
+    assert int(rows[2][3]) == 0x2764
+    assert sym_gid > 0 and sym_font != primary and float(rows[2][2]) > 0.0
+    # cached lookup is stable across calls
+    assert spans("A中❤") == rows
+    # fallback face metrics come from the fallback face itself
+    m = run(harness, "--scan", "metrics", zh_font).strip().split()
+    assert len(m) == 6 and float(m[5]) >= 16.0
+    # measure includes the fallback glyph advance, not .notdef's
+    w_a = float(run(harness, "--scan", "measure", primary, 16.0, "A").strip())
+    w_az = float(run(harness, "--scan", "measure", primary, 16.0, "A中").strip())
+    assert w_az - w_a > 1.0

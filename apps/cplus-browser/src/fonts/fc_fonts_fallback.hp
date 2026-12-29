@@ -1,0 +1,37 @@
+/* fc_fonts_fallback.hp — per-glyph font fallback (internal extension).
+ *
+ * Kept out of include/fc_fonts.hp so the frozen Wave 0 contract stays
+ * untouched.  fc_fonts_shape_span() is the fallback-aware shaping entry point
+ * used by the paint module: every glyph records the face it was resolved
+ * from, so the rasterizer reads the outline, advance and metrics from the
+ * face that actually owns the code point.
+ */
+#ifndef FC_FONTS_FALLBACK_HP
+#define FC_FONTS_FALLBACK_HP
+
+#include <stdint.h>
+#include "../include/fc_fonts.hp"
+
+typedef struct fc_glyph_span {
+    fc_font_id font;     /* face owning this glyph (primary or fallback) */
+    fc_glyph_id glyph;   /* glyph id inside that face */
+    float advance;       /* pixel advance from that face's hmtx/upem */
+    uint32_t codepoint;  /* Unicode scalar that produced the glyph */
+} fc_glyph_span;
+
+/* Shape a UTF-8 run with per-glyph fallback for code points the primary face
+ * does not cover.  Returns 0 on success, -1 on invalid arguments. */
+int fc_fonts_shape_span(fc_font_db *db, fc_font_id font, float font_size,
+                        const char *text, uint32_t len,
+                        fc_glyph_span *out, uint32_t cap, uint32_t *out_count);
+
+/* Look up the fallback face + glyph for a code point missing from `primary`.
+ * Returns 1 when a fallback face covers it, 0 otherwise.  The mapping is
+ * cached per (primary face family, codepoint). */
+int fc_fonts_fallback_resolve(fc_font_db *db, fc_font_id primary, uint32_t cp,
+                              fc_font_id *out_font, uint32_t *out_gid);
+
+/* Drop cached chains/mappings (called by fc_fonts_init/fc_fonts_drop). */
+void fc_fonts_fallback_reset(void);
+
+#endif /* FC_FONTS_FALLBACK_HP */

@@ -22,6 +22,7 @@
 #include <stddef.h>
 #include "fc_font_internal.hp"
 #include "fc_fonts_ext.hp"
+#include "fc_fonts_fallback.hp"
 
 #define FC_GLYPH_CACHE_MAX 512u
 
@@ -93,6 +94,7 @@ int fc_fonts_init(fc_font_db *db) {
     memset(db, 0, sizeof(*db));
     db->glyph_cache = calloc(1, sizeof(fc_glyph_cache));
     if (!db->glyph_cache) return -1;
+    fc_fonts_fallback_reset();
     return 0;
 }
 
@@ -104,6 +106,7 @@ void fc_fonts_drop(fc_font_db *db) {
     for (i = 0; i < db->face_count; i++) fc_font_face_free(&faces[i]);
     if (faces) free(faces);
     fc_cache_drop((fc_glyph_cache *)db->glyph_cache);
+    fc_fonts_fallback_reset();
     memset(db, 0, sizeof(*db));
 }
 
@@ -599,8 +602,31 @@ int fc_fonts_selftest(void) {
     int fails = 0;
     if (fc_fonts_init(&db) != 0) return 1;
     if (fc_fonts_load_file(&db, "/nonexistent/font.ttf") != FC_NONE_ID) fails++;
-    if (fc_fonts_resolve(&db, "sans-serif", 400, 0) == FC_NONE_ID) {
-        /* No system fonts available on this host: not a defect of the module. */
+    {
+        fc_font_id sans = fc_fonts_resolve(&db, "sans-serif", 400, 0);
+        if (sans != FC_NONE_ID) {
+            fc_font_id fb1 = FC_NONE_ID;
+            fc_font_id fb2 = FC_NONE_ID;
+            uint32_t g1 = 0u;
+            uint32_t g2 = 0u;
+            if (fc_fonts_fallback_resolve(&db, sans, 0x4E2Du, &fb1, &g1)) {
+                if (fb1 == sans || g1 == 0u) fails++;
+                if (!fc_fonts_fallback_resolve(&db, sans, 0x4E2Du, &fb2, &g2) ||
+                    fb1 != fb2 || g1 != g2)
+                    fails++;
+                {
+                    fc_glyph_span span;
+                    uint32_t count = 0u;
+                    memset(&span, 0, sizeof(span));
+                    if (fc_fonts_shape_span(&db, sans, 16.0f, "\xE4\xB8\xAD", 3u,
+                                            &span, 1u, &count) != 0 ||
+                        count != 1u || span.advance <= 0.0f)
+                        fails++;
+                    else if (span.font != fb1)
+                        fails++;
+                }
+            }
+        }
     }
     fc_fonts_drop(&db);
     fprintf(stderr, "fc_fonts: %s (%d failures)\n", fails == 0 ? "PASS" : "FAIL", fails);

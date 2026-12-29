@@ -13,6 +13,7 @@
 #include "../../include/fc_image.hp"
 #include "../../include/fc_svg.hp"
 #include "../fc_paint_internal.hp"
+#include "../../fonts/fc_fonts_fallback.hp"
 
 /* ================================================================== */
 /* test canvas                                                        */
@@ -516,6 +517,26 @@ int fc_fonts_shape(fc_font_db *db, fc_font_id font, float font_size,
     for (i = 0u; i < len && i < cap; i++) {
         out_glyphs[i] = (fc_glyph_id)(65u + (text[i] & 31u));
         out_advances[i] = font_size * 0.6f;
+        (*out_count)++;
+    }
+    return 0;
+}
+
+int fc_fonts_shape_span(fc_font_db *db, fc_font_id font, float font_size,
+                        const char *text, uint32_t len,
+                        fc_glyph_span *out, uint32_t cap, uint32_t *out_count) {
+    uint32_t i;
+    (void)db;
+    if (out_count == (uint32_t *)0)
+        return -1;
+    *out_count = 0u;
+    if (text == (const char *)0 || out == (fc_glyph_span *)0)
+        return -1;
+    for (i = 0u; i < len && i < cap; i++) {
+        out[i].font = font;
+        out[i].glyph = (fc_glyph_id)(65u + ((unsigned char)text[i] & 31u));
+        out[i].advance = font_size * 0.6f;
+        out[i].codepoint = (uint32_t)(unsigned char)text[i];
         (*out_count)++;
     }
     return 0;
