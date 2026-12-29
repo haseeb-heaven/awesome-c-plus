@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "fc_font_internal.hp"
+#include "fc_fonts_fallback.hp"
 
 /* Decodes one UTF-8 scalar at `s`; invalid sequences yield U+FFFD and
  * consume one byte, so malformed input never loops. */
@@ -93,7 +94,7 @@ int fc_fonts_shape(fc_font_db *db, fc_font_id font, float font_size,
 float fc_fonts_measure(const fc_font_db *db, fc_font_id font, float font_size,
                        const char *text, uint32_t len) {
     fc_font_face *f;
-    float k;
+    fc_font_face *prev_face;
     float width = 0.0f;
     uint32_t at = 0;
     uint32_t prev_gid = 0;
@@ -101,17 +102,30 @@ float fc_fonts_measure(const fc_font_db *db, fc_font_id font, float font_size,
     if (!db || font == 0 || font == FC_NONE_ID || font > db->face_count) return 0.0f;
     f = ((fc_font_face *)db->faces) + (font - 1);
     if (fc_font_face_ensure(f) != 0) return 0.0f;
-    k = (font_size < 0.0f ? 0.0f : font_size) / (float)(f->upem ? f->upem : 1000);
+    prev_face = f;
     if (!text) len = 0;
     while (at < len) {
         uint32_t cp = 0;
         uint32_t step = fc_utf8_next(text, len, at, &cp);
+        fc_font_face *use_face = f;
         uint32_t gid = fc_font_face_glyph(f, cp);
-        if (have_prev && f->kern.length >= 6) {
-            int kern = fc_font_kern_units(f, prev_gid, gid);
+        float k;
+        if (gid == 0u) {
+            fc_font_id fb_font = FC_NONE_ID;
+            uint32_t fb_gid = 0u;
+            if (fc_fonts_fallback_resolve((fc_font_db *)db, font, cp, &fb_font, &fb_gid) &&
+                fb_font != FC_NONE_ID && fb_font <= db->face_count) {
+                use_face = ((fc_font_face *)db->faces) + (fb_font - 1);
+                gid = fb_gid;
+            }
+        }
+        k = (font_size < 0.0f ? 0.0f : font_size) / (float)(use_face->upem ? use_face->upem : 1000);
+        if (have_prev && prev_face == use_face && use_face->kern.length >= 6) {
+            int kern = fc_font_kern_units(use_face, prev_gid, gid);
             if (kern != 0) width += (float)kern * k;
         }
-        width += (float)fc_font_advance_units(f, gid) * k;
+        width += (float)fc_font_advance_units(use_face, gid) * k;
+        prev_face = use_face;
         prev_gid = gid;
         have_prev = 1;
         at += step;

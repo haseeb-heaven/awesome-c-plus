@@ -222,6 +222,21 @@ layout so the 14 golden fixtures stay byte-identical.
 `tests/cplus-browser/test_realworld.py` covers saved snapshots of Hacker News,
 example.com and a table page.
 
+## Font fallback
+
+Text shaping resolves each Unicode scalar through the requested face first;
+when its cmap lacks the code point, `src/fonts/fc_font_fallback.cp` walks a
+cached deterministic fallback chain (preferred CJK/symbol families, then the
+path-sorted font DB) and uses the first face with a drawable `glyf` outline.
+The winning face supplies the glyph bitmap, advance and metrics, and the
+mapping is cached per (primary family, code point). CFF-only and color-bitmap
+(sbix/CBDT) faces are skipped because the rasterizer draws TrueType outlines
+only. Chinese, Japanese, Korean and symbol/emoji text therefore render real
+glyphs instead of the primary face's `.notdef` tofu box.
+`tests/cplus-browser/test_font_fallback.py` renders a CJK + symbol page and
+asserts distinct glyph coverage per band; `test_fonts.py` exercises the
+fallback span API and cache.
+
 ## Screenshot
 
 ![cplus-browser Wave 0 selftest and CLI](docs/screenshots/cplus-browser/wave0-selftest.png)
