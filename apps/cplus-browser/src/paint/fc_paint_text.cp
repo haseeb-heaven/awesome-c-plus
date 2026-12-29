@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include "../include/fc_paint.hp"
 #include "fc_paint_internal.hp"
+#include "../fonts/fc_fonts_fallback.hp"
 
 #define FC_PAINT_SHAPE_CAP 512u
 
@@ -61,8 +62,7 @@ void fc_paint_text_at(fc_paint_ctx *ctx, float x, float baseline,
                       const fc_computed *st, fc_color color) {
     fc_font_id font;
     float font_size;
-    fc_glyph_id glyphs[FC_PAINT_SHAPE_CAP];
-    float advances[FC_PAINT_SHAPE_CAP];
+    fc_glyph_span spans[FC_PAINT_SHAPE_CAP];
     uint32_t count = 0u;
     uint32_t i;
     float pen_x;
@@ -78,8 +78,8 @@ void fc_paint_text_at(fc_paint_ctx *ctx, float x, float baseline,
     if (font == FC_NONE_ID)
         return;
     font_size = st != (const fc_computed *)0 && st->font_size > 0.0f ? st->font_size : 16.0f;
-    if (fc_fonts_shape(ctx->fonts, font, font_size, text, len,
-                       glyphs, advances, FC_PAINT_SHAPE_CAP, &count) != 0)
+    if (fc_fonts_shape_span(ctx->fonts, font, font_size, text, len,
+                            spans, FC_PAINT_SHAPE_CAP, &count) != 0)
         return;
     if (count == 0u)
         return;
@@ -87,7 +87,7 @@ void fc_paint_text_at(fc_paint_ctx *ctx, float x, float baseline,
     for (i = 0u; i < count; i++) {
         fc_glyph_bitmap bmp;
         memset(&bmp, 0, sizeof(bmp));
-        if (fc_fonts_glyph(ctx->fonts, font, glyphs[i], font_size, &bmp) == 0) {
+        if (fc_fonts_glyph(ctx->fonts, spans[i].font, spans[i].glyph, font_size, &bmp) == 0) {
             if (bmp.alpha != (unsigned char *)0 && bmp.w > 0u && bmp.h > 0u) {
                 int32_t gx = (int32_t)floorf(pen_x + 0.5f) + bmp.left;
                 int32_t gy = (int32_t)floorf(baseline + 0.5f) + bmp.top;
@@ -96,7 +96,7 @@ void fc_paint_text_at(fc_paint_ctx *ctx, float x, float baseline,
             fc_fonts_bitmap_drop(&bmp);
         }
         if (i < FC_PAINT_SHAPE_CAP)
-            pen_x += advances[i];
+            pen_x += spans[i].advance;
     }
 }
 
