@@ -9,5 +9,6 @@
 #include "mu.hp"
 
 int main(int argc, char **argv) {
-    return mu_run(argc, argv);
+    App app = App();
+    return app.run(argc, argv);
 }
