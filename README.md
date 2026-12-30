@@ -2,7 +2,7 @@
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![C+](https://img.shields.io/badge/C%2B-v0.4.0--alpha-6e40c9.svg)
-![Projects: 85](https://img.shields.io/badge/projects-85-brightgreen.svg)
+![Projects: 88](https://img.shields.io/badge/projects-88-brightgreen.svg)
 
 ![Release: v2.0.0](https://img.shields.io/badge/release-v2.0.0-blue.svg)
 ![Platform: macOS arm64 release | Linux and Windows source](https://img.shields.io/badge/platform-macOS%20release%20%7C%20Linux%20%26%20Windows%20source-lightgrey.svg)
@@ -13,9 +13,9 @@ supported patterns (experimental alpha; **not memory-safe in every situation**)
 from [haseeb-heaven/c-plus](https://github.com/haseeb-heaven/c-plus). See
 [Safety guarantees](#safety-guarantees) below.
 
-Every project here is a real, working implementation, not a stub. All 85
+Every project here is a real, working implementation, not a stub. All 88
 projects ship an end-to-end test suite, a measured benchmark and screenshots,
-and 80 of them commit a release build under `dist/` (`cmemprof` is built by its
+and 87 of them commit a release build under `dist/` (`cmemprof` is built by its
 `build.sh`). See [Platform support](docs/PLATFORM_SUPPORT_MATRIX.md) for the
 per-project matrix.
 
@@ -138,7 +138,7 @@ probes behind it.
   checks and a static analyser on top of C, and still compiles through the host
   Clang/LLVM backend to native binaries. It is a pragmatic step up from C, not
   a borrow-checked language — see [Safety guarantees](#safety-guarantees).
-- **Built for real apps, not just demos.** These 85 projects exercise the
+- **Built for real apps, not just demos.** These 88 projects exercise the
   language across parsers, databases, servers, TUIs, native macOS apps, games
   and WebAssembly — with numbers to prove they hold up.
 - **Optional zero-heap stdlib.** When you want C++-style containers
@@ -162,12 +162,12 @@ The benchmark harness is [`benchmarks/cli-ports/`](benchmarks/cli-ports/README.m
 
 ## Projects & screenshots
 
-85 projects — 74 under `apps/` and 11 under `games/`. Every card links to the
+88 projects — 77 under `apps/` and 11 under `games/`. Every card links to the
 project README and shows its screenshot (when one exists) beside the one-line
 description and headline benchmark verdict (full numbers in
-[Benchmarks](#benchmarks)). All 85 ship an end-to-end test suite and a measured
-benchmark; 84 commit a macOS release build under `dist/` (`cmemprof` builds
-through its `build.sh`), and 84 have screenshots (`cplus-browser-agent` adds its
+[Benchmarks](#benchmarks)). All 88 ship an end-to-end test suite and a measured
+benchmark; 87 commit a macOS release build under `dist/` (`cmemprof` builds
+through its `build.sh`), and 87 have screenshots (`cplus-browser-agent` adds its
 window capture with the Wave 1 paint stream).
 
 ### Languages, parsers & compilers
@@ -238,6 +238,9 @@ window capture with the Wave 1 paint stream).
 | **[apps/csh](apps/csh/README.md)** — POSIX-compatible shell in Modern C+ — lexer/parser/AST, word expansion, globbing, pipelines, redirections and heredocs, functions, job control, interactive line editing<br><sub>Parse 5,000-line script (-n) · **C+ faster 16x**</sub> | <img src="docs/screenshots/csh/session.png" width="360" alt="csh screenshot"> |
 | **[apps/ctmux](apps/ctmux/README.md)** — Terminal multiplexer in Modern C+: sessions, windows, split panes, PTY per pane, scrollback + copy mode, detach/attach<br><sub>capture-screen round trip · **C+ faster 1.5x**</sub> | <img src="docs/screenshots/ctmux/two-panes.png" width="360" alt="ctmux screenshot"> |
 | **[apps/chtop](apps/chtop/README.md)** — Interactive process monitor in Modern C+: live table, sort, tree, filter, threads, signal menu; libproc + /proc backends<br><sub>Snapshot 120x40 end to end · **C+ faster 5.0x**</sub> | <img src="docs/screenshots/chtop/chtop-main.png" width="360" alt="chtop screenshot"> |
+| **[apps/devbox](apps/devbox/README.md)** — Developer Swiss-Army CLI in Modern C+ (port of Goose devbox): UUIDv4/v7, passwords, base64, 64-bit hash, file stats<br><sub>stats 256 KiB corpus · **C+ slower 1.2x**</sub> | <img src="docs/screenshots/devbox/demo.png" width="360" alt="devbox screenshot"> |
+| **[apps/sysbench](apps/sysbench/README.md)** — CPU & memory micro-benchmark suite in Modern C+ (port of Goose sysbench): prime sieve, Mandelbrot, quicksort, memory hash, ANSI report + JSON<br><sub>Quick suite end-to-end · **C+ slower 1.3x**</sub> | <img src="docs/screenshots/sysbench/quick.png" width="360" alt="sysbench screenshot"> |
+| **[apps/sysmon](apps/sysmon/README.md)** — Real-time terminal system monitor in Modern C+ (port of Goose sysmon): CPU sparkline, RAM/swap, disks, process table, Cyber Dark + Nord themes<br><sub>Telemetry sample + summary (--once) · **parity**</sub> | <img src="docs/screenshots/sysmon/live.png" width="360" alt="sysmon screenshot"> |
 | **[apps/ccoreutils](apps/ccoreutils/README.md)** — 30 core Unix file, text and process utilities in one Modern C+ multicall binary<br><sub>ls -1 on 1,000 files · **C+ faster 2.8x**</sub> | <img src="docs/screenshots/ccoreutils/session.png" width="360" alt="ccoreutils screenshot"> |
 | **[apps/celf](apps/celf/README.md)** — ELF64 reader, writer and inspection utilities: header / sections / segments / symbols / relocations / dynamic / notes / strings / hex dump / check, minimal Linux executable and relocatable-object writer, byte and entry-point patching<br><sub>sections on 796 KB ELF · **C+ faster 9.2x**</sub> | <img src="docs/screenshots/celf/session.png" width="360" alt="celf screenshot"> |
 | **[apps/cedit](apps/cedit/README.md)** — FullBleed-style Markdown editor (SDL3): source/split/preview modes, live Markdown highlighting, find & replace with match case, heading outline, themes, slash commands, HTML export<br><sub>headless render / feature self-test only (no benchmark table)</sub> | <img src="docs/screenshots/cedit/preview.png" width="360" alt="cedit screenshot"> |
@@ -404,6 +407,7 @@ table, method and baseline details.
 | **[cwget](benchmarks/cwget/results.md)** | Resume 8 MiB download | 0.169 | 0.065 | C+ faster 2.6x |
 | **[cwireshark](benchmarks/cwireshark/results.md)** | Dissect + table, 200k packets | 0.043 | 0.698 | C+ slower 16x |
 | **[cwriter](benchmarks/cwriter/results.md)** | Markdown to HTML, 189 KB | 7.19 | 0.157 | C+ faster 46x |
+| **[devbox](benchmarks/devbox/results.md)** | stats on a 256 KiB corpus | 0.00489 | 0.00607 | C+ slower 1.2x |
 | **[doom-cplus](benchmarks/doom-cplus/results.md)** | 1,000 E1M1 tics | — | 0.821 | — |
 | **[fleam-ide](benchmarks/fleam-ide/results.md)** | Index 200-file project | — | 0.013 | — |
 | **[formula-cplus](benchmarks/formula-cplus/results.md)** | 300 frames, Dominion circuit | — | 2.86 | — |
@@ -418,6 +422,8 @@ table, method and baseline details.
 | **[cody](benchmarks/cody/results.md)** | Case-insensitive match count, 5 MB | 0.00558 | 0.00723 | C+ slower 1.3x |
 | **[stillroom-backend](benchmarks/stillroom-backend/results.md)** | 5,000 sequential GETs | 1.20 | 0.714 | C+ faster 1.7x |
 | **[super-goose](benchmarks/super-goose/results.md)** | 900-frame demo at 960x540 | — | 0.095 | — |
+| **[sysbench](benchmarks/sysbench/results.md)** | Quick suite end-to-end | 0.01362 | 0.01819 | C+ slower 1.3x |
+| **[sysmon](benchmarks/sysmon/results.md)** | Telemetry sample + summary (`--once`) | 0.07334 | 0.07166 | parity |
 | **[theos-reader](benchmarks/theos-reader/results.md)** | Open + index 2.2 MB book | 0.03159 | 0.01393 | C+ faster 2.3x |
 | **[tic-tac-toe](benchmarks/tic-tac-toe/results.md)** | 200 Impossible-AI games | — | 0.356 | — |
 | **[uq](benchmarks/uq/results.md)** | Convert 13 MB JSON to JSON | 0.945 | 0.661 | C+ faster 1.4x |
