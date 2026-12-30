@@ -412,22 +412,23 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "cformat: would reformat %s\n", label);
         } else if (cli.diff) {
             if (changed) {
-                CfBuf oldlabel, newlabel;
-                cf_buf_init(&oldlabel);
-                cf_buf_init(&newlabel);
-                cf_buf_puts(&oldlabel, "a/");
-                cf_buf_puts(&oldlabel, label);
-                cf_buf_puts(&newlabel, "b/");
-                cf_buf_puts(&newlabel, label);
+                CfBuf oldlabel;
+                CfBuf newlabel;
+                oldlabel.init();
+                newlabel.init();
+                oldlabel.puts("a/");
+                oldlabel.puts(label);
+                newlabel.puts("b/");
+                newlabel.puts(label);
                 CfBuf d;
-                cf_buf_init(&d);
+                d.init();
                 cf_unified_diff(src, len, out, out_len, oldlabel.data,
                                 newlabel.data, &d);
                 if (d.len > 0u)
                     fwrite(d.data, 1u, d.len, stdout);
-                cf_buf_free(&d);
-                cf_buf_free(&oldlabel);
-                cf_buf_free(&newlabel);
+                d.drop();
+                oldlabel.drop();
+                newlabel.drop();
             }
         } else if (cli.in_place) {
             if (changed) {

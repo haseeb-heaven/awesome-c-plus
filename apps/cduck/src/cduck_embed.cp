@@ -26,7 +26,7 @@ static int cduck_query_fmt(const char *table_path, const char *sql, int fmt, cha
         return -1;
     }
     Sb sb;
-    sb_init(&sb);
+    sb.init();
     if (res->explain) {
         print_plan_text(res->plan, res->explain == 2, &sb);
     } else if (fmt == FMT_JSON) {

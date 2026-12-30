@@ -73,7 +73,7 @@ class EntryTable {
         size_t n;
         if (this->count >= this->cap) {
             size_t next = this->cap == 0 ? (size_t)256 : this->cap * 2u;
-            void *grown = realloc(this->items, next * sizeof(bdu_entry));
+            void *grown = cplus_realloc(this->items, next * sizeof(bdu_entry));
             if (grown == (void *)0)
                 return -1;
             this->items = (bdu_entry *)grown;
@@ -85,7 +85,7 @@ class EntryTable {
             void *grown;
             while (next < this->arena_len + n + 1u)
                 next *= 2u;
-            grown = realloc(this->arena, next);
+            grown = cplus_realloc(this->arena, next);
             if (grown == (void *)0)
                 return -1;
             this->arena = (char *)grown;
@@ -114,9 +114,9 @@ class EntryTable {
 
     void drop(void) {
         if (this->items != (bdu_entry *)0)
-            free(this->items);
+            cplus_release(this->items);
         if (this->arena != (char *)0)
-            free(this->arena);
+            cplus_release(this->arena);
         this->items = (bdu_entry *)0;
         this->arena = (char *)0;
         this->count = 0;
@@ -158,10 +158,11 @@ class InodeSet {
     int grow(void) {
         size_t new_cap = this->cap == 0 ? (size_t)512 : this->cap * 2u;
         bdu_inode_slot *fresh =
-            (bdu_inode_slot *)calloc(new_cap, sizeof(bdu_inode_slot));
+            (bdu_inode_slot *)cplus_alloc_array(new_cap, sizeof(bdu_inode_slot));
         size_t i;
         if (fresh == (bdu_inode_slot *)0)
             return -1;
+        memset(fresh, 0, new_cap * sizeof(bdu_inode_slot));
         for (i = 0; i < this->cap; i++) {
             if (this->slots[i].used) {
                 size_t pos = bdu_inode_hash(this->slots[i].dev,
@@ -172,7 +173,7 @@ class InodeSet {
             }
         }
         if (this->slots != (bdu_inode_slot *)0)
-            free(this->slots);
+            cplus_release(this->slots);
         this->slots = fresh;
         this->cap = new_cap;
         return 0;
@@ -199,7 +200,7 @@ class InodeSet {
 
     void drop(void) {
         if (this->slots != (bdu_inode_slot *)0)
-            free(this->slots);
+            cplus_release(this->slots);
         this->slots = (bdu_inode_slot *)0;
         this->cap = 0;
         this->count = 0;
@@ -395,23 +396,25 @@ class BduScanner {
                 return -1;
             next *= 2u;
         }
-        nd = (dev_t *)stdlib_calloc(next, sizeof(dev_t));
-        ni = (ino_t *)stdlib_calloc(next, sizeof(ino_t));
+        nd = (dev_t *)cplus_alloc_array(next, sizeof(dev_t));
+        ni = (ino_t *)cplus_alloc_array(next, sizeof(ino_t));
         if (nd == (dev_t *)0 || ni == (ino_t *)0) {
             if (nd != (dev_t *)0)
-                stdlib_release(nd);
+                cplus_release(nd);
             if (ni != (ino_t *)0)
-                stdlib_release(ni);
+                cplus_release(ni);
             return -1;
         }
+        memset(nd, 0, next * sizeof(dev_t));
+        memset(ni, 0, next * sizeof(ino_t));
         for (i = 0; i < this->anc_cap; i++) {
             nd[i] = this->anc_dev[i];
             ni[i] = this->anc_ino[i];
         }
         if (this->anc_dev != (dev_t *)0)
-            stdlib_release(this->anc_dev);
+            cplus_release(this->anc_dev);
         if (this->anc_ino != (ino_t *)0)
-            stdlib_release(this->anc_ino);
+            cplus_release(this->anc_ino);
         this->anc_dev = nd;
         this->anc_ino = ni;
         this->anc_cap = next;
@@ -427,9 +430,9 @@ class BduScanner {
         this->entries.drop();
         this->inodes.drop();
         if (this->anc_dev != (dev_t *)0)
-            stdlib_release(this->anc_dev);
+            cplus_release(this->anc_dev);
         if (this->anc_ino != (ino_t *)0)
-            stdlib_release(this->anc_ino);
+            cplus_release(this->anc_ino);
         this->anc_dev = (dev_t *)0;
         this->anc_ino = (ino_t *)0;
         this->anc_cap = 0;
@@ -1266,7 +1269,7 @@ static void bdu_bulk_attrs(struct attrlist *alist) {
 
 
 
-typedef struct bdu_fast_sum {
+class FastSum {
     unsigned long long app;
     unsigned long long disk;
     unsigned long long inodes;
@@ -1275,42 +1278,42 @@ typedef struct bdu_fast_sum {
     unsigned long long symlinks;
     unsigned long long dirs;
     unsigned long long errors;
-} bdu_fast_sum;
 
-typedef struct bdu_fast_ctx {
+    void zero(void) {
+        this->app = 0;
+        this->disk = 0;
+        this->inodes = 0;
+        this->sep = 0;
+        this->files = 0;
+        this->symlinks = 0;
+        this->dirs = 0;
+        this->errors = 0;
+    }
+
+    void merge(const FastSum *src) {
+        this->app += src->app;
+        this->disk += src->disk;
+        this->inodes += src->inodes;
+        this->files += src->files;
+        this->symlinks += src->symlinks;
+        this->dirs += src->dirs;
+        this->errors += src->errors;
+    }
+};
+
+class FastCtx {
     BduOptions *opts;
     InodeSet *inodes;
     pthread_mutex_t lock;
-} bdu_fast_ctx;
+};
 
-typedef struct bdu_fast_task {
-    bdu_fast_ctx *ctx;
+class FastTask {
+    FastCtx *ctx;
     char **paths;
-    bdu_fast_sum *sums;
+    FastSum *sums;
     size_t count;
     size_t *next;
-} bdu_fast_task;
-
-static void bdu_fast_zero(bdu_fast_sum *s) {
-    s->app = 0;
-    s->disk = 0;
-    s->inodes = 0;
-    s->sep = 0;
-    s->files = 0;
-    s->symlinks = 0;
-    s->dirs = 0;
-    s->errors = 0;
-}
-
-static void bdu_fast_merge(bdu_fast_sum *dst, const bdu_fast_sum *src) {
-    dst->app += src->app;
-    dst->disk += src->disk;
-    dst->inodes += src->inodes;
-    dst->files += src->files;
-    dst->symlinks += src->symlinks;
-    dst->dirs += src->dirs;
-    dst->errors += src->errors;
-}
+};
 
 static int bdu_fast_excluded(BduOptions *o, const char *name, const char *path) {
     int i;
@@ -1322,11 +1325,11 @@ static int bdu_fast_excluded(BduOptions *o, const char *name, const char *path) 
     return 0;
 }
 
-static void bdu_fast_scan_dir(bdu_fast_ctx *ctx, const char *dirpath,
-                              bdu_fast_sum *out);
+static void bdu_fast_scan_dir(FastCtx *ctx, const char *dirpath,
+                              FastSum *out);
 
-static void bdu_fast_add_file(bdu_fast_ctx *ctx, const struct stat *lst,
-                              bdu_fast_sum *out, int is_link, int add_sep) {
+static void bdu_fast_add_file(FastCtx *ctx, const struct stat *lst,
+                              FastSum *out, int is_link, int add_sep) {
     unsigned long long app = (unsigned long long)lst->st_size;
     unsigned long long disk = (unsigned long long)lst->st_blocks * 512ull;
     unsigned long long ino_count = 1;
@@ -1353,11 +1356,11 @@ static void bdu_fast_add_file(bdu_fast_ctx *ctx, const struct stat *lst,
         out->files++;
 }
 
-static void bdu_fast_scan_dir(bdu_fast_ctx *ctx, const char *dirpath,
-                              bdu_fast_sum *out) {
+static void bdu_fast_scan_dir(FastCtx *ctx, const char *dirpath,
+                              FastSum *out) {
     DIR *d = opendir(dirpath);
     int dfd;
-    bdu_fast_zero(out);
+    out->zero();
     out->inodes = 1;
     out->dirs = 1;
     if (d == (DIR *)0) {
@@ -1393,9 +1396,9 @@ static void bdu_fast_scan_dir(bdu_fast_ctx *ctx, const char *dirpath,
                 if (bdu_fast_excluded(ctx->opts, name, child))
                     continue;
                 if (is_dir) {
-                    bdu_fast_sum sub;
+                    FastSum sub;
                     bdu_fast_scan_dir(ctx, child, &sub);
-                    bdu_fast_merge(out, &sub);
+                    out->merge(&sub);
                 } else if (be->objtype == VREG || is_link) {
                     struct stat lst = {0};
                     lst.st_dev = be->devid;
@@ -1411,9 +1414,9 @@ static void bdu_fast_scan_dir(bdu_fast_ctx *ctx, const char *dirpath,
                         continue;
                     }
                     if (S_ISDIR(lst.st_mode)) {
-                        bdu_fast_sum sub;
+                        FastSum sub;
                         bdu_fast_scan_dir(ctx, child, &sub);
-                        bdu_fast_merge(out, &sub);
+                        out->merge(&sub);
                     } else {
                         bdu_fast_add_file(ctx, &lst, out,
                                           S_ISLNK(lst.st_mode) ? 1 : 0, 1);
@@ -1453,9 +1456,9 @@ static void bdu_fast_scan_dir(bdu_fast_ctx *ctx, const char *dirpath,
                 is_dir = S_ISDIR(lst.st_mode) ? 1 : 0;
             }
             if (is_dir) {
-                bdu_fast_sum sub;
+                FastSum sub;
                 bdu_fast_scan_dir(ctx, child, &sub);
-                bdu_fast_merge(out, &sub);
+                out->merge(&sub);
             } else {
                 bdu_fast_add_file(ctx, &lst, out, is_link, 1);
             }
@@ -1466,7 +1469,7 @@ static void bdu_fast_scan_dir(bdu_fast_ctx *ctx, const char *dirpath,
 }
 
 static void *bdu_fast_worker(void *p) {
-    bdu_fast_task *task = (bdu_fast_task *)p;
+    FastTask *task = (FastTask *)p;
     for (;;) {
         size_t i = __atomic_fetch_add(task->next, 1u, __ATOMIC_RELAXED);
         if (i >= task->count)
@@ -1476,32 +1479,42 @@ static void *bdu_fast_worker(void *p) {
     return p;
 }
 
-typedef struct bdu_root_dir_list {
+class RootDirList {
     char *items[2048];
     size_t count;
-} bdu_root_dir_list;
 
-static void bdu_fast_root_add_dir(bdu_root_dir_list *dl, const char *child) {
-    size_t nl;
-    char *copy;
-    if (dl->count >= 2048u)
-        return;
-    nl = strlen(child);
-    copy = (char *)malloc(nl + 1u);
-    if (copy == (char *)0)
-        return;
-    memcpy(copy, child, nl + 1u);
-    dl->items[dl->count++] = copy;
-}
+    RootDirList() {
+        this->count = 0;
+    }
 
-static void bdu_fast_scan_root_dir(bdu_fast_ctx *ctx, const char *root,
-                                   bdu_fast_sum *out) {
+    void add(const char *child) {
+        size_t nl;
+        char *copy;
+        if (this->count >= 2048u)
+            return;
+        nl = strlen(child);
+        copy = (char *)cplus_alloc(nl + 1u);
+        if (copy == (char *)0)
+            return;
+        memcpy(copy, child, nl + 1u);
+        this->items[this->count++] = copy;
+    }
+
+    void drop(void) {
+        size_t i;
+        for (i = 0; i < this->count; i++)
+            cplus_release(this->items[i]);
+        this->count = 0;
+    }
+};
+
+static void bdu_fast_scan_root_dir(FastCtx *ctx, const char *root,
+                                   FastSum *out) {
     DIR *d = opendir(root);
     int dfd;
-    bdu_root_dir_list dl;
-    bdu_fast_sum sums[2048];
-    bdu_fast_zero(out);
-    dl.count = 0;
+    RootDirList dl;
+    FastSum sums[2048];
+    out->zero();
     out->inodes = 1;
     out->dirs = 1;
     if (d == (DIR *)0) {
@@ -1538,11 +1551,11 @@ static void bdu_fast_scan_root_dir(bdu_fast_ctx *ctx, const char *root,
                     continue;
                 if (is_dir) {
                     if (dl.count >= 2048u) {
-                        bdu_fast_sum sub;
+                        FastSum sub;
                         bdu_fast_scan_dir(ctx, child, &sub);
-                        bdu_fast_merge(out, &sub);
+                        out->merge(&sub);
                     } else {
-                        bdu_fast_root_add_dir(&dl, child);
+                        dl.add(child);
                     }
                 } else if (be->objtype == VREG || is_link) {
                     struct stat lst = {0};
@@ -1559,7 +1572,7 @@ static void bdu_fast_scan_root_dir(bdu_fast_ctx *ctx, const char *root,
                         continue;
                     }
                     if (S_ISDIR(lst.st_mode)) {
-                        bdu_fast_root_add_dir(&dl, child);
+                        dl.add(child);
                     } else {
                         bdu_fast_add_file(ctx, &lst, out,
                                           S_ISLNK(lst.st_mode) ? 1 : 0, 1);
@@ -1599,7 +1612,7 @@ static void bdu_fast_scan_root_dir(bdu_fast_ctx *ctx, const char *root,
                 is_dir = S_ISDIR(lst.st_mode) ? 1 : 0;
             }
             if (is_dir) {
-                bdu_fast_root_add_dir(&dl, child);
+                dl.add(child);
             } else {
                 bdu_fast_add_file(ctx, &lst, out, is_link, 1);
             }
@@ -1614,7 +1627,7 @@ static void bdu_fast_scan_root_dir(bdu_fast_ctx *ctx, const char *root,
             size_t t;
             size_t next = 0;
             pthread_t tids[8];
-            bdu_fast_task tasks[8];
+            FastTask tasks[8];
             if (threads > 8u)
                 threads = 8u;
             if (threads > dl.count)
@@ -1640,28 +1653,26 @@ static void bdu_fast_scan_root_dir(bdu_fast_ctx *ctx, const char *root,
         {
             size_t i;
             for (i = 0; i < dl.count; i++)
-                bdu_fast_merge(out, &sums[i]);
+                out->merge(&sums[i]);
         }
     }
-    {
-        size_t i;
-        for (i = 0; i < dl.count; i++)
-            free(dl.items[i]);
-    }
+    dl.drop();
 }
 
-static int bdu_fast_summary(BduOptions *o) {
+static int FastSummary(BduOptions *o) {
     InodeSet inodes = InodeSet();
-    bdu_fast_ctx ctx;
+    FastCtx ctx;
     size_t nroots = o->paths.size();
-    bdu_fast_sum *sums = (bdu_fast_sum *)calloc(nroots > 0u ? nroots : 1u,
-                                                sizeof(bdu_fast_sum));
-    int *is_dirs = (int *)calloc(nroots > 0u ? nroots : 1u, sizeof(int));
+    FastSum *sums = (FastSum *)cplus_alloc_array(
+        nroots > 0u ? nroots : 1u, sizeof(FastSum));
+    int *is_dirs = (int *)cplus_alloc_array(nroots > 0u ? nroots : 1u, sizeof(int));
     unsigned long long total_value = 0;
     unsigned long long block_size = 1024;
     int failed = 0;
     size_t i;
     inodes.init();
+    memset(sums, 0, (nroots > 0u ? nroots : 1u) * sizeof(FastSum));
+    memset(is_dirs, 0, (nroots > 0u ? nroots : 1u) * sizeof(int));
     ctx.opts = o;
     ctx.inodes = &inodes;
     pthread_mutex_init(&ctx.lock, (pthread_mutexattr_t *)0);
@@ -1678,7 +1689,7 @@ static int bdu_fast_summary(BduOptions *o) {
             is_dirs[i] = 1;
             bdu_fast_scan_root_dir(&ctx, path, &sums[i]);
         } else {
-            bdu_fast_zero(&sums[i]);
+            sums[i].zero();
             if (S_ISLNK(lst.st_mode))
                 bdu_fast_add_file(&ctx, &lst, &sums[i], 1, 0);
             else
@@ -1736,8 +1747,8 @@ static int bdu_fast_summary(BduOptions *o) {
         printf("%s\ttotal\n", value_buf);
     }
     pthread_mutex_destroy(&ctx.lock);
-    free(sums);
-    free(is_dirs);
+    cplus_release(sums);
+    cplus_release(is_dirs);
     inodes.drop();
     return failed ? 1 : 0;
 }
@@ -2016,7 +2027,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     if (bdu_fast_eligible(&opts)) {
-        int frc = bdu_fast_summary(&opts);
+        int frc = FastSummary(&opts);
         opts.drop();
         return frc;
     }

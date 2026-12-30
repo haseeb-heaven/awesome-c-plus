@@ -1,0 +1,6 @@
+/*
+ * cdbstudio.hp — compatibility include for the cdbstudio engine (cdb_core.hp),
+ * which now declares the Modern C+ classes: CdbBuf, CdbConn, CdbResult,
+ * CdbTableList, CdbColumnList and CdbHistList.
+ */
+#include "cdb_core.hp"
