@@ -3,16 +3,17 @@
  * The library is header-only: include this file and compile with
  * `-I apps/cwasm/src`.  Typical flow:
  *
- *     WasmModule m;
- *     WasmError err;
- *     wasm_error_clear(&err);
- *     if (wasm_decode_module(&m, bytes, len, &err) != 0) { ...malformed... }
- *     if (wasm_validate_module(&m, &err) != 0) { ...invalid... }
- *     wasm_cmd_inspect(&m, stdout);
- *     wasm_module_free(&m);
+ *     WasmModule m = WasmModule();
+ *     WasmError err = WasmError();
+ *     WasmDecoder dec = WasmDecoder();
+ *     WasmValidator val = WasmValidator();
+ *     if (dec.decode_module(&m, bytes, len, &err) != 0) { ...malformed... }
+ *     if (val.validate_module(&m, &err) != 0) { ...invalid... }
+ *     WasmPrinter p = WasmPrinter(&m, stdout);
+ *     p.cmd_inspect();
  *
- * Free functions: wasm_module_free, wasm_instr_free, wasm_validator_free,
- * wb_free.  All other functions are pure readers over the decoded module.
+ * Owning classes (WasmModule, WasmInstr, WasmValidator, WasmBuf) release
+ * their arena-backed containers through drop(), which C+ calls at scope exit.
  */
 #ifndef CWASM_LIB_HP
 #define CWASM_LIB_HP
