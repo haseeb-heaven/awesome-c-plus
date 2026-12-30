@@ -280,6 +280,7 @@ window capture with the Wave 1 paint stream).
 | **[games/retro-maze-3d](games/retro-maze-3d/README.md)** — GameBoy-green first-person maze with title, stamina and timer<br><sub>headless render / feature self-test only (no benchmark table)</sub> | <img src="games/retro-maze-3d/retro-maze-wasm.png" width="360" alt="retro-maze-3d screenshot"> |
 | **[games/pacman](games/pacman/README.md)** — Faithful port of floooh/pacman.c: 28×31 maze with wall collisions, ghost house, tunnel, Blinky/Pinky/Inky/Clyde AI, frightened mode, fruit, lives and levels (native SDL3 + WASM)<br><sub>900 frames at 672x864 · `0.159 s`</sub> | <img src="games/pacman/pacman-wasm.png" width="360" alt="pacman screenshot"> |
 | **[games/last-drop](games/last-drop/README.md)** — 3D arena slingshot port of rohit's Last Drop (buildwithblood.com): blood flood heightfield, heartbeat ring, three bosses and a procedural soundtrack (native SDL3 + WASM)<br><sub>1200 frames at 960x600 · 10.93 ms/frame (91.5 fps)</sub> | <img src="docs/screenshots/last-drop/last-drop-flood.png" width="360" alt="last-drop screenshot"> |
+| **[games/voxel-runner](games/voxel-runner/README.md)** — 3D endless cyber-highway runner, faithful port of Goose `voxel_runner`: one OpenGL 3.3 batched draw, GLSL directional/fog lighting, lane steering, jump gravity, pickups, procedural SFX<br><sub>3600 demo frames at 960x600 · 0.73 ms/frame (1363 fps)</sub> | <img src="docs/screenshots/voxel-runner/gameplay.png" width="360" alt="voxel-runner screenshot"> |
 
 ## Run in the browser (WASM)
 
