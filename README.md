@@ -2,7 +2,7 @@
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![C+](https://img.shields.io/badge/C%2B-v0.4.0--alpha-6e40c9.svg)
-![Projects: 88](https://img.shields.io/badge/projects-88-brightgreen.svg)
+![Projects: 92](https://img.shields.io/badge/projects-92-brightgreen.svg)
 
 ![Release: v2.0.0](https://img.shields.io/badge/release-v2.0.0-blue.svg)
 ![Platform: macOS arm64 release | Linux and Windows source](https://img.shields.io/badge/platform-macOS%20release%20%7C%20Linux%20%26%20Windows%20source-lightgrey.svg)
@@ -13,7 +13,7 @@ supported patterns (experimental alpha; **not memory-safe in every situation**)
 from [haseeb-heaven/c-plus](https://github.com/haseeb-heaven/c-plus). See
 [Safety guarantees](#safety-guarantees) below.
 
-Every project here is a real, working implementation, not a stub. All 88
+Every project here is a real, working implementation, not a stub. All 92
 projects ship an end-to-end test suite, a measured benchmark and screenshots,
 and 87 of them commit a release build under `dist/` (`cmemprof` is built by its
 `build.sh`). See [Platform support](docs/PLATFORM_SUPPORT_MATRIX.md) for the
@@ -138,7 +138,7 @@ probes behind it.
   checks and a static analyser on top of C, and still compiles through the host
   Clang/LLVM backend to native binaries. It is a pragmatic step up from C, not
   a borrow-checked language — see [Safety guarantees](#safety-guarantees).
-- **Built for real apps, not just demos.** These 88 projects exercise the
+- **Built for real apps, not just demos.** These 92 projects exercise the
   language across parsers, databases, servers, TUIs, native macOS apps, games
   and WebAssembly — with numbers to prove they hold up.
 - **Optional zero-heap stdlib.** When you want C++-style containers
@@ -162,12 +162,12 @@ The benchmark harness is [`benchmarks/cli-ports/`](benchmarks/cli-ports/README.m
 
 ## Projects & screenshots
 
-88 projects — 77 under `apps/` and 11 under `games/`. Every card links to the
+92 projects — 81 under `apps/` and 11 under `games/`. Every card links to the
 project README and shows its screenshot (when one exists) beside the one-line
 description and headline benchmark verdict (full numbers in
-[Benchmarks](#benchmarks)). All 88 ship an end-to-end test suite and a measured
-benchmark; 87 commit a macOS release build under `dist/` (`cmemprof` builds
-through its `build.sh`), and 87 have screenshots (`cplus-browser-agent` adds its
+[Benchmarks](#benchmarks)). All 92 ship an end-to-end test suite and a measured
+benchmark; 91 commit a macOS release build under `dist/` (`cmemprof` builds
+through its `build.sh`), and 91 have screenshots (`cplus-browser-agent` adds its
 window capture with the Wave 1 paint stream).
 
 ### Languages, parsers & compilers
