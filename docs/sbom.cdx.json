@@ -4,7 +4,7 @@
   "serialNumber": "urn:uuid:e68ee2c5-9a0b-51ff-ac5b-37cd132cff10",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-12-30T13:04:53+05:30",
+    "timestamp": "2026-12-30T13:04:57+05:30",
     "tools": {
       "components": [
         {
@@ -18,7 +18,7 @@
       "type": "application",
       "bom-ref": "awesome-c-plus",
       "name": "awesome-c-plus",
-      "version": "ad82f2dd8b15",
+      "version": "62e0248cf970",
       "licenses": [
         {
           "license": {
