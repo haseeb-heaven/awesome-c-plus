@@ -1,0 +1,657 @@
+/* cssh - SFTP (v3) lite client: stat, ls, get, put, mkdir, rm, rmdir, rename. */
+#ifndef CSSH_SFTP_HP
+#define CSSH_SFTP_HP
+
+#include "cssh_session.hp"
+
+#define SFTP_FXP_INIT 1
+#define SFTP_FXP_VERSION 2
+#define SFTP_FXP_OPEN 3
+#define SFTP_FXP_CLOSE 4
+#define SFTP_FXP_READ 5
+#define SFTP_FXP_WRITE 6
+#define SFTP_FXP_LSTAT 7
+#define SFTP_FXP_OPENDIR 11
+#define SFTP_FXP_READDIR 12
+#define SFTP_FXP_REMOVE 13
+#define SFTP_FXP_MKDIR 14
+#define SFTP_FXP_RMDIR 15
+#define SFTP_FXP_STAT 17
+#define SFTP_FXP_RENAME 18
+#define SFTP_FXP_STATUS 101
+#define SFTP_FXP_HANDLE 102
+#define SFTP_FXP_DATA 103
+#define SFTP_FXP_NAME 104
+#define SFTP_FXP_ATTRS 105
+
+#define SFTP_FXF_READ 0x01u
+#define SFTP_FXF_WRITE 0x02u
+#define SFTP_FXF_CREAT 0x08u
+#define SFTP_FXF_TRUNC 0x10u
+
+class CsSftp {
+public:
+    CsTransport *tr;
+    uint32_t chan;
+    uint32_t next_id;
+
+    CsSftp() {
+        this->tr = (CsTransport *)0;
+        this->chan = 0;
+        this->next_id = 1;
+    }
+
+    void setup(CsTransport *tr, uint32_t chan) {
+        this->tr = tr;
+        this->chan = chan;
+        this->next_id = 1;
+    }
+
+    int chan_read(void *buf, size_t n) {
+    CsTransport *tr = this->tr;
+    uint32_t idx = this->chan;
+    CsChan *c = &tr->chans[idx];
+    while (c->rx.len < n) {
+        if (c->got_close)
+            return tr->fail( "sftp channel closed by server");
+        int rc = tr->pump_once( 60000);
+        if (rc < 0)
+            return -1;
+        if (rc == 0 && c->rx.len < n) {
+            /* keep waiting; long transfers can idle */
+            continue;
+        }
+    }
+    memcpy(buf, c->rx.data, n);
+    memmove(c->rx.data, c->rx.data + n, c->rx.len - n);
+    c->rx.len -= n;
+    c->local_consumed += (uint32_t)n;
+    c->local_window = c->local_window > (uint32_t)n ? c->local_window - (uint32_t)n : 0;
+    if (c->local_window <= CSSH_LOCAL_WINDOW / 2) {
+        Buf b;
+        b.init();
+        b.put_u8(SSH_MSG_CHANNEL_WINDOW_ADJUST);
+        b.put_u32(c->remote_id);
+        b.put_u32(c->local_consumed);
+        c->local_window += c->local_consumed;
+        c->local_consumed = 0;
+        int rc = tr->send_packet( b.data, b.len);
+        b.free();
+        if (rc != 0)
+            return -1;
+    }
+    return 0;
+}
+    int send(Buf *pkt) {
+    if (this->tr->verbose && pkt->len > 0) {
+        char hex[193];
+        size_t show = pkt->len < 64 ? pkt->len : 64;
+        cssh_hex(pkt->data, show, hex);
+        fprintf(stderr, "debug: sftp send type=%d len=%zu hex=%s\n", pkt->data[0], pkt->len, hex);
+    }
+    Buf wire;
+    wire.init();
+    wire.put_u32((uint32_t)pkt->len);
+    wire.put(pkt->data, pkt->len);
+    int rc = chan_send_data(this->tr, this->chan, wire.data, wire.len);
+    wire.free();
+    return rc;
+}
+    int recv(Buf *out) {
+    out->reset();
+    unsigned char lenb[4];
+    if (this->chan_read(lenb, 4) != 0)
+        return -1;
+    uint32_t len = ((uint32_t)lenb[0] << 24) | ((uint32_t)lenb[1] << 16) | ((uint32_t)lenb[2] << 8) | (uint32_t)lenb[3];
+    if (len == 0 || len > 400000)
+        return tr_fail(this->tr, "invalid sftp packet length %u", len);
+    out->reserve(len);
+    out->len = len;
+    if (this->chan_read(out->data, len) != 0)
+        return -1;
+    out->data[len] = 0;
+    return 0;
+}
+    int request(Buf *req, uint32_t id, Buf *resp) {
+    if (this->send(req) != 0)
+        return -1;
+    if (this->recv(resp) != 0)
+        return -1;
+    Rd r;
+    r.init(resp->data, resp->len);
+    int type = r.u8();
+    uint32_t rid = r.u32();
+    if (r.err || rid != id)
+        return tr_fail(this->tr, "sftp response id mismatch (got %u, expected %u)", rid, id);
+    return type;
+}
+    int init() {
+    Buf req;
+    req.init();
+    req.put_u8(SFTP_FXP_INIT);
+    req.put_u32(3);
+    int rc = this->send(&req);
+    req.free();
+    if (rc != 0)
+        return -1;
+    Buf resp;
+    resp.init();
+    if (this->recv(&resp) != 0) {
+        resp.free();
+        return -1;
+    }
+    Rd r;
+    r.init(resp.data, resp.len);
+    int type = r.u8();
+    uint32_t ver = r.u32();
+    resp.free();
+    if (type != SFTP_FXP_VERSION || r.err)
+        return tr_fail(this->tr, "sftp server did not send VERSION");
+    if (ver < 3)
+        return tr_fail(this->tr, "sftp server version %u is older than 3", ver);
+    return 0;
+}
+    int open(const char *path, uint32_t pflags, Buf *handle) {
+    uint32_t id = this->next_id++;
+    Buf req;
+    req.init();
+    req.put_u8(SFTP_FXP_OPEN);
+    req.put_u32(id);
+    req.put_sstr(path);
+    req.put_u32(pflags);
+    req.put_u32(0);
+    Buf resp;
+    resp.init();
+    int type = this->request(&req, id, &resp);
+    req.free();
+    if (type < 0) {
+        resp.free();
+        return -1;
+    }
+    Rd r;
+    r.init(resp.data, resp.len);
+    r.u8();
+    r.u32();
+    if (type == SFTP_FXP_HANDLE) {
+        CPLUS_NULLABLE const unsigned char *h = NULL;
+        size_t hl = 0;
+        if (!r.str(&h, &hl)) {
+            resp.free();
+            return tr_fail(this->tr, "malformed sftp HANDLE");
+        }
+        handle->reset();
+        handle->put(h, hl);
+        resp.free();
+        return 0;
+    }
+    uint32_t code = r.u32();
+    char text[64];
+    char msg[128];
+    msg[0] = 0;
+    r.cstr(msg, sizeof(msg));
+    sftp_status_text(code, text, sizeof(text));
+    int rc = tr_fail(this->tr, "sftp open %s: %s%s%s", path, text, msg[0] ? ": " : "", msg);
+    resp.free();
+    return rc;
+}
+    int close_handle(const Buf *handle) {
+    uint32_t id = this->next_id++;
+    Buf req;
+    req.init();
+    req.put_u8(SFTP_FXP_CLOSE);
+    req.put_u32(id);
+    req.put_str(handle->data, handle->len);
+    Buf resp;
+    resp.init();
+    int type = this->request(&req, id, &resp);
+    req.free();
+    if (type < 0) {
+        resp.free();
+        return -1;
+    }
+    if (type == SFTP_FXP_STATUS) {
+        Rd r;
+        r.init(resp.data, resp.len);
+        r.u8();
+        r.u32();
+        uint32_t code = r.u32();
+        if (code != 0) {
+            resp.free();
+            return tr_fail(this->tr, "sftp close: status %u", code);
+        }
+    }
+    resp.free();
+    return 0;
+}
+    int read_chunk(const Buf *handle, uint64_t offset, unsigned char *buf, size_t want) {
+    uint32_t id = this->next_id++;
+    Buf req;
+    req.init();
+    req.put_u8(SFTP_FXP_READ);
+    req.put_u32(id);
+    req.put_str(handle->data, handle->len);
+    req.put_u64(offset);
+    req.put_u32((uint32_t)want);
+    Buf resp;
+    resp.init();
+    int type = this->request(&req, id, &resp);
+    req.free();
+    if (type < 0) {
+        resp.free();
+        return -1;
+    }
+    Rd r;
+    r.init(resp.data, resp.len);
+    r.u8();
+    r.u32();
+    if (type == SFTP_FXP_DATA) {
+        CPLUS_NULLABLE const unsigned char *d = NULL;
+        size_t dl = 0;
+        if (!r.str(&d, &dl) || dl > want) {
+            resp.free();
+            return tr_fail(this->tr, "malformed sftp DATA");
+        }
+        if (d == NULL) {
+            resp.free();
+            return tr_fail(this->tr, "malformed sftp DATA");
+        }
+        memcpy(buf, d, dl);
+        resp.free();
+        return (int)dl;
+    }
+    if (type == SFTP_FXP_STATUS) {
+        uint32_t code = r.u32();
+        resp.free();
+        if (code == 1)
+            return 0;
+        return tr_fail(this->tr, "sftp read failed: status %u", code);
+    }
+    resp.free();
+    return tr_fail(this->tr, "unexpected sftp response %d to READ", type);
+}
+    int write_chunk(const Buf *handle, uint64_t offset, const unsigned char *data, size_t len) {
+    uint32_t id = this->next_id++;
+    Buf req;
+    req.init();
+    req.put_u8(SFTP_FXP_WRITE);
+    req.put_u32(id);
+    req.put_str(handle->data, handle->len);
+    req.put_u64(offset);
+    req.put_str(data, len);
+    Buf resp;
+    resp.init();
+    int type = this->request(&req, id, &resp);
+    req.free();
+    if (type < 0) {
+        resp.free();
+        return -1;
+    }
+    if (type != SFTP_FXP_STATUS) {
+        resp.free();
+        return tr_fail(this->tr, "unexpected sftp response %d to WRITE", type);
+    }
+    Rd r;
+    r.init(resp.data, resp.len);
+    r.u8();
+    r.u32();
+    uint32_t code = r.u32();
+    resp.free();
+    if (code != 0)
+        return tr_fail(this->tr, "sftp write failed: status %u", code);
+    return 0;
+}
+    int write_all(const Buf *handle, const unsigned char *data, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        size_t chunk = len - off;
+        if (chunk > 32768u)
+            chunk = 32768u;
+        if (this->write_chunk(handle, (uint64_t)off, data + off, chunk) != 0)
+            return -1;
+        off += chunk;
+    }
+    return 0;
+}
+    int read_all(const Buf *handle, Buf *out) {
+    unsigned char tmp[32768];
+    uint64_t off = 0;
+    while (1) {
+        int n = this->read_chunk(handle, off, tmp, sizeof(tmp));
+        if (n < 0)
+            return -1;
+        if (n == 0)
+            return 0;
+        out->put(tmp, (size_t)n);
+        off += (uint64_t)n;
+    }
+}
+    int stat_path(const char *path, int follow, CsSftpStat *st) {
+    st->reset();
+    uint32_t id = this->next_id++;
+    Buf req;
+    req.init();
+    req.put_u8(follow ? SFTP_FXP_STAT : SFTP_FXP_LSTAT);
+    req.put_u32(id);
+    req.put_sstr(path);
+    Buf resp;
+    resp.init();
+    int type = this->request(&req, id, &resp);
+    req.free();
+    if (type < 0) {
+        resp.free();
+        return -1;
+    }
+    Rd r;
+    r.init(resp.data, resp.len);
+    r.u8();
+    r.u32();
+    if (type == SFTP_FXP_ATTRS) {
+        st.parse(&r);
+        resp.free();
+        return 0;
+    }
+    if (type == SFTP_FXP_STATUS) {
+        uint32_t code = r.u32();
+        resp.free();
+        return tr_fail(this->tr, "sftp stat %s: status %u", path, code);
+    }
+    resp.free();
+    return tr_fail(this->tr, "unexpected sftp response %d to stat", type);
+}
+    int mkdir_path(const char *path) {
+    uint32_t id = this->next_id++;
+    Buf req;
+    req.init();
+    req.put_u8(SFTP_FXP_MKDIR);
+    req.put_u32(id);
+    req.put_sstr(path);
+    req.put_u32(0);
+    Buf resp;
+    resp.init();
+    int type = this->request(&req, id, &resp);
+    req.free();
+    int rc = 0;
+    if (type < 0) {
+        rc = -1;
+    } else if (type == SFTP_FXP_STATUS) {
+        Rd r;
+        r.init(resp.data, resp.len);
+        r.u8();
+        r.u32();
+        uint32_t code = r.u32();
+        char text[64];
+        sftp_status_text(code, text, sizeof(text));
+        if (code != 0)
+            rc = tr_fail(this->tr, "sftp mkdir %s: %s", path, text);
+    } else {
+        rc = tr_fail(this->tr, "unexpected sftp response %d to mkdir", type);
+    }
+    resp.free();
+    return rc;
+}
+    int simple_op(int op, const char *path, const char *arg2, const char *label) {
+    uint32_t id = this->next_id++;
+    Buf req;
+    req.init();
+    req.put_u8(op);
+    req.put_u32(id);
+    req.put_sstr(path);
+    if (op == SFTP_FXP_MKDIR)
+        req.put_u32(0);
+    if (arg2 != NULL)
+        req.put_sstr(arg2);
+    Buf resp;
+    resp.init();
+    int type = this->request(&req, id, &resp);
+    req.free();
+    int rc = 0;
+    if (type < 0) {
+        rc = -1;
+    } else if (type == SFTP_FXP_STATUS) {
+        Rd r;
+        r.init(resp.data, resp.len);
+        r.u8();
+        r.u32();
+        uint32_t code = r.u32();
+        char text[64];
+        sftp_status_text(code, text, sizeof(text));
+        if (code != 0)
+            rc = tr_fail(this->tr, "sftp %s %s: %s", label, path, text);
+    } else {
+        rc = tr_fail(this->tr, "unexpected sftp response %d to %s", type, label);
+    }
+    resp.free();
+    return rc;
+}
+    int opendir(const char *path, Buf *handle) {
+    uint32_t id = this->next_id++;
+    Buf req;
+    req.init();
+    req.put_u8(SFTP_FXP_OPENDIR);
+    req.put_u32(id);
+    req.put_sstr(path);
+    Buf resp;
+    resp.init();
+    int type = this->request(&req, id, &resp);
+    req.free();
+    if (type < 0) {
+        resp.free();
+        return -1;
+    }
+    Rd r;
+    r.init(resp.data, resp.len);
+    r.u8();
+    r.u32();
+    if (type == SFTP_FXP_HANDLE) {
+        CPLUS_NULLABLE const unsigned char *h = NULL;
+        size_t hl = 0;
+        if (!r.str(&h, &hl)) {
+            resp.free();
+            return tr_fail(this->tr, "malformed sftp HANDLE");
+        }
+        handle->reset();
+        handle->put(h, hl);
+        resp.free();
+        return 0;
+    }
+    uint32_t code = r.u32();
+    char text[64];
+    sftp_status_text(code, text, sizeof(text));
+    int rc = tr_fail(this->tr, "sftp opendir %s: %s", path, text);
+    resp.free();
+    return rc;
+}
+    int list_dir(const char *path, Buf *text_out, int *count_out) {
+    Buf handle;
+    handle.init();
+    if (this->opendir(path, &handle) != 0) {
+        handle.free();
+        return -1;
+    }
+    int count = 0;
+    while (1) {
+        uint32_t id = this->next_id++;
+        Buf req;
+        req.init();
+        req.put_u8(SFTP_FXP_READDIR);
+        req.put_u32(id);
+        req.put_str(handle.data, handle.len);
+        Buf resp;
+        resp.init();
+        int type = this->request(&req, id, &resp);
+        req.free();
+        if (type < 0) {
+            resp.free();
+            this->close_handle(&handle);
+            handle.free();
+            return -1;
+        }
+        Rd r;
+        r.init(resp.data, resp.len);
+        r.u8();
+        r.u32();
+        if (type == SFTP_FXP_STATUS) {
+            uint32_t code = r.u32();
+            resp.free();
+            if (code == 1)
+                break;
+            this->close_handle(&handle);
+            handle.free();
+            return tr_fail(this->tr, "sftp readdir %s: status %u", path, code);
+        }
+        if (type != SFTP_FXP_NAME) {
+            resp.free();
+            this->close_handle(&handle);
+            handle.free();
+            return tr_fail(this->tr, "unexpected sftp response %d to readdir", type);
+        }
+        uint32_t cnt = r.u32();
+        for (uint32_t i = 0; i < cnt && !r.err; i++) {
+            CPLUS_NULLABLE const unsigned char *name = NULL;
+            size_t nl = 0;
+            CPLUS_NULLABLE const unsigned char *longname = NULL;
+            size_t ll = 0;
+            if (!r.str(&name, &nl) || !r.str(&longname, &ll))
+                break;
+            CsSftpStat st;
+            st.reset();
+            st.parse(&r);
+            char mode[11];
+            uint32_t p = st.have_perms ? st.perms : 0;
+            mode[0] = (p & 040000u) ? 'd' : '-';
+            mode[1] = (p & 0400u) ? 'r' : '-';
+            mode[2] = (p & 0200u) ? 'w' : '-';
+            mode[3] = (p & 0100u) ? 'x' : '-';
+            mode[4] = (p & 0040u) ? 'r' : '-';
+            mode[5] = (p & 0020u) ? 'w' : '-';
+            mode[6] = (p & 0010u) ? 'x' : '-';
+            mode[7] = (p & 0004u) ? 'r' : '-';
+            mode[8] = (p & 0002u) ? 'w' : '-';
+            mode[9] = (p & 0001u) ? 'x' : '-';
+            mode[10] = 0;
+            text_out->putf("%s %10llu %s\n", mode, (unsigned long long)st.size, name);
+            count++;
+        }
+        resp.free();
+    }
+    this->close_handle(&handle);
+    handle.free();
+    *count_out = count;
+    return 0;
+}
+};
+
+class CsSftpStat {
+public:
+    uint64_t size;
+    uint32_t perms;
+    uint32_t mtime;
+    uint64_t uid;
+    uint64_t gid;
+    int have_perms;
+    int have_mtime;
+
+    CsSftpStat() {
+        this->reset();
+    }
+
+    void reset() {
+        this->size = 0;
+        this->perms = 0;
+        this->mtime = 0;
+        this->uid = 0;
+        this->gid = 0;
+        this->have_perms = 0;
+        this->have_mtime = 0;
+    }
+
+    void parse(Rd *r) {
+    uint32_t flags = r->u32();
+    if (flags & 0x00000001u)
+        this->size = r->u64();
+    if (flags & 0x00000002u) {
+        this->uid = r->u32();
+        this->gid = r->u32();
+    }
+    if (flags & 0x00000004u) {
+        this->perms = r->u32();
+        this->have_perms = 1;
+    }
+    if (flags & 0x00000008u) {
+        this->mtime = r->u32();
+        (void)r->u32();
+        this->have_mtime = 1;
+    }
+    if (flags & 0x80000000u) {
+        uint32_t cnt = r->u32();
+        for (uint32_t i = 0; i < cnt && !r->err; i++) {
+            CPLUS_NULLABLE const unsigned char *t = NULL;
+            size_t tl = 0;
+            CPLUS_NULLABLE const unsigned char *d = NULL;
+            size_t dl = 0;
+            r->str(&t, &tl);
+            r->str(&d, &dl);
+        }
+    }
+}
+};
+
+
+
+
+
+
+
+static void sftp_status_text(uint32_t code, char *out, size_t cap) {
+    switch (code) {
+    case 0:
+        cssh_strlcpy(out, "ok", cap);
+        break;
+    case 1:
+        cssh_strlcpy(out, "end of file", cap);
+        break;
+    case 2:
+        cssh_strlcpy(out, "no such file", cap);
+        break;
+    case 3:
+        cssh_strlcpy(out, "permission denied", cap);
+        break;
+    default:
+        cssh_strlcpy(out, "failure", cap);
+        break;
+    }
+}
+
+/* Sends a request and waits for the response with the matching id; verifies id. */
+
+
+/* Parses an attrs structure from the reader. */
+
+
+
+
+
+
+
+
+/* Reads up to want bytes at offset. Returns byte count (0 = EOF) or -1. */
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+/* Lists a directory as "mode size mtime name" lines. Returns 0 or -1. */
+
+
+#endif

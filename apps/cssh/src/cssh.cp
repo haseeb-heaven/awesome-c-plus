@@ -105,8 +105,9 @@ static int tty_enter_raw(int fd, struct termios *saved) {
     return tcsetattr(fd, TCSAFLUSH, &raw);
 }
 
-struct CsCli {
-    struct CsOptions o;
+class CsCli {
+public:
+    CsOptions o;
     int help;
     int version;
     int selftest;
@@ -120,24 +121,41 @@ struct CsCli {
     char sftp_op[32];
     char sftp_a1[1024];
     char sftp_a2[1024];
-};
 
-static int parse_dest(struct CsCli *cli) {
-    char tmp[512];
-    cssh_strlcpy(tmp, cli->dest, sizeof(tmp));
-    char *at = strchr(tmp, '@');
-    if (at != NULL) {
-        *at = 0;
-        cssh_strlcpy(cli->user_part, tmp, sizeof(cli->user_part));
-        cli->have_user_part = 1;
-        cssh_strlcpy(cli->o.host_arg, at + 1, sizeof(cli->o.host_arg));
-    } else {
-        cssh_strlcpy(cli->o.host_arg, tmp, sizeof(cli->o.host_arg));
+    CsCli() {
+        this->help = 0;
+        this->version = 0;
+        this->selftest = 0;
+        this->quiet = 0;
+        this->dest[0] = 0;
+        this->have_dest = 0;
+        this->user_part[0] = 0;
+        this->have_user_part = 0;
+        this->command[0] = 0;
+        this->have_command = 0;
+        this->sftp_op[0] = 0;
+        this->sftp_a1[0] = 0;
+        this->sftp_a2[0] = 0;
+        this->o.defaults();
     }
-    if (cli->o.host_arg[0] == 0)
-        return -1;
-    return 0;
-}
+
+    int parse_dest() {
+        char tmp[512];
+        cssh_strlcpy(tmp, this->dest, sizeof(tmp));
+        char *at = strchr(tmp, '@');
+        if (at != NULL) {
+            *at = 0;
+            cssh_strlcpy(this->user_part, tmp, sizeof(this->user_part));
+            this->have_user_part = 1;
+            cssh_strlcpy(this->o.host_arg, at + 1, sizeof(this->o.host_arg));
+        } else {
+            cssh_strlcpy(this->o.host_arg, tmp, sizeof(this->o.host_arg));
+        }
+        if (this->o.host_arg[0] == 0)
+            return -1;
+        return 0;
+    }
+};
 
 /* Splits a ProxyJump spec "[user@]host[:port]". */
 static int parse_jump(const char *spec, char *user, size_t ucap, char *host, size_t hcap, int *port) {
@@ -174,12 +192,11 @@ static int parse_jump(const char *spec, char *user, size_t ucap, char *host, siz
     return 0;
 }
 
-static int open_transport_chain(struct CsOptions *o, const char *password, int have_password,
-                                struct CsTransport **out_tr, struct CsTransport **out_proxy, char *method,
+static int open_transport_chain(CsOptions *o, const char *password, int have_password,
+                                void **out_tr, void **out_proxy, char *method,
                                 size_t method_cap) {
-    *out_proxy = NULL;
-    struct CsVerifyCtx verify;
-    memset(&verify, 0, sizeof(verify));
+    CsVerifyCtx verify;
+    verify.reset();
     verify.host = o->hostname;
     verify.port = o->port;
     verify.known_hosts = o->known_hosts;
@@ -187,11 +204,11 @@ static int open_transport_chain(struct CsOptions *o, const char *password, int h
     verify.hash_known_hosts = o->hash_known_hosts;
 
     if (!o->has_proxy_jump) {
-        struct CsTransport *tr = (struct CsTransport *)cssh_xmalloc(sizeof(struct CsTransport));
-        tr_init(tr, o->verbose);
+        CsTransport *tr = (CsTransport *)cssh_xmalloc(sizeof(CsTransport));
+        tr->init( o->verbose);
         if (cs_connect_transport(tr, o->hostname, o->port, o->connect_timeout, &verify) != 0) {
             fprintf(stderr, "cssh: %s\n", tr->err);
-            tr_free(tr);
+            tr->free();
             free(tr);
             return 255;
         }
@@ -201,11 +218,11 @@ static int open_transport_chain(struct CsOptions *o, const char *password, int h
             fprintf(stderr, "Warning: host key for %s:%d accepted without recording (StrictHostKeyChecking=no)\n", o->hostname, o->port);
         if (cs_userauth(tr, o, password, have_password, method, method_cap) != 0) {
             fprintf(stderr, "cssh: %s\n", tr->err);
-            tr_free(tr);
+            tr->free();
             free(tr);
             return 255;
         }
-        *out_tr = tr;
+        *(CsTransport **)out_tr = tr;
         return 0;
     }
 
@@ -235,9 +252,9 @@ static int open_transport_chain(struct CsOptions *o, const char *password, int h
         fprintf(stderr, "cssh: empty ProxyJump specification\n");
         return 255;
     }
-    struct CsTransport *CPLUS_NULLABLE prev = NULL;
+    CsTransport *CPLUS_NULLABLE prev = NULL;
     uint32_t prev_chan = 0;
-    struct CsTransport *CPLUS_NULLABLE first = NULL;
+    CsTransport *CPLUS_NULLABLE first = NULL;
     for (int i = 0; i < nhops; i++) {
         char juser[64];
         char jhost[256];
@@ -246,22 +263,22 @@ static int open_transport_chain(struct CsOptions *o, const char *password, int h
             fprintf(stderr, "cssh: invalid ProxyJump hop: %s\n", hops[i]);
             return 255;
         }
-        struct CsVerifyCtx jv;
-        memset(&jv, 0, sizeof(jv));
+        CsVerifyCtx jv;
+        jv.reset();
         jv.host = jhost;
         jv.port = jport;
         jv.known_hosts = o->known_hosts;
         jv.strict = o->strict;
         jv.hash_known_hosts = o->hash_known_hosts;
-        struct CsOptions jo = *o;
+        CsOptions jo = *o;
         if (juser[0] != 0)
             cssh_strlcpy(jo.user, juser, sizeof(jo.user));
         if (i == 0) {
-            struct CsTransport *tr = (struct CsTransport *)cssh_xmalloc(sizeof(struct CsTransport));
-            tr_init(tr, o->verbose);
+            CsTransport *tr = (CsTransport *)cssh_xmalloc(sizeof(CsTransport));
+            tr->init( o->verbose);
             if (cs_connect_transport(tr, jhost, jport, o->connect_timeout, &jv) != 0) {
                 fprintf(stderr, "cssh: %s\n", tr->err);
-                tr_free(tr);
+                tr->free();
                 free(tr);
                 return 255;
             }
@@ -269,7 +286,7 @@ static int open_transport_chain(struct CsOptions *o, const char *password, int h
                 fprintf(stderr, "Warning: Permanently added host key for %s:%d to %s\n", jhost, jport, o->known_hosts);
             if (cs_userauth(tr, &jo, password, have_password, method, method_cap) != 0) {
                 fprintf(stderr, "cssh: jump host: %s\n", tr->err);
-                tr_free(tr);
+                tr->free();
                 free(tr);
                 return 255;
             }
@@ -280,8 +297,8 @@ static int open_transport_chain(struct CsOptions *o, const char *password, int h
                 fprintf(stderr, "cssh: proxy chain is broken\n");
                 return 255;
             }
-            struct CsTransport *tr = (struct CsTransport *)cssh_xmalloc(sizeof(struct CsTransport));
-            tr_init(tr, o->verbose);
+            CsTransport *tr = (CsTransport *)cssh_xmalloc(sizeof(CsTransport));
+            tr->init( o->verbose);
             tr->st.kind = CS_STREAM_CHANNEL;
             tr->st.outer = prev;
             tr->st.chan = prev_chan;
@@ -289,11 +306,11 @@ static int open_transport_chain(struct CsOptions *o, const char *password, int h
             uint32_t next_chan = 0;
             if (cs_open_direct_tcpip(prev, jhost, jport, &next_chan) != 0) {
                 fprintf(stderr, "cssh: proxy jump: %s\n", prev->err);
-                tr_free(tr);
+                tr->free();
                 free(tr);
                 return 255;
             }
-            if (tr_version_exchange(tr) != 0 || tr_kex(tr, &jv) != 0) {
+            if (tr->version_exchange() != 0 || tr->kex( &jv) != 0) {
                 fprintf(stderr, "cssh: %s\n", tr->err);
                 return 255;
             }
@@ -310,12 +327,12 @@ static int open_transport_chain(struct CsOptions *o, const char *password, int h
         fprintf(stderr, "cssh: proxy chain is broken\n");
         return 255;
     }
-    struct CsTransport *tr = (struct CsTransport *)cssh_xmalloc(sizeof(struct CsTransport));
-    tr_init(tr, o->verbose);
+    CsTransport *tr = (CsTransport *)cssh_xmalloc(sizeof(CsTransport));
+    tr->init( o->verbose);
     uint32_t fchan = 0;
     if (cs_open_direct_tcpip(prev, o->hostname, o->port, &fchan) != 0) {
         fprintf(stderr, "cssh: proxy jump: %s\n", prev->err);
-        tr_free(tr);
+        tr->free();
         free(tr);
         return 255;
     }
@@ -323,7 +340,7 @@ static int open_transport_chain(struct CsOptions *o, const char *password, int h
     tr->st.outer = prev;
     tr->st.chan = fchan;
     tr->st.fd = -1;
-    if (tr_version_exchange(tr) != 0 || tr_kex(tr, &verify) != 0) {
+    if (tr->version_exchange() != 0 || tr->kex( &verify) != 0) {
         fprintf(stderr, "cssh: %s\n", tr->err);
         return 255;
     }
@@ -333,19 +350,19 @@ static int open_transport_chain(struct CsOptions *o, const char *password, int h
         fprintf(stderr, "cssh: %s\n", tr->err);
         return 255;
     }
-    *out_tr = tr;
-    *out_proxy = first;
+    *(CsTransport **)out_tr = tr;
+    *(CsTransport **)out_proxy = first;
     return 0;
 }
 
 /* Runs an interactive shell or a remote command on an open channel. */
-static int run_session(struct CsTransport *tr, struct CsOptions *o, const char *command, int have_cmd) {
+static int run_session(CsTransport *tr, CsOptions *o, const char *command, int have_cmd) {
     uint32_t chan = 0;
     if (cs_open_session(tr, &chan) != 0) {
         fprintf(stderr, "cssh: %s\n", tr->err);
         return 255;
     }
-    struct CsChan *c = &tr->chans[chan];
+    CsChan *c = &tr->chans[chan];
     int use_pty = 0;
     if (o->tty_mode == 1)
         use_pty = 1;
@@ -393,16 +410,18 @@ static int run_session(struct CsTransport *tr, struct CsOptions *o, const char *
     while (1) {
         if (c->rx.len > 0) {
             write_all_fd(1, c->rx.data, c->rx.len);
-            buf_reset(&c->rx);
+            Buf *rxp = &c->rx;
+            rxp->reset();
         }
         if (c->rx_err.len > 0) {
             write_all_fd(2, c->rx_err.data, c->rx_err.len);
-            buf_reset(&c->rx_err);
+            Buf *erp = &c->rx_err;
+            erp->reset();
         }
         if (c->got_close)
             break;
-        if (tr_stream_has_buffered(tr)) {
-            int bprc = tr_pump_once(tr, 0);
+        if (tr->stream_has_buffered()) {
+            int bprc = tr->pump_once( 0);
             if (bprc < 0) {
                 fprintf(stderr, "cssh: %s\n", tr->err);
                 code = 255;
@@ -430,7 +449,7 @@ static int run_session(struct CsTransport *tr, struct CsOptions *o, const char *
             nfds++;
         }
         int sock_idx = nfds;
-        pfds[nfds].fd = tr_poll_fd(tr);
+        pfds[nfds].fd = tr->poll_fd();
         pfds[nfds].events = POLLIN;
         pfds[nfds].revents = 0;
         nfds++;
@@ -443,7 +462,7 @@ static int run_session(struct CsTransport *tr, struct CsOptions *o, const char *
             break;
         }
         if (pfds[sock_idx].revents & (POLLIN | POLLHUP | POLLERR)) {
-            int prc = tr_pump_once(tr, 0);
+            int prc = tr->pump_once( 0);
             if (prc < 0) {
                 fprintf(stderr, "cssh: %s\n", tr->err);
                 code = 255;
@@ -454,27 +473,29 @@ static int run_session(struct CsTransport *tr, struct CsOptions *o, const char *
             unsigned char buf[16384];
             ssize_t n = read(0, buf, sizeof(buf));
             if (n > 0) {
-                if (chan_send_data(tr, chan, buf, (size_t)n) != 0) {
+                if (tr->send_data( chan, buf, (size_t)n) != 0) {
                     fprintf(stderr, "cssh: %s\n", tr->err);
                     code = 255;
                     break;
                 }
             } else if (n == 0) {
-                chan_send_eof(tr, chan);
+                tr->send_eof( chan);
                 stdin_open = 0;
             } else if (errno != EINTR && errno != EAGAIN) {
-                chan_send_eof(tr, chan);
+                tr->send_eof( chan);
                 stdin_open = 0;
             }
         }
     }
     if (c->rx.len > 0) {
         write_all_fd(1, c->rx.data, c->rx.len);
-        buf_reset(&c->rx);
+        Buf *rxp2 = &c->rx;
+        rxp2->reset();
     }
     if (c->rx_err.len > 0) {
         write_all_fd(2, c->rx_err.data, c->rx_err.len);
-        buf_reset(&c->rx_err);
+        Buf *erp2 = &c->rx_err;
+        erp2->reset();
     }
     if (raw)
         tcsetattr(0, TCSAFLUSH, &saved);
@@ -492,20 +513,20 @@ static const char *base_name(const char *path) {
     return slash != NULL ? slash + 1 : path;
 }
 
-static int sftp_download(struct CsSftp *s, const char *remote, const char *local, int quiet) {
-    struct Buf handle;
-    buf_init(&handle);
-    if (sftp_open(s, remote, SFTP_FXF_READ, &handle) != 0) {
-        buf_free(&handle);
+static int sftp_download(CsSftp *s, const char *remote, const char *local, int quiet) {
+    Buf handle;
+    handle.init();
+    if (s->open(remote, SFTP_FXF_READ, &handle) != 0) {
+        handle.free();
         return -1;
     }
-    struct Buf data;
-    buf_init(&data);
-    int rc = sftp_read_all(s, &handle, &data);
-    sftp_close_handle(s, &handle);
-    buf_free(&handle);
+    Buf data;
+    data.init();
+    int rc = s->read_all(&handle, &data);
+    s->close_handle(&handle);
+    handle.free();
     if (rc != 0) {
-        buf_free(&data);
+        data.free();
         return -1;
     }
     char local_path[1024];
@@ -523,28 +544,28 @@ static int sftp_download(struct CsSftp *s, const char *remote, const char *local
     FILE *f = fopen(local_path, "wb");
     if (f == NULL) {
         fprintf(stderr, "cssh: cannot create %s: %s\n", local_path, strerror(errno));
-        buf_free(&data);
+        data.free();
         return -1;
     }
     size_t wrote = data.len > 0 ? fwrite(data.data, 1, data.len, f) : 0;
     int bad = fclose(f) != 0 || wrote != data.len;
     if (bad) {
         fprintf(stderr, "cssh: failed writing %s: %s\n", local_path, strerror(errno));
-        buf_free(&data);
+        data.free();
         return -1;
     }
     if (!quiet)
         fprintf(stderr, "%s -> %s (%zu bytes)\n", remote, local_path, data.len);
-    buf_free(&data);
+    data.free();
     return 0;
 }
 
-static int sftp_upload(struct CsSftp *s, const char *local, const char *remote, int quiet) {
-    struct Buf data;
-    buf_init(&data);
+static int sftp_upload(CsSftp *s, const char *local, const char *remote, int quiet) {
+    Buf data;
+    data.init();
     if (cssh_read_file(local, &data) != 0) {
         fprintf(stderr, "cssh: cannot read %s: %s\n", local, strerror(errno));
-        buf_free(&data);
+        data.free();
         return -1;
     }
     char remote_path[1024];
@@ -552,27 +573,27 @@ static int sftp_upload(struct CsSftp *s, const char *local, const char *remote, 
         cssh_strlcpy(remote_path, base_name(local), sizeof(remote_path));
     else
         cssh_strlcpy(remote_path, remote, sizeof(remote_path));
-    struct Buf handle;
-    buf_init(&handle);
-    if (sftp_open(s, remote_path, SFTP_FXF_WRITE | SFTP_FXF_CREAT | SFTP_FXF_TRUNC, &handle) != 0) {
-        buf_free(&handle);
-        buf_free(&data);
+    Buf handle;
+    handle.init();
+    if (s->open(remote_path, SFTP_FXF_WRITE | SFTP_FXF_CREAT | SFTP_FXF_TRUNC, &handle) != 0) {
+        handle.free();
+        data.free();
         return -1;
     }
-    int rc = sftp_write_all(s, &handle, data.data, data.len);
-    sftp_close_handle(s, &handle);
-    buf_free(&handle);
+    int rc = s->write_all(&handle, data.data, data.len);
+    s->close_handle(&handle);
+    handle.free();
     if (rc != 0) {
-        buf_free(&data);
+        data.free();
         return -1;
     }
     if (!quiet)
         fprintf(stderr, "%s -> %s (%zu bytes)\n", local, remote_path, data.len);
-    buf_free(&data);
+    data.free();
     return 0;
 }
 
-static int run_sftp(struct CsTransport *tr, const struct CsCli *cli) {
+static int run_sftp(CsTransport *tr, const CsCli *cli) {
     uint32_t chan = 0;
     if (cs_open_session(tr, &chan) != 0) {
         fprintf(stderr, "cssh: %s\n", tr->err);
@@ -587,11 +608,9 @@ static int run_sftp(struct CsTransport *tr, const struct CsCli *cli) {
         fprintf(stderr, "cssh: server refused sftp subsystem\n");
         return 255;
     }
-    struct CsSftp s;
-    s.tr = tr;
-    s.chan = chan;
-    s.next_id = 1;
-    if (sftp_init(&s) != 0) {
+    CsSftp s;
+    s.setup(tr, chan);
+    if (s.init() != 0) {
         fprintf(stderr, "cssh: %s\n", tr->err);
         return 1;
     }
@@ -602,24 +621,24 @@ static int run_sftp(struct CsTransport *tr, const struct CsCli *cli) {
     int failed = 0;
     if (strcmp(op, "ls") == 0) {
         const char *path = a1[0] ? a1 : ".";
-        struct Buf text;
-        buf_init(&text);
+        Buf text;
+        text.init();
         int count = 0;
-        if (sftp_list_dir(&s, path, &text, &count) != 0) {
+        if (s.list_dir(path, &text, &count) != 0) {
             fprintf(stderr, "cssh: %s\n", tr->err);
-            buf_free(&text);
+            text.free();
             return 1;
         }
         if (text.len > 0)
             write_all_fd(1, text.data, text.len);
-        buf_free(&text);
+        text.free();
     } else if (strcmp(op, "stat") == 0) {
         if (a1[0] == 0) {
             fprintf(stderr, "cssh: sftp-stat needs a path\n");
             return 2;
         }
-        struct CsSftpStat st;
-        if (sftp_stat_path(&s, a1, 1, &st) != 0) {
+        CsSftpStat st;
+        if (s.stat_path(a1, 1, &st) != 0) {
             fprintf(stderr, "cssh: %s\n", tr->err);
             return 1;
         }
@@ -650,7 +669,7 @@ static int run_sftp(struct CsTransport *tr, const struct CsCli *cli) {
             return 2;
         }
         int code = strcmp(op, "mkdir") == 0 ? SFTP_FXP_MKDIR : (strcmp(op, "rm") == 0 ? SFTP_FXP_REMOVE : SFTP_FXP_RMDIR);
-        if (sftp_simple_op(&s, code, a1, NULL, op) != 0) {
+        if (s.simple_op(code, a1, NULL, op) != 0) {
             fprintf(stderr, "cssh: %s\n", tr->err);
             failed = 1;
         }
@@ -659,7 +678,7 @@ static int run_sftp(struct CsTransport *tr, const struct CsCli *cli) {
             fprintf(stderr, "cssh: sftp-rename needs <old> <new>\n");
             return 2;
         }
-        if (sftp_simple_op(&s, SFTP_FXP_RENAME, a1, a2, "rename") != 0) {
+        if (s.simple_op(SFTP_FXP_RENAME, a1, a2, "rename") != 0) {
             fprintf(stderr, "cssh: %s\n", tr->err);
             failed = 1;
         }
@@ -667,14 +686,13 @@ static int run_sftp(struct CsTransport *tr, const struct CsCli *cli) {
         fprintf(stderr, "cssh: unknown sftp operation: %s\n", op);
         return 2;
     }
-    chan_send_close(tr, chan);
+    tr->send_close( chan);
     return failed ? 1 : 0;
 }
 
 static int cssh_main(int argc, char **argv) {
-    struct CsCli cli;
-    memset(&cli, 0, sizeof(cli));
-    opts_defaults(&cli.o);
+    CsCli cli;
+    cli.o.defaults();
     int i = 1;
     while (i < argc) {
         const char *a = argv[i];
@@ -713,30 +731,30 @@ static int cssh_main(int argc, char **argv) {
             }
             const char *v = argv[++i];
             if (strcmp(a, "-p") == 0 || strcmp(a, "--port") == 0) {
-                opts_apply(&cli.o, "Port", v, 1);
+                cli.o.apply("Port", v, 1);
             } else if (strcmp(a, "-l") == 0 || strcmp(a, "--login") == 0) {
-                opts_apply(&cli.o, "User", v, 1);
+                cli.o.apply("User", v, 1);
             } else if (strcmp(a, "-i") == 0 || strcmp(a, "--identity") == 0) {
-                opts_add_identity(&cli.o, v);
+                cli.o.add_identity(v);
             } else if (strcmp(a, "-F") == 0 || strcmp(a, "--config") == 0) {
                 char exp[512];
                 cssh_expand_tilde(v, exp, sizeof(exp));
                 cssh_strlcpy(cli.o.config_file, exp, sizeof(cli.o.config_file));
                 cli.o.config_file_set = 1;
             } else if (strcmp(a, "-o") == 0 || strcmp(a, "--option") == 0) {
-                if (opts_apply_o(&cli.o, v) != 0) {
+                if (cli.o.apply_o(v) != 0) {
                     fprintf(stderr, "cssh: invalid -o option: %s\n", v);
                     return 2;
                 }
             } else if (strcmp(a, "-J") == 0 || strcmp(a, "--proxy-jump") == 0) {
-                opts_apply(&cli.o, "ProxyJump", v, 1);
+                cli.o.apply("ProxyJump", v, 1);
             } else if (strcmp(a, "--host") == 0) {
                 cssh_strlcpy(cli.dest, v, sizeof(cli.dest));
                 cli.have_dest = 1;
             } else if (strcmp(a, "--timeout") == 0) {
-                opts_apply(&cli.o, "ConnectTimeout", v, 1);
+                cli.o.apply("ConnectTimeout", v, 1);
             } else if (strcmp(a, "--known-hosts") == 0) {
-                opts_apply(&cli.o, "UserKnownHostsFile", v, 1);
+                cli.o.apply("UserKnownHostsFile", v, 1);
             }
         } else {
             fprintf(stderr, "cssh: unknown option %s (try --help)\n", a);
@@ -765,7 +783,7 @@ static int cssh_main(int argc, char **argv) {
         cli.have_dest = 1;
         i++;
     }
-    if (parse_dest(&cli) != 0) {
+    if (cli.parse_dest() != 0) {
         fprintf(stderr, "cssh: invalid destination: %s\n", cli.dest);
         return 2;
     }
@@ -811,7 +829,7 @@ static int cssh_main(int argc, char **argv) {
             cssh_strlcpy(cfgpath, cli.o.config_file, sizeof(cfgpath));
         else
             snprintf(cfgpath, sizeof(cfgpath), "%s/.ssh/config", cssh_home());
-        config_load(&cli.o, cfgpath, cli.o.host_arg);
+        cli.o.load_file(cfgpath, cli.o.host_arg);
     }
     if (cli.have_user_part) {
         /* an explicit user@host always beats User from the config */
@@ -822,7 +840,7 @@ static int cssh_main(int argc, char **argv) {
     if (cli.o.n_identities == 0 && !cli.o.identities_only) {
         char defid[512];
         snprintf(defid, sizeof(defid), "%s/.ssh/id_ed25519", cssh_home());
-        opts_add_identity(&cli.o, defid);
+        cli.o.add_identity(defid);
     }
 
     /* password sources: --password flag handled below, CSSH_PASSWORD env */
@@ -838,11 +856,11 @@ static int cssh_main(int argc, char **argv) {
         }
     }
 
-    struct CsTransport *CPLUS_NULLABLE tr = NULL;
-    struct CsTransport *CPLUS_NULLABLE proxy = NULL;
+    CsTransport *tr = NULL;
+    CsTransport *proxy = NULL;
     char method[32];
     method[0] = 0;
-    int rc = open_transport_chain(&cli.o, cli.o.have_password ? cli.o.user_password : NULL, cli.o.have_password, &tr, &proxy,
+    int rc = open_transport_chain(&cli.o, cli.o.have_password ? cli.o.user_password : NULL, cli.o.have_password, (void **)&tr, (void **)&proxy,
                                   method, sizeof(method));
     if (rc != 0)
         return rc;
@@ -855,11 +873,11 @@ static int cssh_main(int argc, char **argv) {
         exit_code = run_session(tr, &cli.o, cli.have_command ? cli.command : NULL, cli.have_command);
     if (cli.o.verbose)
         fprintf(stderr, "debug: exit status %d\n", exit_code);
-    chan_send_close(tr, 0);
-    tr_free(tr);
+    tr->send_close( 0);
+    tr->free();
     free(tr);
     if (proxy != NULL) {
-        tr_free(proxy);
+        proxy->free();
         free(proxy);
     }
     return exit_code;

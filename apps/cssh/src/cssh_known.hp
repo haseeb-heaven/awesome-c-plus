@@ -39,10 +39,10 @@ static int kh_pattern_matches(const char *field, size_t fieldlen, const char *ho
                     while (bar < restlen && rest[bar] != '|')
                         bar++;
                     if (bar < restlen) {
-                        struct Buf salt;
-                        struct Buf want;
-                        buf_init(&salt);
-                        buf_init(&want);
+                        Buf salt;
+                        Buf want;
+                        salt.init();
+                        want.init();
                         if (cssh_b64_decode(rest, bar, &salt) == 0 &&
                             cssh_b64_decode(rest + bar + 1, restlen - bar - 1, &want) == 0 &&
                             salt.len <= 64) {
@@ -51,8 +51,8 @@ static int kh_pattern_matches(const char *field, size_t fieldlen, const char *ho
                                 cs_ct_equal(mac, want.data, 20))
                                 matched = 1;
                         }
-                        buf_free(&salt);
-                        buf_free(&want);
+                        salt.free();
+                        want.free();
                     }
                 } else {
                     char *p = cssh_strndup(pat, n);
@@ -108,10 +108,10 @@ static char *kh_build_field(const char *hostkey, int hash) {
  * status: KH_STATUS_MATCH (key blob in found_blob), KH_STATUS_CHANGED (other key
  * type stored), KH_STATUS_NEW, KH_STATUS_ERROR. */
 static int kh_check_file(const char *path, const char *host, int port, const char *keytype,
-                         char *found_type, size_t found_type_cap, struct Buf *found_blob,
+                         char *found_type, size_t found_type_cap, Buf *found_blob,
                          int *status) {
     *status = KH_STATUS_NEW;
-    buf_reset(found_blob);
+    found_blob->reset();
     char hostkey[512];
     kh_host_key(host, port, hostkey, sizeof(hostkey));
     FILE *f = fopen(path, "rb");
