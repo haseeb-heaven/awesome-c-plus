@@ -35,7 +35,7 @@ __attribute__((export_name("cp_init"))) int cp_wasm_init(void) {
     if (!fb_init(&g_fb, W, H)) return 0;
     g_ready = 1;
     Game_render(g_game, &g_fb);
-    cp_flush_rgba(g_fb.px, W * H, g_rgba);
+    cp_flush_rgba(g_fb.pixels(), W * H, g_rgba);
     return W * H;
 }
 
@@ -91,7 +91,7 @@ __attribute__((export_name("cp_frame"))) void cp_wasm_frame(float dt, unsigned h
     Game_step(g_game, dt, inp);
     g_game->event_count = 0;
     Game_render(g_game, &g_fb);
-    cp_flush_rgba(g_fb.px, W * H, g_rgba);
+    cp_flush_rgba(g_fb.pixels(), W * H, g_rgba);
 }
 
 __attribute__((export_name("cp_fb"))) const uint8_t *cp_wasm_fb(void) { return g_rgba; }
