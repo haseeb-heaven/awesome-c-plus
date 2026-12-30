@@ -229,25 +229,29 @@ static inline void fb_text_shadow(Framebuffer *fb, int tx, int ty, const char *s
 static inline int fb_text_w(const char *s, int scale) { return (int)strlen(s) * 6 * scale; }
 
 static inline int fb_ppm(Framebuffer *fb, const char *path) {
-    int fw = fb->width(), fh = fb->height();
+    int w = fb->width(), h = fb->height();
     FILE *f = fopen(path, "wb");
     int ok = 1;
     if (!f) return 0;
-    if (fprintf(f, "P6\n%d %d\n255\n", fw, fh) < 0) ok = 0;
+    if (fprintf(f, "P6\n%d %d\n255\n", w, h) < 0) ok = 0;
     uint32_t *pix = fb->pixels();
-    string row = string("");
-    for (int yy = 0; yy < fh && ok; yy++) {
-        row.clear();
-        uint32_t *src = pix + (size_t)yy * (size_t)fw;
-        for (int xx = 0; xx < fw; xx++) {
-            uint32_t c = src[xx];
-            row.push_back((char)((c >> 16) & 255));
-            row.push_back((char)((c >> 8) & 255));
-            row.push_back((char)(c & 255));
+    unsigned char chunk[192];
+    for (int y = 0; y < h && ok; y++) {
+        uint32_t *src = pix + (size_t)y * (size_t)w;
+        int x = 0;
+        while (x < w) {
+            int n = w - x;
+            if (n > 64) n = 64;
+            for (int k = 0; k < n; k++) {
+                uint32_t c = src[x + k];
+                chunk[k * 3 + 0] = (unsigned char)((c >> 16) & 255);
+                chunk[k * 3 + 1] = (unsigned char)((c >> 8) & 255);
+                chunk[k * 3 + 2] = (unsigned char)(c & 255);
+            }
+            if (fwrite(chunk, 1, (size_t)n * 3, f) != (size_t)n * 3) ok = 0;
+            x += n;
         }
-        if (fwrite(row.c_str(), 1, row.size(), f) != row.size()) ok = 0;
     }
-    row.drop();
     fclose(f);
     return ok;
 }

@@ -12,6 +12,8 @@
 #endif
 
 #include <SDL3/SDL.h>
+#include <cplus/cplus.h>
+#include "stdlib/string.hp"
 
 #include <math.h>
 #include <stdbool.h>
@@ -43,12 +45,12 @@ static int wad_is_iwad(const u8 *wad, unsigned long n) {
     return memcmp(wad, "IWAD", 4) == 0 && memcmp(wad + 4, "PWAD", 4) != 0;
 }
 
-static const char *find_wad(int argc, char **argv, char *buf, size_t cap) {
+static string find_wad(int argc, char **argv) {
     for (int i = 1; i + 1 < argc; i++) {
-        if (strcmp(argv[i], "--wad") == 0) { return argv[i + 1]; }
+        if (strcmp(argv[i], "--wad") == 0) { return string(argv[i + 1]); }
     }
     const char *env = getenv("DOOM_WAD");
-    if (env && env[0]) { return env; }
+    if (env && env[0]) { return string(env); }
     static const char *candidates[] = {
         "doom1.wad", "app/doom/doom1.wad", "../doom1.wad",
     };
@@ -56,11 +58,10 @@ static const char *find_wad(int argc, char **argv, char *buf, size_t cap) {
         FILE *f = fopen(candidates[i], "rb");
         if (f) {
             fclose(f);
-            snprintf(buf, cap, "%s", candidates[i]);
-            return buf;
+            return string(candidates[i]);
         }
     }
-    return "doom1.wad";
+    return string("doom1.wad");
 }
 
 /* -- Proof mode ------------------------------------------------------------- */
@@ -307,10 +308,9 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) { run_frames = atoi(argv[++i]); }
     }
 
-    char wad_buf[1024];
-    const char *wad_path = find_wad(argc, argv, wad_buf, sizeof(wad_buf));
+    string wad_path = find_wad(argc, argv);
     static u8 wad_data[DOOM_WAD_MAX];
-    unsigned long wad_size = read_wad_file(wad_path, wad_data, sizeof(wad_data));
+    unsigned long wad_size = read_wad_file(wad_path.c_str(), wad_data, sizeof(wad_data));
     if (wad_size == 0) {
         printf("DOOM_CPLUS SKIP doom1.wad not found (looked for %s; set DOOM_WAD or --wad PATH)\n", wad_path);
         fflush(stdout);

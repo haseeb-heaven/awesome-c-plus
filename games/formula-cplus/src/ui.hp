@@ -304,13 +304,13 @@ static void draw_hud(Game *g, uint32_t *px) {
     /* the engineer */
     if (g->note_t > 0.0f) {
         float a = sat(g->note_t * 3.0f) * sat((3.6f - g->note_t) * 6.0f);
-        int tw = text_w(g->note, 2);
+        int tw = text_w(game_note(g), 2);
         int ww = tw + 46, nx = W / 2 - ww / 2;
         int ny = g->race.t < 1.2f ? (int)(150.0f * u) : (int)(84.0f * u);
         uint32_t ink = g->note_c == 2 ? C_GREEN : (g->note_c == 3 ? C_GOLD : C_WHITE);
         fb_fill_rect(px, nx, ny, ww, 32, rgb(8, 9, 13), 0.82f * a);
         fb_fill_rect(px, nx, ny, 4, 32, g->note_c == 1 ? C_RED : ink, a);
-        text_draw(px, nx + 16, ny + 9, g->note, 2, ink, a);
+        text_draw(px, nx + 16, ny + 9, game_note(g), 2, ink, a);
     }
 
     /* wrong way */
@@ -723,7 +723,7 @@ static void draw_done(Game *g, uint32_t *px) {
         text_draw_c(px, W / 2, 356, "ENTER: GARAGE", 2, C_WHITE, 1.0f);
     }
     if (g->note_t > 0.0f) {
-        text_draw_c(px, W / 2, H - 62, g->note, 2, C_GREEN, sat(g->note_t * 2.0f));
+        text_draw_c(px, W / 2, H - 62, game_note(g), 2, C_GREEN, sat(g->note_t * 2.0f));
     }
     text_draw_c(px, W / 2, H - 30, "FORMULA BLOOD - C+", 1, C_DIM, 1.0f);
 }

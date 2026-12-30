@@ -23,6 +23,7 @@
 #include <time.h>
 #include "cplus/cplus.h"
 #include <cplus/stl.h>
+#include "stdlib/vector.hp"
 #include "audio.hp"
 #include "ui.hp"
 #include "stage.hp"
@@ -210,11 +211,38 @@ static void render_summary(Game *g, uint32_t *px, int frames, double dt_measure,
            pos, lap, rt, h, cols, dt_measure > 0.0 ? (double)frames / dt_measure : 0.0);
 }
 
+/* Render target: the RGBA pixel buffer of the headless / windowed renderers,
+ * owned by a C+ stdlib vector and borrowed as a raw pointer for the raster. */
+class RenderTarget {
+    int w;
+    int h;
+    vector px;
+
+public:
+    RenderTarget(int width, int height) {
+        this->w = width;
+        this->h = height;
+        size_t n = (size_t)width * (size_t)height;
+        this->px.clear();
+        if (this->px.reserve(n) == 0) {
+            for (size_t i = 0; i < n; i++) {
+                if (this->px.push_back(0) != 0) break;
+            }
+        }
+    }
+    uint32_t *pixels(void) {
+        slice view = this->px.view();
+        return (uint32_t *)view.data();
+    }
+    void drop(void) { this->px.drop(); }
+};
+
 static int headless_frames(int cid, int warm_frames, int frames, uint32_t seed, CPLUS_NULLABLE const char *ppm, int screen) {
     static Game g;
     TriMesh world = TriMesh(260000);
     TriMesh scratch = TriMesh(8192);
-    uint32_t *px = (uint32_t *)malloc((size_t)RW * RH * sizeof(uint32_t));
+    RenderTarget rt = RenderTarget(RW, RH);
+    uint32_t *px = rt.pixels();
     if (px == NULL) return 1;
     game_init(&g);
     g.mode = M_GARAGE;
@@ -247,7 +275,7 @@ static int headless_frames(int cid, int warm_frames, int frames, uint32_t seed, 
     }
     double dt = now_sec() - t0;
     render_summary(&g, px, frames, dt, ppm);
-    free(px);
+    rt.drop();
     world.drop();
     scratch.drop();
     return 0;
@@ -259,7 +287,8 @@ static int bench_run(int cid, int frames) {
     static Game g;
     TriMesh world = TriMesh(260000);
     TriMesh scratch = TriMesh(8192);
-    uint32_t *px = (uint32_t *)malloc((size_t)RW * RH * sizeof(uint32_t));
+    RenderTarget rt = RenderTarget(RW, RH);
+    uint32_t *px = rt.pixels();
     if (px == NULL) return 1;
     game_init(&g);
     g.mode = M_GARAGE;
@@ -287,7 +316,7 @@ static int bench_run(int cid, int frames) {
            "\"ms_per_frame\":%.3f,\"render_ms\":%.3f,\"physics_ms\":%.3f,\"fps\":%.1f,\"hash\":\"%08x\"}\n",
            frames, track_name(cid), g.race.n_cars, dt, dt * 1000.0 / (double)frames,
            t_draw * 1000.0 / (double)frames, t_phys * 1000.0 / (double)frames, (double)frames / dt, frame_hash(px));
-    free(px);
+    rt.drop();
     world.drop();
     scratch.drop();
     return 0;
@@ -303,7 +332,8 @@ static int selftest(void) {
     static Game g;
     TriMesh world = TriMesh(260000);
     TriMesh scratch = TriMesh(8192);
-    uint32_t *px = (uint32_t *)malloc((size_t)RW * RH * sizeof(uint32_t));
+    RenderTarget rt = RenderTarget(RW, RH);
+    uint32_t *px = rt.pixels();
 
     printf("-- 1. circuits: five distinct B L O O D layouts --\n");
     uint32_t sigs[5];
@@ -434,7 +464,7 @@ static int selftest(void) {
     if (!rh_ok) fails++;
 
     printf("SELFTEST %s (%d failures)\n", fails ? "FAILED" : "PASSED", fails);
-    free(px);
+    rt.drop();
     world.drop();
     scratch.drop();
     return fails ? 1 : 0;
@@ -567,12 +597,13 @@ int main(int argc, char **argv) {
     static Game g;
     TriMesh world = TriMesh(260000);
     TriMesh scratch = TriMesh(8192);
-    uint32_t *px = (uint32_t *)malloc((size_t)RW * RH * sizeof(uint32_t));
+    RenderTarget rt = RenderTarget(RW, RH);
+    uint32_t *px = rt.pixels();
     if (px == NULL) return 1;
     game_init(&g);
     g.circuit = cid;
     int rc = windowed(&g, &world, &scratch, px, shot, seconds, mute);
-    free(px);
+    rt.drop();
     world.drop();
     scratch.drop();
     return rc;

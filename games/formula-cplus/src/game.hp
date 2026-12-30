@@ -5,6 +5,7 @@
 #ifndef GAME_H
 #define GAME_H
 
+#include "stdlib/string.hp"
 #include "world.hp"
 
 #define M_TITLE 0
@@ -46,7 +47,7 @@ typedef struct Game {
     int was_lap, was_place, was_lights, was_gear;
     int said;
     int stuck;
-    char note[160];
+    string note;
     float note_t;
     int note_c;
     int round;
@@ -81,8 +82,11 @@ static const char *assist_name(int k) {
     switch (k) { case 0: return "FULL"; case 1: return "BRAKING"; default: return "OFF"; }
 }
 
+static const char *game_note(Game *g) { return g->note.c_str(); }
+
 static void game_init(Game *g) {
     memset(g, 0, sizeof(*g));
+    g->note = string("");
     g->mode = M_TITLE;
     g->session = S_PRIX;
     g->circuit = 0;
@@ -101,9 +105,8 @@ static void game_init(Game *g) {
 }
 
 static void game_say(Game *g, const char *s, int c) {
-    int n = 0;
-    while (s[n] && n < 159) { g->note[n] = s[n]; n++; }
-    g->note[n] = 0;
+    g->note.clear();
+    g->note.append(s);
     g->note_t = 3.6f;
     g->note_c = c;
 }
