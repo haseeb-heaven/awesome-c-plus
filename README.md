@@ -2,7 +2,7 @@
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![C+](https://img.shields.io/badge/C%2B-v0.4.0--alpha-6e40c9.svg)
-![Projects: 88](https://img.shields.io/badge/projects-88-brightgreen.svg)
+![Projects: 92](https://img.shields.io/badge/projects-92-brightgreen.svg)
 
 ![Release: v2.0.0](https://img.shields.io/badge/release-v2.0.0-blue.svg)
 ![Platform: macOS arm64 release | Linux and Windows source](https://img.shields.io/badge/platform-macOS%20release%20%7C%20Linux%20%26%20Windows%20source-lightgrey.svg)
@@ -13,7 +13,7 @@ supported patterns (experimental alpha; **not memory-safe in every situation**)
 from [haseeb-heaven/c-plus](https://github.com/haseeb-heaven/c-plus). See
 [Safety guarantees](#safety-guarantees) below.
 
-Every project here is a real, working implementation, not a stub. All 88
+Every project here is a real, working implementation, not a stub. All 92
 projects ship an end-to-end test suite, a measured benchmark and screenshots,
 and 87 of them commit a release build under `dist/` (`cmemprof` is built by its
 `build.sh`). See [Platform support](docs/PLATFORM_SUPPORT_MATRIX.md) for the
@@ -85,7 +85,7 @@ Homebrew library — install those before running the affected project:
 
 | Library | Projects (committed `dist/` binaries) | Install |
 | --- | --- | --- |
-| `libSDL3.0.dylib` | 23 windowed apps and games: `caudacity`, `cblender`, `cdbstudio`, `cedit`, `cgimp`, `cinkscape`, `cobs`, `cody`, `cpostman`, `cstudio`, `cwriter`, `doom-cplus`, `fleam-ide`, `formula-cplus`, `last-drop`, `macos-launcher`, `maze-3d`, `pacman`, `retro-maze-3d`, `sewing-pattern`, `snake`, `theos-reader`, `tic-tac-toe` | `brew install sdl3` |
+| `libSDL3.0.dylib` | 27 windowed apps and games: `calculator`, `caudacity`, `cblender`, `cdbstudio`, `cedit`, `cgimp`, `cinkscape`, `cobs`, `cody`, `cpostman`, `cstudio`, `cwriter`, `doom-cplus`, `e-journal`, `fleam-ide`, `formula-cplus`, `last-drop`, `macos-launcher`, `maze-3d`, `pacman`, `pixel-studio`, `pomodoro`, `retro-maze-3d`, `sewing-pattern`, `snake`, `theos-reader`, `tic-tac-toe` | `brew install sdl3` |
 | `openssl@4` (`libssl`, `libcrypto`) | `ccurl`, `cnginx`, `cssh` | `brew install openssl@4` |
 | `libcurl` | `cpostman` | `brew install curl` |
 
@@ -138,7 +138,7 @@ probes behind it.
   checks and a static analyser on top of C, and still compiles through the host
   Clang/LLVM backend to native binaries. It is a pragmatic step up from C, not
   a borrow-checked language — see [Safety guarantees](#safety-guarantees).
-- **Built for real apps, not just demos.** These 88 projects exercise the
+- **Built for real apps, not just demos.** These 92 projects exercise the
   language across parsers, databases, servers, TUIs, native macOS apps, games
   and WebAssembly — with numbers to prove they hold up.
 - **Optional zero-heap stdlib.** When you want C++-style containers
@@ -162,12 +162,12 @@ The benchmark harness is [`benchmarks/cli-ports/`](benchmarks/cli-ports/README.m
 
 ## Projects & screenshots
 
-88 projects — 77 under `apps/` and 11 under `games/`. Every card links to the
+92 projects — 81 under `apps/` and 11 under `games/`. Every card links to the
 project README and shows its screenshot (when one exists) beside the one-line
 description and headline benchmark verdict (full numbers in
-[Benchmarks](#benchmarks)). All 88 ship an end-to-end test suite and a measured
-benchmark; 87 commit a macOS release build under `dist/` (`cmemprof` builds
-through its `build.sh`), and 87 have screenshots (`cplus-browser-agent` adds its
+[Benchmarks](#benchmarks)). All 92 ship an end-to-end test suite and a measured
+benchmark; 91 commit a macOS release build under `dist/` (`cmemprof` builds
+through its `build.sh`), and 91 have screenshots (`cplus-browser-agent` adds its
 window capture with the Wave 1 paint stream).
 
 ### Languages, parsers & compilers
@@ -270,6 +270,10 @@ window capture with the Wave 1 paint stream).
 | **[apps/cgimp](apps/cgimp/README.md)** — Layered raster image editor: selection, brushes, transforms, filters, undo/redo, PNG/JPEG/BMP IO — SDL3 GUI + headless CLI + **browser WASM** (Play at `web/index.html?app=cgimp`)<br><sub>Gaussian blur sigma=3, 1920x1080 · **C+ faster 28x**</sub> | <img src="docs/screenshots/cgimp/cgimp-browser.png" width="360" alt="cgimp browser editor screenshot"> |
 | **[apps/cblender](apps/cblender/README.md)** — 3D modelling and rendering studio: mesh primitives, extrude / bevel / chamfer editing, transforms, materials, lights, camera, OBJ import/export, undo/redo, software viewport (shaded / wireframe) and BVH ray tracer to PNG<br><sub>Ray trace 96x72 vs Python reference · **C+ faster 2310x**</sub> | <img src="docs/screenshots/cblender/cblender-editor.png" width="360" alt="cblender screenshot"> |
 | **[apps/cinkscape](apps/cinkscape/README.md)** — Vector editor and SVG rasteriser: SVG parse/render (paths, fills, strokes, transforms, text), node editing, Bezier pen, shapes, selection/move/scale, snapping, layers, undo/redo, SVG + PNG export, SDL3 GUI + CLI<br><sub>Rasterise logo.svg to 480x320 PNG · **C+ faster 3.2x**</sub> | <img src="docs/screenshots/cinkscape/cinkscape-editor.png" width="360" alt="cinkscape screenshot"> |
+| **[apps/calculator](apps/calculator/README.md)** — Desktop calculator ported from awesome-goose: responsive 4×5 grid, HiDPI SDL3 canvas, colour-coded slate/amber/emerald/crimson buttons, mouse + keyboard, chained arithmetic, `%`, `+/-`, backspace, div-by-zero recovery<br><sub>200 rendered frames · `0.6 ms`/frame</sub> | <img src="docs/screenshots/calculator/calculator.png" width="200" alt="calculator screenshot"> |
+| **[apps/pomodoro](apps/pomodoro/README.md)** — Focus timer & stopwatch ported from awesome-goose: Focus/Short/Long/Watch modes, anti-aliased progress ring, session tracker, synthesized sine-chord chime, HiDPI<br><sub>300 rendered frames · `0.6 ms`/frame</sub> | <img src="docs/screenshots/pomodoro/pomodoro.png" width="240" alt="pomodoro screenshot"> |
+| **[apps/e-journal](apps/e-journal/README.md)** — Local-first journal ported from awesome-goose: two-pane notebook, search + tag pills, four themes, undo multi-line editor, atomic JSON storage, backup export/import<br><sub>300 rendered frames · `2.4 ms`/frame</sub> | <img src="docs/screenshots/e-journal/e-journal.png" width="360" alt="e-journal screenshot"> |
+| **[apps/pixel-studio](apps/pixel-studio/README.md)** — Pixel-art & sprite studio ported from awesome-goose: 16×16/24×24 canvas, brush/eraser/bucket/eyedropper, mirror-X, grid, 16-level undo/redo, live preview, 16-colour palette, RGB sliders, PNG/PPM export, Goose mascot preset<br><sub>300 rendered frames · `1.9 ms`/frame</sub> | <img src="docs/screenshots/pixel-studio/pixel-studio.png" width="360" alt="pixel-studio screenshot"> |
 
 ### Games
 
@@ -427,6 +431,10 @@ table, method and baseline details.
 | **[theos-reader](benchmarks/theos-reader/results.md)** | Open + index 2.2 MB book | 0.03159 | 0.01393 | C+ faster 2.3x |
 | **[tic-tac-toe](benchmarks/tic-tac-toe/results.md)** | 200 Impossible-AI games | — | 0.356 | — |
 | **[uq](benchmarks/uq/results.md)** | Convert 13 MB JSON to JSON | 0.945 | 0.661 | C+ faster 1.4x |
+| **[calculator](benchmarks/calculator/results.md)** | 600 rendered frames (headless) | — | 0.566 | — |
+| **[pomodoro](benchmarks/pomodoro/results.md)** | 600 rendered frames with ring (headless) | — | 0.605 | — |
+| **[e-journal](benchmarks/e-journal/results.md)** | 600 rendered journal frames (headless) | — | 2.761 | — |
+| **[pixel-studio](benchmarks/pixel-studio/results.md)** | 300 rendered editor frames (headless) | — | 1.901 | — |
 
 The [blood-benchmarks](benchmarks/blood-benchmarks/README.md) suite (42 workloads ported from
 anomalyco/blood-benchmarks) is a separate cross-language benchmark set, not a project;
