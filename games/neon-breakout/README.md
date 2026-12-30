@@ -111,5 +111,5 @@ cost.
 | PAUSED overlay | 4.3 s of demo play: score 950, 49 bricks left |
 
 The frames are captured headlessly with `--screenshot` (PNG, stored-deflate
-zlib blocks from `games/common/png.hp`, recompressed for the repo); the live
+blocks from `games/common/png.hp`, recompressed for the repo); the live
 SDL3 window renders the same framebuffer.

@@ -1,7 +1,7 @@
 /* png.hp — minimal PNG writer for the C+ software framebuffers (fb.hp).
  *
- * Writes an 8-bit RGB PNG with zlib "stored" deflate blocks: valid PNG that
- * every viewer opens, no external dependency, ~1.4 MB for an 800x600 frame.
+ * Writes an 8-bit RGB PNG with deflate "stored" blocks (RFC 1950/1951): valid
+ * PNG that every viewer opens, no external dependency, ~1.4 MB for an 800x600 frame.
  * Used by the games' `--screenshot <path>.png` mode.
  */
 #ifndef FB_PNG_H

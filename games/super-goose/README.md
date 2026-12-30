@@ -121,5 +121,5 @@ Goose original is a windowed sokol_gfx app with no headless benchmark mode.
 | World 1-4 Crimson Fortress: stone blocks, lava moat, `?` blocks | |
 
 The frames are captured headlessly with `--screenshot` (PNG, stored-deflate
-zlib blocks from `games/common/png.hp`, recompressed for the repo); the live
+blocks from `games/common/png.hp`, recompressed for the repo); the live
 SDL3 window renders the same framebuffer.
