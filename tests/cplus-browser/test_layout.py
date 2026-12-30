@@ -922,7 +922,7 @@ def _build_binary():
         p = subprocess.run(
             [cplus, "--default", "--no-werror", "--sanitize=none",
              "-I", os.path.join(APP, "src", "include"),
-             BASE_SRC, LAYOUT_SRC, driver_path, "-o", out],
+             BASE_SRC, LAYOUT_SRC, driver_path, "-lm", "-o", out],
             capture_output=True, text=True, cwd=APP)
         assert p.returncode == 0, p.stderr[-4000:]
     finally:

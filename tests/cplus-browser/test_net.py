@@ -125,7 +125,7 @@ def tool():
         *_ssl_flags(), *_brotli_flags(),
         os.path.join(NET_DIR, "fc_net_tool.cp"),
         os.path.join(NET_DIR, "fc_net.cp"),
-        "-lz", "-o", exe,
+        "-lz", "-lm", "-o", exe,
     ]
     p = subprocess.run(cmd, capture_output=True, text=True, cwd=APP)
     if p.returncode != 0 or not os.path.isfile(exe):

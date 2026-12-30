@@ -640,7 +640,7 @@ def _compile_driver() -> str:
         _find_cplus(), "--default", "--no-werror", "--sanitize=none",
         "-I", str(INCLUDE), str(BASE),
         *[str(p) for p in CSS_SOURCES],
-        str(driver_path), "-o", str(binary),
+        str(driver_path), "-lm", "-o", str(binary),
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:

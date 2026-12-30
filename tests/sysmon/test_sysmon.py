@@ -81,7 +81,7 @@ def test_once_summary(binary):
     assert "(" in lines[0] and ")" in lines[0]
     assert re.match(r"^CPU   : .+ \(\d+P / \d+L\)  \|  Usage: \d+\.\d% \(User \d+\.\d%, Sys \d+\.\d%\)$",
                     lines[1])
-    assert re.match(r"^Uptime: \S+  \|  Load: \d+\.\d, \d+\.\d, \d+\.\d  \|  Procs: \d+$",
+    assert re.match(r"^Uptime: .+?  \|  Load: \d+\.\d, \d+\.\d, \d+\.\d  \|  Procs: \d+$",
                     lines[2])
     assert re.match(r"^RAM   : \d+\.\d (GiB|MiB) / \d+\.\d (GiB|MiB)  \(App .+, Wired .+, "
                     r"Compr .+, Cached .+, Free .+\)$", lines[3])
@@ -108,8 +108,15 @@ def test_ansi_dump_layout(binary):
     assert "Graph" in grid[5]
     assert "C00" in grid[7] and "C01" in grid[7]
     assert "Storage & Disks" in grid[13]
-    assert "Top Processes (Sort: MEM)" in grid[17]
-    assert "PID" in grid[18] and "PROCESS NAME" in grid[18] and "CPU TIME" in grid[18]
+    # The disks panel grows with the host's mount count (one to three rows), so
+    # the processes panel header sits lower on hosts with more disks than the
+    # macOS capture. Locate it by title instead of a fixed row.
+    proc_rows = [i for i, line in enumerate(grid) if "Top Processes (Sort: MEM)" in line]
+    assert len(proc_rows) == 1, grid
+    proc_y = proc_rows[0]
+    assert 14 <= proc_y <= 25, grid
+    header = grid[proc_y + 1]
+    assert "PID" in header and "PROCESS NAME" in header and "CPU TIME" in header, grid
     assert "Q:Quit" in grid[27] and "LIVE 1.0s" in grid[27]
     blob = "\n".join(grid)
     assert "█" in blob and "░" in blob

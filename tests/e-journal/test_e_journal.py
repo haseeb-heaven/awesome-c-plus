@@ -322,7 +322,10 @@ class EJournalTests(unittest.TestCase):
             tx, ty = TITLE_FIELD
             sx, sy = SAVE_BTN
             lines = [
-                f"click {tx} {ty}", "type  Revised", "wait 1", "run state",
+                # Clicking a text field places the caret by glyph width, which
+                # differs between host fonts; move it to the end so the typing
+                # appends deterministically on every platform.
+                f"click {tx} {ty}", "key end", "type  Revised", "wait 1", "run state",
                 f"click {sx} {sy}", "wait 2", "run state",
             ]
             r = self.run_script(lines, extra=["--db", db])

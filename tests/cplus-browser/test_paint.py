@@ -62,7 +62,7 @@ def ensure_harness():
     if not _needs_build():
         return BIN
     cmd = [_compiler(), "--debug", "--no-werror", "--sanitize=none",
-           "-I", os.path.join(SRC, "include")] + SOURCES + ["-o", BIN]
+           "-I", os.path.join(SRC, "include")] + SOURCES + ["-lm", "-o", BIN]
     p = subprocess.run(cmd, capture_output=True, text=True)
     if p.returncode != 0:
         sys.stderr.write(p.stdout)
