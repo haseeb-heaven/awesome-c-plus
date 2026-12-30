@@ -52,7 +52,7 @@ class RetroMazeGame {
     int show_map;
     int moved;
     float stride;
-    float zbuf[RETRO_W];
+    std::vector<float> zbuf;
     void reset_run(void);
     int wall_at(int x, int y);
     int can_stand(float x, float z);
@@ -127,6 +127,9 @@ int RetroMazeGame::can_stand(float x, float z) {
 }
 
 void RetroMazeGame::reset_run(void) {
+    this->zbuf.clear();
+    for (int i = 0; i < RETRO_W; i++)
+        this->zbuf.push_back(0.0f);
     this->player_x = 2.5f;
     this->player_z = 23.5f;
     this->angle = 0.0f;
@@ -238,6 +241,7 @@ void RetroMazeGame::draw_view(Framebuffer *fb) {
     int w = RETRO_W, h = RETRO_H;
     int y0 = RETRO_HUD_H, y1 = h;
     int horizon = y0 + (y1 - y0) / 2;
+    uint32_t *pix = fb->pixels();
     for (int y = y0; y < y1; y++) {
         for (int x = 0; x < w; x++) {
             uint32_t c;
@@ -248,7 +252,7 @@ void RetroMazeGame::draw_view(Framebuffer *fb) {
                 float t = (float)(y - horizon) / (float)(y1 - horizon + 1);
                 c = mixc(rgb(48, 98, 48), rgb(15, 56, 15), t);
             }
-            fb->px[(size_t)y * (size_t)w + (size_t)x] = c;
+            pix[(size_t)y * (size_t)w + (size_t)x] = c;
         }
     }
     float dirx = cosf(this->angle), dirz = sinf(this->angle);
@@ -276,7 +280,7 @@ void RetroMazeGame::draw_view(Framebuffer *fb) {
         }
         float dist = side == 0 ? sidex - ddx : sidez - ddz;
         if (dist < 0.05f) dist = 0.05f;
-        this->zbuf[x] = dist;
+        this->zbuf.set((size_t)x, dist);
         int line_h = (int)((float)view_h / dist);
         if (line_h < 1) line_h = 1;
         int ds = horizon - line_h / 2;
@@ -296,7 +300,7 @@ void RetroMazeGame::draw_view(Framebuffer *fb) {
             if (tex < 0.06f || tex > 0.94f) c = edge;
             else if (((y - ds) / 5) % 2 == 0 && ((int)(tex * 10.0f)) % 2 == 0)
                 c = shade(wall, 0.86f);
-            fb->px[(size_t)y * (size_t)w + (size_t)x] = c;
+            pix[(size_t)y * (size_t)w + (size_t)x] = c;
         }
     }
     /* exit beacon */
@@ -317,7 +321,7 @@ void RetroMazeGame::draw_view(Framebuffer *fb) {
             for (int yy = py0; yy < py0 + sh; yy++) {
                 if (yy < y0 || yy >= y1) continue;
                 uint32_t c = (((xx - px0) / 3 + (yy - py0) / 3) % 2 == 0) ? rgb(155, 188, 15) : rgb(220, 230, 120);
-                fb->px[(size_t)yy * (size_t)w + (size_t)xx] = c;
+                pix[(size_t)yy * (size_t)w + (size_t)xx] = c;
             }
         }
     }
@@ -335,10 +339,11 @@ void RetroMazeGame::draw_view(Framebuffer *fb) {
 
 void RetroMazeGame::draw_hud(Framebuffer *fb) {
     char buf[64];
+    uint32_t *pix = fb->pixels();
     int secs = (int)this->seconds_left;
     for (int y = 0; y < RETRO_HUD_H; y++)
         for (int x = 0; x < RETRO_W; x++)
-            fb->px[(size_t)y * (size_t)RETRO_W + (size_t)x] = rgb(15, 56, 15);
+            pix[(size_t)y * (size_t)RETRO_W + (size_t)x] = rgb(15, 56, 15);
     fb_rect(fb, 0, RETRO_HUD_H - 2, RETRO_W, 2, rgb(48, 98, 48));
     fb_text(fb, 14, 8, "RETRO MAZE 3D", rgb(155, 188, 15), 2);
     snprintf(buf, sizeof(buf), "TIME %d:%02d", secs / 60, secs % 60);
@@ -354,10 +359,11 @@ void RetroMazeGame::draw_hud(Framebuffer *fb) {
 
 void RetroMazeGame::draw_title(Framebuffer *fb) {
     fb_clear(fb, rgb(155, 188, 15));
+    uint32_t *pix = fb->pixels();
     for (int y = 0; y < RETRO_H; y++) {
         uint32_t row = mixc(rgb(155, 188, 15), rgb(110, 150, 27), (float)y / (float)RETRO_H);
         for (int x = 0; x < RETRO_W; x++)
-            fb->px[(size_t)y * (size_t)RETRO_W + (size_t)x] = row;
+            pix[(size_t)y * (size_t)RETRO_W + (size_t)x] = row;
     }
     fb_rect(fb, 70, 60, 500, 96, rgb(48, 98, 48));
     fb_frame(fb, 70, 60, 500, 96, rgb(15, 56, 15));
