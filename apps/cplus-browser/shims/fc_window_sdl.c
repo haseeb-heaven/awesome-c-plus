@@ -324,39 +324,29 @@ int fc_sdl_window_poll(void *handle, fc_win_sdl_event *out) {
                 break;
             out->type = FC_WEV_MOUSE_DOWN;
             out->button = (int)ev.button.button;
-            {
-                float bx = ev.button.x;
-                float by = ev.button.y;
-                out->x = bx;
-                out->y = by;
-            }
+            out->x = ev.button.x;
+            out->y = ev.button.y;
             return 1;
         case SDL_EVENT_MOUSE_WHEEL:
             out->type = FC_WEV_WHEEL;
-            {
-                float wx = ev.wheel.x;
-                float wy = ev.wheel.y;
-                out->x = wx;
-                out->y = wy;
-            }
+            out->x = ev.wheel.x;
+            out->y = ev.wheel.y;
             return 1;
         case SDL_EVENT_MOUSE_MOTION:
             out->type = FC_WEV_MOUSE_MOVE;
-            {
-                float mx = ev.motion.x;
-                float my = ev.motion.y;
-                out->x = mx;
-                out->y = my;
-            }
+            out->x = ev.motion.x;
+            out->y = ev.motion.y;
             return 1;
         case SDL_EVENT_TEXT_INPUT: {
+            const char *text;
             size_t n;
             out->type = FC_WEV_TEXT;
-            n = ev.text.text != NULL ? strlen(ev.text.text) : 0;
+            text = ev.text.text;
+            n = text != NULL ? strlen(text) : 0;
             if (n > sizeof(out->text) - 1)
                 n = sizeof(out->text) - 1;
             if (n > 0)
-                memcpy(out->text, ev.text.text, n);
+                memcpy(out->text, text, n);
             out->text[n] = '\0';
             return 1;
         }
