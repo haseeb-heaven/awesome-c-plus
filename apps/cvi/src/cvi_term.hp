@@ -26,11 +26,15 @@ static void term_on_winch(int sig) {
     g_term_resize = 1;
 }
 
-typedef struct {
+class TermRaw {
     int active;
     int fd;
     struct termios saved;
-} TermRaw;
+
+    int enter(void);
+    void leave(void);
+    int run(Editor *ed);
+};
 
 static void term_write_all(int fd, const char *data, int len) {
     int off = 0;
@@ -41,31 +45,31 @@ static void term_write_all(int fd, const char *data, int len) {
     }
 }
 
-static int term_raw_enter(TermRaw *t) {
-    t->active = 0;
-    t->fd = STDIN_FILENO;
+int TermRaw::enter(void) {
+    this->active = 0;
+    this->fd = STDIN_FILENO;
     if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) return -1;
-    if (tcgetattr(t->fd, &t->saved) != 0) return -1;
-    struct termios raw = t->saved;
+    if (tcgetattr(this->fd, &this->saved) != 0) return -1;
+    struct termios raw = this->saved;
     raw.c_iflag &= (tcflag_t) ~(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
     raw.c_oflag &= (tcflag_t) ~(OPOST);
     raw.c_cflag |= (CS8);
     raw.c_lflag &= (tcflag_t) ~(ECHO | ICANON | IEXTEN | ISIG);
     raw.c_cc[VMIN] = 0;
     raw.c_cc[VTIME] = 0;
-    if (tcsetattr(t->fd, TCSAFLUSH, &raw) != 0) return -1;
+    if (tcsetattr(this->fd, TCSAFLUSH, &raw) != 0) return -1;
     const char *hi = "\x1b[?1049h\x1b[?25h\x1b[2J\x1b[H";
     term_write_all(STDOUT_FILENO, hi, (int)strlen(hi));
-    t->active = 1;
+    this->active = 1;
     return 0;
 }
 
-static void term_raw_leave(TermRaw *t) {
-    if (!t->active) return;
+void TermRaw::leave(void) {
+    if (!this->active) return;
     const char *bye = "\x1b[0m\x1b[?25h\x1b[?1049l\x1b[2 q";
     term_write_all(STDOUT_FILENO, bye, (int)strlen(bye));
-    tcsetattr(t->fd, TCSAFLUSH, &t->saved);
-    t->active = 0;
+    tcsetattr(this->fd, TCSAFLUSH, &this->saved);
+    this->active = 0;
 }
 
 static void term_size(int *w, int *h) {
@@ -193,9 +197,8 @@ static int term_decode_key(const unsigned char *buf, int len, int *consumed) {
     return cp;
 }
 
-static int run_interactive(Editor *ed) {
-    TermRaw t;
-    if (term_raw_enter(&t) != 0) {
+int TermRaw::run(Editor *ed) {
+    if (this->enter() != 0) {
         fprintf(stderr, "cvi: interactive mode requires a terminal (use --keys for scripted mode)\n");
         return 2;
     }
@@ -207,7 +210,8 @@ static int run_interactive(Editor *ed) {
     signal(SIGWINCH, term_on_winch);
     term_size(&ed->scr_w, &ed->scr_h);
     BStr out;
-    bstr_init(&out);
+    out.init();
+    Renderer renderer;
     int dirty = 1;
     unsigned char buf[1024];
     int rc = 0;
@@ -218,8 +222,8 @@ static int run_interactive(Editor *ed) {
             dirty = 1;
         }
         if (dirty) {
-            render_screen(ed, &out);
-            term_write_all(STDOUT_FILENO, bstr_c(&out), out.len);
+            renderer.screen(ed, &out);
+            term_write_all(STDOUT_FILENO, out.c(), out.len);
             dirty = 0;
         }
         struct timeval tv;
@@ -269,14 +273,14 @@ static int run_interactive(Editor *ed) {
             if (consumed <= 0) break;
             pos += consumed;
             if (key >= 0) {
-                ed_feed_key(ed, key);
+                ed->feed_key(key);
                 dirty = 1;
             }
         }
     }
     rc = ed->exit_code;
-    bstr_free(&out);
-    term_raw_leave(&t);
+    out.drop();
+    this->leave();
     return rc;
 }
 
