@@ -502,7 +502,7 @@ def harness(tmp_path_factory):
         "--default", "--no-werror", "--sanitize=none",
         "-I", SRC, "-I", os.path.join(SRC, "include"),
         "-o", binary,
-        "--", stb_obj, "-lz",
+        "--", stb_obj, "-lz", "-lm",
     ]
     res = subprocess.run(cmd, capture_output=True, text=True)
     assert res.returncode == 0, "harness build failed:\n" + res.stdout + res.stderr

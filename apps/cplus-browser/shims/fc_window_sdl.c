@@ -324,18 +324,30 @@ int fc_sdl_window_poll(void *handle, fc_win_sdl_event *out) {
                 break;
             out->type = FC_WEV_MOUSE_DOWN;
             out->button = (int)ev.button.button;
-            out->x = ev.button.x;
-            out->y = ev.button.y;
+            {
+                float bx = ev.button.x;
+                float by = ev.button.y;
+                out->x = bx;
+                out->y = by;
+            }
             return 1;
         case SDL_EVENT_MOUSE_WHEEL:
             out->type = FC_WEV_WHEEL;
-            out->x = ev.wheel.x;
-            out->y = ev.wheel.y;
+            {
+                float wx = ev.wheel.x;
+                float wy = ev.wheel.y;
+                out->x = wx;
+                out->y = wy;
+            }
             return 1;
         case SDL_EVENT_MOUSE_MOTION:
             out->type = FC_WEV_MOUSE_MOVE;
-            out->x = ev.motion.x;
-            out->y = ev.motion.y;
+            {
+                float mx = ev.motion.x;
+                float my = ev.motion.y;
+                out->x = mx;
+                out->y = my;
+            }
             return 1;
         case SDL_EVENT_TEXT_INPUT: {
             size_t n;
