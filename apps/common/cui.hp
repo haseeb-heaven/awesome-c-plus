@@ -1,0 +1,1432 @@
+/*
+ * cui.hp — shared Modern C+ desktop UI toolkit for the Goose GUI ports
+ * (calculator, pomodoro, e-journal, pixel-studio).
+ *
+ * SDL3 renderer + stb_truetype glyph atlas + a small scripted-input engine so
+ * every app can be driven headlessly (SDL_VIDEO_DRIVER=dummy) by the Python
+ * end-to-end tests. Coordinates are logical pixels; on HiDPI (Retina) displays
+ * the renderer scale is the pixel/logical ratio so the same layout is crisp at
+ * any DPI.
+ */
+#ifndef CUI_HP
+#define CUI_HP
+
+#include "cplus/cplus.h"
+#include <SDL3/SDL.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include "stb_truetype.h"
+#include "stb_image_write.h"
+
+#define CUI_FONT_MAX 8
+#define CUI_SCRIPT_MAX_LINES 512
+#define CUI_SCRIPT_MAX_TOKENS 16
+#define CUI_EDIT_MAX 8192
+#define CUI_EDIT_UNDO 32
+
+typedef unsigned int CuColor;
+
+static inline CuColor cui_rgb(int r, int g, int b) {
+    if (r < 0) r = 0;
+    if (r > 255) r = 255;
+    if (g < 0) g = 0;
+    if (g > 255) g = 255;
+    if (b < 0) b = 0;
+    if (b > 255) b = 255;
+    return ((CuColor)r << 16) | ((CuColor)g << 8) | (CuColor)b;
+}
+static inline int cui_cr(CuColor c) { return (int)((c >> 16) & 255); }
+static inline int cui_cg(CuColor c) { return (int)((c >> 8) & 255); }
+static inline int cui_cb(CuColor c) { return (int)(c & 255); }
+static inline CuColor cui_mix(CuColor a, CuColor b, double t) {
+    if (t < 0.0) t = 0.0;
+    if (t > 1.0) t = 1.0;
+    return cui_rgb((int)(cui_cr(a) + (cui_cr(b) - cui_cr(a)) * t),
+                   (int)(cui_cg(a) + (cui_cg(b) - cui_cg(a)) * t),
+                   (int)(cui_cb(a) + (cui_cb(b) - cui_cb(a)) * t));
+}
+
+typedef struct {
+    int loaded;
+    int px;
+    int ascent;
+    unsigned char *ttf;
+    stbtt_fontinfo info;
+    SDL_Texture *tex;
+    int atlas_w;
+    int atlas_h;
+    int advance[96];
+    int gx[96];
+    int gy[96];
+    int gw[96];
+    int gh[96];
+    int gox[96];
+    int goy[96];
+    int ok[96];
+} CuiFont;
+
+typedef struct {
+    SDL_Window *win;
+    SDL_Renderer *ren;
+    int lw;
+    int lh;
+    int pw;
+    int ph;
+    double scale;
+    CuiFont fonts[CUI_FONT_MAX];
+    int nfonts;
+    int mx;
+    int my;
+    int left_down;
+    int right_down;
+    int left_pressed;
+    int right_pressed;
+    int wheel_dir;
+    int keys[32];
+    int kmods[32];
+    int nkeys;
+    char text[512];
+    int text_len;
+    int quit;
+    int focus_id;
+    int frames_limit;
+    int frame_count;
+    int bench;
+    double frame_ms;
+    double now;
+    Uint64 t0;
+    Uint64 freq;
+    /* scripted session */
+    int script_active;
+    char *script_buf;
+    char **script_lines;
+    int script_n;
+    int script_pos;
+    int script_wait;
+    char shot_path[512];
+    int shot_pending;
+    void (*on_command)(void *ctx, char **tok, int nt);
+    void *cmd_ctx;
+} Cui;
+
+/* ---------------- lifecycle ---------------- */
+
+static int cui_open(Cui *c, const char *title, int w, int h, int resizable) {
+    memset(c, 0, sizeof(*c));
+    c->lw = w;
+    c->lh = h;
+    c->scale = 1.0;
+    c->focus_id = 0;
+    c->t0 = SDL_GetPerformanceCounter();
+    c->freq = SDL_GetPerformanceFrequency();
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+        fprintf(stderr, "cui: SDL_Init failed: %s\n", SDL_GetError());
+        return 0;
+    }
+    SDL_SetHint(SDL_HINT_RENDER_VSYNC, "1");
+    Uint32 flags = SDL_WINDOW_HIGH_PIXEL_DENSITY;
+    if (resizable)
+        flags |= SDL_WINDOW_RESIZABLE;
+    c->win = SDL_CreateWindow(title, w, h, flags);
+    if (c->win == NULL) {
+        fprintf(stderr, "cui: SDL_CreateWindow failed: %s\n", SDL_GetError());
+        SDL_Quit();
+        return 0;
+    }
+    c->ren = SDL_CreateRenderer(c->win, NULL);
+    if (c->ren == NULL) {
+        fprintf(stderr, "cui: SDL_CreateRenderer failed: %s\n", SDL_GetError());
+        SDL_DestroyWindow(c->win);
+        c->win = NULL;
+        SDL_Quit();
+        return 0;
+    }
+    SDL_SetRenderDrawBlendMode(c->ren, SDL_BLENDMODE_BLEND);
+    SDL_StartTextInput(c->win);
+    SDL_GetWindowSizeInPixels(c->win, &c->pw, &c->ph);
+    c->scale = (double)c->pw / (double)w;
+    if (c->scale < 1.0) c->scale = 1.0;
+    c->lw = (int)((double)c->pw / c->scale + 0.5);
+    c->lh = (int)((double)c->ph / c->scale + 0.5);
+    SDL_SetRenderScale(c->ren, (float)c->scale, (float)c->scale);
+    return 1;
+}
+
+static void cui_font_free(CuiFont *f) {
+    if (f->tex != NULL)
+        SDL_DestroyTexture(f->tex);
+    if (f->ttf != NULL)
+        free(f->ttf);
+    memset(f, 0, sizeof(*f));
+}
+
+static void cui_close(Cui *c) {
+    for (int i = 0; i < c->nfonts; i++)
+        cui_font_free(&c->fonts[i]);
+    if (c->script_buf != NULL)
+        free(c->script_buf);
+    if (c->script_lines != NULL)
+        free(c->script_lines);
+    if (c->ren != NULL)
+        SDL_DestroyRenderer(c->ren);
+    if (c->win != NULL)
+        SDL_DestroyWindow(c->win);
+    SDL_Quit();
+    c->ren = NULL;
+    c->win = NULL;
+}
+
+static void cui_sync_size(Cui *c) {
+    SDL_GetWindowSizeInPixels(c->win, &c->pw, &c->ph);
+    if (c->pw < 1) c->pw = 1;
+    if (c->ph < 1) c->ph = 1;
+    c->lw = (int)((double)c->pw / c->scale + 0.5);
+    c->lh = (int)((double)c->ph / c->scale + 0.5);
+    if (c->lw < 200) c->lw = 200;
+    if (c->lh < 200) c->lh = 200;
+    SDL_SetRenderScale(c->ren, (float)c->scale, (float)c->scale);
+}
+
+/* ---------------- fonts ---------------- */
+
+static int cui_font_load(CuiFont *f, SDL_Renderer *ren, int px) {
+    memset(f, 0, sizeof(*f));
+    const char *cands[6];
+    cands[0] = "/System/Library/Fonts/Supplemental/Arial.ttf";
+    cands[1] = "/System/Library/Fonts/Helvetica.ttc";
+    cands[2] = "/System/Library/Fonts/Supplemental/Arial Unicode.ttf";
+    cands[3] = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
+    cands[4] = "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf";
+    cands[5] = "/usr/share/fonts/truetype/freefont/FreeSans.ttf";
+    unsigned char *data = NULL;
+    for (int i = 0; i < 6 && data == NULL; i++) {
+        FILE *fp = fopen(cands[i], "rb");
+        if (fp == NULL)
+            continue;
+        fseek(fp, 0, SEEK_END);
+        long len = ftell(fp);
+        fseek(fp, 0, SEEK_SET);
+        unsigned char *buf = NULL;
+        size_t got = 0;
+        if (len > 0 && len <= 64 * 1024 * 1024) {
+            buf = (unsigned char *)malloc((size_t)len);
+            if (buf != NULL)
+                got = fread(buf, 1, (size_t)len, fp);
+        }
+        fclose(fp);
+        if (buf != NULL && got == (size_t)len)
+            data = buf;
+        else
+            free(buf);
+    }
+    if (data == NULL)
+        return -1;
+    int off = stbtt_GetFontOffsetForIndex(data, 0);
+    if (off < 0 || !stbtt_InitFont(&f->info, data, off)) {
+        free(data);
+        return -1;
+    }
+    f->ttf = data;
+    f->px = px;
+    float scale = stbtt_ScaleForPixelHeight(&f->info, (float)px);
+    int asc = 0, desc = 0, gap = 0;
+    stbtt_GetFontVMetrics(&f->info, &asc, &desc, &gap);
+    f->ascent = (int)((float)asc * scale + 0.5f);
+    f->atlas_w = 1024;
+    f->atlas_h = 512;
+    size_t npix = (size_t)f->atlas_w * (size_t)f->atlas_h;
+    unsigned char *alpha = (unsigned char *)calloc(npix, 1u);
+    unsigned char *rgba = (unsigned char *)calloc(npix * 4u, 1u);
+    if (alpha == NULL || rgba == NULL) {
+        free(alpha);
+        free(rgba);
+        free(f->ttf);
+        f->ttf = NULL;
+        return -1;
+    }
+    int pen_x = 1;
+    int pen_y = 1;
+    int row_h = px + 8;
+    for (int ch = 32; ch <= 126; ch++) {
+        int idx = ch - 32;
+        int adv = 0, lsb = 0;
+        stbtt_GetCodepointHMetrics(&f->info, ch, &adv, &lsb);
+        f->advance[idx] = (int)((float)adv * scale + 0.5f);
+        if (f->advance[idx] < 1)
+            f->advance[idx] = 1;
+        int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+        stbtt_GetCodepointBitmapBox(&f->info, ch, scale, scale, &x0, &y0, &x1, &y1);
+        int gw = x1 - x0;
+        int gh = y1 - y0;
+        if (gw > 0 && gh > 0) {
+            if (pen_x + gw + 2 >= f->atlas_w) {
+                pen_x = 1;
+                pen_y += row_h;
+            }
+            if (pen_y + gh + 2 >= f->atlas_h)
+                continue;
+            stbtt_MakeCodepointBitmap(&f->info,
+                                      alpha + (size_t)pen_y * (size_t)f->atlas_w + (size_t)pen_x,
+                                      gw, gh, f->atlas_w, scale, scale, ch);
+            f->gx[idx] = pen_x;
+            f->gy[idx] = pen_y;
+            f->gw[idx] = gw;
+            f->gh[idx] = gh;
+            f->gox[idx] = x0;
+            f->goy[idx] = y0;
+            f->ok[idx] = 1;
+            pen_x += gw + 2;
+        }
+    }
+    for (size_t i = 0; i < npix; i++) {
+        rgba[i * 4u + 0u] = 255;
+        rgba[i * 4u + 1u] = 255;
+        rgba[i * 4u + 2u] = 255;
+        rgba[i * 4u + 3u] = alpha[i];
+    }
+    f->tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC,
+                               f->atlas_w, f->atlas_h);
+    if (f->tex != NULL) {
+        SDL_UpdateTexture(f->tex, NULL, rgba, f->atlas_w * 4);
+        SDL_SetTextureBlendMode(f->tex, SDL_BLENDMODE_BLEND);
+        SDL_SetTextureScaleMode(f->tex, SDL_SCALEMODE_LINEAR);
+    }
+    free(alpha);
+    free(rgba);
+    f->loaded = 1;
+    return 0;
+}
+
+static CuiFont *cui_font(Cui *c, int px) {
+    for (int i = 0; i < c->nfonts; i++) {
+        if (c->fonts[i].px == px && c->fonts[i].loaded)
+            return &c->fonts[i];
+    }
+    if (c->nfonts >= CUI_FONT_MAX)
+        return &c->fonts[0];
+    CuiFont *f = &c->fonts[c->nfonts];
+    if (cui_font_load(f, c->ren, px) != 0) {
+        memset(f, 0, sizeof(*f));
+        f->px = px;
+        return f;
+    }
+    c->nfonts++;
+    return f;
+}
+
+static int cui_text_w(Cui *c, int px, const char *s) {
+    CuiFont *f = cui_font(c, px);
+    if (!f->loaded || s == NULL)
+        return 7 * (int)strlen(s != NULL ? s : "");
+    int w = 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p >= 32 && *p <= 126)
+            w += f->advance[*p - 32];
+        else
+            w += f->advance[0];
+    }
+    return w;
+}
+
+static int cui_text_wf(Cui *c, int px, const char *s, int len) {
+    CuiFont *f = cui_font(c, px);
+    if (!f->loaded || s == NULL)
+        return 7 * len;
+    int w = 0;
+    for (int i = 0; i < len; i++) {
+        unsigned char ch = (unsigned char)s[i];
+        w += (ch >= 32 && ch <= 126) ? f->advance[ch - 32] : f->advance[0];
+    }
+    return w;
+}
+
+static void cui_text_a(Cui *c, int x, int y, int px, const char *s, CuColor col, int alpha) {
+    CuiFont *f = cui_font(c, px);
+    if (!f->loaded || f->tex == NULL || s == NULL)
+        return;
+    SDL_SetTextureColorMod(f->tex, (Uint8)cui_cr(col), (Uint8)cui_cg(col), (Uint8)cui_cb(col));
+    SDL_SetTextureAlphaMod(f->tex, (Uint8)alpha);
+    int pen = x;
+    int base = y + f->ascent;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        int idx = (*p >= 32 && *p <= 126) ? (int)*p - 32 : 0;
+        if (f->ok[idx]) {
+            SDL_FRect src;
+            src.x = (float)f->gx[idx];
+            src.y = (float)f->gy[idx];
+            src.w = (float)f->gw[idx];
+            src.h = (float)f->gh[idx];
+            SDL_FRect dst;
+            dst.x = (float)(pen + f->gox[idx]);
+            dst.y = (float)(base + f->goy[idx]);
+            dst.w = (float)f->gw[idx];
+            dst.h = (float)f->gh[idx];
+            SDL_RenderTexture(c->ren, f->tex, &src, &dst);
+        }
+        pen += f->advance[idx];
+    }
+    SDL_SetTextureAlphaMod(f->tex, 255);
+}
+
+static void cui_text(Cui *c, int x, int y, int px, const char *s, CuColor col) {
+    cui_text_a(c, x, y, px, s, col, 255);
+}
+
+static void cui_text_c(Cui *c, int cx, int y, int px, const char *s, CuColor col) {
+    int w = cui_text_w(c, px, s);
+    cui_text(c, cx - w / 2, y, px, s, col);
+}
+
+static void cui_text_r(Cui *c, int right, int y, int px, const char *s, CuColor col) {
+    int w = cui_text_w(c, px, s);
+    cui_text(c, right - w, y, px, s, col);
+}
+
+/* Truncate s into out so its rendered width is <= maxw, appending "..." */
+static void cui_ellipsize(Cui *c, int px, const char *s, int maxw, char *out, int out_sz) {
+    int n = (int)strlen(s);
+    if (cui_text_wf(c, px, s, n) <= maxw) {
+        snprintf(out, (size_t)out_sz, "%s", s);
+        return;
+    }
+    int fit = 0;
+    int w = 0;
+    int dotw = cui_text_w(c, px, "...");
+    while (fit < n) {
+        int cw = cui_text_wf(c, px, s + fit, 1);
+        if (w + cw + dotw > maxw)
+            break;
+        w += cw;
+        fit++;
+    }
+    if (fit > out_sz - 4)
+        fit = out_sz - 4;
+    if (fit < 0)
+        fit = 0;
+    memcpy(out, s, (size_t)fit);
+    out[fit] = 0;
+    strncat(out, "...", (size_t)(out_sz - fit - 1));
+}
+
+/* ---------------- drawing ---------------- */
+
+static void cui_clip(Cui *c, int x, int y, int w, int h) {
+    SDL_Rect r;
+    r.x = (int)((double)x * c->scale);
+    r.y = (int)((double)y * c->scale);
+    r.w = (int)((double)w * c->scale);
+    r.h = (int)((double)h * c->scale);
+    SDL_SetRenderClipRect(c->ren, &r);
+}
+
+static void cui_unclip(Cui *c) {
+    SDL_SetRenderClipRect(c->ren, NULL);
+}
+
+static void cui_clear(Cui *c, CuColor col) {
+    SDL_SetRenderDrawColor(c->ren, (Uint8)cui_cr(col), (Uint8)cui_cg(col), (Uint8)cui_cb(col), 255);
+    SDL_RenderClear(c->ren);
+}
+
+static void cui_fill(Cui *c, double x, double y, double w, double h, CuColor col, int alpha) {
+    SDL_SetRenderDrawColor(c->ren, (Uint8)cui_cr(col), (Uint8)cui_cg(col), (Uint8)cui_cb(col), (Uint8)alpha);
+    SDL_FRect r;
+    r.x = (float)x;
+    r.y = (float)y;
+    r.w = (float)w;
+    r.h = (float)h;
+    SDL_RenderFillRect(c->ren, &r);
+}
+
+static void cui_rrect(Cui *c, double x, double y, double w, double h, double rad, CuColor col, int alpha) {
+    if (w <= 0 || h <= 0)
+        return;
+    if (rad < 0) rad = 0;
+    if (rad > w / 2.0) rad = w / 2.0;
+    if (rad > h / 2.0) rad = h / 2.0;
+    SDL_SetRenderDrawColor(c->ren, (Uint8)cui_cr(col), (Uint8)cui_cg(col), (Uint8)cui_cb(col), (Uint8)alpha);
+    int ih = (int)(h + 0.5);
+    for (int row = 0; row < ih; row++) {
+        double dy = 0.0;
+        if (row < rad) dy = rad - row - 0.5;
+        else if (row >= h - rad) dy = row + 0.5 - (h - rad);
+        double inset = 0.0;
+        if (rad > 0.0 && dy > 0.0) {
+            double q = rad * rad - dy * dy;
+            inset = rad - sqrt(q > 0.0 ? q : 0.0);
+        }
+        SDL_FRect rr;
+        rr.x = (float)(x + inset);
+        rr.y = (float)(y + row);
+        rr.w = (float)(w - inset * 2.0);
+        rr.h = 1.0f;
+        SDL_RenderFillRect(c->ren, &rr);
+    }
+}
+
+/* Rounded-rect outline of thickness t drawn as per-row spans. */
+static void cui_rframe(Cui *c, double x, double y, double w, double h, double rad, double t, CuColor col, int alpha) {
+    if (w <= 0 || h <= 0 || t <= 0)
+        return;
+    if (rad > w / 2.0) rad = w / 2.0;
+    if (rad > h / 2.0) rad = h / 2.0;
+    SDL_SetRenderDrawColor(c->ren, (Uint8)cui_cr(col), (Uint8)cui_cg(col), (Uint8)cui_cb(col), (Uint8)alpha);
+    int ih = (int)(h + 0.5);
+    for (int row = 0; row < ih; row++) {
+        double dy = 0.0;
+        if (row < rad) dy = rad - row - 0.5;
+        else if (row >= h - rad) dy = row + 0.5 - (h - rad);
+        double inset = 0.0;
+        if (rad > 0.0 && dy > 0.0) {
+            double q = rad * rad - dy * dy;
+            inset = rad - sqrt(q > 0.0 ? q : 0.0);
+        }
+        SDL_FRect l, r;
+        l.x = (float)(x + inset);
+        l.y = (float)(y + row);
+        l.h = 1.0f;
+        l.w = (float)t;
+        SDL_RenderFillRect(c->ren, &l);
+        r.x = (float)(x + w - inset - t);
+        r.y = (float)(y + row);
+        r.w = (float)t;
+        r.h = 1.0f;
+        SDL_RenderFillRect(c->ren, &r);
+        if (row < (int)t || row >= ih - (int)t) {
+            SDL_FRect m;
+            m.x = (float)(x + inset + t);
+            m.y = (float)(y + row);
+            m.w = (float)(w - 2.0 * (inset + t));
+            m.h = 1.0f;
+            if (m.w > 0.0f)
+                SDL_RenderFillRect(c->ren, &m);
+        }
+    }
+}
+
+static void cui_circle(Cui *c, double cx, double cy, double rad, CuColor col, int alpha) {
+    SDL_SetRenderDrawColor(c->ren, (Uint8)cui_cr(col), (Uint8)cui_cg(col), (Uint8)cui_cb(col), (Uint8)alpha);
+    int r = (int)(rad + 0.5);
+    for (int dy = -r; dy <= r; dy++) {
+        double q = rad * rad - (double)(dy * dy);
+        if (q <= 0.0)
+            continue;
+        double half = sqrt(q);
+        SDL_FRect rr;
+        rr.x = (float)(cx - half);
+        rr.y = (float)(cy + dy);
+        rr.w = (float)(half * 2.0);
+        rr.h = 1.0f;
+        SDL_RenderFillRect(c->ren, &rr);
+    }
+}
+
+static void cui_quad(Cui *c, double x0, double y0, double x1, double y1,
+                     double x2, double y2, double x3, double y3, CuColor col, int alpha) {
+    SDL_Vertex v[4];
+    SDL_FColor fc;
+    fc.r = (float)cui_cr(col) / 255.0f;
+    fc.g = (float)cui_cg(col) / 255.0f;
+    fc.b = (float)cui_cb(col) / 255.0f;
+    fc.a = (float)alpha / 255.0f;
+    v[0].position.x = (float)x0; v[0].position.y = (float)y0; v[0].color = fc; v[0].tex_coord.x = 0.0f; v[0].tex_coord.y = 0.0f;
+    v[1].position.x = (float)x1; v[1].position.y = (float)y1; v[1].color = fc; v[1].tex_coord.x = 0.0f; v[1].tex_coord.y = 0.0f;
+    v[2].position.x = (float)x2; v[2].position.y = (float)y2; v[2].color = fc; v[2].tex_coord.x = 0.0f; v[2].tex_coord.y = 0.0f;
+    v[3].position.x = (float)x3; v[3].position.y = (float)y3; v[3].color = fc; v[3].tex_coord.x = 0.0f; v[3].tex_coord.y = 0.0f;
+    int idx[6];
+    idx[0] = 0; idx[1] = 1; idx[2] = 2;
+    idx[3] = 0; idx[4] = 2; idx[5] = 3;
+    SDL_RenderGeometry(c->ren, NULL, v, 4, idx, 6);
+}
+
+static void cui_line(Cui *c, double x0, double y0, double x1, double y1, double thick, CuColor col, int alpha) {
+    double dx = x1 - x0;
+    double dy = y1 - y0;
+    double len = sqrt(dx * dx + dy * dy);
+    if (len < 1e-6)
+        return;
+    double nx = -dy / len * thick * 0.5;
+    double ny = dx / len * thick * 0.5;
+    cui_quad(c, x0 + nx, y0 + ny, x1 + nx, y1 + ny, x1 - nx, y1 - ny, x0 - nx, y0 - ny, col, alpha);
+}
+
+static void cui_arc(Cui *c, double cx, double cy, double rad, double thick,
+                    double a0, double a1, CuColor col, int alpha) {
+    if (a1 <= a0)
+        return;
+    int steps = (int)((a1 - a0) / 0.05) + 2;
+    if (steps < 2) steps = 2;
+    if (steps > 512) steps = 512;
+    double prev_x = cx + cos(a0) * rad;
+    double prev_y = cy + sin(a0) * rad;
+    for (int i = 1; i <= steps; i++) {
+        double a = a0 + (a1 - a0) * (double)i / (double)steps;
+        double nx = cx + cos(a) * rad;
+        double ny = cy + sin(a) * rad;
+        cui_line(c, prev_x, prev_y, nx, ny, thick, col, alpha);
+        prev_x = nx;
+        prev_y = ny;
+    }
+}
+
+/* ---------------- buttons ---------------- */
+
+typedef struct {
+    CuColor bg;
+    CuColor hover;
+    CuColor active;
+    CuColor fg;
+    CuColor border;
+    double radius;
+} CuiBtn;
+
+static CuiBtn cui_btn_make(CuColor bg, CuColor hover, CuColor active, CuColor fg, CuColor border) {
+    CuiBtn b;
+    b.bg = bg;
+    b.hover = hover;
+    b.active = active;
+    b.fg = fg;
+    b.border = border;
+    b.radius = 8.0;
+    return b;
+}
+
+static int cui_in_rect(Cui *c, double x, double y, double w, double h) {
+    return (double)c->mx >= x && (double)c->mx < x + w && (double)c->my >= y && (double)c->my < y + h;
+}
+
+static int cui_button(Cui *c, double x, double y, double w, double h, const char *label, int px, const CuiBtn *st) {
+    int hov = cui_in_rect(c, x, y, w, h);
+    int clicked = 0;
+    CuColor fill = st->bg;
+    if (hov) {
+        fill = st->hover;
+        if (c->left_down) fill = st->active;
+        if (c->left_pressed) {
+            clicked = 1;
+            c->focus_id = 0;
+        }
+    }
+    cui_rrect(c, x, y, w, h, st->radius, fill, 255);
+    if (st->border != 0)
+        cui_rframe(c, x, y, w, h, st->radius, 1.0, st->border, 70);
+    int tw = cui_text_w(c, px, label);
+    int ty = (int)(y + (h - (double)px) / 2.0 - 1.0);
+    cui_text(c, (int)(x + (w - (double)tw) / 2.0), ty, px, label, st->fg);
+    return clicked;
+}
+
+/* ---------------- text edit ---------------- */
+
+typedef struct {
+    char buf[CUI_EDIT_MAX];
+    int len;
+    int cursor;
+    int scroll;
+    int multiline;
+    int undo_top;
+    int undo_n;
+    int undo_len[CUI_EDIT_UNDO];
+    char *undo[CUI_EDIT_UNDO];
+} CuiEdit;
+
+static void cui_edit_init(CuiEdit *e, int multiline) {
+    memset(e, 0, sizeof(*e));
+    e->multiline = multiline;
+}
+
+static void cui_edit_free(CuiEdit *e) {
+    for (int i = 0; i < CUI_EDIT_UNDO; i++) {
+        if (e->undo[i] != NULL)
+            free(e->undo[i]);
+        e->undo[i] = NULL;
+    }
+    e->undo_n = 0;
+    e->undo_top = 0;
+}
+
+static void cui_edit_set(CuiEdit *e, const char *s) {
+    int n = (int)strlen(s);
+    if (n > CUI_EDIT_MAX - 1)
+        n = CUI_EDIT_MAX - 1;
+    memcpy(e->buf, s, (size_t)n);
+    e->buf[n] = 0;
+    e->len = n;
+    e->cursor = n;
+    e->scroll = 0;
+}
+
+static const char *cui_edit_text(const CuiEdit *e) {
+    return e->buf;
+}
+
+static void cui_edit_undo_push(CuiEdit *e) {
+    char *snap = (char *)malloc((size_t)e->len + 1);
+    if (snap == NULL)
+        return;
+    memcpy(snap, e->buf, (size_t)e->len + 1);
+    if (e->undo[e->undo_top] != NULL)
+        free(e->undo[e->undo_top]);
+    e->undo[e->undo_top] = snap;
+    e->undo_len[e->undo_top] = e->len;
+    e->undo_top = (e->undo_top + 1) % CUI_EDIT_UNDO;
+    if (e->undo_n < CUI_EDIT_UNDO)
+        e->undo_n++;
+}
+
+static int cui_edit_undo(CuiEdit *e) {
+    if (e->undo_n <= 0)
+        return 0;
+    e->undo_top = (e->undo_top + CUI_EDIT_UNDO - 1) % CUI_EDIT_UNDO;
+    e->undo_n--;
+    int n = e->undo_len[e->undo_top];
+    if (n > CUI_EDIT_MAX - 1)
+        n = CUI_EDIT_MAX - 1;
+    memcpy(e->buf, e->undo[e->undo_top], (size_t)n);
+    e->buf[n] = 0;
+    e->len = n;
+    if (e->cursor > n)
+        e->cursor = n;
+    return 1;
+}
+
+static void cui_edit_insert(CuiEdit *e, const char *s, int n) {
+    if (n <= 0)
+        return;
+    if (e->len + n > CUI_EDIT_MAX - 1)
+        n = CUI_EDIT_MAX - 1 - e->len;
+    if (n <= 0)
+        return;
+    cui_edit_undo_push(e);
+    memmove(e->buf + e->cursor + n, e->buf + e->cursor, (size_t)(e->len - e->cursor));
+    memcpy(e->buf + e->cursor, s, (size_t)n);
+    e->len += n;
+    e->cursor += n;
+    e->buf[e->len] = 0;
+}
+
+static void cui_edit_backspace(CuiEdit *e) {
+    if (e->cursor <= 0)
+        return;
+    cui_edit_undo_push(e);
+    int cut = 1;
+    while (cut < e->cursor && ((unsigned char)e->buf[e->cursor - cut] & 0xC0) == 0x80)
+        cut++;
+    memmove(e->buf + e->cursor - cut, e->buf + e->cursor, (size_t)(e->len - e->cursor));
+    e->cursor -= cut;
+    e->len -= cut;
+    e->buf[e->len] = 0;
+}
+
+static void cui_edit_delete(CuiEdit *e) {
+    if (e->cursor >= e->len)
+        return;
+    cui_edit_undo_push(e);
+    int cut = 1;
+    while (e->cursor + cut < e->len && ((unsigned char)e->buf[e->cursor + cut] & 0xC0) == 0x80)
+        cut++;
+    memmove(e->buf + e->cursor, e->buf + e->cursor + cut, (size_t)(e->len - e->cursor - cut));
+    e->len -= cut;
+    e->buf[e->len] = 0;
+}
+
+static int cui_has_key(Cui *c, int key, int req_mod) {
+    for (int i = 0; i < c->nkeys; i++) {
+        if (c->keys[i] == key && (req_mod == 0 || (c->kmods[i] & req_mod) != 0))
+            return 1;
+    }
+    return 0;
+}
+
+static int cui_key_pressed(Cui *c, int key) {
+    return cui_has_key(c, key, 0);
+}
+
+static int cui_any_mod(SDL_Keymod mod) {
+    return (mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) != 0;
+}
+
+/* Pixels per line for the multiline editor. */
+static int cui_line_h(int px) {
+    return px + 5;
+}
+
+/* Layout of wrapped lines: returns number of lines and (if out_cur != NULL)
+ * writes the cursor's line/column position. */
+static int cui_wrap_layout(Cui *c, int px, const char *s, int len, int maxw,
+                           int cursor, int *out_cline, int *out_cx) {
+    int line = 0;
+    int x = 0;
+    int cur_line = 0;
+    int cur_x = 0;
+    if (cursor <= 0) {
+        cur_line = 0;
+        cur_x = 0;
+    }
+    for (int i = 0; i < len; i++) {
+        unsigned char ch = (unsigned char)s[i];
+        if (i == cursor) {
+            cur_line = line;
+            cur_x = x;
+        }
+        if (ch == '\n') {
+            line++;
+            x = 0;
+            continue;
+        }
+        int cw = cui_text_wf(c, px, s + i, 1);
+        if (x + cw > maxw && x > 0) {
+            line++;
+            x = 0;
+        }
+        x += cw;
+    }
+    if (cursor >= len) {
+        cur_line = line;
+        cur_x = x;
+    }
+    if (out_cline != NULL)
+        *out_cline = cur_line;
+    if (out_cx != NULL)
+        *out_cx = cur_x;
+    return line + 1;
+}
+
+/* Draw an editable field. Returns 1 when the text changed this frame.
+ * bg/fg/border/accent are colours. */
+static int cui_edit_draw(Cui *c, CuiEdit *e, int id, double x, double y, double w, double h,
+                         int px, CuColor bg, CuColor fg, CuColor border, CuColor accent) {
+    int changed = 0;
+    int inside = cui_in_rect(c, x, y, w, h);
+    int focused = (c->focus_id == id);
+
+    if (c->left_pressed) {
+        if (inside) {
+            c->focus_id = id;
+            focused = 1;
+            /* place cursor near the click */
+            if (!e->multiline) {
+                int tx = (int)(c->mx - (x + 8.0)) + e->scroll;
+                int best = 0;
+                int bestd = 1 << 30;
+                for (int i = 0; i <= e->len; i++) {
+                    int wx = cui_text_wf(c, px, e->buf, i);
+                    int d = wx - tx;
+                    if (d < 0) d = -d;
+                    if (d < bestd) {
+                        bestd = d;
+                        best = i;
+                    }
+                }
+                e->cursor = best;
+            } else {
+                int line_h = cui_line_h(px);
+                int target_line = (int)((c->my - (y + 6.0)) / (double)line_h) + e->scroll;
+                int line = 0;
+                int cx = 0;
+                int li = 0;
+                int best_i = 0;
+                int best_d = 1 << 30;
+                for (int i = 0; i <= e->len; i++) {
+                    if (line == target_line) {
+                        int d = cx - (int)(c->mx - (x + 8.0));
+                        if (d < 0) d = -d;
+                        if (d < best_d) {
+                            best_d = d;
+                            best_i = i;
+                        }
+                    }
+                    if (i == e->len)
+                        break;
+                    unsigned char ch = (unsigned char)e->buf[i];
+                    if (ch == '\n') {
+                        line++;
+                        cx = 0;
+                        li = 0;
+                        continue;
+                    }
+                    int cw = cui_text_wf(c, px, e->buf + i, 1);
+                    if (cx + cw > (int)w - 16 && cx > 0) {
+                        line++;
+                        cx = 0;
+                    }
+                    cx += cw;
+                    li++;
+                    if (line > target_line)
+                        break;
+                }
+                e->cursor = best_i;
+            }
+        } else if (focused) {
+            c->focus_id = 0;
+            focused = 0;
+        }
+    }
+
+    if (focused) {
+        /* text input */
+        if (c->text_len > 0) {
+            if (e->multiline || (strchr(c->text, '\n') == NULL)) {
+                cui_edit_insert(e, c->text, c->text_len);
+                changed = 1;
+            }
+        }
+        /* ctrl/cmd+z undo */
+        for (int i = 0; i < c->nkeys; i++) {
+            if (c->keys[i] == SDLK_Z && cui_any_mod(c->kmods[i])) {
+                if (cui_edit_undo(e))
+                    changed = 1;
+            }
+        }
+        if (cui_key_pressed(c, SDLK_BACKSPACE)) {
+            cui_edit_backspace(e);
+            changed = 1;
+        }
+        if (cui_key_pressed(c, SDLK_DELETE)) {
+            cui_edit_delete(e);
+            changed = 1;
+        }
+        if (cui_key_pressed(c, SDLK_LEFT) && e->cursor > 0)
+            e->cursor--;
+        if (cui_key_pressed(c, SDLK_RIGHT) && e->cursor < e->len)
+            e->cursor++;
+        if (cui_key_pressed(c, SDLK_HOME)) {
+            if (!e->multiline)
+                e->cursor = 0;
+            else {
+                while (e->cursor > 0 && e->buf[e->cursor - 1] != '\n')
+                    e->cursor--;
+            }
+        }
+        if (cui_key_pressed(c, SDLK_END)) {
+            if (!e->multiline)
+                e->cursor = e->len;
+            else {
+                while (e->cursor < e->len && e->buf[e->cursor] != '\n')
+                    e->cursor++;
+            }
+        }
+        if (cui_key_pressed(c, SDLK_RETURN) || cui_key_pressed(c, SDLK_KP_ENTER)) {
+            if (e->multiline) {
+                cui_edit_insert(e, "\n", 1);
+                changed = 1;
+            } else {
+                c->focus_id = 0;
+                focused = 0;
+            }
+        }
+    }
+
+    /* background */
+    cui_rrect(c, x, y, w, h, 6.0, bg, 255);
+    cui_rframe(c, x, y, w, h, 6.0, focused ? 2.0 : 1.0, focused ? accent : border, focused ? 255 : 200);
+
+    int inner_x = (int)x + 8;
+    int inner_w = (int)w - 16;
+    int line_h = cui_line_h(px);
+    int ccol = fg;
+
+    if (!e->multiline) {
+        int cw = cui_text_wf(c, px, e->buf, e->cursor);
+        if (focused) {
+            if (cw - e->scroll > inner_w - 2)
+                e->scroll = cw - inner_w + 2;
+            if (cw - e->scroll < 0)
+                e->scroll = cw;
+        } else {
+            e->scroll = 0;
+        }
+        int pen = inner_x - e->scroll;
+        int base_y = (int)(y + (h - (double)px) / 2.0 - 1.0);
+        int caret_x = pen + cw;
+        int caret_y = (int)(y + (h - (double)px) / 2.0 - 1.0);
+        for (int i = 0; i < e->len; i++) {
+            unsigned char ch = (unsigned char)e->buf[i];
+            int cwid = cui_text_wf(c, px, e->buf + i, 1);
+            if (pen >= inner_x - cwid && pen < inner_x + inner_w) {
+                char tmp[2];
+                tmp[0] = (char)ch;
+                tmp[1] = 0;
+                int ty = base_y;
+                CuiFont *f = cui_font(c, px);
+                if (f->loaded && f->tex != NULL && ch >= 32 && ch <= 126) {
+                    SDL_SetTextureColorMod(f->tex, (Uint8)cui_cr(ccol), (Uint8)cui_cg(ccol), (Uint8)cui_cb(ccol));
+                    int idx = ch - 32;
+                    if (f->ok[idx]) {
+                        SDL_FRect src, dst;
+                        src.x = (float)f->gx[idx]; src.y = (float)f->gy[idx];
+                        src.w = (float)f->gw[idx]; src.h = (float)f->gh[idx];
+                        dst.x = (float)(pen + f->gox[idx]);
+                        dst.y = (float)(ty + f->ascent + f->goy[idx]);
+                        dst.w = (float)f->gw[idx]; dst.h = (float)f->gh[idx];
+                        SDL_RenderTexture(c->ren, f->tex, &src, &dst);
+                    }
+                }
+            }
+            pen += cwid;
+        }
+        if (focused && fmod(c->now, 1.0) < 0.55) {
+            if (caret_x >= inner_x - 1 && caret_x <= inner_x + inner_w)
+                cui_fill(c, caret_x, caret_y + 1, 2, px + 1, accent, 255);
+        }
+    } else {
+        int maxw = inner_w;
+        int cline = 0, cx = 0;
+        int total_lines = cui_wrap_layout(c, px, e->buf, e->len, maxw, e->cursor, &cline, &cx);
+        int max_lines = (int)((h - 12.0) / (double)line_h);
+        if (max_lines < 1) max_lines = 1;
+        if (focused) {
+            if (cline < e->scroll)
+                e->scroll = cline;
+            if (cline >= e->scroll + max_lines)
+                e->scroll = cline - max_lines + 1;
+            if (e->scroll < 0)
+                e->scroll = 0;
+        } else {
+            e->scroll = 0;
+        }
+        (void)total_lines;
+        /* draw wrapped lines */
+        int line = 0;
+        int penx = 0;
+        int draw_y = (int)(y + 6.0);
+        CuiFont *f = cui_font(c, px);
+        int caret_x = inner_x;
+        int caret_y = draw_y;
+        for (int i = 0; i <= e->len; i++) {
+            if (i == e->cursor) {
+                caret_x = inner_x + penx;
+                caret_y = draw_y + (line - e->scroll) * line_h;
+            }
+            if (i == e->len)
+                break;
+            unsigned char ch = (unsigned char)e->buf[i];
+            if (ch == '\n') {
+                line++;
+                penx = 0;
+                continue;
+            }
+            int cw = cui_text_wf(c, px, e->buf + i, 1);
+            if (penx + cw > maxw && penx > 0) {
+                line++;
+                penx = 0;
+            }
+            int vis_line = line - e->scroll;
+            if (vis_line >= 0 && vis_line < max_lines && f->loaded && f->tex != NULL && ch >= 32 && ch <= 126) {
+                int idx = ch - 32;
+                if (f->ok[idx]) {
+                    SDL_SetTextureColorMod(f->tex, (Uint8)cui_cr(ccol), (Uint8)cui_cg(ccol), (Uint8)cui_cb(ccol));
+                    SDL_FRect src, dst;
+                    src.x = (float)f->gx[idx]; src.y = (float)f->gy[idx];
+                    src.w = (float)f->gw[idx]; src.h = (float)f->gh[idx];
+                    dst.x = (float)(inner_x + penx + f->gox[idx]);
+                    dst.y = (float)(draw_y + vis_line * line_h + f->ascent + f->goy[idx]);
+                    dst.w = (float)f->gw[idx]; dst.h = (float)f->gh[idx];
+                    SDL_RenderTexture(c->ren, f->tex, &src, &dst);
+                }
+            }
+            penx += cw;
+        }
+        if (focused && fmod(c->now, 1.0) < 0.55) {
+            int vis = caret_y - draw_y;
+            if (vis >= 0 && vis < max_lines * line_h)
+                cui_fill(c, caret_x, caret_y + 1, 2, px + 1, accent, 255);
+        }
+    }
+    return changed;
+}
+
+/* ---------------- horizontal slider ---------------- */
+
+static int cui_slider(Cui *c, int id, double x, double y, double w, double h, int *value, CuColor track, CuColor fill, CuColor knob) {
+    int inside = cui_in_rect(c, x - 6, y - 6, w + 12, h + 12);
+    int changed = 0;
+    if (c->left_pressed && inside)
+        c->focus_id = -id;
+    if (c->left_down && c->focus_id == -id) {
+        double t = ((double)c->mx - x) / w;
+        if (t < 0.0) t = 0.0;
+        if (t > 1.0) t = 1.0;
+        int nv = (int)(t * 255.0 + 0.5);
+        if (nv != *value) {
+            *value = nv;
+            changed = 1;
+        }
+    }
+    if (!c->left_down && c->focus_id == -id)
+        c->focus_id = 0;
+    double cy = y + h / 2.0;
+    cui_rrect(c, x, cy - h / 2.0, w, h, h / 2.0, track, 255);
+    double fw = w * ((double)(*value) / 255.0);
+    if (fw > 1.0)
+        cui_rrect(c, x, cy - h / 2.0, fw, h, h / 2.0, fill, 255);
+    double kx = x + fw;
+    if (kx < x + h / 4.0) kx = x + h / 4.0;
+    if (kx > x + w - h / 4.0) kx = x + w - h / 4.0;
+    cui_circle(c, kx, cy, h * 0.85, knob, 255);
+    return changed;
+}
+
+/* ---------------- scripted sessions ---------------- */
+
+static char *cui_read_file(const char *path, size_t *out_len, size_t max_len) {
+    *out_len = 0;
+    FILE *fp = fopen(path, "rb");
+    if (fp == NULL)
+        return NULL;
+    fseek(fp, 0, SEEK_END);
+    long len = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    char *buf = NULL;
+    size_t got = 0;
+    if (len > 0 && (size_t)len <= max_len) {
+        buf = (char *)malloc((size_t)len + 1);
+        if (buf != NULL) {
+            got = fread(buf, 1, (size_t)len, fp);
+            buf[got] = 0;
+            *out_len = got;
+        }
+    }
+    fclose(fp);
+    return buf;
+}
+
+static void cui_script_load(Cui *c, const char *path) {
+    size_t got = 0;
+    c->script_buf = cui_read_file(path, &got, 256 * 1024);
+    if (c->script_buf == NULL) {
+        fprintf(stderr, "cui: cannot open script '%s'\n", path);
+        return;
+    }
+    c->script_buf[got] = 0;
+    c->script_lines = (char **)malloc(CUI_SCRIPT_MAX_LINES * sizeof(char *));
+    if (c->script_lines == NULL)
+        return;
+    c->script_n = 0;
+    c->script_pos = 0;
+    c->script_lines[c->script_n++] = c->script_buf;
+    for (size_t i = 0; i < got && c->script_n < CUI_SCRIPT_MAX_LINES; i++) {
+        if (c->script_buf[i] == '\n') {
+            c->script_buf[i] = 0;
+            if (c->script_buf[i + 1] != 0)
+                c->script_lines[c->script_n++] = c->script_buf + i + 1;
+        } else if (c->script_buf[i] == '\r') {
+            c->script_buf[i] = 0;
+        }
+    }
+    c->script_active = 1;
+}
+
+static int cui_script_tokenize(char *line, char **tok) {
+    int nt = 0;
+    char *p = line;
+    while (*p && nt < CUI_SCRIPT_MAX_TOKENS) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == 0 || *p == '#')
+            break;
+        if (*p == '"') {
+            p++;
+            tok[nt++] = p;
+            while (*p && *p != '"') p++;
+            if (*p == '"') {
+                *p = 0;
+                p++;
+            }
+        } else {
+            tok[nt++] = p;
+            while (*p && *p != ' ' && *p != '\t') p++;
+            if (*p)
+                *p++ = 0;
+        }
+    }
+    return nt;
+}
+
+static SDL_Scancode cui_scancode_by_name(const char *name) {
+    if (strcasecmp(name, "escape") == 0 || strcasecmp(name, "esc") == 0) return SDL_SCANCODE_ESCAPE;
+    if (strcasecmp(name, "enter") == 0 || strcasecmp(name, "return") == 0) return SDL_SCANCODE_RETURN;
+    if (strcasecmp(name, "backspace") == 0) return SDL_SCANCODE_BACKSPACE;
+    if (strcasecmp(name, "delete") == 0 || strcasecmp(name, "del") == 0) return SDL_SCANCODE_DELETE;
+    if (strcasecmp(name, "tab") == 0) return SDL_SCANCODE_TAB;
+    if (strcasecmp(name, "space") == 0) return SDL_SCANCODE_SPACE;
+    if (strcasecmp(name, "left") == 0) return SDL_SCANCODE_LEFT;
+    if (strcasecmp(name, "right") == 0) return SDL_SCANCODE_RIGHT;
+    if (strcasecmp(name, "up") == 0) return SDL_SCANCODE_UP;
+    if (strcasecmp(name, "down") == 0) return SDL_SCANCODE_DOWN;
+    if (strcasecmp(name, "home") == 0) return SDL_SCANCODE_HOME;
+    if (strcasecmp(name, "end") == 0) return SDL_SCANCODE_END;
+    if (strcasecmp(name, "plus") == 0) return SDL_SCANCODE_EQUALS;
+    if (strcasecmp(name, "minus") == 0) return SDL_SCANCODE_MINUS;
+    if (strcasecmp(name, "period") == 0) return SDL_SCANCODE_PERIOD;
+    if (strcasecmp(name, "equal") == 0) return SDL_SCANCODE_EQUALS;
+    if (strlen(name) == 1) {
+        char ch = name[0];
+        if (ch >= 'a' && ch <= 'z') return (SDL_Scancode)(SDL_SCANCODE_A + (ch - 'a'));
+        if (ch >= 'A' && ch <= 'Z') return (SDL_Scancode)(SDL_SCANCODE_A + (ch - 'A'));
+        if (ch >= '0' && ch <= '9') return (SDL_Scancode)(SDL_SCANCODE_0 + (ch - '0'));
+        if (ch == '/') return SDL_SCANCODE_SLASH;
+        if (ch == '*') return SDL_SCANCODE_KP_MULTIPLY;
+        if (ch == '-') return SDL_SCANCODE_MINUS;
+        if (ch == '+') return SDL_SCANCODE_EQUALS;
+        if (ch == '.') return SDL_SCANCODE_PERIOD;
+        if (ch == '%') return SDL_SCANCODE_5;
+    }
+    return SDL_SCANCODE_UNKNOWN;
+}
+
+static void cui_push_motion(Cui *c, float x, float y) {
+    SDL_Event ev;
+    SDL_zero(ev);
+    ev.type = SDL_EVENT_MOUSE_MOTION;
+    ev.motion.x = x;
+    ev.motion.y = y;
+    SDL_PushEvent(&ev);
+}
+
+static void cui_push_button(Cui *c, float x, float y, int down) {
+    SDL_Event ev;
+    SDL_zero(ev);
+    ev.type = down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
+    ev.button.button = SDL_BUTTON_LEFT;
+    ev.button.down = down ? true : false;
+    ev.button.x = x;
+    ev.button.y = y;
+    SDL_PushEvent(&ev);
+}
+
+static void cui_push_key(Cui *c, SDL_Scancode sc, SDL_Keymod mod, int down) {
+    SDL_Event ev;
+    SDL_zero(ev);
+    ev.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+    ev.key.scancode = sc;
+    ev.key.key = SDL_GetKeyFromScancode(sc, mod, false);
+    ev.key.mod = mod;
+    ev.key.down = down ? true : false;
+    SDL_PushEvent(&ev);
+}
+
+static void cui_push_text(Cui *c, const char *s) {
+    SDL_Event ev;
+    SDL_zero(ev);
+    ev.type = SDL_EVENT_TEXT_INPUT;
+    snprintf(ev.text.text, sizeof(ev.text.text), "%s", s);
+    SDL_PushEvent(&ev);
+}
+
+/* Executes one script command batch (until a wait). */
+static void cui_script_step(Cui *c) {
+    if (!c->script_active)
+        return;
+    if (c->script_wait > 0) {
+        c->script_wait--;
+        return;
+    }
+    while (c->script_pos < c->script_n) {
+        char *line = c->script_lines[c->script_pos++];
+        char *tok[CUI_SCRIPT_MAX_TOKENS];
+        int nt = cui_script_tokenize(line, tok);
+        if (nt == 0)
+            continue;
+        const char *cmd = tok[0];
+        if (strcmp(cmd, "wait") == 0 && nt >= 2) {
+            int n = atoi(tok[1]);
+            if (n < 1) n = 1;
+            c->script_wait = n - 1;
+            return;
+        } else if (strcmp(cmd, "move") == 0 && nt >= 3) {
+            cui_push_motion(c, (float)atof(tok[1]) * (float)c->scale, (float)atof(tok[2]) * (float)c->scale);
+        } else if (strcmp(cmd, "click") == 0 && nt >= 3) {
+            float x = (float)atof(tok[1]) * (float)c->scale;
+            float y = (float)atof(tok[2]) * (float)c->scale;
+            cui_push_motion(c, x, y);
+            cui_push_button(c, x, y, 1);
+            cui_push_button(c, x, y, 0);
+            return;
+        } else if (strcmp(cmd, "down") == 0 && nt >= 3) {
+            float x = (float)atof(tok[1]) * (float)c->scale;
+            float y = (float)atof(tok[2]) * (float)c->scale;
+            cui_push_motion(c, x, y);
+            cui_push_button(c, x, y, 1);
+            return;
+        } else if (strcmp(cmd, "up") == 0 && nt >= 3) {
+            float x = (float)atof(tok[1]) * (float)c->scale;
+            float y = (float)atof(tok[2]) * (float)c->scale;
+            cui_push_motion(c, x, y);
+            cui_push_button(c, x, y, 0);
+            return;
+        } else if (strcmp(cmd, "drag") == 0 && nt >= 5) {
+            float x0 = (float)atof(tok[1]) * (float)c->scale;
+            float y0 = (float)atof(tok[2]) * (float)c->scale;
+            float x1 = (float)atof(tok[3]) * (float)c->scale;
+            float y1 = (float)atof(tok[4]) * (float)c->scale;
+            int steps = nt >= 6 ? atoi(tok[5]) : 10;
+            if (steps < 1) steps = 1;
+            cui_push_motion(c, x0, y0);
+            cui_push_button(c, x0, y0, 1);
+            for (int s = 1; s <= steps; s++) {
+                float t = (float)s / (float)steps;
+                cui_push_motion(c, x0 + (x1 - x0) * t, y0 + (y1 - y0) * t);
+            }
+            cui_push_button(c, x1, y1, 0);
+            return;
+        } else if (strcmp(cmd, "key") == 0 && nt >= 2) {
+            SDL_Keymod mod = SDL_KMOD_NONE;
+            const char *keyname = tok[1];
+            char buf[64];
+            snprintf(buf, sizeof(buf), "%s", tok[1]);
+            char *plus = strchr(buf, '+');
+            if (plus != NULL && plus != buf) {
+                int mods = 0;
+                char *cur = buf;
+                for (;;) {
+                    char *p2 = strchr(cur, '+');
+                    if (p2 == NULL)
+                        break;
+                    *p2 = 0;
+                    if (strcasecmp(cur, "ctrl") == 0) mods |= SDL_KMOD_CTRL;
+                    else if (strcasecmp(cur, "shift") == 0) mods |= SDL_KMOD_SHIFT;
+                    else if (strcasecmp(cur, "alt") == 0) mods |= SDL_KMOD_ALT;
+                    else if (strcasecmp(cur, "cmd") == 0 || strcasecmp(cur, "gui") == 0) mods |= SDL_KMOD_GUI;
+                    cur = p2 + 1;
+                }
+                mod = (SDL_Keymod)mods;
+                keyname = cur;
+            }
+            SDL_Scancode sc = cui_scancode_by_name(keyname);
+            if (sc != SDL_SCANCODE_UNKNOWN) {
+                cui_push_key(c, sc, mod, 1);
+                cui_push_key(c, sc, mod, 0);
+                return;
+            }
+        } else if (strcmp(cmd, "type") == 0 && nt >= 2) {
+            cui_push_text(c, tok[1]);
+            return;
+        } else if (strcmp(cmd, "shot") == 0 && nt >= 2) {
+            snprintf(c->shot_path, sizeof(c->shot_path), "%s", tok[1]);
+            c->shot_pending = 1;
+            return;
+        } else if (strcmp(cmd, "run") == 0 && nt >= 2) {
+            if (c->on_command != NULL)
+                c->on_command(c->cmd_ctx, tok + 1, nt - 1);
+        } else {
+            fprintf(stderr, "cui: unknown script command '%s'\n", cmd);
+        }
+    }
+    /* script exhausted: finish after the next presented frame */
+    c->quit = 1;
+}
+
+/* ---------------- per-frame ---------------- */
+
+static void cui_pump(Cui *c) {
+    c->left_pressed = 0;
+    c->right_pressed = 0;
+    c->nkeys = 0;
+    c->text_len = 0;
+    SDL_Event ev;
+    while (SDL_PollEvent(&ev)) {
+        switch (ev.type) {
+            case SDL_EVENT_QUIT:
+                c->quit = 1;
+                break;
+            case SDL_EVENT_KEY_DOWN:
+                if (!ev.key.repeat && c->nkeys < 32) {
+                    c->keys[c->nkeys] = (int)ev.key.key;
+                    c->kmods[c->nkeys] = (int)ev.key.mod;
+                    c->nkeys++;
+                }
+                break;
+            case SDL_EVENT_TEXT_INPUT: {
+                int n = (int)strlen(ev.text.text);
+                if (c->text_len + n < (int)sizeof(c->text) - 1) {
+                    memcpy(c->text + c->text_len, ev.text.text, (size_t)n);
+                    c->text_len += n;
+                    c->text[c->text_len] = 0;
+                }
+                break;
+            }
+            case SDL_EVENT_MOUSE_MOTION:
+                c->mx = (int)((double)ev.motion.x / c->scale);
+                c->my = (int)((double)ev.motion.y / c->scale);
+                break;
+            case SDL_EVENT_MOUSE_BUTTON_DOWN:
+                c->mx = (int)((double)ev.button.x / c->scale);
+                c->my = (int)((double)ev.button.y / c->scale);
+                if (ev.button.button == SDL_BUTTON_LEFT) {
+                    if (!c->left_down)
+                        c->left_pressed = 1;
+                    c->left_down = 1;
+                } else if (ev.button.button == SDL_BUTTON_RIGHT) {
+                    if (!c->right_down)
+                        c->right_pressed = 1;
+                    c->right_down = 1;
+                }
+                break;
+            case SDL_EVENT_MOUSE_BUTTON_UP:
+                c->mx = (int)((double)ev.button.x / c->scale);
+                c->my = (int)((double)ev.button.y / c->scale);
+                if (ev.button.button == SDL_BUTTON_LEFT)
+                    c->left_down = 0;
+                else if (ev.button.button == SDL_BUTTON_RIGHT)
+                    c->right_down = 0;
+                break;
+            default:
+                break;
+        }
+    }
+}
+
+static void cui_begin_frame(Cui *c) {
+    Uint64 tick = SDL_GetPerformanceCounter();
+    c->frame_ms = (double)(tick - c->t0) / ((double)c->freq / 1000.0);
+    c->now = (double)(tick - c->t0) / (double)c->freq;
+    SDL_SetRenderScale(c->ren, (float)c->scale, (float)c->scale);
+}
+
+static int cui_screenshot(Cui *c, const char *path) {
+    SDL_Surface *s = SDL_RenderReadPixels(c->ren, NULL);
+    if (s == NULL) {
+        fprintf(stderr, "cui: screenshot readback failed: %s\n", SDL_GetError());
+        return 0;
+    }
+    int w = s->w, h = s->h;
+    unsigned char *rgb = (unsigned char *)malloc((size_t)w * (size_t)h * 3u);
+    if (rgb == NULL) {
+        SDL_DestroySurface(s);
+        return 0;
+    }
+    if (!SDL_ConvertPixels(w, h, s->format, s->pixels, s->pitch, SDL_PIXELFORMAT_RGB24, rgb, w * 3)) {
+        fprintf(stderr, "cui: screenshot conversion failed: %s\n", SDL_GetError());
+        free(rgb);
+        SDL_DestroySurface(s);
+        return 0;
+    }
+    int ok = stbi_write_png(path, w, h, 3, rgb, w * 3) ? 1 : 0;
+    free(rgb);
+    SDL_DestroySurface(s);
+    if (ok)
+        printf("screenshot %s (%dx%d)\n", path, w, h);
+    return ok;
+}
+
+static void cui_end_frame(Cui *c) {
+    if (c->shot_pending) {
+        c->shot_pending = 0;
+        if (!cui_screenshot(c, c->shot_path))
+            fprintf(stderr, "cui: failed to save screenshot %s\n", c->shot_path);
+    }
+    SDL_RenderPresent(c->ren);
+    c->frame_count++;
+    if (c->frames_limit > 0 && c->frame_count >= c->frames_limit)
+        c->quit = 1;
+    if (c->script_active && c->script_wait == 0 && c->script_pos >= c->script_n)
+        c->quit = 1;
+}
+
+static void cui_present(Cui *c) {
+    SDL_RenderPresent(c->ren);
+}
+
+#endif
