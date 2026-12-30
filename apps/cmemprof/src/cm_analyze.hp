@@ -99,12 +99,18 @@ typedef struct CmLiveEntry {
     int32_t state; /* 0 empty, 1 live, 2 tombstone */
 } CmLiveEntry;
 
-typedef struct CmLiveMap {
+class CmLiveMap {
+public:
     CmLiveEntry *ents;
     uint64_t cap;
     uint64_t live;
     uint64_t filled;
-} CmLiveMap;
+
+    int rehash(uint64_t ncap);
+    int64_t find(uint64_t ptr);
+    int put(uint64_t ptr, uint64_t size, uint64_t gen, int32_t site);
+    void remove_at(int64_t idx);
+};
 
 typedef struct CmSite {
     uint64_t frames[CM_FRAMES];
@@ -237,40 +243,40 @@ static uint64_t cm_next_pow2(uint64_t v) {
 
 /* ---------- live allocation map ---------- */
 
-static int cm_live_rehash(CmLiveMap *m, uint64_t ncap) {
+static int CmLiveMap::rehash(uint64_t ncap) {
     CmLiveEntry *next = (CmLiveEntry *)calloc((size_t)ncap, sizeof(CmLiveEntry));
     uint64_t i = 0;
     uint64_t live = 0;
     if (!next)
         return -1;
-    for (i = 0; i < m->cap; i++) {
-        if (m->ents[i].state == 1) {
-            uint64_t x = (m->ents[i].ptr >> 4) + 0x9E3779B97F4A7C15ULL;
+    for (i = 0; i < this->cap; i++) {
+        if (this->ents[i].state == 1) {
+            uint64_t x = (this->ents[i].ptr >> 4) + 0x9E3779B97F4A7C15ULL;
             uint64_t j = cm_mix64(x) & (ncap - 1u);
             while (next[j].state == 1)
                 j = (j + 1u) & (ncap - 1u);
-            next[j] = m->ents[i];
+            next[j] = this->ents[i];
             live++;
         }
     }
-    free(m->ents);
-    m->ents = next;
-    m->cap = ncap;
-    m->live = live;
-    m->filled = live;
+    free(this->ents);
+    this->ents = next;
+    this->cap = ncap;
+    this->live = live;
+    this->filled = live;
     return 0;
 }
 
-static int64_t cm_live_find(CmLiveMap *m, uint64_t ptr) {
+static int64_t CmLiveMap::find(uint64_t ptr) {
     uint64_t mask = 0;
     uint64_t j = 0;
     uint64_t probes = 0;
-    if (m->cap == 0)
+    if (this->cap == 0)
         return -1;
-    mask = m->cap - 1u;
+    mask = this->cap - 1u;
     j = cm_mix64((ptr >> 4) + 0x9E3779B97F4A7C15ULL) & mask;
-    while (probes < m->cap) {
-        CmLiveEntry *e = &m->ents[j];
+    while (probes < this->cap) {
+        CmLiveEntry *e = &this->ents[j];
         if (e->state == 0)
             return -1;
         if (e->state == 1 && e->ptr == ptr)
@@ -281,37 +287,37 @@ static int64_t cm_live_find(CmLiveMap *m, uint64_t ptr) {
     return -1;
 }
 
-static int cm_live_put(CmLiveMap *m, uint64_t ptr, uint64_t size, uint64_t gen, int32_t site) {
+static int CmLiveMap::put(uint64_t ptr, uint64_t size, uint64_t gen, int32_t site) {
     uint64_t mask = 0;
     uint64_t j = 0;
-    if (m->cap == 0 || (m->filled + 1u) * 10u >= m->cap * 6u) {
-        uint64_t ncap = m->cap == 0 ? 16384u : m->cap;
-        while ((m->live + 1u) * 10u >= ncap * 6u)
+    if (this->cap == 0 || (this->filled + 1u) * 10u >= this->cap * 6u) {
+        uint64_t ncap = this->cap == 0 ? 16384u : this->cap;
+        while ((this->live + 1u) * 10u >= ncap * 6u)
             ncap *= 2u;
-        if (cm_live_rehash(m, ncap) != 0)
+        if (this->rehash(ncap) != 0)
             return -1;
     }
-    mask = m->cap - 1u;
+    mask = this->cap - 1u;
     j = cm_mix64((ptr >> 4) + 0x9E3779B97F4A7C15ULL) & mask;
-    while (m->ents[j].state == 1)
+    while (this->ents[j].state == 1)
         j = (j + 1u) & mask;
-    if (m->ents[j].state == 0)
-        m->filled++;
-    m->ents[j].ptr = ptr;
-    m->ents[j].size = size;
-    m->ents[j].gen = gen;
-    m->ents[j].site = site;
-    m->ents[j].state = 1;
-    m->live++;
+    if (this->ents[j].state == 0)
+        this->filled++;
+    this->ents[j].ptr = ptr;
+    this->ents[j].size = size;
+    this->ents[j].gen = gen;
+    this->ents[j].site = site;
+    this->ents[j].state = 1;
+    this->live++;
     return 0;
 }
 
-static void cm_live_remove_at(CmLiveMap *m, int64_t idx) {
+static void CmLiveMap::remove_at(int64_t idx) {
     if (idx < 0)
         return;
-    m->ents[idx].state = 2;
-    if (m->live > 0)
-        m->live--;
+    this->ents[idx].state = 2;
+    if (this->live > 0)
+        this->live--;
 }
 
 /* ---------- allocation site aggregation ---------- */
@@ -923,7 +929,7 @@ static void cm_replay_alloc(CmReport *rep, CmLiveMap *live, uint64_t t_rel,
                             uint64_t ptr, uint64_t size, uint64_t gen,
                             const uint64_t *frames, uint32_t depth) {
     int32_t site = cm_site_intern(&rep->sites, frames, depth);
-    cm_live_put(live, ptr, size, gen, site);
+    live->put(ptr, size, gen, site);
     rep->total_allocs++;
     rep->total_alloc_bytes += size;
     rep->live_bytes += size;
@@ -944,7 +950,7 @@ static void cm_replay_alloc(CmReport *rep, CmLiveMap *live, uint64_t t_rel,
 }
 
 static void cm_replay_free(CmReport *rep, CmLiveMap *live, uint64_t ptr) {
-    int64_t idx = cm_live_find(live, ptr);
+    int64_t idx = live->find(ptr);
     if (idx < 0)
         return;
     {
@@ -966,7 +972,7 @@ static void cm_replay_free(CmReport *rep, CmLiveMap *live, uint64_t ptr) {
             if (st->live_blocks > 0)
                 st->live_blocks--;
         }
-        cm_live_remove_at(live, idx);
+        live->remove_at(idx);
     }
 }
 
