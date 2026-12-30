@@ -32,7 +32,8 @@ def run(args, timeout=180):
 
 
 def read_png(path):
-    data = open(path, "rb").read()
+    with open(path, "rb") as fh:
+        data = fh.read()
     assert data[:8] == b"\x89PNG\r\n\x1a\n", "not a PNG"
     w, h = struct.unpack(">II", data[16:24])
     return data, w, h
@@ -40,7 +41,8 @@ def read_png(path):
 
 def png_rgb(path):
     import zlib
-    data = open(path, "rb").read()
+    with open(path, "rb") as fh:
+        data = fh.read()
     pos = 8
     w = h = ctype = 0
     idat = b""
