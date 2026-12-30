@@ -1,10 +1,10 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:e68ee2c5-9a0b-51ff-ac5b-37cd132cff10",
+  "serialNumber": "urn:uuid:289e8f9e-8683-59b8-9ff2-8dc057d5a293",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-12-30T13:04:57+05:30",
+    "timestamp": "2026-12-30T13:36:38+05:30",
     "tools": {
       "components": [
         {
@@ -18,7 +18,7 @@
       "type": "application",
       "bom-ref": "awesome-c-plus",
       "name": "awesome-c-plus",
-      "version": "62e0248cf970",
+      "version": "a99b12789dd1",
       "licenses": [
         {
           "license": {
@@ -40,7 +40,7 @@
       },
       {
         "name": "cplus:project-count",
-        "value": "85"
+        "value": "88"
       },
       {
         "name": "cplus:licence-note",
@@ -1855,6 +1855,29 @@
     },
     {
       "type": "application",
+      "bom-ref": "project:devbox",
+      "name": "devbox",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/devbox"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
       "bom-ref": "project:doom-cplus",
       "name": "doom-cplus",
       "version": "0.4.0-alpha",
@@ -2246,6 +2269,52 @@
     },
     {
       "type": "application",
+      "bom-ref": "project:sysbench",
+      "name": "sysbench",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/sysbench"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:sysmon",
+      "name": "sysmon",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/sysmon"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
       "bom-ref": "project:theos-reader",
       "name": "theos-reader",
       "version": "0.4.0-alpha",
@@ -2406,6 +2475,7 @@
         "project:cwget",
         "project:cwireshark",
         "project:cwriter",
+        "project:devbox",
         "project:doom-cplus",
         "project:fleam-ide",
         "project:formula-cplus",
@@ -2423,6 +2493,8 @@
         "project:snake",
         "project:stillroom-backend",
         "project:super-goose",
+        "project:sysbench",
+        "project:sysmon",
         "project:theos-reader",
         "project:tic-tac-toe",
         "project:uq",
@@ -2853,6 +2925,12 @@
       ]
     },
     {
+      "ref": "project:devbox",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
       "ref": "project:doom-cplus",
       "dependsOn": [
         "component:cplus-sdk",
@@ -2969,6 +3047,18 @@
       "dependsOn": [
         "component:cplus-sdk",
         "component:sdl3"
+      ]
+    },
+    {
+      "ref": "project:sysbench",
+      "dependsOn": [
+        "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:sysmon",
+      "dependsOn": [
+        "component:cplus-sdk"
       ]
     },
     {
