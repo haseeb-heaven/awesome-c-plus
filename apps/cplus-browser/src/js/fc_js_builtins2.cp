@@ -723,6 +723,31 @@ static fc_js_value native_json_parse(fc_js_vm *vm, fc_js_value t, fc_js_value *a
 
 /* ---- Date -------------------------------------------------------------- */
 
+/* Parse a leading YYYY-MM-DD date without relying on POSIX strptime. */
+static int fc_parse_iso_date(const char *s, int *py, int *pm, int *pd) {
+    int y = 0, m = 0, d = 0, n, digits;
+    if (s == (const char *)0) return 0;
+    for (digits = 0; digits < 4 && s[digits] >= '0' && s[digits] <= '9'; digits++)
+        y = y * 10 + (s[digits] - '0');
+    if (digits == 0) return 0;
+    n = digits;
+    if (s[n] != '-') return 0;
+    n++;
+    for (digits = 0; digits < 2 && s[n + digits] >= '0' && s[n + digits] <= '9'; digits++)
+        m = m * 10 + (s[n + digits] - '0');
+    if (digits == 0 || m < 1 || m > 12) return 0;
+    n += digits;
+    if (s[n] != '-') return 0;
+    n++;
+    for (digits = 0; digits < 2 && s[n + digits] >= '0' && s[n + digits] <= '9'; digits++)
+        d = d * 10 + (s[n + digits] - '0');
+    if (digits == 0 || d < 1 || d > 31) return 0;
+    *py = y;
+    *pm = m;
+    *pd = d;
+    return 1;
+}
+
 static fc_js_value native_date_ctor(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac) {
     uint32_t oid = fcjs_new_object_raw(vm, JSO_DATE, vm->proto_date);
     fc_js_object *o = fcjs_obj_by_id(vm, oid);
@@ -734,9 +759,14 @@ static fc_js_value native_date_ctor(fc_js_vm *vm, fc_js_value t, fc_js_value *a,
     } else if (ac == 1u) {
         if (fcjs_is_string(arg_at(a, ac, 0u))) {
             struct tm tmv;
+            int yy = 0, mm = 0, dd = 0;
             memset(&tmv, 0, sizeof(tmv));
-            if (strptime(fcjs_str_data(vm, fcjs_str_id_of(arg_at(a, ac, 0u))), "%Y-%m-%d", &tmv) != (char *)0) {
-                time_t tt = timegm(&tmv);
+            if (fc_parse_iso_date(fcjs_str_data(vm, fcjs_str_id_of(arg_at(a, ac, 0u))), &yy, &mm, &dd)) {
+                time_t tt;
+                tmv.tm_year = yy - 1900;
+                tmv.tm_mon = mm - 1;
+                tmv.tm_mday = dd;
+                tt = timegm(&tmv);
                 ms = (double)((long long)tt * 1000LL);
             } else {
                 ms = NAN;
