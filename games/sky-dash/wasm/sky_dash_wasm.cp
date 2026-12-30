@@ -1,0 +1,34 @@
+/*
+ * sky_dash_wasm.c — WebAssembly wrapper for sky-dash.
+ * Exports: cp_init(), cp_reset(), cp_frame(dt, held, pressed), cp_fb(),
+ *          cp_w(), cp_h(), cp_hash(), cp_sound(), cp_score().
+ */
+#include <stdint.h>
+#include <string.h>
+#include "game_keys.h"
+
+#define main cp_native_main
+#include CP_LOWERED_SOURCE
+#undef main
+
+int sd_core_init(void);
+void sd_core_reset(void);
+void sd_core_frame(float dt, unsigned held, unsigned pressed);
+const uint8_t *sd_core_fb(void);
+int sd_core_w(void);
+int sd_core_h(void);
+unsigned sd_core_hash(void);
+int sd_core_sound(void);
+int sd_core_score(void);
+
+__attribute__((export_name("cp_init"))) int cp_wasm_init(void) { return sd_core_init(); }
+__attribute__((export_name("cp_reset"))) void cp_wasm_reset(void) { sd_core_reset(); }
+__attribute__((export_name("cp_frame"))) void cp_wasm_frame(float dt, unsigned held, unsigned pressed) {
+    sd_core_frame(dt, held, pressed);
+}
+__attribute__((export_name("cp_fb"))) const uint8_t *cp_wasm_fb(void) { return sd_core_fb(); }
+__attribute__((export_name("cp_w"))) int cp_wasm_w(void) { return sd_core_w(); }
+__attribute__((export_name("cp_h"))) int cp_wasm_h(void) { return sd_core_h(); }
+__attribute__((export_name("cp_hash"))) unsigned cp_wasm_hash(void) { return sd_core_hash(); }
+__attribute__((export_name("cp_sound"))) int cp_wasm_sound(void) { return sd_core_sound(); }
+__attribute__((export_name("cp_score"))) int cp_wasm_score(void) { return sd_core_score(); }

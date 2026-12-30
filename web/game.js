@@ -80,6 +80,40 @@
   };
   var pacChomp = 0;
 
+  /* Per-game synthesised sound ids (the modules return the next pending id):
+   * neon-breakout 1 brick / 2 paddle / 3 wall / 4 game over / 5 level clear,
+   * sky-dash 1 jump / 2 coin / 3 shield / 4 wipeout,
+   * super-goose 1 jump / 2 coin / 3 stomp / 4 feather / 5 clear / 6 checkpoint / 7 game over,
+   * voxel-runner 1 pickup / 2 jump. */
+  var GAME_TONES = {
+    'neon-breakout': {
+      1: { f: 680, d: 0.055, w: 'square', g: 0.05, to: 900 },
+      2: { f: 330, d: 0.08, w: 'triangle', g: 0.06, to: 520 },
+      3: { f: 900, d: 0.035, w: 'square', g: 0.04 },
+      4: { f: 260, d: 0.42, w: 'sawtooth', g: 0.08, to: 90 },
+      5: { f: 660, d: 0.26, w: 'triangle', g: 0.07, to: 1320 }
+    },
+    'sky-dash': {
+      1: { f: 520, d: 0.12, w: 'square', g: 0.05, to: 780 },
+      2: { f: 980, d: 0.07, w: 'triangle', g: 0.06, to: 1320 },
+      3: { f: 440, d: 0.2, w: 'triangle', g: 0.07, to: 880 },
+      4: { f: 300, d: 0.45, w: 'sawtooth', g: 0.08, to: 70 }
+    },
+    'super-goose': {
+      1: { f: 380, d: 0.12, w: 'square', g: 0.05, to: 760 },
+      2: { f: 988, d: 0.07, w: 'square', g: 0.05, to: 1319 },
+      3: { f: 280, d: 0.1, w: 'square', g: 0.06, to: 160 },
+      4: { f: 520, d: 0.16, w: 'triangle', g: 0.07, to: 1040 },
+      5: { seq: [[523.25, .12], [659.25, .12], [783.99, .12], [1046.5, .24]] },
+      6: { f: 880, d: 0.14, w: 'triangle', g: 0.06, to: 1175 },
+      7: { f: 360, d: 0.5, w: 'sawtooth', g: 0.08, to: 80 }
+    },
+    'voxel-runner': {
+      1: { f: 1180, d: 0.09, w: 'triangle', g: 0.07, to: 1560 },
+      2: { f: 420, d: 0.12, w: 'square', g: 0.05, to: 760 }
+    }
+  };
+
   function blip(ctx, spec, t) {
     var osc = ctx.createOscillator();
     var gain = ctx.createGain();
@@ -115,6 +149,20 @@
         return;
       }
       blip(ctx, ps, t);
+      return;
+    }
+    var gameSpecs = GAME_TONES[game];
+    var gs = gameSpecs && gameSpecs[id];
+    if (gs) {
+      if (gs.seq) {
+        var at2 = t;
+        for (var j = 0; j < gs.seq.length; j++) {
+          blip(ctx, { f: gs.seq[j][0], d: gs.seq[j][1] * 0.92, w: 'square', g: 0.05 }, at2);
+          at2 += gs.seq[j][1];
+        }
+        return;
+      }
+      blip(ctx, gs, t);
       return;
     }
     var spec = TONES[id] || TONES[1];

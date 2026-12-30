@@ -54,6 +54,10 @@ TARGETS = {
     "retro-maze-3d": GAME_SYMBOLS,
     "pacman": GAME_SYMBOLS,
     "tic-tac-toe": GAME_SYMBOLS,
+    "neon-breakout": GAME_SYMBOLS,
+    "sky-dash": GAME_SYMBOLS,
+    "super-goose": GAME_SYMBOLS,
+    "voxel-runner": GAME_SYMBOLS,
     "cgimp": CGIMP_SYMBOLS,
     "cody": CODY_SYMBOLS,
     "doom": DOOM_SYMBOLS,
@@ -215,6 +219,22 @@ class WasmArtifacts(unittest.TestCase):
         proc = subprocess.run([shutil.which("node") or "node", script, ROOT], capture_output=True, text=True, timeout=180)
         self.assertEqual(proc.returncode, 0, f"cody browser smoke failed:\n{proc.stdout}\n{proc.stderr}")
         self.assertIn("all cody browser checks passed", proc.stdout)
+
+    def test_games_browser_smoke(self):
+        chrome_candidates = [
+            os.environ.get("CHROME_PATH"),
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "/usr/bin/google-chrome",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+        ]
+        if not any(c and os.path.exists(c) for c in chrome_candidates):
+            self.skipTest("Chrome/Chromium not installed")
+        script = os.path.join(ROOT, "tests", "wasm", "games_browser.mjs")
+        proc = subprocess.run([shutil.which("node") or "node", script, ROOT], capture_output=True, text=True, timeout=240)
+        self.assertEqual(proc.returncode, 0, f"games browser smoke failed:\n{proc.stdout}\n{proc.stderr}")
+        self.assertIn("all games browser checks passed", proc.stdout)
 
     def test_tools_browser_smoke(self):
         chrome_candidates = [

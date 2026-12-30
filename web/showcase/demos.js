@@ -25,6 +25,18 @@ window.CPLUS_DEMOS = [
     "wasm": "formula"
   },
   {
+    "id": "voxel-runner",
+    "name": "voxel-runner",
+    "category": "Games 3D",
+    "summary": "Voxel Runner ported from awesome-goose to Modern C+: 3D endless cyber-highway with three lanes, jump gravity, monoliths, barriers and golden pickups; the desktop build draws it with OpenGL 3.3 and the WebAssembly build uses a software rasteriser with the same mesh, lighting and fog.",
+    "source": "games/voxel-runner",
+    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/games/voxel-runner/README.md",
+    "run": "cd games/voxel-runner && ./build.sh && ./bin/voxel-runner",
+    "mode": "browser",
+    "screenshot": "shots/voxel-runner-wasm.png",
+    "wasm": "voxel-runner"
+  },
+  {
     "id": "catatui",
     "name": "catatui",
     "category": "CLI & devtools",
@@ -360,6 +372,18 @@ window.CPLUS_DEMOS = [
     "wasm": "maze-3d"
   },
   {
+    "id": "neon-breakout",
+    "name": "neon-breakout",
+    "category": "Games",
+    "summary": "Neon Breakout ported from awesome-goose to Modern C+: 800x600 arena, 6x10 neon brick grid with two armored rows, angle-based paddle bounce, combo scoring, ball trail and spark bursts \u2014 the same core drives the SDL3 window and the browser canvas.",
+    "source": "games/neon-breakout",
+    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/games/neon-breakout/README.md",
+    "run": "cd games/neon-breakout && ./build.sh && ./bin/neon-breakout",
+    "mode": "browser",
+    "screenshot": "shots/neon-breakout-wasm.png",
+    "wasm": "neon-breakout"
+  },
+  {
     "id": "pacman",
     "name": "pacman",
     "category": "Games",
@@ -384,6 +408,18 @@ window.CPLUS_DEMOS = [
     "wasm": "retro-maze-3d"
   },
   {
+    "id": "sky-dash",
+    "name": "sky-dash",
+    "category": "Games",
+    "summary": "Sky Dash ported from awesome-goose to Modern C+: endless synthwave rooftop runner with double jump, slide, drones, lasers, coins, energy shield, scarf trail and a parallax skyline \u2014 shared core for SDL3 and WebAssembly.",
+    "source": "games/sky-dash",
+    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/games/sky-dash/README.md",
+    "run": "cd games/sky-dash && ./build.sh && ./bin/sky-dash",
+    "mode": "browser",
+    "screenshot": "shots/sky-dash-wasm.png",
+    "wasm": "sky-dash"
+  },
+  {
     "id": "snake-gui",
     "name": "snake",
     "category": "Games",
@@ -394,6 +430,18 @@ window.CPLUS_DEMOS = [
     "mode": "browser",
     "screenshot": "shots/snake-wasm.png",
     "wasm": "snake"
+  },
+  {
+    "id": "super-goose",
+    "name": "super-goose",
+    "category": "Games",
+    "summary": "Super Goose Bros ported from awesome-goose to Modern C+: four 112x15 tile worlds, flagpoles, checkpoints, pipes, ? blocks, the Golden Feather power-up, patrolling foes and stomp bounces \u2014 shared core for SDL3 and WebAssembly.",
+    "source": "games/super-goose",
+    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/games/super-goose/README.md",
+    "run": "cd games/super-goose && ./build.sh && ./bin/super-goose",
+    "mode": "browser",
+    "screenshot": "shots/super-goose-wasm.png",
+    "wasm": "super-goose"
   },
   {
     "id": "tic-tac-toe-gui",

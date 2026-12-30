@@ -17,6 +17,7 @@
  */
 #ifndef SUPER_GOOSE_GAME_HP
 #define SUPER_GOOSE_GAME_HP
+#include <cplus/cplus.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -149,7 +150,7 @@ static int sg_find_int(const char *text, const char *key, int *out) {
     if (p == NULL) return 0;
     p++;
     while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
-    char *end = NULL;
+    CPLUS_NULLABLE char *end = NULL;
     long v = strtol(p, &end, 10);
     if (end == p) return 0;
     *out = (int)v;
@@ -176,7 +177,7 @@ static int decode_save_json(const char *text, struct SgSaveData *s) {
     const char *p = text;
     while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
     if (*p != '{') return 0;
-    const char *last = NULL;
+    CPLUS_NULLABLE const char *last = NULL;
     for (const char *q = text; *q != '\0'; q++) {
         if (*q != ' ' && *q != '\t' && *q != '\n' && *q != '\r') last = q;
     }

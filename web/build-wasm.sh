@@ -269,7 +269,7 @@ build_app_hp() {
   link_wasm "$OUT/$name.wasm" "$obj" "$BUILD/wasm_libc_apps.o" -- "$APP_MEM_INIT" "$APP_MEM_MAX"
 }
 
-GAMES=(formula snake maze-3d retro-maze-3d pacman doom tic-tac-toe)
+GAMES=(formula snake maze-3d retro-maze-3d pacman doom tic-tac-toe neon-breakout sky-dash super-goose voxel-runner)
 APPS=(uq cpython cplusdb mu cpip devbox sysbench sysmon)
 need_games_libc=0
 need_apps_libc=0
@@ -294,6 +294,10 @@ if [ "$need_games_libc" = "1" ]; then
   if want pacman; then build_core_game pacman "$ROOT/games/pacman" "$ROOT/games/pacman/src/core.cp" "$ROOT/games/pacman/wasm/pacman_wasm.cp"; fi
   if want doom; then build_doom; fi
   if want tic-tac-toe; then build_core_game tic-tac-toe "$ROOT/apps/tic-tac-toe" "$ROOT/apps/tic-tac-toe/src/core.cp" "$ROOT/apps/tic-tac-toe/wasm/ttt_wasm.cp"; fi
+  if want neon-breakout; then build_core_game neon-breakout "$ROOT/games/neon-breakout" "$ROOT/games/neon-breakout/wasm/neon_breakout_core.cp" "$ROOT/games/neon-breakout/wasm/neon_breakout_wasm.cp"; fi
+  if want sky-dash; then build_core_game sky-dash "$ROOT/games/sky-dash" "$ROOT/games/sky-dash/wasm/sky_dash_core.cp" "$ROOT/games/sky-dash/wasm/sky_dash_wasm.cp"; fi
+  if want super-goose; then build_core_game super-goose "$ROOT/games/super-goose" "$ROOT/games/super-goose/wasm/super_goose_core.cp" "$ROOT/games/super-goose/wasm/super_goose_wasm.cp"; fi
+  if want voxel-runner; then build_core_game voxel-runner "$ROOT/games/voxel-runner" "$ROOT/games/voxel-runner/wasm/voxel_runner_core.cp" "$ROOT/games/voxel-runner/wasm/voxel_runner_wasm.cp"; fi
 fi
 
 if [ "$need_cgimp" = "1" ]; then
@@ -328,7 +332,8 @@ python3 - "$OUT" <<'PY'
 import base64, json, os, sys
 out = sys.argv[1]
 names = ["formula", "snake", "maze-3d", "retro-maze-3d", "pacman", "doom",
-         "tic-tac-toe", "cgimp", "cody", "uq", "cpython", "cplusdb", "mu", "cpip",
+         "tic-tac-toe", "neon-breakout", "sky-dash", "super-goose", "voxel-runner",
+         "cgimp", "cody", "uq", "cpython", "cplusdb", "mu", "cpip",
          "devbox", "sysbench", "sysmon"]
 entries = {}
 for n in names:

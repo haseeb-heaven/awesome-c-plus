@@ -11,11 +11,14 @@ the 10-frame ball trail, the gravity spark bursts, the 3 lives, the +500
 level-clear bonus and the demo AI are the original's, software-rendered into
 the same 800x600 framebuffer and playable in an SDL3 window.
 
+▶ **[Play neon-breakout in the browser](https://haseeb-heaven.github.io/awesome-c-plus/index.html?app=neon-breakout)**
+
 ![neon-breakout gameplay](../../docs/screenshots/neon-breakout/gameplay.png)
 
 | Target | Build | Run |
 | --- | --- | --- |
 | Native (SDL3 window + C+ software framebuffer) | `./build.sh` | `./bin/neon-breakout` |
+| WebAssembly | `../web/build-wasm.sh neon-breakout` | `../web/index.html?app=neon-breakout` |
 | Windows | `./build.ps1` (`SDL3_DIR` required; not run on Windows here) | `bin\neon-breakout.exe` |
 
 ## Controls

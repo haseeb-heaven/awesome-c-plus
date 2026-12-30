@@ -13,11 +13,14 @@ barriers, coin arcs, cyan energy shield, the 340 -> 620 px/s speed ramp, the
 autopilot are the original's, software-rendered into the same 960x540
 framebuffer and playable in an SDL3 window.
 
+▶ **[Play sky-dash in the browser](https://haseeb-heaven.github.io/awesome-c-plus/index.html?app=sky-dash)**
+
 ![sky-dash gameplay](../../docs/screenshots/sky-dash/gameplay.png)
 
 | Target | Build | Run |
 | --- | --- | --- |
 | Native (SDL3 window + C+ software framebuffer) | `./build.sh` | `./bin/sky-dash` |
+| WebAssembly | `../web/build-wasm.sh sky-dash` | `../web/index.html?app=sky-dash` |
 | Windows | `./build.ps1` (`SDL3_DIR` required; not run on Windows here) | `bin\sky-dash.exe` |
 
 ## Controls
