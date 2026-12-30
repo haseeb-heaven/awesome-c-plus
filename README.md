@@ -435,6 +435,7 @@ table, method and baseline details.
 | **[pomodoro](benchmarks/pomodoro/results.md)** | 600 rendered frames with ring (headless) | — | 0.605 | — |
 | **[e-journal](benchmarks/e-journal/results.md)** | 600 rendered journal frames (headless) | — | 2.761 | — |
 | **[pixel-studio](benchmarks/pixel-studio/results.md)** | 300 rendered editor frames (headless) | — | 1.901 | — |
+| **[voxel-runner](benchmarks/voxel-runner/results.md)** | 3600 demo frames at 960x600 | — | 2.64 | — |
 
 The [blood-benchmarks](benchmarks/blood-benchmarks/README.md) suite (42 workloads ported from
 anomalyco/blood-benchmarks) is a separate cross-language benchmark set, not a project;
