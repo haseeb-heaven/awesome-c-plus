@@ -42,6 +42,10 @@ CODY_SYMBOLS = [
     "cp_render", "cp_find", "cp_count", "cp_replace", "cp_lineop", "cp_indent",
     "cp_bracket", "cp_stats", "cp_lang", "cp_lang_name", "cp_detect_lang",
 ]
+CUI_SYMBOLS = [
+    "cp_init", "cp_frame", "cp_fb", "cp_w", "cp_h", "cp_hash",
+    "cp_pointer", "cp_key", "cp_text", "cp_sound", "cp_state",
+]
 DOOM_SYMBOLS = GAME_SYMBOLS + [
     "cp_wad_ptr", "cp_load_wad", "cp_mode", "cp_level", "cp_tic",
     "cp_px", "cp_py", "cp_audio_ptr", "cp_audio_frames",
@@ -69,6 +73,10 @@ TARGETS = {
     "devbox": APP_SYMBOLS,
     "sysbench": APP_SYMBOLS,
     "sysmon": SYSMON_SYMBOLS,
+    "calculator": CUI_SYMBOLS,
+    "pomodoro": CUI_SYMBOLS,
+    "e-journal": CUI_SYMBOLS,
+    "pixel-studio": CUI_SYMBOLS,
 }
 
 
@@ -141,10 +149,10 @@ class WasmArtifacts(unittest.TestCase):
                     self.assertIn(sym, exports, f"{name}.wasm does not export {sym}")
 
     def test_web_harness_files(self):
-        for rel in ["index.html", "game.js", "term.js", "build-wasm.sh", "wasm/bundle.js"]:
+        for rel in ["index.html", "game.js", "term.js", "cui.js", "build-wasm.sh", "wasm/bundle.js"]:
             self.assertTrue(os.path.exists(os.path.join(WEB, rel)), f"missing web/{rel}")
         html = read_text(os.path.join(WEB, "index.html"))
-        for tag in ["wasm/bundle.js", "game.js", "term.js"]:
+        for tag in ["wasm/bundle.js", "game.js", "term.js", "cui.js"]:
             self.assertIn(tag, html, f"index.html does not load {tag}")
         # the page must be openable from disk: no absolute or remote asset URLs
         for bad in ['src="/', "src='http", 'href="http', 'fetch("http']:
@@ -251,6 +259,22 @@ class WasmArtifacts(unittest.TestCase):
         proc = subprocess.run([shutil.which("node") or "node", script, ROOT], capture_output=True, text=True, timeout=180)
         self.assertEqual(proc.returncode, 0, f"tools browser smoke failed:\n{proc.stdout}\n{proc.stderr}")
         self.assertIn("all tools browser checks passed", proc.stdout)
+
+    def test_cui_browser_smoke(self):
+        chrome_candidates = [
+            os.environ.get("CHROME_PATH"),
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "/usr/bin/google-chrome",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+        ]
+        if not any(c and os.path.exists(c) for c in chrome_candidates):
+            self.skipTest("Chrome/Chromium not installed")
+        script = os.path.join(ROOT, "tests", "wasm", "cui_browser.mjs")
+        proc = subprocess.run([shutil.which("node") or "node", script, ROOT], capture_output=True, text=True, timeout=180)
+        self.assertEqual(proc.returncode, 0, f"cui browser smoke failed:\n{proc.stdout}\n{proc.stderr}")
+        self.assertIn("all cui browser checks passed", proc.stdout)
 
     def test_node_smoke(self):
         node = shutil.which("node")

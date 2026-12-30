@@ -195,6 +195,16 @@ static void cui_sync_size(Cui *c) {
 
 /* ---------------- fonts ---------------- */
 
+static unsigned char *cui_builtin_font = NULL;
+static int cui_builtin_font_len = 0;
+
+/* The browser build has no system font directory: it hands the toolkit an
+ * embedded TrueType blob before opening the window. */
+static void cui_set_builtin_font(void *data, int len) {
+    cui_builtin_font = (unsigned char *)data;
+    cui_builtin_font_len = len;
+}
+
 static int cui_font_load(CuiFont *f, SDL_Renderer *ren, int px) {
     memset(f, 0, sizeof(*f));
     const char *cands[6];
@@ -205,6 +215,11 @@ static int cui_font_load(CuiFont *f, SDL_Renderer *ren, int px) {
     cands[4] = "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf";
     cands[5] = "/usr/share/fonts/truetype/freefont/FreeSans.ttf";
     unsigned char *data = NULL;
+    if (cui_builtin_font != NULL && cui_builtin_font_len > 0) {
+        data = (unsigned char *)malloc((size_t)cui_builtin_font_len);
+        if (data != NULL)
+            memcpy(data, cui_builtin_font, (size_t)cui_builtin_font_len);
+    }
     for (int i = 0; i < 6 && data == NULL; i++) {
         FILE *fp = fopen(cands[i], "rb");
         if (fp == NULL)

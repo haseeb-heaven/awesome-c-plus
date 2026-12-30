@@ -67,6 +67,23 @@ run state             # STATE {"display":"15","expr":"7 + 8 =","current":15,"err
 shot /tmp/calc.png
 ```
 
+## Browser (WebAssembly)
+
+The same `src/main.cp` and shared `apps/common/cui.hp` toolkit also compile to
+`web/wasm/calculator.wasm` with `web/build-wasm.sh calculator`: the lowered C runs
+against the wasm SDL3 shim (`web/wasm_shim/sdl3inc/SDL3/SDL.h` +
+`sdl3_wasm.c`), which paints the renderer into an RGBA framebuffer and feeds it
+pointer/keyboard/text events; the embedded Barlow font replaces the system
+font files. The wrapper `wasm/calculator_wasm.c` renames `main()` away, reuses
+the arithmetic state machine and 4×5 button grid,
+and exports `cp_init/cp_frame/cp_pointer/cp_key/cp_text/cp_sound/cp_state`.
+`web/cui.js` blits the framebuffer to a canvas and forwards mouse clicks on the buttons, typing an expression, Enter and Backspace; cp_state() reports the display, expression and error flag.
+
+Play in browser: https://haseeb-heaven.github.io/awesome-c-plus/?app=calculator
+(or open `web/index.html?app=calculator` locally). Verified headlessly by
+`node tests/wasm/smoke.mjs` and in real Chrome by
+`node tests/wasm/cui_browser.mjs`.
+
 ## Tests
 
 ```sh

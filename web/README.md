@@ -61,6 +61,22 @@ draws the browser toolbar and canvas from those RGBA buffers; the sample
 landscape is bundled as a data URL in `web/cgimp-sample.js` so the page works
 from `file://`. PNG export uses the browser's PNG encoder.
 
+The Goose GUI apps `calculator`, `pomodoro`, `e-journal` and `pixel-studio`
+(`web/wasm/<id>.wasm`, `?app=<id>`) are the same `apps/<id>/src/main.cp`
+sources and shared `apps/common/cui.hp` toolkit as the desktop SDL3 binaries.
+`web/wasm_shim/sdl3inc/SDL3/SDL.h` + `sdl3_wasm.c` implement the SDL3 calls the
+toolkit uses on top of an RGBA software framebuffer, an event queue fed by
+`cp_pointer(x, y, state)` / `cp_key(code, mods, down)` / `cp_text(utf8, len)`,
+and a stub audio stream that raises `cp_sound()`. The wasm build embeds the
+Barlow font (`wasm_shim/fonts/Barlow-Regular.ttf`, SIL OFL) because there is no
+system font directory in the browser, and links the SDK's `stb_impl.c` for the
+glyph atlas and real PNG export. Each `apps/<id>/wasm/<name>_wasm.c` wrapper
+renames the app's `main()` away, reuses its state setup and `ui_run()`, and
+exports `cp_init/cp_frame/cp_fb/cp_w/cp_h/cp_hash/cp_pointer/cp_key/cp_text/`
+`cp_sound/cp_state`; `web/cui.js` blits the framebuffer to a canvas, forwards
+mouse and keyboard events, downloads exported PNG/PPM files from the virtual
+FS, and keeps the e-journal database in localStorage.
+
 CLI apps export the harness API
 (`shim_reset`, `shim_vfs_put`, `shim_set_argv`, `shim_set_stdin`, `shim_run`,
 `shim_out_ptr/len`, `shim_err_ptr/len`, `shim_out_clear`) on top of their

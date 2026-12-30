@@ -108,6 +108,23 @@ click 370 421         # Save Now -> ./goose_sprite.png
 shot /tmp/pixel_studio.png
 ```
 
+## Browser (WebAssembly)
+
+The same `src/main.cp` and shared `apps/common/cui.hp` toolkit also compile to
+`web/wasm/pixel-studio.wasm` with `web/build-wasm.sh pixel-studio`: the lowered C runs
+against the wasm SDL3 shim (`web/wasm_shim/sdl3inc/SDL3/SDL.h` +
+`sdl3_wasm.c`), which paints the renderer into an RGBA framebuffer and feeds it
+pointer/keyboard/text events; the embedded Barlow font replaces the system
+font files. The wrapper `wasm/pixel-studio_wasm.c` renames `main()` away, reuses
+the StudioState canvas, tools, palette, sliders and history,
+and exports `cp_init/cp_frame/cp_pointer/cp_key/cp_text/cp_sound/cp_state`.
+`web/cui.js` blits the framebuffer to a canvas and forwards pointer painting/right-click erase, tool/palette/slider clicks and the export dialog; exported PNG/PPM files are written into the virtual FS and offered to the browser as downloads.
+
+Play in browser: https://haseeb-heaven.github.io/awesome-c-plus/?app=pixel-studio
+(or open `web/index.html?app=pixel-studio` locally). Verified headlessly by
+`node tests/wasm/smoke.mjs` and in real Chrome by
+`node tests/wasm/cui_browser.mjs`.
+
 ## Tests
 
 ```sh

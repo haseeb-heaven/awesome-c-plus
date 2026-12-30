@@ -7,6 +7,8 @@
 #define M_PI 3.14159265358979323846
 #define M_E 2.71828182845904523536
 #define isfinite(x) __builtin_isfinite(x)
+#define isnan(x) __builtin_isnan(x)
+#define isinf(x) __builtin_isinf_sign(x)
 
 double fabs(double x);
 float fabsf(float x);
