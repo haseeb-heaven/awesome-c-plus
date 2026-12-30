@@ -1,16 +1,19 @@
-/* game.hp — C+ port of Goose "voxel_runner": 3D endless cyber-highway runner.
+/* game.hp — voxel-runner in Modern C+: 3D endless cyber-highway runner.
  *
  * Faithful port of src/games3d/voxel_runner/voxel_runner.goose (awesome-goose,
- * MIT): lane steering, jump gravity, monolith/barrier collisions, golden pickups
- * (+100), speed ramp, splitmix64 object spawning, the single-draw batched box
- * mesh and the camera/lighting/fog constants all match the Goose original.
+ * MIT): lane steering, jump gravity, monolith/barrier collisions, golden
+ * pickups (+100), speed ramp, splitmix64 object spawning, the single-draw
+ * batched box mesh and the camera/lighting/fog constants all match the Goose
+ * original.
+ *
+ * Geometry, the splitmix64 generator, the road objects, the game state, the
+ * box-mesh batch and the 4x4 camera matrices are C+ classes; buffers are
+ * C+ managed allocations (cplus_alloc_array / cplus_release).
  */
 #ifndef VOXEL_RUNNER_GAME_HP
 #define VOXEL_RUNNER_GAME_HP
+#include <cplus/cplus.h>
 #include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <math.h>
 
 #define VR_MAX_VERTS 16384
@@ -18,52 +21,216 @@
 #define VR_MAX_OBS 28
 #define VR_LANE_W 2.4f
 
-typedef struct { float x, y, z; } Vec3;
-typedef struct { float x, y; } Vec2;
-typedef struct { uint8_t r, g, b, a; } Color4;
+static inline float fractf(float x) {
+    return x - floorf(x);
+}
+
+class Vec2 {
+    float x;
+    float y;
+
+    Vec2(float px, float py) {
+        self->x = px;
+        self->y = py;
+    }
+};
+
+class Vec3 {
+    float x;
+    float y;
+    float z;
+
+    Vec3(float px, float py, float pz) {
+        self->x = px;
+        self->y = py;
+        self->z = pz;
+    }
+
+    Vec3 add(Vec3 o) {
+        return Vec3(self->x + o.x, self->y + o.y, self->z + o.z);
+    }
+
+    Vec3 sub(Vec3 o) {
+        return Vec3(self->x - o.x, self->y - o.y, self->z - o.z);
+    }
+
+    Vec3 scaled(float s) {
+        return Vec3(self->x * s, self->y * s, self->z * s);
+    }
+
+    Vec3 mul(Vec3 o) {
+        return Vec3(self->x * o.x, self->y * o.y, self->z * o.z);
+    }
+
+    float dot(Vec3 o) {
+        return self->x * o.x + self->y * o.y + self->z * o.z;
+    }
+
+    Vec3 cross(Vec3 o) {
+        return Vec3(self->y * o.z - self->z * o.y,
+                    self->z * o.x - self->x * o.z,
+                    self->x * o.y - self->y * o.x);
+    }
+
+    Vec3 normalized(void) {
+        float l = sqrtf(self->x * self->x + self->y * self->y + self->z * self->z);
+        if (l < 1e-8f) return Vec3(0.0f, 0.0f, 0.0f);
+        return Vec3(self->x / l, self->y / l, self->z / l);
+    }
+};
+
+class Color4 {
+    uint8_t r;
+    uint8_t g;
+    uint8_t b;
+    uint8_t a;
+
+    Color4(int pr, int pg, int pb, int pa) {
+        self->r = (uint8_t)pr;
+        self->g = (uint8_t)pg;
+        self->b = (uint8_t)pb;
+        self->a = (uint8_t)pa;
+    }
+};
 
 /* Vertex3D matches the Goose layout: float3 pos, float3 normal, u8[4] color. */
-typedef struct {
+class Vertex3D {
     Vec3 pos;
     Vec3 normal;
-    uint8_t color[4];
-} Vertex3D;
+    Color4 color;
+
+    Vertex3D(Vec3 p, Vec3 n, Color4 c) {
+        self->pos = p;
+        self->normal = n;
+        self->color = c;
+    }
+};
 
 /* Splitmix64 — the exact generator Goose's std.rng uses (rand_flt/rand_range). */
-typedef struct { uint64_t s; } Rng;
+class Rng {
+    uint64_t s;
 
-static inline uint64_t rng_u64(Rng *r) {
-    r->s = r->s + 11400714819323198485ULL;
-    uint64_t z = r->s;
-    z = (z ^ (z >> 30)) * 13787848793156543929ULL;
-    z = (z ^ (z >> 27)) * 10723151780598845931ULL;
-    return z ^ (z >> 31);
-}
-
-static inline int64_t rng_range(Rng *r, int64_t n) {
-    uint64_t m = (uint64_t)n;
-    uint64_t x = rng_u64(r);
-    if (x < m) {
-        uint64_t t = (~m + 1ULL) % m;
-        while (x < t) x = rng_u64(r);
+    Rng(uint64_t seed) {
+        self->s = seed;
     }
-    return (int64_t)(x % m);
-}
 
-static inline double rng_flt(Rng *r) {
-    return (double)(rng_u64(r) >> 11) * (1.0 / 9007199254740992.0);
-}
+    uint64_t next(void) {
+        self->s = self->s + 11400714819323198485ULL;
+        uint64_t z = self->s;
+        z = (z ^ (z >> 30)) * 13787848793156543929ULL;
+        z = (z ^ (z >> 27)) * 10723151780598845931ULL;
+        return z ^ (z >> 31);
+    }
+
+    int64_t range(int64_t n) {
+        uint64_t m = (uint64_t)n;
+        uint64_t x = self->next();
+        if (x < m) {
+            uint64_t t = (~m + 1ULL) % m;
+            while (x < t) x = self->next();
+        }
+        return (int64_t)(x % m);
+    }
+
+    double flt(void) {
+        return (double)(self->next() >> 11) * (1.0 / 9007199254740992.0);
+    }
+};
 
 /* kind: 0 = tall monolith (dodge lane), 1 = low barrier (jump over), 2 = golden pickup */
-typedef struct {
+class RoadObject {
     int active;
     int lane;
     float z;
     int kind;
     int scored;
-} RoadObject;
 
-typedef struct {
+    RoadObject(void) {
+        self->reset();
+    }
+
+    void reset(void) {
+        self->active = 0;
+        self->lane = 0;
+        self->z = 0.0f;
+        self->kind = 0;
+        self->scored = 0;
+    }
+
+    void place(int l, float pz, int k) {
+        self->active = 1;
+        self->lane = l;
+        self->z = pz;
+        self->kind = k;
+        self->scored = 0;
+    }
+
+    void disable(void) {
+        self->active = 0;
+    }
+};
+
+/* glm-compatible column-major 4x4 matrix (same math as Goose gfx). */
+class Mat4 {
+    float m[16];
+
+    Mat4(void) {
+        for (int i = 0; i < 16; i++) self->m[i] = 0.0f;
+    }
+
+    void perspective(float fovy, float aspect, float znear, float zfar) {
+        for (int i = 0; i < 16; i++) self->m[i] = 0.0f;
+        float f = 1.0f / tanf(fovy * 0.5f);
+        self->m[0] = f / aspect;
+        self->m[5] = f;
+        self->m[10] = (zfar + znear) / (znear - zfar);
+        self->m[11] = -1.0f;
+        self->m[14] = (2.0f * zfar * znear) / (znear - zfar);
+    }
+
+    void look_at(Vec3 eye, Vec3 target, Vec3 up) {
+        float fx = target.x - eye.x;
+        float fy = target.y - eye.y;
+        float fz = target.z - eye.z;
+        float fl = sqrtf(fx * fx + fy * fy + fz * fz);
+        if (fl < 1e-8f) fl = 1.0f;
+        fx /= fl;
+        fy /= fl;
+        fz /= fl;
+        float sx = fy * up.z - fz * up.y;
+        float sy = fz * up.x - fx * up.z;
+        float sz = fx * up.y - fy * up.x;
+        float sl = sqrtf(sx * sx + sy * sy + sz * sz);
+        if (sl < 1e-8f) sl = 1.0f;
+        sx /= sl;
+        sy /= sl;
+        sz /= sl;
+        float ux = sy * fz - sz * fy;
+        float uy = sz * fx - sx * fz;
+        float uz = sx * fy - sy * fx;
+        self->m[0] = sx; self->m[1] = ux; self->m[2] = -fx; self->m[3] = 0.0f;
+        self->m[4] = sy; self->m[5] = uy; self->m[6] = -fy; self->m[7] = 0.0f;
+        self->m[8] = sz; self->m[9] = uz; self->m[10] = -fz; self->m[11] = 0.0f;
+        self->m[12] = -(sx * eye.x + sy * eye.y + sz * eye.z);
+        self->m[13] = -(ux * eye.x + uy * eye.y + uz * eye.z);
+        self->m[14] = fx * eye.x + fy * eye.y + fz * eye.z;
+        self->m[15] = 1.0f;
+    }
+
+    Mat4 mul(Mat4 b) {
+        Mat4 r;
+        for (int c = 0; c < 4; c++) {
+            for (int row = 0; row < 4; row++) {
+                float sum = 0.0f;
+                for (int k = 0; k < 4; k++) sum += self->m[k * 4 + row] * b.m[c * 4 + k];
+                r.m[c * 4 + row] = sum;
+            }
+        }
+        return r;
+    }
+};
+
+class RunnerGame {
     RoadObject objs[VR_MAX_OBS];
     int lane;
     float player_x;
@@ -82,354 +249,332 @@ typedef struct {
     Rng prng;
     int picked_up;
     int jumped;
-} RunnerGame;
 
-static inline float lane_to_x(int lane) {
-    return (float)(lane - 1) * VR_LANE_W;
-}
-
-static void runner_init(RunnerGame *g, uint64_t seed, int best) {
-    memset(g, 0, sizeof(*g));
-    g->lane = 1;
-    g->player_x = 0.0f;
-    g->player_y = 0.0f;
-    g->vy = 0.0f;
-    g->on_ground = 1;
-    g->speed = 19.0f;
-    g->distance = 0.0f;
-    g->bonus_score = 0;
-    g->score = 0;
-    g->best = best;
-    g->time_s = 0.0f;
-    g->next_spawn_z = -24.0f;
-    g->game_over = 0;
-    g->paused = 0;
-    g->prng.s = seed;
-    g->picked_up = 0;
-    g->jumped = 0;
-    /* Seed initial road obstacles & pickups cleanly ahead. */
-    float z = -22.0f;
-    for (int i = 0; i < 12; i++) {
-        int l = (i * 2 + 1) % 3;
-        int k = (i % 3 == 1) ? 2 : ((i % 3 == 2) ? 1 : 0);
-        g->objs[i].active = 1;
-        g->objs[i].lane = l;
-        g->objs[i].z = z;
-        g->objs[i].kind = k;
-        g->objs[i].scored = 0;
-        z -= 14.0f;
+    RunnerGame(void) {
+        self->lane = 1;
+        self->player_x = 0.0f;
+        self->player_y = 0.0f;
+        self->vy = 0.0f;
+        self->on_ground = 1;
+        self->speed = 19.0f;
+        self->distance = 0.0f;
+        self->bonus_score = 0;
+        self->score = 0;
+        self->best = 0;
+        self->time_s = 0.0f;
+        self->next_spawn_z = -24.0f;
+        self->game_over = 0;
+        self->paused = 0;
+        self->prng = Rng(0u);
+        self->picked_up = 0;
+        self->jumped = 0;
     }
-}
 
-static void trigger_jump(RunnerGame *g) {
-    if (g->on_ground && !g->game_over) {
-        g->vy = 11.2f;
-        g->on_ground = 0;
-        g->jumped = 1;
+    float lane_x(int l) {
+        return (float)(l - 1) * VR_LANE_W;
     }
-}
 
-static void demo_autopilot(RunnerGame *g) {
-    int danger_lane[3] = { 0, 0, 0 };
-    int need_jump = 0;
-    for (int i = 0; i < VR_MAX_OBS; i++) {
-        RoadObject *o = &g->objs[i];
-        if (!o->active) continue;
-        if (o->z < 1.5f && o->z > -18.0f) {
-            if (o->kind == 0) {
-                danger_lane[o->lane] = 1;
-            } else if (o->kind == 1 && o->lane == g->lane && o->z > -6.5f && o->z < 0.8f) {
-                need_jump = 1;
-            }
+    void init(uint64_t seed, int best_score) {
+        self->lane = 1;
+        self->player_x = 0.0f;
+        self->player_y = 0.0f;
+        self->vy = 0.0f;
+        self->on_ground = 1;
+        self->speed = 19.0f;
+        self->distance = 0.0f;
+        self->bonus_score = 0;
+        self->score = 0;
+        self->best = best_score;
+        self->time_s = 0.0f;
+        self->next_spawn_z = -24.0f;
+        self->game_over = 0;
+        self->paused = 0;
+        self->prng = Rng(seed);
+        self->picked_up = 0;
+        self->jumped = 0;
+        for (int i = 0; i < VR_MAX_OBS; i++) self->objs[i].reset();
+        /* Seed initial road obstacles & pickups cleanly ahead. */
+        float z = -22.0f;
+        for (int i = 0; i < 12; i++) {
+            int l = (i * 2 + 1) % 3;
+            int k = (i % 3 == 1) ? 2 : ((i % 3 == 2) ? 1 : 0);
+            self->objs[i].place(l, z, k);
+            z -= 14.0f;
         }
     }
-    if (need_jump) trigger_jump(g);
-    if (danger_lane[g->lane]) {
-        if (!danger_lane[1]) g->lane = 1;
-        else if (!danger_lane[0]) g->lane = 0;
-        else if (!danger_lane[2]) g->lane = 2;
-    } else {
+
+    void trigger_jump(void) {
+        if (self->on_ground && !self->game_over) {
+            self->vy = 11.2f;
+            self->on_ground = 0;
+            self->jumped = 1;
+        }
+    }
+
+    void demo_autopilot(void) {
+        int danger_lane[3] = { 0, 0, 0 };
+        int need_jump = 0;
         for (int i = 0; i < VR_MAX_OBS; i++) {
-            RoadObject *o = &g->objs[i];
-            if (o->active && o->kind == 2 && o->z < -2.0f && o->z > -16.0f && !danger_lane[o->lane]) {
-                g->lane = o->lane;
-                break;
-            }
-        }
-    }
-}
-
-static void step_runner(RunnerGame *g, float dt, int demo_ai) {
-    g->picked_up = 0;
-    g->jumped = 0;
-    if (g->paused || g->game_over) return;
-
-    if (demo_ai) demo_autopilot(g);
-
-    g->time_s += dt;
-    float sp = 19.0f + g->distance * 0.025f;
-    g->speed = (sp < 42.0f) ? sp : 42.0f;
-    float dz = g->speed * dt;
-    g->distance += dz;
-    g->score = (int)g->distance + g->bonus_score;
-    if (g->score > g->best) g->best = g->score;
-
-    /* Smooth lane transition. */
-    float target_x = lane_to_x(g->lane);
-    float k = dt * 14.0f;
-    if (k > 1.0f) k = 1.0f;
-    g->player_x += (target_x - g->player_x) * k;
-
-    /* Vertical jump gravity. */
-    if (!g->on_ground) {
-        g->vy -= 28.0f * dt;
-        g->player_y += g->vy * dt;
-        if (g->player_y <= 0.0f) {
-            g->player_y = 0.0f;
-            g->vy = 0.0f;
-            g->on_ground = 1;
-        }
-    }
-
-    /* Advance road objects & recycle. */
-    float furthest_z = -30.0f;
-    for (int i = 0; i < VR_MAX_OBS; i++) {
-        if (g->objs[i].active && g->objs[i].z < furthest_z) furthest_z = g->objs[i].z;
-    }
-
-    for (int i = 0; i < VR_MAX_OBS; i++) {
-        if (!g->objs[i].active) continue;
-        g->objs[i].z += dz;
-
-        RoadObject o = g->objs[i];
-        float ox = lane_to_x(o.lane);
-        float az = fabsf(o.z);
-        float dxp = fabsf(g->player_x - ox);
-        if (!demo_ai && az < 0.95f && dxp < 0.85f) {
-            if (o.kind == 2) {
-                if (!o.scored) {
-                    g->objs[i].active = 0;
-                    g->bonus_score += 100;
-                    g->score = (int)g->distance + g->bonus_score;
-                    if (g->score > g->best) g->best = g->score;
-                    g->picked_up = 1;
+            RoadObject o = self->objs[i];
+            if (!o.active) continue;
+            if (o.z < 1.5f && o.z > -18.0f) {
+                if (o.kind == 0) {
+                    danger_lane[o.lane] = 1;
+                } else if (o.kind == 1 && o.lane == self->lane && o.z > -6.5f && o.z < 0.8f) {
+                    need_jump = 1;
                 }
-            } else if (o.kind == 1) {
-                if (g->player_y < 0.72f) g->game_over = 1;
-            } else {
-                if (g->player_y < 1.85f) g->game_over = 1;
             }
-        } else if (demo_ai && o.kind == 2 && az < 0.95f && dxp < 0.95f && !o.scored) {
-            g->objs[i].active = 0;
-            g->bonus_score += 100;
-            g->score = (int)g->distance + g->bonus_score;
-            if (g->score > g->best) g->best = g->score;
-            g->picked_up = 1;
-        } else if (demo_ai && az < 0.95f && dxp < 0.85f) {
-            if ((o.kind == 1 && g->player_y < 0.72f) || (o.kind == 0 && g->player_y < 1.85f)) {
-                g->game_over = 1;
+        }
+        if (need_jump) self->trigger_jump();
+        if (danger_lane[self->lane]) {
+            if (!danger_lane[1]) self->lane = 1;
+            else if (!danger_lane[0]) self->lane = 0;
+            else if (!danger_lane[2]) self->lane = 2;
+        } else {
+            for (int i = 0; i < VR_MAX_OBS; i++) {
+                RoadObject o = self->objs[i];
+                if (o.active && o.kind == 2 && o.z < -2.0f && o.z > -16.0f && !danger_lane[o.lane]) {
+                    self->lane = o.lane;
+                    break;
+                }
+            }
+        }
+    }
+
+    void step(float dt, int demo_ai) {
+        self->picked_up = 0;
+        self->jumped = 0;
+        if (self->paused || self->game_over) return;
+
+        if (demo_ai) self->demo_autopilot();
+
+        self->time_s += dt;
+        float sp = 19.0f + self->distance * 0.025f;
+        self->speed = (sp < 42.0f) ? sp : 42.0f;
+        float dz = self->speed * dt;
+        self->distance += dz;
+        self->score = (int)self->distance + self->bonus_score;
+        if (self->score > self->best) self->best = self->score;
+
+        /* Smooth lane transition. */
+        float target_x = self->lane_x(self->lane);
+        float k = dt * 14.0f;
+        if (k > 1.0f) k = 1.0f;
+        self->player_x += (target_x - self->player_x) * k;
+
+        /* Vertical jump gravity. */
+        if (!self->on_ground) {
+            self->vy -= 28.0f * dt;
+            self->player_y += self->vy * dt;
+            if (self->player_y <= 0.0f) {
+                self->player_y = 0.0f;
+                self->vy = 0.0f;
+                self->on_ground = 1;
             }
         }
 
-        if (g->objs[i].z > 8.0f) {
-            float new_z = furthest_z - (float)(13.0 + rng_flt(&g->prng) * 5.0);
-            furthest_z = new_z;
-            int roll = (int)rng_range(&g->prng, 10);
-            int nk = (roll < 3) ? 2 : ((roll < 6) ? 1 : 0);
-            int nl = (int)rng_range(&g->prng, 3);
-            g->objs[i].active = 1;
-            g->objs[i].lane = nl;
-            g->objs[i].z = new_z;
-            g->objs[i].kind = nk;
-            g->objs[i].scored = 0;
+        /* Advance road objects & recycle. */
+        float furthest_z = -30.0f;
+        for (int i = 0; i < VR_MAX_OBS; i++) {
+            if (self->objs[i].active && self->objs[i].z < furthest_z) furthest_z = self->objs[i].z;
+        }
+
+        for (int i = 0; i < VR_MAX_OBS; i++) {
+            if (!self->objs[i].active) continue;
+            self->objs[i].z += dz;
+
+            RoadObject o = self->objs[i];
+            float ox = self->lane_x(o.lane);
+            float az = fabsf(o.z);
+            float dxp = fabsf(self->player_x - ox);
+            if (!demo_ai && az < 0.95f && dxp < 0.85f) {
+                if (o.kind == 2) {
+                    if (!o.scored) {
+                        self->objs[i].disable();
+                        self->bonus_score += 100;
+                        self->score = (int)self->distance + self->bonus_score;
+                        if (self->score > self->best) self->best = self->score;
+                        self->picked_up = 1;
+                    }
+                } else if (o.kind == 1) {
+                    if (self->player_y < 0.72f) self->game_over = 1;
+                } else {
+                    if (self->player_y < 1.85f) self->game_over = 1;
+                }
+            } else if (demo_ai && o.kind == 2 && az < 0.95f && dxp < 0.95f && !o.scored) {
+                self->objs[i].disable();
+                self->bonus_score += 100;
+                self->score = (int)self->distance + self->bonus_score;
+                if (self->score > self->best) self->best = self->score;
+                self->picked_up = 1;
+            } else if (demo_ai && az < 0.95f && dxp < 0.85f) {
+                if ((o.kind == 1 && self->player_y < 0.72f) || (o.kind == 0 && self->player_y < 1.85f)) {
+                    self->game_over = 1;
+                }
+            }
+
+            if (self->objs[i].z > 8.0f) {
+                float new_z = furthest_z - (float)(13.0 + self->prng.flt() * 5.0);
+                furthest_z = new_z;
+                int roll = (int)self->prng.range(10);
+                int nk = (roll < 3) ? 2 : ((roll < 6) ? 1 : 0);
+                int nl = (int)self->prng.range(3);
+                self->objs[i].place(nl, new_z, nk);
+            }
         }
     }
-}
+
+    Mat4 view_proj(float aspect) {
+        Vec3 eye = Vec3(self->player_x * 0.42f, 3.6f + self->player_y * 0.4f, 6.8f);
+        Vec3 target = Vec3(self->player_x * 0.25f, 1.0f + self->player_y * 0.3f, -18.0f);
+        Vec3 up = Vec3(0.0f, 1.0f, 0.0f);
+        Mat4 proj;
+        proj.perspective(0.88f, aspect, 0.2f, 140.0f);
+        Mat4 view;
+        view.look_at(eye, target, up);
+        return proj.mul(view);
+    }
+};
 
 /* ---- 3D mesh batch ---------------------------------------------------- */
 
-typedef struct {
+class Mesh {
     Vertex3D *verts;
     uint16_t *indices;
     int vcount;
     int icount;
-} Mesh;
 
-static inline Vec3 v3(float x, float y, float z) {
-    Vec3 o = { x, y, z };
-    return o;
-}
-
-static inline Vec3 v3_add(Vec3 a, Vec3 b) { return v3(a.x + b.x, a.y + b.y, a.z + b.z); }
-static inline Vec3 v3_sub(Vec3 a, Vec3 b) { return v3(a.x - b.x, a.y - b.y, a.z - b.z); }
-static inline Vec3 v3_scale(Vec3 a, float s) { return v3(a.x * s, a.y * s, a.z * s); }
-static inline Vec3 v3_mul(Vec3 a, Vec3 b) { return v3(a.x * b.x, a.y * b.y, a.z * b.z); }
-static inline float v3_dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
-static inline Vec3 v3_cross(Vec3 a, Vec3 b) {
-    return v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
-}
-static inline Vec3 v3_norm(Vec3 a) {
-    float l = sqrtf(v3_dot(a, a));
-    if (l < 1e-8f) return v3(0.0f, 0.0f, 0.0f);
-    return v3(a.x / l, a.y / l, a.z / l);
-}
-
-static void push_box(Mesh *m, float cx, float cy, float cz,
-                     float hx, float hy, float hz, Color4 col) {
-    if (m->vcount + 24 > VR_MAX_VERTS || m->icount + 36 > VR_MAX_INDICES) return;
-
-    Vec3 axes[3] = { v3(1.0f, 0.0f, 0.0f), v3(0.0f, 1.0f, 0.0f), v3(0.0f, 0.0f, 1.0f) };
-    Vec3 center = v3(cx, cy, cz);
-    Vec3 half = v3(hx, hy, hz);
-    Vec2 corners[4] = { { -1.0f, -1.0f }, { 1.0f, -1.0f }, { 1.0f, 1.0f }, { -1.0f, 1.0f } };
-
-    for (int f = 0; f < 6; f++) {
-        float sign = (f % 2 == 0) ? 1.0f : -1.0f;
-        Vec3 n = v3_scale(axes[f / 2], sign);
-        Vec3 u = v3_scale(axes[(f / 2 + 1) % 3], sign);
-        Vec3 v = v3_cross(n, u);
-        uint16_t base = (uint16_t)m->vcount;
-        for (int ci = 0; ci < 4; ci++) {
-            Vec2 c = corners[ci];
-            Vec3 unit_p = v3_add(v3_add(n, v3_scale(u, c.x)), v3_scale(v, c.y));
-            Vec3 world_p = v3_add(center, v3_mul(unit_p, half));
-            Vertex3D vt;
-            vt.pos = world_p;
-            vt.normal = n;
-            vt.color[0] = col.r;
-            vt.color[1] = col.g;
-            vt.color[2] = col.b;
-            vt.color[3] = col.a;
-            m->verts[m->vcount++] = vt;
-        }
-        uint16_t idx[6] = { base, (uint16_t)(base + 1), (uint16_t)(base + 2),
-                            base, (uint16_t)(base + 2), (uint16_t)(base + 3) };
-        for (int j = 0; j < 6; j++) m->indices[m->icount++] = idx[j];
-    }
-}
-
-static inline Color4 col4(int r, int g, int b, int a) {
-    Color4 c = { (uint8_t)r, (uint8_t)g, (uint8_t)b, (uint8_t)a };
-    return c;
-}
-
-static float fractf(float x) {
-    return x - floorf(x);
-}
-
-static void build_scene_mesh(const RunnerGame *g, Mesh *m) {
-    m->vcount = 0;
-    m->icount = 0;
-
-    /* Highway deck + neon lane dividers + side rails. */
-    push_box(m, 0.0f, -0.2f, -55.0f, 4.2f, 0.2f, 65.0f, col4(24, 30, 46, 255));
-    push_box(m, -4.3f, 0.12f, -55.0f, 0.14f, 0.18f, 65.0f, col4(60, 215, 255, 255));
-    push_box(m, 4.3f, 0.12f, -55.0f, 0.14f, 0.18f, 65.0f, col4(255, 80, 175, 255));
-
-    /* Scrolling dashed lane stripes. */
-    float scroll = fractf(g->distance / 6.0f) * 6.0f;
-    for (int k = 0; k < 20; k++) {
-        float rz = 6.0f - (float)k * 6.0f + scroll;
-        push_box(m, -1.2f, 0.01f, rz, 0.06f, 0.02f, 1.4f, col4(75, 110, 175, 255));
-        push_box(m, 1.2f, 0.01f, rz, 0.06f, 0.02f, 1.4f, col4(75, 110, 175, 255));
+    Mesh(void) {
+        self->verts = (Vertex3D *)cplus_alloc_array(VR_MAX_VERTS, sizeof(Vertex3D));
+        self->indices = (uint16_t *)cplus_alloc_array(VR_MAX_INDICES, sizeof(uint16_t));
+        self->vcount = 0;
+        self->icount = 0;
     }
 
-    /* Synthwave skyline towers flanking the highway. */
-    float tower_scroll = fractf(g->distance / 14.0f) * 14.0f;
-    for (int k = 0; k < 10; k++) {
-        float tz = -4.0f - (float)k * 14.0f + tower_scroll;
-        float h_left = 4.0f + (float)((k * 3) % 5) * 1.6f;
-        float h_right = 5.0f + (float)((k * 7) % 5) * 1.4f;
-        push_box(m, -10.5f, h_left * 0.5f - 0.5f, tz, 1.8f, h_left * 0.5f, 1.8f, col4(36, 46, 86, 255));
-        push_box(m, 10.5f, h_right * 0.5f - 0.5f, tz - 5.0f, 1.8f, h_right * 0.5f, 1.8f, col4(54, 38, 92, 255));
-        /* Glowing roof strip. */
-        push_box(m, -10.5f, h_left - 0.45f, tz, 1.85f, 0.12f, 1.85f, col4(70, 210, 255, 255));
-        push_box(m, 10.5f, h_right - 0.45f, tz - 5.0f, 1.85f, 0.12f, 1.85f, col4(255, 95, 185, 255));
+    void drop(void) {
+        if (self->verts != NULL) cplus_release(self->verts);
+        if (self->indices != NULL) cplus_release(self->indices);
+        self->verts = NULL;
+        self->indices = NULL;
+        self->vcount = 0;
+        self->icount = 0;
     }
 
-    /* Road obstacles and golden pickups. */
-    for (int i = 0; i < VR_MAX_OBS; i++) {
-        const RoadObject *o = &g->objs[i];
-        if (!o->active) continue;
-        float ox = lane_to_x(o->lane);
-        if (o->kind == 0) {
-            /* Tall neon crimson monolith. */
-            push_box(m, ox, 1.05f, o->z, 0.82f, 1.05f, 0.82f, col4(235, 68, 96, 255));
-            push_box(m, ox, 2.12f, o->z, 0.86f, 0.08f, 0.86f, col4(255, 175, 190, 255));
-        } else if (o->kind == 1) {
-            /* Low jumpable amber barrier. */
-            push_box(m, ox, 0.36f, o->z, 0.92f, 0.36f, 0.35f, col4(245, 158, 11, 255));
-            push_box(m, ox, 0.74f, o->z, 0.95f, 0.06f, 0.38f, col4(255, 235, 140, 255));
-        } else {
-            /* Bobbing golden energy cube. */
-            float bob = 0.68f + sinf(g->time_s * 5.0f + (float)i) * 0.18f;
-            push_box(m, ox, bob, o->z, 0.34f, 0.34f, 0.34f, col4(250, 215, 55, 255));
+    int ready(void) {
+        return self->verts != NULL && self->indices != NULL;
+    }
+
+    void push_box(float cx, float cy, float cz,
+                  float hx, float hy, float hz, Color4 col) {
+        if (self->vcount + 24 > VR_MAX_VERTS || self->icount + 36 > VR_MAX_INDICES) return;
+
+        Vec3 axes[3];
+        axes[0] = Vec3(1.0f, 0.0f, 0.0f);
+        axes[1] = Vec3(0.0f, 1.0f, 0.0f);
+        axes[2] = Vec3(0.0f, 0.0f, 1.0f);
+        Vec3 center = Vec3(cx, cy, cz);
+        Vec3 half = Vec3(hx, hy, hz);
+        Vec2 corners[4];
+        corners[0] = Vec2(-1.0f, -1.0f);
+        corners[1] = Vec2(1.0f, -1.0f);
+        corners[2] = Vec2(1.0f, 1.0f);
+        corners[3] = Vec2(-1.0f, 1.0f);
+
+        for (int f = 0; f < 6; f++) {
+            float sign = (f % 2 == 0) ? 1.0f : -1.0f;
+            Vec3 axis = axes[f / 2];
+            Vec3 n = axis.scaled(sign);
+            Vec3 uaxis = axes[(f / 2 + 1) % 3];
+            Vec3 u = uaxis.scaled(sign);
+            Vec3 v = n.cross(u);
+            uint16_t base = (uint16_t)self->vcount;
+            for (int ci = 0; ci < 4; ci++) {
+                Vec2 c = corners[ci];
+                Vec3 us = u.scaled(c.x);
+                Vec3 vs = v.scaled(c.y);
+                Vec3 nu = n.add(us);
+                Vec3 unit_p = nu.add(vs);
+                Vec3 half_p = unit_p.mul(half);
+                Vec3 world_p = center.add(half_p);
+                self->verts[self->vcount] = Vertex3D(world_p, n, col);
+                self->vcount++;
+            }
+            uint16_t b0 = base;
+            uint16_t b1 = (uint16_t)(base + 1);
+            uint16_t b2 = (uint16_t)(base + 2);
+            uint16_t b3 = (uint16_t)(base + 3);
+            uint16_t idx[6] = { b0, b1, b2, b0, b2, b3 };
+            for (int j = 0; j < 6; j++) {
+                self->indices[self->icount] = idx[j];
+                self->icount++;
+            }
         }
     }
 
-    /* Player hover craft at z = 0. */
-    float px = g->player_x;
-    float py = g->player_y + 0.42f + sinf(g->time_s * 7.0f) * 0.05f;
-    /* Main chassis. */
-    push_box(m, px, py, 0.0f, 0.52f, 0.24f, 0.85f, col4(64, 215, 255, 255));
-    /* Cockpit canopy. */
-    push_box(m, px, py + 0.26f, -0.10f, 0.30f, 0.14f, 0.40f, col4(220, 245, 255, 255));
-    /* Side wings. */
-    push_box(m, px - 0.68f, py - 0.04f, 0.20f, 0.24f, 0.08f, 0.48f, col4(45, 150, 235, 255));
-    push_box(m, px + 0.68f, py - 0.04f, 0.20f, 0.24f, 0.08f, 0.48f, col4(45, 150, 235, 255));
-    /* Rear thruster glow. */
-    push_box(m, px, py, 0.96f, 0.24f, 0.12f, 0.16f, col4(255, 120, 75, 255));
-}
+    void build_scene(RunnerGame *g) {
+        RunnerGame *game = g;
+        self->vcount = 0;
+        self->icount = 0;
 
-/* ---- Camera (glm-compatible column-major math, same as Goose gfx) ----- */
+        /* Highway deck + neon lane dividers + side rails. */
+        self->push_box(0.0f, -0.2f, -55.0f, 4.2f, 0.2f, 65.0f, Color4(24, 30, 46, 255));
+        self->push_box(-4.3f, 0.12f, -55.0f, 0.14f, 0.18f, 65.0f, Color4(60, 215, 255, 255));
+        self->push_box(4.3f, 0.12f, -55.0f, 0.14f, 0.18f, 65.0f, Color4(255, 80, 175, 255));
 
-typedef struct { float m[16]; } Mat4;
-
-static Mat4 mat4_perspective(float fovy, float aspect, float znear, float zfar) {
-    Mat4 r;
-    memset(&r, 0, sizeof(r));
-    float f = 1.0f / tanf(fovy * 0.5f);
-    r.m[0] = f / aspect;
-    r.m[5] = f;
-    r.m[10] = (zfar + znear) / (znear - zfar);
-    r.m[11] = -1.0f;
-    r.m[14] = (2.0f * zfar * znear) / (znear - zfar);
-    return r;
-}
-
-static Mat4 mat4_look_at(Vec3 eye, Vec3 target, Vec3 up) {
-    Vec3 f = v3_norm(v3_sub(target, eye));
-    Vec3 s = v3_norm(v3_cross(f, up));
-    Vec3 u = v3_cross(s, f);
-    Mat4 r;
-    r.m[0] = s.x; r.m[1] = u.x; r.m[2] = -f.x; r.m[3] = 0.0f;
-    r.m[4] = s.y; r.m[5] = u.y; r.m[6] = -f.y; r.m[7] = 0.0f;
-    r.m[8] = s.z; r.m[9] = u.z; r.m[10] = -f.z; r.m[11] = 0.0f;
-    r.m[12] = -v3_dot(s, eye);
-    r.m[13] = -v3_dot(u, eye);
-    r.m[14] = v3_dot(f, eye);
-    r.m[15] = 1.0f;
-    return r;
-}
-
-static Mat4 mat4_mul(Mat4 a, Mat4 b) {
-    Mat4 r;
-    for (int c = 0; c < 4; c++) {
-        for (int row = 0; row < 4; row++) {
-            float sum = 0.0f;
-            for (int k = 0; k < 4; k++) sum += a.m[k * 4 + row] * b.m[c * 4 + k];
-            r.m[c * 4 + row] = sum;
+        /* Scrolling dashed lane stripes. */
+        float scroll = fractf(game->distance / 6.0f) * 6.0f;
+        for (int k = 0; k < 20; k++) {
+            float rz = 6.0f - (float)k * 6.0f + scroll;
+            self->push_box(-1.2f, 0.01f, rz, 0.06f, 0.02f, 1.4f, Color4(75, 110, 175, 255));
+            self->push_box(1.2f, 0.01f, rz, 0.06f, 0.02f, 1.4f, Color4(75, 110, 175, 255));
         }
-    }
-    return r;
-}
 
-static Mat4 runner_view_proj(const RunnerGame *g, float aspect) {
-    Vec3 eye = v3(g->player_x * 0.42f, 3.6f + g->player_y * 0.4f, 6.8f);
-    Vec3 target = v3(g->player_x * 0.25f, 1.0f + g->player_y * 0.3f, -18.0f);
-    Mat4 proj = mat4_perspective(0.88f, aspect, 0.2f, 140.0f);
-    Mat4 view = mat4_look_at(eye, target, v3(0.0f, 1.0f, 0.0f));
-    return mat4_mul(proj, view);
-}
+        /* Synthwave skyline towers flanking the highway. */
+        float tower_scroll = fractf(game->distance / 14.0f) * 14.0f;
+        for (int k = 0; k < 10; k++) {
+            float tz = -4.0f - (float)k * 14.0f + tower_scroll;
+            float h_left = 4.0f + (float)((k * 3) % 5) * 1.6f;
+            float h_right = 5.0f + (float)((k * 7) % 5) * 1.4f;
+            self->push_box(-10.5f, h_left * 0.5f - 0.5f, tz, 1.8f, h_left * 0.5f, 1.8f, Color4(36, 46, 86, 255));
+            self->push_box(10.5f, h_right * 0.5f - 0.5f, tz - 5.0f, 1.8f, h_right * 0.5f, 1.8f, Color4(54, 38, 92, 255));
+            /* Glowing roof strip. */
+            self->push_box(-10.5f, h_left - 0.45f, tz, 1.85f, 0.12f, 1.85f, Color4(70, 210, 255, 255));
+            self->push_box(10.5f, h_right - 0.45f, tz - 5.0f, 1.85f, 0.12f, 1.85f, Color4(255, 95, 185, 255));
+        }
+
+        /* Road obstacles and golden pickups. */
+        for (int i = 0; i < VR_MAX_OBS; i++) {
+            RoadObject o = game->objs[i];
+            if (!o.active) continue;
+            float ox = (float)(o.lane - 1) * VR_LANE_W;
+            if (o.kind == 0) {
+                /* Tall neon crimson monolith. */
+                self->push_box(ox, 1.05f, o.z, 0.82f, 1.05f, 0.82f, Color4(235, 68, 96, 255));
+                self->push_box(ox, 2.12f, o.z, 0.86f, 0.08f, 0.86f, Color4(255, 175, 190, 255));
+            } else if (o.kind == 1) {
+                /* Low jumpable amber barrier. */
+                self->push_box(ox, 0.36f, o.z, 0.92f, 0.36f, 0.35f, Color4(245, 158, 11, 255));
+                self->push_box(ox, 0.74f, o.z, 0.95f, 0.06f, 0.38f, Color4(255, 235, 140, 255));
+            } else {
+                /* Bobbing golden energy cube. */
+                float bob = 0.68f + sinf(game->time_s * 5.0f + (float)i) * 0.18f;
+                self->push_box(ox, bob, o.z, 0.34f, 0.34f, 0.34f, Color4(250, 215, 55, 255));
+            }
+        }
+
+        /* Player hover craft at z = 0. */
+        float px = game->player_x;
+        float py = game->player_y + 0.42f + sinf(game->time_s * 7.0f) * 0.05f;
+        /* Main chassis. */
+        self->push_box(px, py, 0.0f, 0.52f, 0.24f, 0.85f, Color4(64, 215, 255, 255));
+        /* Cockpit canopy. */
+        self->push_box(px, py + 0.26f, -0.10f, 0.30f, 0.14f, 0.40f, Color4(220, 245, 255, 255));
+        /* Side wings. */
+        self->push_box(px - 0.68f, py - 0.04f, 0.20f, 0.24f, 0.08f, 0.48f, Color4(45, 150, 235, 255));
+        self->push_box(px + 0.68f, py - 0.04f, 0.20f, 0.24f, 0.08f, 0.48f, Color4(45, 150, 235, 255));
+        /* Rear thruster glow. */
+        self->push_box(px, py, 0.96f, 0.24f, 0.12f, 0.16f, Color4(255, 120, 75, 255));
+    }
+};
 
 #endif

@@ -37,13 +37,24 @@ Apple but present on every Mac).
 
 ## Rendering
 
-- `src/game.hp` — game rules, splitmix64 PRNG, batched box-mesh builder and
-  glm-compatible perspective/look-at camera math.
-- `src/main.cp` — SDL3 window/input, OpenGL 3.3 core pipeline with the Goose
-  vertex/fragment shaders, one VBO/IBO batch upload + `glDrawElements` for the
-  whole scene, procedural pickup/jump tones over an SDL3 audio stream.
-- `src/hud.hp` — RGBA HUD raster (5×7 bitmap font) uploaded as an alpha-blended
-  full-screen overlay: `SCORE`, `DIST`, `SPEED`, `BEST` and the crash banner.
+The code is Modern C+ throughout: C+ classes with member functions and
+deterministic `drop()` cleanup, C+ managed allocations (`cplus_alloc_array` /
+`cplus_release`) for the mesh and HUD buffers, and the C+ stdlib (`<cplus/...>`)
+for the selftest outcome vector. SDL3 stays behind the thin window/GL/audio
+calls in `src/main.cp`.
+
+- `src/game.hp` — `Vec3` / `Vec2` / `Color4` / `Vertex3D` geometry, `Rng`
+  (splitmix64), `RoadObject`, the `RunnerGame` rules, the `Mesh` box-batch
+  builder and `Mat4` (glm-compatible perspective/look-at camera math).
+- `src/main.cp` — `GlProgram`, `Sfx`, `FramePixels`, `App` (SDL3 window/input,
+  OpenGL 3.3 core pipeline with the Goose vertex/fragment shaders, one
+  VBO/IBO batch upload + `glDrawElements` for the whole scene, procedural
+  pickup/jump tones over an SDL3 audio stream), `Selftest` and `Session`.
+- `src/hud.hp` — `Hud`: RGBA HUD raster (5×7 bitmap font) uploaded as an
+  alpha-blended full-screen overlay: `SCORE`, `DIST`, `SPEED`, `BEST` and the
+  crash banner.
+- `wasm/voxel_runner_core.cp` — `VrVert` + `SoftRenderer` software rasteriser
+  shared by the WebAssembly build.
 
 The Goose original draws its HUD with Nuklear + embedded Roboto and plays SFX
 through Goose's audio module; this port keeps the same layout, colours, and
@@ -75,10 +86,10 @@ sizes, HUD pixels and the macOS release binary (`dist/voxel-runner-macos-arm64`)
 
 | Frames | ms / frame | Frames per second | Frame hash | Score | Vertices | Indices |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 300 | 1.023 | 977.5 | `7b334814` | 301 | 2496 | 3744 |
-| 900 | 0.928 | 1077.9 | `fd260856` | 1145 | 2256 | 3384 |
-| 1800 | 0.741 | 1349.3 | `792dbc3d` | 2048 | 2112 | 3168 |
-| 3600 | 0.734 | 1363.1 | `dd5dd46c` | 3307 | 2112 | 3168 |
+| 300 | 0.887 | 1128.0 | `7b334814` | 301 | 2496 | 3744 |
+| 900 | 0.894 | 1118.2 | `fd260856` | 1145 | 2256 | 3384 |
+| 1800 | 0.882 | 1134.2 | `792dbc3d` | 2048 | 2112 | 3168 |
+| 3600 | 0.898 | 1113.4 | `dd5dd46c` | 3307 | 2112 | 3168 |
 
 Measured on an Apple Silicon MacBook Pro (macOS, arm64) with the release binary,
 960×600 hidden window, vsync off. Full numbers and method in
