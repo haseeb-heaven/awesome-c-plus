@@ -32,76 +32,77 @@
 
 /* ---------------- growable byte buffer ---------------- */
 
-typedef struct {
+class Buf {
+public:
     char *data;
     size_t len;
     size_t cap;
-} Buf;
 
-static void buf_init(Buf *b) {
-    b->data = nullptr;
-    b->len = 0;
-    b->cap = 0;
-}
-
-static void buf_free(Buf *b) {
-    if (b->data) free(b->data);
-    b->data = nullptr;
-    b->len = 0;
-    b->cap = 0;
-}
-
-static void buf_reserve(Buf *b, size_t extra) {
-    size_t need = b->len + extra + 1;
-    if (need <= b->cap) return;
-    size_t nc = b->cap ? b->cap : 64;
-    while (nc < need) nc *= 2;
-    char *nd = (char *)realloc(b->data, nc);
-    if (!nd) {
-        fprintf(stderr, "cpg: out of memory\n");
-        exit(1);
+    void init(void) {
+        this->data = nullptr;
+        this->len = 0;
+        this->cap = 0;
     }
-    b->data = nd;
-    b->cap = nc;
-}
 
-static void buf_add(Buf *b, const void *p, size_t n) {
-    buf_reserve(b, n);
-    if (n > 0) memcpy(b->data + b->len, p, n);
-    b->len += n;
-    b->data[b->len] = '\0';
-}
-
-static void buf_addc(Buf *b, char c) {
-    buf_reserve(b, 1);
-    b->data[b->len++] = c;
-    b->data[b->len] = '\0';
-}
-
-static void buf_adds(Buf *b, const char *s) {
-    if (!s) s = "";
-    buf_add(b, s, strlen(s));
-}
-
-static void buf_addf(Buf *b, const char *fmt, ...) {
-    char tmp[1024];
-    va_list ap;
-    va_start(ap, fmt);
-    int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
-    va_end(ap);
-    if (n < 0) return;
-    if (n < (int)sizeof(tmp)) {
-        buf_add(b, tmp, (size_t)n);
-        return;
+    void free(void) {
+        if (this->data) free(this->data);
+        this->data = nullptr;
+        this->len = 0;
+        this->cap = 0;
     }
-    char *big = (char *)malloc((size_t)n + 1);
-    if (!big) return;
-    va_start(ap, fmt);
-    vsnprintf(big, (size_t)n + 1, fmt, ap);
-    va_end(ap);
-    buf_add(b, big, (size_t)n);
-    free(big);
-}
+
+    void reserve(size_t extra) {
+        size_t need = this->len + extra + 1;
+        if (need <= this->cap) return;
+        size_t nc = this->cap ? this->cap : 64;
+        while (nc < need) nc *= 2;
+        char *nd = (char *)realloc(this->data, nc);
+        if (!nd) {
+            fprintf(stderr, "cpg: out of memory\n");
+            exit(1);
+        }
+        this->data = nd;
+        this->cap = nc;
+    }
+
+    void add(const void *p, size_t n) {
+        this->reserve(n);
+        if (n > 0) memcpy(this->data + this->len, p, n);
+        this->len += n;
+        this->data[this->len] = '\0';
+    }
+
+    void addc(char c) {
+        this->reserve(1);
+        this->data[this->len++] = c;
+        this->data[this->len] = '\0';
+    }
+
+    void adds(const char *s) {
+        if (!s) s = "";
+        this->add(s, strlen(s));
+    }
+
+    void addf(const char *fmt, ...) {
+        char tmp[1024];
+        va_list ap;
+        va_start(ap, fmt);
+        int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+        va_end(ap);
+        if (n < 0) return;
+        if (n < (int)sizeof(tmp)) {
+            this->add(tmp, (size_t)n);
+            return;
+        }
+        char *big = (char *)malloc((size_t)n + 1);
+        if (!big) return;
+        va_start(ap, fmt);
+        vsnprintf(big, (size_t)n + 1, fmt, ap);
+        va_end(ap);
+        this->add(big, (size_t)n);
+        free(big);
+    }
+};
 
 static void buf_add_u32(Buf *b, uint32_t v) {
     unsigned char p[4];
@@ -109,7 +110,7 @@ static void buf_add_u32(Buf *b, uint32_t v) {
     p[1] = (unsigned char)((v >> 16) & 0xff);
     p[2] = (unsigned char)((v >> 8) & 0xff);
     p[3] = (unsigned char)(v & 0xff);
-    buf_add(b, p, 4);
+    b->add(p, 4);
 }
 
 static void buf_add_i32(Buf *b, int32_t v) { buf_add_u32(b, (uint32_t)v); }
@@ -227,20 +228,20 @@ static void base64_encode(const unsigned char *in, size_t n, Buf *out) {
     size_t i = 0;
     while (i + 2 < n) {
         unsigned int v = ((unsigned int)in[i] << 16) | ((unsigned int)in[i + 1] << 8) | in[i + 2];
-        buf_addc(out, B64_ALPHA[(v >> 18) & 63]);
-        buf_addc(out, B64_ALPHA[(v >> 12) & 63]);
-        buf_addc(out, B64_ALPHA[(v >> 6) & 63]);
-        buf_addc(out, B64_ALPHA[v & 63]);
+        out->addc(B64_ALPHA[(v >> 18) & 63]);
+        out->addc(B64_ALPHA[(v >> 12) & 63]);
+        out->addc(B64_ALPHA[(v >> 6) & 63]);
+        out->addc(B64_ALPHA[v & 63]);
         i += 3;
     }
     if (i < n) {
         unsigned int v = (unsigned int)in[i] << 16;
         int rem = (int)(n - i);
         if (rem == 2) v |= (unsigned int)in[i + 1] << 8;
-        buf_addc(out, B64_ALPHA[(v >> 18) & 63]);
-        buf_addc(out, B64_ALPHA[(v >> 12) & 63]);
-        buf_addc(out, rem == 2 ? B64_ALPHA[(v >> 6) & 63] : '=');
-        buf_addc(out, '=');
+        out->addc(B64_ALPHA[(v >> 18) & 63]);
+        out->addc(B64_ALPHA[(v >> 12) & 63]);
+        out->addc(rem == 2 ? B64_ALPHA[(v >> 6) & 63] : '=');
+        out->addc('=');
     }
 }
 

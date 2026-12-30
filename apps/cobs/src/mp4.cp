@@ -13,106 +13,121 @@
 #include "cplus/cplus.h"
 
 #include "mp4.hp"
+#include "stdlib/error.hp"
 
 /* ------------------------------------------------------------------ */
 /* growable byte buffer                                                */
 /* ------------------------------------------------------------------ */
 
-typedef struct {
+class BB {
+public:
     uint8_t *p;
     size_t len;
     size_t cap;
     int oom;
-} BB;
 
-static void bb_init(BB *b) {
-    b->p = NULL;
-    b->len = 0;
-    b->cap = 0;
-    b->oom = 0;
+    void init(void);
+    void free(void);
+    int need(size_t extra);
+    void u8(uint32_t v);
+    void u16(uint32_t v);
+    void u32(uint32_t v);
+    void u64(uint64_t v);
+    void bytes(const void *src, size_t n);
+    void zeros(size_t n);
+    size_t box_begin(const char *type);
+    void box_end(size_t start);
+    void fullbox(const char *type, uint32_t version, uint32_t flags);
+};
+
+void BB::init(void) {
+    this->p = NULL;
+    this->len = 0;
+    this->cap = 0;
+    this->oom = 0;
 }
 
-static void bb_free(BB *b) {
-    free(b->p);
-    b->p = NULL;
-    b->len = 0;
-    b->cap = 0;
-    b->oom = 0;
+void BB::free(void) {
+    stdlib_release(this->p);
+    this->p = NULL;
+    this->len = 0;
+    this->cap = 0;
+    this->oom = 0;
 }
 
-static int bb_need(BB *b, size_t extra) {
-    if (b->oom) return 0;
-    if (b->len + extra <= b->cap) return 1;
-    size_t ncap = b->cap > 0 ? b->cap * 2 : 256;
-    while (ncap < b->len + extra) ncap *= 2;
-    uint8_t *np = (uint8_t *)realloc(b->p, ncap);
+int BB::need(size_t extra) {
+    if (this->oom) return 0;
+    if (this->len + extra <= this->cap) return 1;
+    size_t ncap = this->cap > 0 ? this->cap * 2 : 256;
+    while (ncap < this->len + extra) ncap *= 2;
+    uint8_t *np = (uint8_t *)stdlib_realloc(this->p, ncap);
     if (np == NULL) {
-        b->oom = 1;
+        this->oom = 1;
         return 0;
     }
-    b->p = np;
-    b->cap = ncap;
+    this->p = np;
+    this->cap = ncap;
     return 1;
 }
 
-static void bb_u8(BB *b, uint32_t v) {
-    if (!bb_need(b, 1)) return;
-    b->p[b->len] = (uint8_t)(v & 0xFF);
-    b->len += 1;
+void BB::u8(uint32_t v) {
+    if (!this->need(1)) return;
+    this->p[this->len] = (uint8_t)(v & 0xFF);
+    this->len += 1;
 }
 
-static void bb_u16(BB *b, uint32_t v) {
-    if (!bb_need(b, 2)) return;
-    b->p[b->len] = (uint8_t)((v >> 8) & 0xFF);
-    b->p[b->len + 1] = (uint8_t)(v & 0xFF);
-    b->len += 2;
+void BB::u16(uint32_t v) {
+    if (!this->need(2)) return;
+    this->p[this->len] = (uint8_t)((v >> 8) & 0xFF);
+    this->p[this->len + 1] = (uint8_t)(v & 0xFF);
+    this->len += 2;
 }
 
-static void bb_u32(BB *b, uint32_t v) {
-    if (!bb_need(b, 4)) return;
-    b->p[b->len] = (uint8_t)((v >> 24) & 0xFF);
-    b->p[b->len + 1] = (uint8_t)((v >> 16) & 0xFF);
-    b->p[b->len + 2] = (uint8_t)((v >> 8) & 0xFF);
-    b->p[b->len + 3] = (uint8_t)(v & 0xFF);
-    b->len += 4;
+void BB::u32(uint32_t v) {
+    if (!this->need(4)) return;
+    this->p[this->len] = (uint8_t)((v >> 24) & 0xFF);
+    this->p[this->len + 1] = (uint8_t)((v >> 16) & 0xFF);
+    this->p[this->len + 2] = (uint8_t)((v >> 8) & 0xFF);
+    this->p[this->len + 3] = (uint8_t)(v & 0xFF);
+    this->len += 4;
 }
 
-static void bb_u64(BB *b, uint64_t v) {
-    bb_u32(b, (uint32_t)(v >> 32));
-    bb_u32(b, (uint32_t)(v & 0xFFFFFFFFu));
+void BB::u64(uint64_t v) {
+    this->u32((uint32_t)(v >> 32));
+    this->u32((uint32_t)(v & 0xFFFFFFFFu));
 }
 
-static void bb_bytes(BB *b, const void *src, size_t n) {
-    if (!bb_need(b, n)) return;
-    memcpy(b->p + b->len, src, n);
-    b->len += n;
+void BB::bytes(const void *src, size_t n) {
+    if (!this->need(n)) return;
+    memcpy(this->p + this->len, src, n);
+    this->len += n;
 }
 
-static void bb_zeros(BB *b, size_t n) {
-    if (!bb_need(b, n)) return;
-    memset(b->p + b->len, 0, n);
-    b->len += n;
+void BB::zeros(size_t n) {
+    if (!this->need(n)) return;
+    memset(this->p + this->len, 0, n);
+    this->len += n;
 }
 
-static size_t bb_box_begin(BB *b, const char *type) {
-    size_t start = b->len;
-    bb_u32(b, 0);
-    bb_bytes(b, type, 4);
+size_t BB::box_begin(const char *type) {
+    size_t start = this->len;
+    this->u32(0);
+    this->bytes(type, 4);
     return start;
 }
 
-static void bb_box_end(BB *b, size_t start) {
-    if (b->oom) return;
-    if (start + 4 > b->len) return;
-    uint32_t size = (uint32_t)(b->len - start);
-    b->p[start] = (uint8_t)((size >> 24) & 0xFF);
-    b->p[start + 1] = (uint8_t)((size >> 16) & 0xFF);
-    b->p[start + 2] = (uint8_t)((size >> 8) & 0xFF);
-    b->p[start + 3] = (uint8_t)(size & 0xFF);
+void BB::box_end(size_t start) {
+    if (this->oom) return;
+    if (start + 4 > this->len) return;
+    uint32_t size = (uint32_t)(this->len - start);
+    this->p[start] = (uint8_t)((size >> 24) & 0xFF);
+    this->p[start + 1] = (uint8_t)((size >> 16) & 0xFF);
+    this->p[start + 2] = (uint8_t)((size >> 8) & 0xFF);
+    this->p[start + 3] = (uint8_t)(size & 0xFF);
 }
 
-static void bb_fullbox(BB *b, const char *type, uint32_t version, uint32_t flags) {
-    bb_u32(b, (version << 24) | (flags & 0xFFFFFFu));
+void BB::fullbox(const char *type, uint32_t version, uint32_t flags) {
+    this->u32((version << 24) | (flags & 0xFFFFFFu));
     (void)type;
 }
 
@@ -121,20 +136,20 @@ static void bb_fullbox(BB *b, const char *type, uint32_t version, uint32_t flags
 /* ------------------------------------------------------------------ */
 
 static void build_ftyp(BB *b) {
-    size_t box = bb_box_begin(b, "ftyp");
-    bb_bytes(b, "isom", 4);
-    bb_u32(b, 0x200);
-    bb_bytes(b, "isom", 4);
-    bb_bytes(b, "iso2", 4);
-    bb_bytes(b, "avc1", 4);
-    bb_bytes(b, "mp41", 4);
-    bb_box_end(b, box);
+    size_t box = b->box_begin("ftyp");
+    b->bytes("isom", 4);
+    b->u32(0x200);
+    b->bytes("isom", 4);
+    b->bytes("iso2", 4);
+    b->bytes("avc1", 4);
+    b->bytes("mp41", 4);
+    b->box_end(box);
 }
 
 static void put_matrix(BB *b) {
-    bb_u32(b, 0x00010000); bb_u32(b, 0); bb_u32(b, 0);
-    bb_u32(b, 0); bb_u32(b, 0x00010000); bb_u32(b, 0);
-    bb_u32(b, 0); bb_u32(b, 0); bb_u32(b, 0x40000000);
+    b->u32(0x00010000); b->u32(0); b->u32(0);
+    b->u32(0); b->u32(0x00010000); b->u32(0);
+    b->u32(0); b->u32(0); b->u32(0x40000000);
 }
 
 static void put_compressorname(BB *b, const char *name) {
@@ -144,58 +159,58 @@ static void put_compressorname(BB *b, const char *name) {
     if (n > 31) n = 31;
     buf[0] = (uint8_t)n;
     memcpy(buf + 1, name, n);
-    bb_bytes(b, buf, 32);
+    b->bytes(buf, 32);
 }
 
 static void build_avcc(BB *b, const CobsMp4 *m) {
-    size_t box = bb_box_begin(b, "avcC");
-    bb_u8(b, 1);
-    bb_u8(b, m->sps_len > 1 ? m->sps[1] : 0x4D);
-    bb_u8(b, m->sps_len > 2 ? m->sps[2] : 0x40);
-    bb_u8(b, m->sps_len > 3 ? m->sps[3] : 0x1F);
-    bb_u8(b, 0xFF);
-    bb_u8(b, 0xE1);
-    bb_u16(b, (uint32_t)m->sps_len);
-    bb_bytes(b, m->sps, (size_t)m->sps_len);
-    bb_u8(b, 1);
-    bb_u16(b, (uint32_t)m->pps_len);
-    bb_bytes(b, m->pps, (size_t)m->pps_len);
-    bb_box_end(b, box);
+    size_t box = b->box_begin("avcC");
+    b->u8(1);
+    b->u8(m->sps_len > 1 ? m->sps[1] : 0x4D);
+    b->u8(m->sps_len > 2 ? m->sps[2] : 0x40);
+    b->u8(m->sps_len > 3 ? m->sps[3] : 0x1F);
+    b->u8(0xFF);
+    b->u8(0xE1);
+    b->u16((uint32_t)m->sps_len);
+    b->bytes(m->sps, (size_t)m->sps_len);
+    b->u8(1);
+    b->u16((uint32_t)m->pps_len);
+    b->bytes(m->pps, (size_t)m->pps_len);
+    b->box_end(box);
 }
 
 static void build_avc1(BB *b, const CobsMp4 *m) {
-    size_t box = bb_box_begin(b, "avc1");
-    bb_zeros(b, 6);
-    bb_u16(b, 1);
-    bb_u16(b, 0);
-    bb_u16(b, 0);
-    bb_zeros(b, 12);
-    bb_u16(b, (uint32_t)m->width);
-    bb_u16(b, (uint32_t)m->height);
-    bb_u32(b, 0x00480000);
-    bb_u32(b, 0x00480000);
-    bb_u32(b, 0);
-    bb_u16(b, 1);
+    size_t box = b->box_begin("avc1");
+    b->zeros(6);
+    b->u16(1);
+    b->u16(0);
+    b->u16(0);
+    b->zeros(12);
+    b->u16((uint32_t)m->width);
+    b->u16((uint32_t)m->height);
+    b->u32(0x00480000);
+    b->u32(0x00480000);
+    b->u32(0);
+    b->u16(1);
     put_compressorname(b, "cobs h264");
-    bb_u16(b, 0x0018);
-    bb_u16(b, 0xFFFF);
+    b->u16(0x0018);
+    b->u16(0xFFFF);
     build_avcc(b, m);
-    bb_box_end(b, box);
+    b->box_end(box);
 }
 
 static void build_stbl(BB *b, const CobsMp4 *m, uint64_t base) {
-    size_t stbl = bb_box_begin(b, "stbl");
+    size_t stbl = b->box_begin("stbl");
 
-    size_t stsd = bb_box_begin(b, "stsd");
-    bb_fullbox(b, "stsd", 0, 0);
-    bb_u32(b, 1);
+    size_t stsd = b->box_begin("stsd");
+    b->fullbox("stsd", 0, 0);
+    b->u32(1);
     build_avc1(b, m);
-    bb_box_end(b, stsd);
+    b->box_end(stsd);
 
-    size_t stts = bb_box_begin(b, "stts");
-    bb_fullbox(b, "stts", 0, 0);
+    size_t stts = b->box_begin("stts");
+    b->fullbox("stts", 0, 0);
     size_t count_pos = b->len;
-    bb_u32(b, 0);
+    b->u32(0);
     uint32_t entries = 0;
     uint32_t run = 0;
     uint32_t run_delta = 0;
@@ -211,8 +226,8 @@ static void build_stbl(BB *b, const CobsMp4 *m, uint64_t base) {
             run++;
         } else {
             if (run > 0) {
-                bb_u32(b, run);
-                bb_u32(b, run_delta);
+                b->u32(run);
+                b->u32(run_delta);
                 entries++;
             }
             run = 1;
@@ -220,8 +235,8 @@ static void build_stbl(BB *b, const CobsMp4 *m, uint64_t base) {
         }
     }
     if (run > 0) {
-        bb_u32(b, run);
-        bb_u32(b, run_delta);
+        b->u32(run);
+        b->u32(run_delta);
         entries++;
     }
     if (count_pos + 4 <= b->len) {
@@ -230,7 +245,7 @@ static void build_stbl(BB *b, const CobsMp4 *m, uint64_t base) {
         b->p[count_pos + 2] = (uint8_t)((entries >> 8) & 0xFF);
         b->p[count_pos + 3] = (uint8_t)(entries & 0xFF);
     }
-    bb_box_end(b, stts);
+    b->box_end(stts);
 
     uint32_t keys = 0;
     for (size_t i = 0; i < m->count; i++) {
@@ -238,56 +253,56 @@ static void build_stbl(BB *b, const CobsMp4 *m, uint64_t base) {
     }
     if (keys == 0) keys = 1; /* a stream without a sync sample is invalid */
     if (keys < m->count) {
-        size_t stss = bb_box_begin(b, "stss");
-        bb_fullbox(b, "stss", 0, 0);
-        bb_u32(b, keys);
+        size_t stss = b->box_begin("stss");
+        b->fullbox("stss", 0, 0);
+        b->u32(keys);
         uint32_t written = 0;
         for (size_t i = 0; i < m->count; i++) {
             if (m->samples[i].key || (written == 0 && i == 0)) {
                 if (written < keys) {
-                    bb_u32(b, (uint32_t)(i + 1));
+                    b->u32((uint32_t)(i + 1));
                     written++;
                 }
             }
         }
         while (written < keys) {
-            bb_u32(b, 1);
+            b->u32(1);
             written++;
         }
-        bb_box_end(b, stss);
+        b->box_end(stss);
     }
 
-    size_t stsc = bb_box_begin(b, "stsc");
-    bb_fullbox(b, "stsc", 0, 0);
-    bb_u32(b, 1);
-    bb_u32(b, 1);
-    bb_u32(b, 1);
-    bb_u32(b, 1);
-    bb_box_end(b, stsc);
+    size_t stsc = b->box_begin("stsc");
+    b->fullbox("stsc", 0, 0);
+    b->u32(1);
+    b->u32(1);
+    b->u32(1);
+    b->u32(1);
+    b->box_end(stsc);
 
-    size_t stsz = bb_box_begin(b, "stsz");
-    bb_fullbox(b, "stsz", 0, 0);
-    bb_u32(b, 0);
-    bb_u32(b, (uint32_t)m->count);
-    for (size_t i = 0; i < m->count; i++) bb_u32(b, m->samples[i].size);
-    bb_box_end(b, stsz);
+    size_t stsz = b->box_begin("stsz");
+    b->fullbox("stsz", 0, 0);
+    b->u32(0);
+    b->u32((uint32_t)m->count);
+    for (size_t i = 0; i < m->count; i++) b->u32(m->samples[i].size);
+    b->box_end(stsz);
 
     int co64 = (base + m->payload_bytes) > 0xFF000000ull;
     if (co64) {
-        size_t box = bb_box_begin(b, "co64");
-        bb_fullbox(b, "co64", 0, 0);
-        bb_u32(b, (uint32_t)m->count);
-        for (size_t i = 0; i < m->count; i++) bb_u64(b, base + m->samples[i].offset);
-        bb_box_end(b, box);
+        size_t box = b->box_begin("co64");
+        b->fullbox("co64", 0, 0);
+        b->u32((uint32_t)m->count);
+        for (size_t i = 0; i < m->count; i++) b->u64(base + m->samples[i].offset);
+        b->box_end(box);
     } else {
-        size_t box = bb_box_begin(b, "stco");
-        bb_fullbox(b, "stco", 0, 0);
-        bb_u32(b, (uint32_t)m->count);
-        for (size_t i = 0; i < m->count; i++) bb_u32(b, (uint32_t)(base + m->samples[i].offset));
-        bb_box_end(b, box);
+        size_t box = b->box_begin("stco");
+        b->fullbox("stco", 0, 0);
+        b->u32((uint32_t)m->count);
+        for (size_t i = 0; i < m->count; i++) b->u32((uint32_t)(base + m->samples[i].offset));
+        b->box_end(box);
     }
     (void)total_us;
-    bb_box_end(b, stbl);
+    b->box_end(stbl);
 }
 
 static void build_moov(BB *b, const CobsMp4 *m, uint64_t base) {
@@ -303,87 +318,87 @@ static void build_moov(BB *b, const CobsMp4 *m, uint64_t base) {
     uint32_t movie_dur = (uint32_t)((total_us + 500) / 1000);
     if (movie_dur == 0) movie_dur = 1;
 
-    size_t moov = bb_box_begin(b, "moov");
+    size_t moov = b->box_begin("moov");
 
-    size_t mvhd = bb_box_begin(b, "mvhd");
-    bb_fullbox(b, "mvhd", 0, 0);
-    bb_u32(b, 0);
-    bb_u32(b, 0);
-    bb_u32(b, movie_ts);
-    bb_u32(b, movie_dur);
-    bb_u32(b, 0x00010000);
-    bb_u16(b, 0x0100);
-    bb_zeros(b, 10);
+    size_t mvhd = b->box_begin("mvhd");
+    b->fullbox("mvhd", 0, 0);
+    b->u32(0);
+    b->u32(0);
+    b->u32(movie_ts);
+    b->u32(movie_dur);
+    b->u32(0x00010000);
+    b->u16(0x0100);
+    b->zeros(10);
     put_matrix(b);
-    bb_zeros(b, 24);
-    bb_u32(b, 2);
-    bb_box_end(b, mvhd);
+    b->zeros(24);
+    b->u32(2);
+    b->box_end(mvhd);
 
-    size_t trak = bb_box_begin(b, "trak");
+    size_t trak = b->box_begin("trak");
 
-    size_t tkhd = bb_box_begin(b, "tkhd");
-    bb_fullbox(b, "tkhd", 0, 7);
-    bb_u32(b, 0);
-    bb_u32(b, 0);
-    bb_u32(b, 1);
-    bb_u32(b, 0);
-    bb_u32(b, movie_dur);
-    bb_zeros(b, 8);
-    bb_u16(b, 0);
-    bb_u16(b, 0);
-    bb_u16(b, 0);
-    bb_u16(b, 0);
+    size_t tkhd = b->box_begin("tkhd");
+    b->fullbox("tkhd", 0, 7);
+    b->u32(0);
+    b->u32(0);
+    b->u32(1);
+    b->u32(0);
+    b->u32(movie_dur);
+    b->zeros(8);
+    b->u16(0);
+    b->u16(0);
+    b->u16(0);
+    b->u16(0);
     put_matrix(b);
-    bb_u32(b, ((uint32_t)m->width) << 16);
-    bb_u32(b, ((uint32_t)m->height) << 16);
-    bb_box_end(b, tkhd);
+    b->u32(((uint32_t)m->width) << 16);
+    b->u32(((uint32_t)m->height) << 16);
+    b->box_end(tkhd);
 
-    size_t mdia = bb_box_begin(b, "mdia");
+    size_t mdia = b->box_begin("mdia");
 
-    size_t mdhd = bb_box_begin(b, "mdhd");
-    bb_fullbox(b, "mdhd", 0, 0);
-    bb_u32(b, 0);
-    bb_u32(b, 0);
-    bb_u32(b, 1000000);
-    bb_u32(b, (uint32_t)total_us);
-    bb_u16(b, 0x55C4);
-    bb_u16(b, 0);
-    bb_box_end(b, mdhd);
+    size_t mdhd = b->box_begin("mdhd");
+    b->fullbox("mdhd", 0, 0);
+    b->u32(0);
+    b->u32(0);
+    b->u32(1000000);
+    b->u32((uint32_t)total_us);
+    b->u16(0x55C4);
+    b->u16(0);
+    b->box_end(mdhd);
 
-    size_t hdlr = bb_box_begin(b, "hdlr");
-    bb_fullbox(b, "hdlr", 0, 0);
-    bb_u32(b, 0);
-    bb_bytes(b, "vide", 4);
-    bb_zeros(b, 12);
-    bb_bytes(b, "VideoHandler", 13);
-    bb_box_end(b, hdlr);
+    size_t hdlr = b->box_begin("hdlr");
+    b->fullbox("hdlr", 0, 0);
+    b->u32(0);
+    b->bytes("vide", 4);
+    b->zeros(12);
+    b->bytes("VideoHandler", 13);
+    b->box_end(hdlr);
 
-    size_t minf = bb_box_begin(b, "minf");
+    size_t minf = b->box_begin("minf");
 
-    size_t vmhd = bb_box_begin(b, "vmhd");
-    bb_fullbox(b, "vmhd", 0, 1);
-    bb_u16(b, 0);
-    bb_u16(b, 0);
-    bb_u16(b, 0);
-    bb_u16(b, 0);
-    bb_box_end(b, vmhd);
+    size_t vmhd = b->box_begin("vmhd");
+    b->fullbox("vmhd", 0, 1);
+    b->u16(0);
+    b->u16(0);
+    b->u16(0);
+    b->u16(0);
+    b->box_end(vmhd);
 
-    size_t dinf = bb_box_begin(b, "dinf");
-    size_t dref = bb_box_begin(b, "dref");
-    bb_fullbox(b, "dref", 0, 0);
-    bb_u32(b, 1);
-    size_t url = bb_box_begin(b, "url ");
-    bb_fullbox(b, "url ", 0, 1);
-    bb_box_end(b, url);
-    bb_box_end(b, dref);
-    bb_box_end(b, dinf);
+    size_t dinf = b->box_begin("dinf");
+    size_t dref = b->box_begin("dref");
+    b->fullbox("dref", 0, 0);
+    b->u32(1);
+    size_t url = b->box_begin("url ");
+    b->fullbox("url ", 0, 1);
+    b->box_end(url);
+    b->box_end(dref);
+    b->box_end(dinf);
 
     build_stbl(b, m, base);
 
-    bb_box_end(b, minf);
-    bb_box_end(b, mdia);
-    bb_box_end(b, trak);
-    bb_box_end(b, moov);
+    b->box_end(minf);
+    b->box_end(mdia);
+    b->box_end(trak);
+    b->box_end(moov);
 }
 
 /* ------------------------------------------------------------------ */
@@ -433,10 +448,10 @@ int mp4_open(CobsMp4 *m, const char *path, int faststart, int overwrite,
         }
         m->dest_open = 1;
         BB ftyp;
-        bb_init(&ftyp);
+        ftyp.init();
         build_ftyp(&ftyp);
         if (ftyp.oom || fwrite(ftyp.p, 1, ftyp.len, m->fp) != ftyp.len) {
-            bb_free(&ftyp);
+            ftyp.free();
             fclose(m->fp);
             m->fp = NULL;
             remove(path);
@@ -447,7 +462,7 @@ int mp4_open(CobsMp4 *m, const char *path, int faststart, int overwrite,
         hdr[0] = 0; hdr[1] = 0; hdr[2] = 0; hdr[3] = 0;
         hdr[4] = 'm'; hdr[5] = 'd'; hdr[6] = 'a'; hdr[7] = 't';
         if (fwrite(hdr, 1, 8, m->fp) != 8) {
-            bb_free(&ftyp);
+            ftyp.free();
             fclose(m->fp);
             m->fp = NULL;
             remove(path);
@@ -455,7 +470,7 @@ int mp4_open(CobsMp4 *m, const char *path, int faststart, int overwrite,
             return MP4_ERR_IO;
         }
         m->payload_base = (uint64_t)ftyp.len + 8;
-        bb_free(&ftyp);
+        ftyp.free();
     }
     m->samples = NULL;
     m->count = 0;
@@ -537,14 +552,14 @@ int mp4_finalize(CobsMp4 *m, char *err, size_t errcap) {
     }
 
     BB ftyp;
-    bb_init(&ftyp);
+    ftyp.init();
     build_ftyp(&ftyp);
     BB moov;
-    bb_init(&moov);
+    moov.init();
     build_moov(&moov, m, 0);
     if (moov.oom || ftyp.oom) {
-        bb_free(&ftyp);
-        bb_free(&moov);
+        ftyp.free();
+        moov.free();
         set_err(err, errcap, "out of memory building the moov box");
         mp4_abort(m);
         return MP4_ERR_IO;
@@ -552,12 +567,12 @@ int mp4_finalize(CobsMp4 *m, char *err, size_t errcap) {
     uint64_t base;
     if (m->faststart) base = (uint64_t)ftyp.len + (uint64_t)moov.len + 8;
     else base = (uint64_t)ftyp.len + 8;
-    bb_free(&moov);
-    bb_init(&moov);
+    moov.free();
+    moov.init();
     build_moov(&moov, m, base);
     if (moov.oom) {
-        bb_free(&ftyp);
-        bb_free(&moov);
+        ftyp.free();
+        moov.free();
         set_err(err, errcap, "out of memory building the moov box");
         mp4_abort(m);
         return MP4_ERR_IO;
@@ -569,8 +584,8 @@ int mp4_finalize(CobsMp4 *m, char *err, size_t errcap) {
         FILE *ofp = fopen(m->path, "wb");
         if (ofp == NULL) {
             set_err(err, errcap, "cannot create the output file");
-            bb_free(&ftyp);
-            bb_free(&moov);
+            ftyp.free();
+            moov.free();
             mp4_abort(m);
             return MP4_ERR_IO;
         }
@@ -642,8 +657,8 @@ int mp4_finalize(CobsMp4 *m, char *err, size_t errcap) {
         }
         m->fp = NULL;
     }
-    bb_free(&ftyp);
-    bb_free(&moov);
+    ftyp.free();
+    moov.free();
     if (rc != MP4_OK) {
         if (m->dest_open) remove(m->path);
         free(m->samples);

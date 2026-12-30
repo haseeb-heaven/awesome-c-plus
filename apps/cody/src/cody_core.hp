@@ -28,12 +28,55 @@ typedef struct CodyPage {
     CPLUS_NULLABLE unsigned char *data;
 } CodyPage;
 
-typedef struct {
+class CodyArena {
+public:
     CPLUS_NULLABLE CodyPage *head;
     CPLUS_NULLABLE CodyPage *tail;
     uint32_t pages;
     uint64_t bytes;
-} CodyArena;
+
+    CPLUS_NULLABLE void *alloc(size_t n) {
+    if (n == 0) n = 1;
+    size_t need = (n + 7u) & ~(size_t)7u;
+    if (need < n || need > 0x40000000u) return NULL;
+    if (this->tail == NULL || (uint64_t)this->tail->used + (uint64_t)need > (uint64_t)this->tail->cap) {
+        uint32_t cap = CODY_PAGE_BYTES;
+        if (need > (size_t)cap) cap = (uint32_t)need;
+        CPLUS_NULLABLE CodyPage *p = (CPLUS_NULLABLE CodyPage *)malloc(sizeof(CodyPage));
+        if (p == NULL) return NULL;
+        p->data = (CPLUS_NULLABLE unsigned char *)malloc((size_t)cap);
+        if (p->data == NULL) {
+            free(p);
+            return NULL;
+        }
+        p->next = NULL;
+        p->used = 0;
+        p->cap = cap;
+        if (this->tail != NULL) this->tail->next = p;
+        else this->head = p;
+        this->tail = p;
+        this->pages++;
+        this->bytes += (uint64_t)cap;
+    }
+    CPLUS_NULLABLE unsigned char *ptr = this->tail->data + this->tail->used;
+    this->tail->used += (uint32_t)need;
+    memset(ptr, 0, need);
+    return ptr;
+}
+    void free_all(void) {
+    CPLUS_NULLABLE CodyPage *p = this->head;
+    while (p != NULL) {
+        CPLUS_NULLABLE CodyPage *next = p->next;
+        free(p->data);
+        free(p);
+        p = next;
+    }
+    this->head = NULL;
+    this->tail = NULL;
+    this->pages = 0;
+    this->bytes = 0;
+}
+};
 
 typedef struct {
     uint32_t start;
