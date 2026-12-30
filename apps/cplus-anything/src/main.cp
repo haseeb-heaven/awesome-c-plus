@@ -15,7 +15,7 @@
  * Build: c+ build src/main.cp --release -o bin/cplus-anything (default checked mode)
  */
 #include "cplus/cplus.h"
-#include "cplus_anything.h"
+#include "cplus_anything.hp"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -251,10 +251,30 @@ int parse_format(const char *s) {
 
 /* ------------------------------------------------------------- data model */
 
+class Report {
+public:
+    const char *path;
+    int lang;
+    long lines;
+    struct Finding *findings;
+    int count;
+    int cap;
+    int counts[3];
+    int triggered[RULE_COUNT];
+    int read_error;
+
+    void add(int rule, int line, const char *text, size_t len);
+    void drop(void);
+    void scan_line(int mask, int min_sev, long lineno, const char *line);
+    void scan_file(int lang_override, int min_sev);
+};
+
+
 static char *dup_n(const char *s, size_t n) {
-    char *p = (char *)calloc(n + 1, 1);
+    char *p = (char *)stdlib_alloc(n + 1u);
     if (!p) return nullptr;
     if (n > 0) memcpy(p, s, n);
+    p[n] = 0;
     return p;
 }
 
@@ -263,31 +283,31 @@ int rule_severity(int rule) {
     return RULES[rule].severity;
 }
 
-static void report_add(struct Report *r, int rule, int line, const char *text, size_t len) {
-    if (r->count == r->cap) {
-        int nc = r->cap ? r->cap * 2 : 16;
-        struct Finding *nf = (struct Finding *)realloc(r->findings, (size_t)nc * sizeof(struct Finding));
+void Report::add(int rule, int line, const char *text, size_t len) {
+    if (this->count == this->cap) {
+        int nc = this->cap ? this->cap * 2 : 16;
+        struct Finding *nf = (struct Finding *)stdlib_realloc(this->findings, (size_t)nc * sizeof(struct Finding));
         if (!nf) return;
-        r->findings = nf;
-        r->cap = nc;
+        this->findings = nf;
+        this->cap = nc;
     }
     size_t tl = len;
     if (tl > 160) tl = 160;
-    struct Finding *f = &r->findings[r->count++];
+    struct Finding *f = &this->findings[this->count++];
     f->rule = rule;
     f->line = line;
     f->text = dup_n(text, tl);
     int sev = rule_severity(rule);
-    r->counts[sev] = r->counts[sev] + 1;
-    r->triggered[rule] = 1;
+    this->counts[sev] = this->counts[sev] + 1;
+    this->triggered[rule] = 1;
 }
 
-static void report_free(struct Report *r) {
-    for (int i = 0; i < r->count; i++) free(r->findings[i].text);
-    free(r->findings);
-    r->findings = nullptr;
-    r->count = 0;
-    r->cap = 0;
+void Report::drop(void) {
+    for (int i = 0; i < this->count; i++) stdlib_release(this->findings[i].text);
+    if (this->findings) stdlib_release(this->findings);
+    this->findings = nullptr;
+    this->count = 0;
+    this->cap = 0;
 }
 
 static int is_full_line_comment(int lang, const char *s) {
@@ -300,29 +320,29 @@ static int is_full_line_comment(int lang, const char *s) {
 }
 
 /* Scan one line. First matching rule per rule is reported (one finding/line). */
-static void scan_line(struct Report *r, int mask, int min_sev, long lineno, const char *line) {
+void Report::scan_line(int mask, int min_sev, long lineno, const char *line) {
     if (mask == 0) return;
     if (line[0] == 0) return;
-    if (is_full_line_comment(r->lang, line)) return;
+    if (is_full_line_comment(this->lang, line)) return;
     for (int i = 0; i < RULE_COUNT; i++) {
         if (!g_regex_ok[i]) continue;
         if ((RULES[i].langs & mask) == 0) continue;
         if (RULES[i].severity < min_sev) continue;
         if (regexec(&g_regex[i], line, 0, nullptr, 0) == 0) {
-            report_add(r, i, (int)lineno, line, strlen(line));
+            this->add(i, (int)lineno, line, strlen(line));
         }
     }
 }
 
-void scan_file(struct Report *r, int lang_override, int min_sev) {
-    const char *path = r->path;
-    memset(r, 0, sizeof(*r));
-    r->path = path;
-    r->lang = lang_override >= 0 ? lang_override : detect_lang(r->path);
-    int mask = lang_mask(r->lang);
-    FILE *f = fopen(r->path, "r");
+void Report::scan_file(int lang_override, int min_sev) {
+    const char *path = this->path;
+    memset(this, 0, sizeof(*this));
+    this->path = path;
+    this->lang = lang_override >= 0 ? lang_override : detect_lang(this->path);
+    int mask = lang_mask(this->lang);
+    FILE *f = fopen(this->path, "r");
     if (!f) {
-        r->read_error = 1;
+        this->read_error = 1;
         return;
     }
     char *line = nullptr;
@@ -332,11 +352,11 @@ void scan_file(struct Report *r, int lang_override, int min_sev) {
     while ((n = getline(&line, &cap, f)) > 0) {
         lineno++;
         while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
-        scan_line(r, mask, min_sev, lineno, line);
+        this->scan_line(mask, min_sev, lineno, line);
     }
     free(line);
     fclose(f);
-    r->lines = lineno;
+    this->lines = lineno;
 }
 
 /* ------------------------------------------------------------- output */
@@ -1130,7 +1150,7 @@ int main(int argc, char **argv) {
     int worst = -1;
     for (int wi = 0; wi < nfiles; wi++) {
         reps[wi].path = files[wi];
-        scan_file(&reps[wi], lang_override, min_sev);
+        reps[wi].scan_file(lang_override, min_sev);
         if (reps[wi].read_error) {
             read_errors++;
         } else {
@@ -1144,7 +1164,7 @@ int main(int argc, char **argv) {
     else if (format == FMT_JSON) emit_json(reps, nfiles);
     else emit_text(reps, nfiles);
 
-    for (int pi = 0; pi < nfiles; pi++) report_free(&reps[pi]);
+    for (int pi = 0; pi < nfiles; pi++) reps[pi].drop();
     free(reps);
     for (int gi = 0; gi < RULE_COUNT; gi++) {
         if (g_regex_ok[gi]) regfree(&g_regex[gi]);

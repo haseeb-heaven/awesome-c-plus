@@ -518,11 +518,11 @@ class Screen {
                 if (c.cp < 0x80u) out->putc((char)c.cp);
                 else {
                     Buf tmp;
-                    buf_init(&tmp);
-                    buf_append_cp(&tmp, c.cp);
-                    buf_cstr(&tmp);
-                    out->append((const char *)buf_bytes(&tmp), buf_size(&tmp));
-                    buf_drop(&tmp);
+                    tmp.init();
+                    tmp.append_cp( c.cp);
+                    tmp.cstr();
+                    out->append((const char *)tmp.bytes(), tmp.size());
+                    tmp.drop();
                 }
             }
             if (y + 1 < this->h) out->putc('\n');

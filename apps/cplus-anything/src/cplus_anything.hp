@@ -5,6 +5,7 @@
 #ifndef CPLUS_ANYTHING_H
 #define CPLUS_ANYTHING_H
 #include "cplus/cplus.h"
+#include "stdlib/error.hp"
 #include <stddef.h>
 
 #define CA_VERSION "0.1.0"
@@ -31,24 +32,11 @@ struct Finding {
     char *text;
 };
 
-struct Report {
-    const char *path;
-    int lang;
-    long lines;
-    struct Finding *findings;
-    int count;
-    int cap;
-    int counts[3];
-    int triggered[RULE_COUNT];
-    int read_error;
-};
-
 int rule_severity(int rule);
 int detect_lang(const char *path);
 int parse_lang(const char *s);
 int parse_severity(const char *s);
 int parse_format(const char *s);
-void scan_file(struct Report *r, int lang_override, int min_sev);
 void emit_rules(int format);
 
 #endif

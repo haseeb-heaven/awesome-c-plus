@@ -240,13 +240,6 @@ static void buf_json_str(Buf *b, const char *s) {
 /* SHA-256                                                             */
 /* ------------------------------------------------------------------ */
 
-typedef struct {
-    uint32_t h[8];
-    uint64_t total;
-    uint8_t block[64];
-    size_t blen;
-} Sha256;
-
 static const uint32_t SHA_K[64] = {
     0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
     0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
@@ -262,7 +255,13 @@ static uint32_t rotr32(uint32_t x, int n) {
     return (x >> n) | (x << (32 - n));
 }
 
-static void sha256_compress(Sha256 *s, const uint8_t *p) {
+class Sha256 {
+public:
+    uint32_t h[8];
+    uint64_t total;
+    uint8_t block[64];
+    size_t blen;
+    void compress(const uint8_t *p) {
     uint32_t w[64];
     for (int i = 0; i < 16; i++) {
         w[i] = ((uint32_t)p[i * 4] << 24) | ((uint32_t)p[i * 4 + 1] << 16) |
@@ -273,8 +272,8 @@ static void sha256_compress(Sha256 *s, const uint8_t *p) {
         uint32_t s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
         w[i] = w[i - 16] + s0 + w[i - 7] + s1;
     }
-    uint32_t a = s->h[0], b = s->h[1], c = s->h[2], d = s->h[3];
-    uint32_t e = s->h[4], f = s->h[5], g = s->h[6], h = s->h[7];
+    uint32_t a = this->h[0], b = this->h[1], c = this->h[2], d = this->h[3];
+    uint32_t e = this->h[4], f = this->h[5], g = this->h[6], h = this->h[7];
     for (int i = 0; i < 64; i++) {
         uint32_t S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
         uint32_t ch = (e & f) ^ ((~e) & g);
@@ -285,66 +284,75 @@ static void sha256_compress(Sha256 *s, const uint8_t *p) {
         h = g; g = f; f = e; e = d + t1;
         d = c; c = b; b = a; a = t1 + t2;
     }
-    s->h[0] += a; s->h[1] += b; s->h[2] += c; s->h[3] += d;
-    s->h[4] += e; s->h[5] += f; s->h[6] += g; s->h[7] += h;
+    this->h[0] += a; this->h[1] += b; this->h[2] += c; this->h[3] += d;
+    this->h[4] += e; this->h[5] += f; this->h[6] += g; this->h[7] += h;
 }
-
-static void sha256_init(Sha256 *s) {
-    s->h[0] = 0x6a09e667u; s->h[1] = 0xbb67ae85u; s->h[2] = 0x3c6ef372u; s->h[3] = 0xa54ff53au;
-    s->h[4] = 0x510e527fu; s->h[5] = 0x9b05688cu; s->h[6] = 0x1f83d9abu; s->h[7] = 0x5be0cd19u;
-    s->total = 0;
-    s->blen = 0;
+    void init() {
+    this->h[0] = 0x6a09e667u; this->h[1] = 0xbb67ae85u; this->h[2] = 0x3c6ef372u; this->h[3] = 0xa54ff53au;
+    this->h[4] = 0x510e527fu; this->h[5] = 0x9b05688cu; this->h[6] = 0x1f83d9abu; this->h[7] = 0x5be0cd19u;
+    this->total = 0;
+    this->blen = 0;
 }
-
-static void sha256_update(Sha256 *s, const uint8_t *data, size_t len) {
-    s->total += (uint64_t)len;
-    if (s->blen > 0) {
-        size_t take = 64u - s->blen;
+    void update(const uint8_t *data, size_t len) {
+    this->total += (uint64_t)len;
+    if (this->blen > 0) {
+        size_t take = 64u - this->blen;
         if (take > len) take = len;
-        memcpy(s->block + s->blen, data, take);
-        s->blen += take;
+        memcpy(this->block + this->blen, data, take);
+        this->blen += take;
         data += take;
         len -= take;
-        if (s->blen == 64u) {
-            sha256_compress(s, s->block);
-            s->blen = 0;
+        if (this->blen == 64u) {
+            this->compress(this->block);
+            this->blen = 0;
         }
     }
     while (len >= 64u) {
-        sha256_compress(s, data);
+        this->compress(data);
         data += 64;
         len -= 64u;
     }
     if (len > 0u) {
-        memcpy(s->block, data, len);
-        s->blen = len;
+        memcpy(this->block, data, len);
+        this->blen = len;
     }
 }
-
-static void sha256_final(Sha256 *s, uint8_t out[32]) {
-    uint64_t bits = s->total * 8u;
+    void final(uint8_t out[32]) {
+    uint64_t bits = this->total * 8u;
     uint8_t pad = 0x80u;
-    sha256_update(s, &pad, 1u);
+    this->update(&pad, 1u);
     uint8_t zero = 0;
-    while (s->blen != 56u) sha256_update(s, &zero, 1u);
+    while (this->blen != 56u) this->update(&zero, 1u);
     uint8_t lenb[8];
     for (int i = 0; i < 8; i++) lenb[i] = (uint8_t)((bits >> (56 - i * 8)) & 0xFFu);
-    sha256_update(s, lenb, 8u);
+    this->update(lenb, 8u);
     for (int i = 0; i < 8; i++) {
-        out[i * 4] = (uint8_t)((s->h[i] >> 24) & 0xFFu);
-        out[i * 4 + 1] = (uint8_t)((s->h[i] >> 16) & 0xFFu);
-        out[i * 4 + 2] = (uint8_t)((s->h[i] >> 8) & 0xFFu);
-        out[i * 4 + 3] = (uint8_t)(s->h[i] & 0xFFu);
+        out[i * 4] = (uint8_t)((this->h[i] >> 24) & 0xFFu);
+        out[i * 4 + 1] = (uint8_t)((this->h[i] >> 16) & 0xFFu);
+        out[i * 4 + 2] = (uint8_t)((this->h[i] >> 8) & 0xFFu);
+        out[i * 4 + 3] = (uint8_t)(this->h[i] & 0xFFu);
     }
 }
+};
+
+
+
+
+
+
+
+
+
+
+
 
 static void sha256_hex(const uint8_t *data, size_t len, char out[65]) {
     static const char *hex = "0123456789abcdef";
     Sha256 s;
-    sha256_init(&s);
-    sha256_update(&s, data, len);
+    s.init();
+    s.update(data, len);
     uint8_t d[32];
-    sha256_final(&s, d);
+    s.final(d);
     for (int i = 0; i < 32; i++) {
         out[i * 2] = hex[(d[i] >> 4) & 15];
         out[i * 2 + 1] = hex[d[i] & 15];
@@ -355,13 +363,6 @@ static void sha256_hex(const uint8_t *data, size_t len, char out[65]) {
 /* ------------------------------------------------------------------ */
 /* SHA-512 / SHA-384 (hash command)                                    */
 /* ------------------------------------------------------------------ */
-
-typedef struct {
-    uint64_t h[8];
-    uint64_t total;
-    uint8_t block[128];
-    size_t blen;
-} Sha512;
 
 static const uint64_t SHA512_K[80] = {
     0x428a2f98d728ae22ULL, 0x7137449123ef65cdULL, 0xb5c0fbcfec4d3b2fULL, 0xe9b5dba58189dbbcULL,
@@ -388,7 +389,13 @@ static const uint64_t SHA512_K[80] = {
 
 static uint64_t rotr64(uint64_t x, int n) { return (x >> n) | (x << (64 - n)); }
 
-static void sha512_compress(Sha512 *s, const uint8_t *p) {
+class Sha512 {
+public:
+    uint64_t h[8];
+    uint64_t total;
+    uint8_t block[128];
+    size_t blen;
+    void compress(const uint8_t *p) {
     uint64_t w[80];
     for (int i = 0; i < 16; i++) {
         uint64_t v = 0;
@@ -400,8 +407,8 @@ static void sha512_compress(Sha512 *s, const uint8_t *p) {
         uint64_t s1 = rotr64(w[i - 2], 19) ^ rotr64(w[i - 2], 61) ^ (w[i - 2] >> 6);
         w[i] = w[i - 16] + s0 + w[i - 7] + s1;
     }
-    uint64_t a = s->h[0], b = s->h[1], c = s->h[2], d = s->h[3];
-    uint64_t e = s->h[4], f = s->h[5], g = s->h[6], h = s->h[7];
+    uint64_t a = this->h[0], b = this->h[1], c = this->h[2], d = this->h[3];
+    uint64_t e = this->h[4], f = this->h[5], g = this->h[6], h = this->h[7];
     for (int i = 0; i < 80; i++) {
         uint64_t S1 = rotr64(e, 14) ^ rotr64(e, 18) ^ rotr64(e, 41);
         uint64_t ch = (e & f) ^ ((~e) & g);
@@ -412,75 +419,84 @@ static void sha512_compress(Sha512 *s, const uint8_t *p) {
         h = g; g = f; f = e; e = d + t1;
         d = c; c = b; b = a; a = t1 + t2;
     }
-    s->h[0] += a; s->h[1] += b; s->h[2] += c; s->h[3] += d;
-    s->h[4] += e; s->h[5] += f; s->h[6] += g; s->h[7] += h;
+    this->h[0] += a; this->h[1] += b; this->h[2] += c; this->h[3] += d;
+    this->h[4] += e; this->h[5] += f; this->h[6] += g; this->h[7] += h;
 }
-
-static void sha512_init(Sha512 *s, int is384) {
+    void init(int is384) {
     if (is384) {
         uint64_t init384[8] = {
             0xcbbb9d5dc1059ed8ULL, 0x629a292a367cd507ULL, 0x9159015a3070dd17ULL, 0x152fecd8f70e5939ULL,
             0x67332667ffc00b31ULL, 0x8eb44a8768581511ULL, 0xdb0c2e0d64f98fa7ULL, 0x47b5481dbefa4fa4ULL
         };
-        for (int i = 0; i < 8; i++) s->h[i] = init384[i];
+        for (int i = 0; i < 8; i++) this->h[i] = init384[i];
     } else {
         uint64_t init512[8] = {
             0x6a09e667f3bcc908ULL, 0xbb67ae8584caa73bULL, 0x3c6ef372fe94f82bULL, 0xa54ff53a5f1d36f1ULL,
             0x510e527fade682d1ULL, 0x9b05688c2b3e6c1fULL, 0x1f83d9abfb41bd6bULL, 0x5be0cd19137e2179ULL
         };
-        for (int i = 0; i < 8; i++) s->h[i] = init512[i];
+        for (int i = 0; i < 8; i++) this->h[i] = init512[i];
     }
-    s->total = 0;
-    s->blen = 0;
+    this->total = 0;
+    this->blen = 0;
 }
-
-static void sha512_update(Sha512 *s, const uint8_t *data, size_t len) {
-    s->total += len;
-    if (s->blen > 0) {
-        size_t need = 128u - s->blen;
+    void update(const uint8_t *data, size_t len) {
+    this->total += len;
+    if (this->blen > 0) {
+        size_t need = 128u - this->blen;
         size_t take = len < need ? len : need;
-        memcpy(s->block + s->blen, data, take);
-        s->blen += take;
+        memcpy(this->block + this->blen, data, take);
+        this->blen += take;
         data += take;
         len -= take;
-        if (s->blen == 128u) {
-            sha512_compress(s, s->block);
-            s->blen = 0;
+        if (this->blen == 128u) {
+            this->compress(this->block);
+            this->blen = 0;
         }
     }
     while (len >= 128u) {
-        sha512_compress(s, data);
+        this->compress(data);
         data += 128u;
         len -= 128u;
     }
     if (len > 0) {
-        memcpy(s->block, data, len);
-        s->blen = len;
+        memcpy(this->block, data, len);
+        this->blen = len;
     }
 }
-
-static void sha512_final(Sha512 *s, uint8_t *out, int is384) {
-    uint64_t bits = s->total * 8u;
+    void final(uint8_t *out, int is384) {
+    uint64_t bits = this->total * 8u;
     uint8_t pad = 0x80u;
-    sha512_update(s, &pad, 1u);
+    this->update(&pad, 1u);
     uint8_t zero = 0;
-    while (s->blen != 112u) sha512_update(s, &zero, 1u);
+    while (this->blen != 112u) this->update(&zero, 1u);
     uint8_t lenb[16];
     for (int i = 0; i < 8; i++) lenb[i] = 0;
     for (int i = 0; i < 8; i++) lenb[8 + i] = (uint8_t)((bits >> (56 - i * 8)) & 0xFFu);
-    sha512_update(s, lenb, 16u);
+    this->update(lenb, 16u);
     int words = is384 ? 6 : 8;
     for (int i = 0; i < words; i++) {
-        out[i * 8] = (uint8_t)((s->h[i] >> 56) & 0xFFu);
-        out[i * 8 + 1] = (uint8_t)((s->h[i] >> 48) & 0xFFu);
-        out[i * 8 + 2] = (uint8_t)((s->h[i] >> 40) & 0xFFu);
-        out[i * 8 + 3] = (uint8_t)((s->h[i] >> 32) & 0xFFu);
-        out[i * 8 + 4] = (uint8_t)((s->h[i] >> 24) & 0xFFu);
-        out[i * 8 + 5] = (uint8_t)((s->h[i] >> 16) & 0xFFu);
-        out[i * 8 + 6] = (uint8_t)((s->h[i] >> 8) & 0xFFu);
-        out[i * 8 + 7] = (uint8_t)(s->h[i] & 0xFFu);
+        out[i * 8] = (uint8_t)((this->h[i] >> 56) & 0xFFu);
+        out[i * 8 + 1] = (uint8_t)((this->h[i] >> 48) & 0xFFu);
+        out[i * 8 + 2] = (uint8_t)((this->h[i] >> 40) & 0xFFu);
+        out[i * 8 + 3] = (uint8_t)((this->h[i] >> 32) & 0xFFu);
+        out[i * 8 + 4] = (uint8_t)((this->h[i] >> 24) & 0xFFu);
+        out[i * 8 + 5] = (uint8_t)((this->h[i] >> 16) & 0xFFu);
+        out[i * 8 + 6] = (uint8_t)((this->h[i] >> 8) & 0xFFu);
+        out[i * 8 + 7] = (uint8_t)(this->h[i] & 0xFFu);
     }
 }
+};
+
+
+
+
+
+
+
+
+
+
+
 
 static void bytes_hex(const uint8_t *d, size_t n, char *out) {
     static const char *hex = "0123456789abcdef";
@@ -2050,9 +2066,9 @@ static int install_wheel(const char *wheelpath, const char *target, int quiet,
             out[olen] = 0;
             uint8_t actual[32];
             Sha256 sh;
-            sha256_init(&sh);
-            sha256_update(&sh, out, olen);
-            sha256_final(&sh, actual);
+            sh.init();
+            sh.update(out, olen);
+            sh.final(actual);
             char hex[65];
             static const char *hexd = "0123456789abcdef";
             for (int hi = 0; hi < 32; hi++) {
@@ -2313,7 +2329,8 @@ static int path_basename(const char *path, char *out, size_t cap) {
 /* PEP 440 versions and specifiers                                    */
 /* ------------------------------------------------------------------ */
 
-typedef struct {
+class PepVer {
+public:
     int valid;
     long epoch;
     long rel[6];
@@ -2325,10 +2342,9 @@ typedef struct {
     int has_dev;
     long dev_num;
     char local[64];
-} PepVer;
 
-static int pep440_parse(const char *s, PepVer *v) {
-    memset(v, 0, sizeof(*v));
+    int parse(const char *s) {
+    memset(this, 0, sizeof(*this));
     char b[256];
     size_t sn = strlen(s);
     if (sn >= sizeof(b)) sn = sizeof(b) - 1;
@@ -2346,12 +2362,12 @@ static int pep440_parse(const char *s, PepVer *v) {
     if (bang != (const char *)0) {
         for (const char *q = p; q < bang; q++)
             if (*q < '0' || *q > '9') return -1;
-        v->epoch = strtol(p, (char **)0, 10);
+        this->epoch = strtol(p, (char **)0, 10);
         p = bang + 1;
     }
     char *plus = strchr((char *)p, '+');
     if (plus != (char *)0) {
-        snprintf(v->local, sizeof(v->local), "%s", plus + 1);
+        snprintf(this->local, sizeof(this->local), "%s", plus + 1);
         *plus = 0;
     }
     while (*p >= '0' && *p <= '9') {
@@ -2360,96 +2376,97 @@ static int pep440_parse(const char *s, PepVer *v) {
             num = num * 10 + (*p - '0');
             p++;
         }
-        if (v->nrel < 6) v->rel[v->nrel++] = num;
+        if (this->nrel < 6) this->rel[this->nrel++] = num;
         if (*p == '.') {
             p++;
             if (!(*p >= '0' && *p <= '9')) break;
         } else break;
     }
-    if (v->nrel == 0) return -1;
+    if (this->nrel == 0) return -1;
     while (*p == '.' || *p == '-' || *p == '_') p++;
-    if (strncmp(p, "alpha", 5) == 0) { v->pre_kind = 1; p += 5; }
-    else if (strncmp(p, "beta", 4) == 0) { v->pre_kind = 2; p += 4; }
-    else if (strncmp(p, "preview", 7) == 0) { v->pre_kind = 3; p += 7; }
-    else if (strncmp(p, "pre", 3) == 0) { v->pre_kind = 3; p += 3; }
-    else if (strncmp(p, "rc", 2) == 0) { v->pre_kind = 3; p += 2; }
-    else if (*p == 'a') { v->pre_kind = 1; p++; }
-    else if (*p == 'b') { v->pre_kind = 2; p++; }
-    else if (*p == 'c') { v->pre_kind = 3; p++; }
-    if (v->pre_kind != 0) {
+    if (strncmp(p, "alpha", 5) == 0) { this->pre_kind = 1; p += 5; }
+    else if (strncmp(p, "beta", 4) == 0) { this->pre_kind = 2; p += 4; }
+    else if (strncmp(p, "preview", 7) == 0) { this->pre_kind = 3; p += 7; }
+    else if (strncmp(p, "pre", 3) == 0) { this->pre_kind = 3; p += 3; }
+    else if (strncmp(p, "rc", 2) == 0) { this->pre_kind = 3; p += 2; }
+    else if (*p == 'a') { this->pre_kind = 1; p++; }
+    else if (*p == 'b') { this->pre_kind = 2; p++; }
+    else if (*p == 'c') { this->pre_kind = 3; p++; }
+    if (this->pre_kind != 0) {
         while (*p == '.' || *p == '-' || *p == '_') p++;
         long num = 0;
         while (*p >= '0' && *p <= '9') { num = num * 10 + (*p - '0'); p++; }
-        v->pre_num = num;
+        this->pre_num = num;
     }
     while (*p == '.' || *p == '-' || *p == '_') p++;
-    if (strncmp(p, "post", 4) == 0) { v->has_post = 1; p += 4; }
-    else if (strncmp(p, "rev", 3) == 0) { v->has_post = 1; p += 3; }
-    else if (*p == 'r' && p[1] >= '0' && p[1] <= '9') { v->has_post = 1; p++; }
-    if (v->has_post) {
+    if (strncmp(p, "post", 4) == 0) { this->has_post = 1; p += 4; }
+    else if (strncmp(p, "rev", 3) == 0) { this->has_post = 1; p += 3; }
+    else if (*p == 'r' && p[1] >= '0' && p[1] <= '9') { this->has_post = 1; p++; }
+    if (this->has_post) {
         while (*p == '.' || *p == '-' || *p == '_') p++;
         long num = 0;
         while (*p >= '0' && *p <= '9') { num = num * 10 + (*p - '0'); p++; }
-        v->post_num = num;
+        this->post_num = num;
     }
     while (*p == '.' || *p == '-' || *p == '_') p++;
     if (strncmp(p, "dev", 3) == 0) {
-        v->has_dev = 1;
+        this->has_dev = 1;
         p += 3;
         while (*p == '.' || *p == '-' || *p == '_') p++;
         long num = 0;
         while (*p >= '0' && *p <= '9') { num = num * 10 + (*p - '0'); p++; }
-        v->dev_num = num;
+        this->dev_num = num;
     }
-    v->valid = 1;
+    this->valid = 1;
     return 0;
 }
-
-static int pep440_cmp(const PepVer *a, const PepVer *b) {
-    if (a->epoch != b->epoch) return a->epoch < b->epoch ? -1 : 1;
-    int nr = a->nrel > b->nrel ? a->nrel : b->nrel;
+    int compare(const PepVer *other) {
+        const PepVer *left = this;
+        const PepVer *right = other;
+    if (left->epoch != right->epoch) return left->epoch < right->epoch ? -1 : 1;
+    int nr = left->nrel > right->nrel ? left->nrel : right->nrel;
     for (int i = 0; i < nr; i++) {
-        long av = i < a->nrel ? a->rel[i] : 0;
-        long bv = i < b->nrel ? b->rel[i] : 0;
+        long av = i < left->nrel ? left->rel[i] : 0;
+        long bv = i < right->nrel ? right->rel[i] : 0;
         if (av != bv) return av < bv ? -1 : 1;
     }
-    int ap = a->pre_kind, bp = b->pre_kind;
+    int ap = left->pre_kind, bp = right->pre_kind;
     if (ap != bp) {
-        if (ap == 0) return a->has_dev ? -1 : 1;
-        if (bp == 0) return b->has_dev ? 1 : -1;
+        if (ap == 0) return left->has_dev ? -1 : 1;
+        if (bp == 0) return right->has_dev ? 1 : -1;
         return ap < bp ? -1 : 1;
     }
-    if (ap != 0 && a->pre_num != b->pre_num) return a->pre_num < b->pre_num ? -1 : 1;
-    if (a->has_post != b->has_post) return a->has_post ? 1 : -1;
-    if (a->has_post && a->post_num != b->post_num) return a->post_num < b->post_num ? -1 : 1;
-    if (a->has_dev != b->has_dev) return a->has_dev ? -1 : 1;
-    if (a->has_dev && a->dev_num != b->dev_num) return a->dev_num < b->dev_num ? -1 : 1;
-    if (a->local[0] != 0 || b->local[0] != 0) {
-        if (a->local[0] == 0) return -1;
-        if (b->local[0] == 0) return 1;
+    if (ap != 0 && left->pre_num != right->pre_num) return left->pre_num < right->pre_num ? -1 : 1;
+    if (left->has_post != right->has_post) return left->has_post ? 1 : -1;
+    if (left->has_post && left->post_num != right->post_num) return left->post_num < right->post_num ? -1 : 1;
+    if (left->has_dev != right->has_dev) return left->has_dev ? -1 : 1;
+    if (left->has_dev && left->dev_num != right->dev_num) return left->dev_num < right->dev_num ? -1 : 1;
+    if (left->local[0] != 0 || right->local[0] != 0) {
+        if (left->local[0] == 0) return -1;
+        if (right->local[0] == 0) return 1;
         int ia = 0, ib = 0;
-        int la_len = (int)strlen(a->local), lb_len = (int)strlen(b->local);
+        int la_len = (int)strlen(left->local), lb_len = (int)strlen(right->local);
         while (ia < la_len || ib < lb_len) {
             if (ia >= la_len) return -1;
             if (ib >= lb_len) return 1;
             int ea = ia;
-            while (ea < la_len && a->local[ea] != '.') ea++;
+            while (ea < la_len && left->local[ea] != '.') ea++;
             int eb = ib;
-            while (eb < lb_len && b->local[eb] != '.') eb++;
+            while (eb < lb_len && right->local[eb] != '.') eb++;
             int sa = ea - ia, sb = eb - ib;
             int na = 1, nb = 1;
-            for (int i = ia; i < ea; i++) if (a->local[i] < '0' || a->local[i] > '9') na = 0;
-            for (int i = ib; i < eb; i++) if (b->local[i] < '0' || b->local[i] > '9') nb = 0;
+            for (int i = ia; i < ea; i++) if (left->local[i] < '0' || left->local[i] > '9') na = 0;
+            for (int i = ib; i < eb; i++) if (right->local[i] < '0' || right->local[i] > '9') nb = 0;
             if (na != nb) return na ? 1 : -1;
             if (na) {
                 long va = 0, vb = 0;
-                for (int i = ia; i < ea; i++) va = va * 10 + (a->local[i] - '0');
-                for (int i = ib; i < eb; i++) vb = vb * 10 + (b->local[i] - '0');
+                for (int i = ia; i < ea; i++) va = va * 10 + (left->local[i] - '0');
+                for (int i = ib; i < eb; i++) vb = vb * 10 + (right->local[i] - '0');
                 if (va != vb) return va < vb ? -1 : 1;
             } else {
                 int ml = sa < sb ? sa : sb;
                 for (int i = 0; i < ml; i++) {
-                    char ca = a->local[ia + i], cb = b->local[ib + i];
+                    char ca = left->local[ia + i], cb = right->local[ib + i];
                     if (ca != cb) return ca < cb ? -1 : 1;
                 }
                 if (sa != sb) return sa < sb ? -1 : 1;
@@ -2459,7 +2476,14 @@ static int pep440_cmp(const PepVer *a, const PepVer *b) {
         }
     }
     return 0;
-}
+
+    }
+};
+
+
+
+
+
 
 static int pep440_spec_match(const char *verstr, const char *specs) {
     if (specs == (const char *)0) return 1;
@@ -2467,7 +2491,7 @@ static int pep440_spec_match(const char *verstr, const char *specs) {
     trim_copy(specs, all, sizeof(all));
     if (all[0] == 0) return 1;
     PepVer v;
-    if (pep440_parse(verstr, &v) != 0) return 0;
+    if (v.parse(verstr) != 0) return 0;
     CPLUS_NULLABLE char *save = (char *)0;
     char *tok = strtok_r(all, ",", &save);
     while (tok != (char *)0) {
@@ -2500,7 +2524,7 @@ static int pep440_spec_match(const char *verstr, const char *specs) {
                 int eq = 0;
                 if (wildcard) {
                     PepVer pat;
-                    if (pep440_parse(rbuf, &pat) == 0 && v.epoch == pat.epoch) {
+                    if (pat.parse(rbuf) == 0 && v.epoch == pat.epoch) {
                         eq = 1;
                         for (int i = 0; i < pat.nrel; i++) {
                             long vv = i < v.nrel ? v.rel[i] : 0;
@@ -2509,17 +2533,17 @@ static int pep440_spec_match(const char *verstr, const char *specs) {
                     }
                 } else {
                     PepVer pat;
-                    if (pep440_parse(rbuf, &pat) == 0) {
+                    if (pat.parse(rbuf) == 0) {
                         PepVer vv2 = v;
                         if (pat.local[0] == 0) vv2.local[0] = 0;
-                        eq = pep440_cmp(&vv2, &pat) == 0;
+                        eq = vv2.compare(&pat) == 0;
                     }
                 }
                 ok = op == 1 ? eq : !eq;
             } else if (op == 7) {
                 PepVer pat;
-                if (pep440_parse(rbuf, &pat) == 0 && pat.nrel >= 2) {
-                    int pc = pep440_cmp(&v, &pat);
+                if (pat.parse(rbuf) == 0 && pat.nrel >= 2) {
+                    int pc = v.compare(&pat);
                     int pref = v.epoch == pat.epoch;
                     if (pref) {
                         for (int i = 0; i < pat.nrel - 1; i++) {
@@ -2531,8 +2555,8 @@ static int pep440_spec_match(const char *verstr, const char *specs) {
                 } else ok = 0;
             } else {
                 PepVer pat;
-                if (pep440_parse(rbuf, &pat) == 0) {
-                    int c = pep440_cmp(&v, &pat);
+                if (pat.parse(rbuf) == 0) {
+                    int c = v.compare(&pat);
                     if (op == 3) ok = c <= 0;
                     else if (op == 4) ok = c >= 0;
                     else if (op == 5) ok = c < 0;
@@ -2686,8 +2710,9 @@ static int marker_atom_eval(const char *atom) {
     int is_ver = strstr(var, "version") != (char *)0;
     int c = 0;
     if (is_ver) {
-        PepVer av, bv;
-        if (pep440_parse(val, &av) == 0 && pep440_parse(rhs, &bv) == 0) c = pep440_cmp(&av, &bv);
+        PepVer av;
+        PepVer bv;
+        if (av.parse(val) == 0 && bv.parse(rhs) == 0) c = av.compare(&bv);
         else c = strcmp(val, rhs);
     } else {
         c = strcmp(val, rhs);
@@ -4302,17 +4327,17 @@ static int cmd_hash(int argc, char **argv) {
         if (strcmp(alg, "sha256") == 0) {
             uint8_t d[32];
             Sha256 s;
-            sha256_init(&s);
-            sha256_update(&s, raw.bytes(), raw.size());
-            sha256_final(&s, d);
+            s.init();
+            s.update(raw.bytes(), raw.size());
+            s.final(d);
             bytes_hex(d, 32, hex);
         } else {
             uint8_t d[64];
             Sha512 s;
             int is384 = strcmp(alg, "sha384") == 0;
-            sha512_init(&s, is384);
-            sha512_update(&s, raw.bytes(), raw.size());
-            sha512_final(&s, d, is384);
+            s.init(is384);
+            s.update(raw.bytes(), raw.size());
+            s.final(d, is384);
             bytes_hex(d, is384 ? 48 : 64, hex);
         }
         raw.drop();
