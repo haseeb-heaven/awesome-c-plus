@@ -113,7 +113,7 @@ typedef struct {
 
 /* ---------------- lifecycle ---------------- */
 
-static int cui_open(Cui *c, const char *title, int w, int h, int resizable) {
+static int cui_open_mode(Cui *c, const char *title, int w, int h, int resizable, int vsync) {
     memset(c, 0, sizeof(*c));
     c->lw = w;
     c->lh = h;
@@ -125,7 +125,7 @@ static int cui_open(Cui *c, const char *title, int w, int h, int resizable) {
         fprintf(stderr, "cui: SDL_Init failed: %s\n", SDL_GetError());
         return 0;
     }
-    SDL_SetHint(SDL_HINT_RENDER_VSYNC, "1");
+    SDL_SetHint(SDL_HINT_RENDER_VSYNC, vsync ? "1" : "0");
     Uint32 flags = SDL_WINDOW_HIGH_PIXEL_DENSITY;
     if (resizable)
         flags |= SDL_WINDOW_RESIZABLE;
@@ -152,6 +152,10 @@ static int cui_open(Cui *c, const char *title, int w, int h, int resizable) {
     c->lh = (int)((double)c->ph / c->scale + 0.5);
     SDL_SetRenderScale(c->ren, (float)c->scale, (float)c->scale);
     return 1;
+}
+
+static int cui_open(Cui *c, const char *title, int w, int h, int resizable) {
+    return cui_open_mode(c, title, w, h, resizable, 1);
 }
 
 static void cui_font_free(CuiFont *f) {
@@ -566,6 +570,9 @@ static void cui_arc(Cui *c, double cx, double cy, double rad, double thick,
         double nx = cx + cos(a) * rad;
         double ny = cy + sin(a) * rad;
         cui_line(c, prev_x, prev_y, nx, ny, thick, col, alpha);
+        /* round join hides the seams between segment quads */
+        if (i < steps)
+            cui_circle(c, nx, ny, thick * 0.5, col, alpha);
         prev_x = nx;
         prev_y = ny;
     }
@@ -1207,11 +1214,16 @@ static void cui_push_key(Cui *c, SDL_Scancode sc, SDL_Keymod mod, int down) {
     SDL_PushEvent(&ev);
 }
 
+static char g_cui_text_slots[16][256];
+static int g_cui_text_slot = 0;
+
 static void cui_push_text(Cui *c, const char *s) {
     SDL_Event ev;
     SDL_zero(ev);
     ev.type = SDL_EVENT_TEXT_INPUT;
-    snprintf(ev.text.text, sizeof(ev.text.text), "%s", s);
+    g_cui_text_slot = (g_cui_text_slot + 1) % 16;
+    snprintf(g_cui_text_slots[g_cui_text_slot], 256, "%s", s);
+    ev.text.text = g_cui_text_slots[g_cui_text_slot];
     SDL_PushEvent(&ev);
 }
 
@@ -1339,9 +1351,12 @@ static void cui_pump(Cui *c) {
                 }
                 break;
             case SDL_EVENT_TEXT_INPUT: {
-                int n = (int)strlen(ev.text.text);
+                const char *tstr = ev.text.text;
+                if (tstr == NULL)
+                    break;
+                int n = (int)strlen(tstr);
                 if (c->text_len + n < (int)sizeof(c->text) - 1) {
-                    memcpy(c->text + c->text_len, ev.text.text, (size_t)n);
+                    memcpy(c->text + c->text_len, tstr, (size_t)n);
                     c->text_len += n;
                     c->text[c->text_len] = 0;
                 }

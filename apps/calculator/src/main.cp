@@ -617,7 +617,7 @@ int main(int argc, char **argv) {
     }
 
     Cui c;
-    if (!cui_open(&c, "C+ Calculator", 360, 480, 1)) {
+    if (!cui_open_mode(&c, "C+ Calculator", 360, 480, 1, bench > 0 ? 0 : 1)) {
         fprintf(stderr, "calculator: failed to open the SDL3 window\n");
         return 1;
     }
