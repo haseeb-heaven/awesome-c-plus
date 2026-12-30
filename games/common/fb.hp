@@ -210,19 +210,23 @@ static inline int fb_ppm(Framebuffer *fb, const char *path) {
     if (!f) return 0;
     if (fprintf(f, "P6\n%d %d\n255\n", w, h) < 0) ok = 0;
     uint32_t *pix = fb->pixels();
-    string row = string("");
+    unsigned char chunk[192];
     for (int y = 0; y < h && ok; y++) {
-        row.clear();
         uint32_t *src = pix + (size_t)y * (size_t)w;
-        for (int x = 0; x < w; x++) {
-            uint32_t c = src[x];
-            row.push_back((char)((c >> 16) & 255));
-            row.push_back((char)((c >> 8) & 255));
-            row.push_back((char)(c & 255));
+        int x = 0;
+        while (x < w) {
+            int n = w - x;
+            if (n > 64) n = 64;
+            for (int k = 0; k < n; k++) {
+                uint32_t c = src[x + k];
+                chunk[k * 3 + 0] = (unsigned char)((c >> 16) & 255);
+                chunk[k * 3 + 1] = (unsigned char)((c >> 8) & 255);
+                chunk[k * 3 + 2] = (unsigned char)(c & 255);
+            }
+            if (fwrite(chunk, 1, (size_t)n * 3, f) != (size_t)n * 3) ok = 0;
+            x += n;
         }
-        if (fwrite(row.c_str(), 1, row.size(), f) != row.size()) ok = 0;
     }
-    row.drop();
     fclose(f);
     return ok;
 }

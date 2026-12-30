@@ -2,13 +2,13 @@
  *
  * Writes an 8-bit RGB PNG with deflate "stored" blocks (RFC 1950/1951): valid
  * PNG that every viewer opens, no external dependency, ~1.4 MB for an 800x600 frame.
- * Used by the games' `--screenshot <path>.png` mode.
+ * Used by the games' `--screenshot <path>.png` mode. The raw / zlib buffers
+ * live in C+ stdlib vectors (byte-safe: every byte 0..255 survives).
  */
 #ifndef FB_PNG_H
 #define FB_PNG_H
 #include <stdint.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include "fb.hp"
 
@@ -29,10 +29,36 @@ static inline uint32_t png_crc32_update(uint32_t crc, const uint8_t *data, size_
     return crc;
 }
 
-static inline uint32_t png_adler32(const uint8_t *data, size_t len) {
+static inline uint32_t png_crc_ints(uint32_t crc, const int *data, size_t len) {
+    uint8_t buf[512];
+    size_t off = 0;
+    while (off < len) {
+        size_t n = len - off;
+        if (n > 512u) n = 512u;
+        for (size_t k = 0; k < n; k++) buf[k] = (uint8_t)(data[off + k] & 255);
+        crc = png_crc32_update(crc, buf, n);
+        off += n;
+    }
+    return crc;
+}
+
+static inline int png_write_ints(FILE *f, const int *data, size_t len) {
+    uint8_t buf[512];
+    size_t off = 0;
+    while (off < len) {
+        size_t n = len - off;
+        if (n > 512u) n = 512u;
+        for (size_t k = 0; k < n; k++) buf[k] = (uint8_t)(data[off + k] & 255);
+        if (fwrite(buf, 1, n, f) != n) return 0;
+        off += n;
+    }
+    return 1;
+}
+
+static inline uint32_t png_adler32_ints(const int *data, size_t len) {
     uint32_t a = 1, b = 0;
     for (size_t i = 0; i < len; i++) {
-        a = (a + data[i]) % 65521u;
+        a = (a + (uint32_t)(data[i] & 255)) % 65521u;
         b = (b + a) % 65521u;
     }
     return (b << 16) | a;
@@ -57,56 +83,73 @@ static inline int png_chunk(FILE *f, const char *type, const uint8_t *data, uint
     return fwrite(tail, 1, 4, f) == 4;
 }
 
+static inline int png_chunk_ints(FILE *f, const char *type, const int *data, uint32_t len) {
+    uint8_t hdr[8];
+    png_be32(hdr, len);
+    memcpy(hdr + 4, type, 4);
+    if (fwrite(hdr, 1, 8, f) != 8) return 0;
+    if (len > 0 && !png_write_ints(f, data, len)) return 0;
+    uint32_t crc = png_crc32_update(0xFFFFFFFFu, hdr + 4, 4);
+    if (len > 0) crc = png_crc_ints(crc, data, len);
+    crc ^= 0xFFFFFFFFu;
+    uint8_t tail[4];
+    png_be32(tail, crc);
+    return fwrite(tail, 1, 4, f) == 4;
+}
+
 static inline int fb_png(Framebuffer *fb, const char *path) {
     int fw = fb->width(), fh = fb->height();
     if (fw <= 0 || fh <= 0) return 0;
     size_t rowlen = (size_t)fw * 3u + 1u;
     size_t rawlen = rowlen * (size_t)fh;
-    string raw = string("");
+    vector raw = vector();
     if (raw.reserve(rawlen) != 0) return 0;
     uint32_t *pix = fb->pixels();
-    if (pix == NULL) return 0;
+    if (pix == NULL) { raw.drop(); return 0; }
     for (int y = 0; y < fh; y++) {
         raw.push_back(0);
         uint32_t *src = pix + (size_t)y * (size_t)fw;
         for (int x = 0; x < fw; x++) {
             uint32_t c = src[x];
-            raw.push_back((char)((c >> 16) & 255));
-            raw.push_back((char)((c >> 8) & 255));
-            raw.push_back((char)(c & 255));
+            raw.push_back((int)((c >> 16) & 255));
+            raw.push_back((int)((c >> 8) & 255));
+            raw.push_back((int)(c & 255));
         }
     }
     size_t nblocks = (rawlen + 65534u) / 65535u;
     size_t zlen = 2u + rawlen + nblocks * 5u + 4u;
-    string z = string("");
-    if (z.reserve(zlen) != 0) {
-        raw.drop();
-        return 0;
-    }
-    z.push_back((char)0x78);
-    z.push_back((char)0x01);
-    const uint8_t *raw_bytes = (const uint8_t *)raw.c_str();
+    vector z = vector();
+    if (z.reserve(zlen) != 0) { raw.drop(); return 0; }
+    z.push_back(0x78);
+    z.push_back(0x01);
+    slice rv = raw.view();
+    const int *rb = rv.data();
+    if (rb == NULL) { raw.drop(); z.drop(); return 0; }
     size_t off = 0;
     while (off < rawlen) {
         size_t chunk = rawlen - off;
         if (chunk > 65535u) chunk = 65535u;
         int last = (off + chunk >= rawlen) ? 1 : 0;
-        z.push_back((char)(last ? 0x01 : 0x00));
-        z.push_back((char)(chunk & 0xFF));
-        z.push_back((char)((chunk >> 8) & 0xFF));
+        z.push_back(last ? 0x01 : 0x00);
+        z.push_back((int)(chunk & 0xFF));
+        z.push_back((int)((chunk >> 8) & 0xFF));
         uint32_t nlen = (uint32_t)(~chunk) & 0xFFFFu;
-        z.push_back((char)(nlen & 0xFF));
-        z.push_back((char)((nlen >> 8) & 0xFF));
+        z.push_back((int)(nlen & 0xFF));
+        z.push_back((int)((nlen >> 8) & 0xFF));
         for (size_t k = 0; k < chunk; k++)
-            z.push_back((char)raw_bytes[off + k]);
+            z.push_back(rb[off + k]);
         off += chunk;
     }
-    uint8_t tail[4];
-    png_be32(tail, png_adler32(raw_bytes, rawlen));
-    for (int k = 0; k < 4; k++)
-        z.push_back((char)tail[k]);
+    uint32_t adler = png_adler32_ints(rb, rawlen);
+    z.push_back((int)((adler >> 24) & 255));
+    z.push_back((int)((adler >> 16) & 255));
+    z.push_back((int)((adler >> 8) & 255));
+    z.push_back((int)(adler & 255));
     raw.drop();
     size_t zp = z.size();
+    slice zv = z.view();
+    const int *zb = zv.data();
+    if (zb == NULL) { z.drop(); return 0; }
 
     FILE *f = fopen(path, "wb");
     int ok = 1;
@@ -125,7 +168,7 @@ static inline int fb_png(Framebuffer *fb, const char *path) {
     ihdr[11] = 0;
     ihdr[12] = 0;
     if (ok) ok = png_chunk(f, "IHDR", ihdr, 13);
-    if (ok) ok = png_chunk(f, "IDAT", (const uint8_t *)z.c_str(), (uint32_t)zp);
+    if (ok) ok = png_chunk_ints(f, "IDAT", zb, (uint32_t)zp);
     if (ok) ok = png_chunk(f, "IEND", NULL, 0);
     if (fclose(f) != 0) ok = 0;
     z.drop();
