@@ -45,10 +45,10 @@ use, `Tab` automap.
 build wraps the same `src/game.hp` core the SDL3 binary uses (no SDL3):
 `games/<game>/wasm/<game>_core.cp` owns the game state and framebuffer and
 `<game>_wasm.cp` exports the `cp_*` API. `voxel-runner` has no GL context in
-WebAssembly, so its core rasterises the same indexed `build_scene_mesh()`
-batch with the same view-projection matrix, directional/hemisphere lighting,
-distance fog, back-face culling and depth test, then blends `src/hud.hp`'s
-HUD over the scene. Sound ids play through `web/game.js` per-game tone maps.
+WebAssembly, so its `SoftRenderer` core rasterises the same indexed
+`Mesh::build_scene()` batch with the same view-projection matrix,
+directional/hemisphere lighting, distance fog, back-face culling and depth
+test, then blends `src/hud.hp`'s `Hud` over the scene. Sound ids play through `web/game.js` per-game tone maps.
 
 `cgimp` (`web/wasm/cgimp.wasm`, `?app=cgimp`) is the raster image editor from
 `apps/cgimp`: `apps/cgimp/wasm/cgimp_core.cp` includes the same `cgimp_doc.hp`

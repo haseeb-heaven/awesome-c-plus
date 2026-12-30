@@ -6,8 +6,9 @@
  */
 #ifndef VOXEL_RUNNER_HUD_HP
 #define VOXEL_RUNNER_HUD_HP
+#include <cplus/cplus.h>
 #include <stdint.h>
-#include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 #include "game.hp"
 
@@ -109,97 +110,117 @@ static const uint8_t VR_FONT5X7[95][7] = {
     {0x00,0x00,0x08,0x15,0x02,0x00,0x00}, /* ~ */
 };
 
-typedef struct {
+class Hud {
     uint8_t *px;
-    int w, h, cap;
-} Hud;
+    int w;
+    int h;
+    int cap;
 
-static int hud_ensure(Hud *hd, int w, int h) {
-    if (w <= 0 || h <= 0) return 0;
-    int need = w * h * 4;
-    if (hd->cap < need) {
-        uint8_t *p = (uint8_t *)realloc(hd->px, (size_t)need);
-        if (!p) return 0;
-        hd->px = p;
-        hd->cap = need;
+    Hud(void) {
+        self->px = NULL;
+        self->w = 0;
+        self->h = 0;
+        self->cap = 0;
     }
-    hd->w = w;
-    hd->h = h;
-    return 1;
-}
 
-static void hud_clear(Hud *hd) {
-    if (hd->px) memset(hd->px, 0, (size_t)hd->w * (size_t)hd->h * 4u);
-}
+    void drop(void) {
+        if (self->px != NULL) cplus_release(self->px);
+        self->px = NULL;
+        self->w = 0;
+        self->h = 0;
+        self->cap = 0;
+    }
 
-static void hud_fill_rect(Hud *hd, int x0, int y0, int rw, int rh, int r, int g, int b) {
-    for (int y = y0; y < y0 + rh; y++) {
-        if (y < 0 || y >= hd->h) continue;
-        for (int x = x0; x < x0 + rw; x++) {
-            if (x < 0 || x >= hd->w) continue;
-            uint8_t *p = hd->px + ((size_t)y * (size_t)hd->w + (size_t)x) * 4u;
-            p[0] = (uint8_t)r;
-            p[1] = (uint8_t)g;
-            p[2] = (uint8_t)b;
-            p[3] = 255;
+    int ensure(int nw, int nh) {
+        if (nw <= 0 || nh <= 0) return 0;
+        int need = nw * nh * 4;
+        if (self->cap < need) {
+            uint8_t *p = (uint8_t *)cplus_alloc_array((size_t)need, 1u);
+            if (p == NULL) return 0;
+            if (self->px != NULL) cplus_release(self->px);
+            self->px = p;
+            self->cap = need;
         }
+        self->w = nw;
+        self->h = nh;
+        return 1;
     }
-}
 
-static int hud_text_width(const char *s, int scale) {
-    int n = (int)strlen(s);
-    if (n <= 0) return 0;
-    return (n * 6 - 1) * scale;
-}
+    void clear(void) {
+        if (self->px == NULL) return;
+        memset(self->px, 0, (size_t)self->w * (size_t)self->h * 4u);
+    }
 
-/* align: 0 = left, 1 = centered, 2 = right */
-static void hud_text(Hud *hd, int x, int y, const char *s, int r, int g, int b, int scale, int align) {
-    int wpx = hud_text_width(s, scale);
-    if (align == 1) x -= wpx / 2;
-    else if (align == 2) x -= wpx;
-    int cx = x;
-    for (const char *p = s; *p; p++) {
-        unsigned char ch = (unsigned char)*p;
-        if (ch < 32 || ch > 126) ch = '?';
-        const uint8_t *glyph = VR_FONT5X7[ch - 32];
-        for (int row = 0; row < 7; row++) {
-            uint8_t bits = glyph[row];
-            for (int col = 0; col < 5; col++) {
-                if (bits & (1u << (4 - col))) {
-                    hud_fill_rect(hd, cx + col * scale, y + row * scale, scale, scale, r, g, b);
-                }
+    void fill_rect(int x0, int y0, int rw, int rh, int r, int g, int b) {
+        for (int y = y0; y < y0 + rh; y++) {
+            if (y < 0 || y >= self->h) continue;
+            for (int x = x0; x < x0 + rw; x++) {
+                if (x < 0 || x >= self->w) continue;
+                size_t off = ((size_t)y * (size_t)self->w + (size_t)x) * 4u;
+                self->px[off] = (uint8_t)r;
+                self->px[off + 1u] = (uint8_t)g;
+                self->px[off + 2u] = (uint8_t)b;
+                self->px[off + 3u] = 255;
             }
         }
-        cx += 6 * scale;
     }
-}
 
-static void hud_draw_game(Hud *hd, const RunnerGame *g) {
-    hud_clear(hd);
-    int w = hd->w, h = hd->h;
-    int scale = (int)((float)w / 960.0f * 2.0f + 0.5f);
-    if (scale < 2) scale = 2;
-    if (scale > 16) scale = 16;
-    int margin = (int)(16.0f * (float)w / 960.0f);
-    int top = (int)(14.0f * (float)w / 960.0f);
-    char buf[96];
-
-    snprintf(buf, sizeof(buf), "SCORE: %d", g->score);
-    hud_text(hd, margin, top, buf, 110, 235, 255, scale, 0);
-
-    snprintf(buf, sizeof(buf), "DIST: %dm", (int)g->distance);
-    hud_text(hd, (int)(360.0f * (float)w / 960.0f), top, buf, 190, 215, 255, scale, 1);
-
-    snprintf(buf, sizeof(buf), "SPEED: %d m/s", (int)g->speed);
-    hud_text(hd, (int)(600.0f * (float)w / 960.0f), top, buf, 250, 204, 21, scale, 1);
-
-    snprintf(buf, sizeof(buf), "BEST: %d", g->best);
-    hud_text(hd, w - margin, top, buf, 130, 240, 170, scale, 2);
-
-    if (g->game_over) {
-        hud_text(hd, w / 2, (int)((float)h * 0.46f), "CRASHED! Press SPACE or R to Restart",
-                 255, 110, 120, scale, 1);
+    int text_width(const char *s, int scale) {
+        int n = 0;
+        while (s[n] != '\0') n++;
+        if (n <= 0) return 0;
+        return (n * 6 - 1) * scale;
     }
-}
+
+    /* align: 0 = left, 1 = centered, 2 = right */
+    void draw_text(int x, int y, const char *s, int r, int g, int b, int scale, int align) {
+        int wpx = self->text_width(s, scale);
+        if (align == 1) x -= wpx / 2;
+        else if (align == 2) x -= wpx;
+        int cx = x;
+        for (int i = 0; s[i] != '\0'; i++) {
+            unsigned char ch = (unsigned char)s[i];
+            if (ch < 32 || ch > 126) ch = '?';
+            for (int row = 0; row < 7; row++) {
+                uint8_t bits = VR_FONT5X7[ch - 32][row];
+                for (int col = 0; col < 5; col++) {
+                    if (bits & (1u << (4 - col))) {
+                        self->fill_rect(cx + col * scale, y + row * scale, scale, scale, r, g, b);
+                    }
+                }
+            }
+            cx += 6 * scale;
+        }
+    }
+
+    void draw_game(RunnerGame *g) {
+        self->clear();
+        int w = self->w;
+        int h = self->h;
+        int scale = (int)((float)w / 960.0f * 2.0f + 0.5f);
+        if (scale < 2) scale = 2;
+        if (scale > 16) scale = 16;
+        int margin = (int)(16.0f * (float)w / 960.0f);
+        int top = (int)(14.0f * (float)w / 960.0f);
+        char buf[96];
+
+        snprintf(buf, sizeof(buf), "SCORE: %d", g->score);
+        self->draw_text(margin, top, buf, 110, 235, 255, scale, 0);
+
+        snprintf(buf, sizeof(buf), "DIST: %dm", (int)g->distance);
+        self->draw_text((int)(360.0f * (float)w / 960.0f), top, buf, 190, 215, 255, scale, 1);
+
+        snprintf(buf, sizeof(buf), "SPEED: %d m/s", (int)g->speed);
+        self->draw_text((int)(600.0f * (float)w / 960.0f), top, buf, 250, 204, 21, scale, 1);
+
+        snprintf(buf, sizeof(buf), "BEST: %d", g->best);
+        self->draw_text(w - margin, top, buf, 130, 240, 170, scale, 2);
+
+        if (g->game_over) {
+            self->draw_text(w / 2, (int)((float)h * 0.46f), "CRASHED! Press SPACE or R to Restart",
+                            255, 110, 120, scale, 1);
+        }
+    }
+};
 
 #endif
