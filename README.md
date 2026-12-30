@@ -2,7 +2,7 @@
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![C+](https://img.shields.io/badge/C%2B-v0.4.0--alpha-6e40c9.svg)
-![Projects: 81](https://img.shields.io/badge/projects-81-brightgreen.svg)
+![Projects: 84](https://img.shields.io/badge/projects-84-brightgreen.svg)
 
 ![Release: v2.0.0](https://img.shields.io/badge/release-v2.0.0-blue.svg)
 ![Platform: macOS arm64 release | Linux and Windows source](https://img.shields.io/badge/platform-macOS%20release%20%7C%20Linux%20%26%20Windows%20source-lightgrey.svg)
@@ -13,7 +13,7 @@ supported patterns (experimental alpha; **not memory-safe in every situation**)
 from [haseeb-heaven/c-plus](https://github.com/haseeb-heaven/c-plus). See
 [Safety guarantees](#safety-guarantees) below.
 
-Every project here is a real, working implementation, not a stub. All 81
+Every project here is a real, working implementation, not a stub. All 84
 projects ship an end-to-end test suite, a measured benchmark and screenshots,
 and 80 of them commit a release build under `dist/` (`cmemprof` is built by its
 `build.sh`). See [Platform support](docs/PLATFORM_SUPPORT_MATRIX.md) for the
@@ -138,7 +138,7 @@ probes behind it.
   checks and a static analyser on top of C, and still compiles through the host
   Clang/LLVM backend to native binaries. It is a pragmatic step up from C, not
   a borrow-checked language — see [Safety guarantees](#safety-guarantees).
-- **Built for real apps, not just demos.** These 81 projects exercise the
+- **Built for real apps, not just demos.** These 84 projects exercise the
   language across parsers, databases, servers, TUIs, native macOS apps, games
   and WebAssembly — with numbers to prove they hold up.
 - **Optional zero-heap stdlib.** When you want C++-style containers
@@ -162,12 +162,12 @@ The benchmark harness is [`benchmarks/cli-ports/`](benchmarks/cli-ports/README.m
 
 ## Projects & screenshots
 
-81 projects — 74 under `apps/` and 7 under `games/`. Every card links to the
+84 projects — 74 under `apps/` and 10 under `games/`. Every card links to the
 project README and shows its screenshot (when one exists) beside the one-line
 description and headline benchmark verdict (full numbers in
-[Benchmarks](#benchmarks)). All 81 ship an end-to-end test suite and a measured
+[Benchmarks](#benchmarks)). All 84 ship an end-to-end test suite and a measured
 benchmark; 80 commit a macOS release build under `dist/` (`cmemprof` builds
-through its `build.sh`), and 80 have screenshots (`cplus-browser-agent` adds its
+through its `build.sh`), and 83 have screenshots (`cplus-browser-agent` adds its
 window capture with the Wave 1 paint stream).
 
 ### Languages, parsers & compilers
@@ -279,6 +279,9 @@ window capture with the Wave 1 paint stream).
 | **[games/maze-3d](games/maze-3d/README.md)** — First-person 16×16 raycast maze (native SDL3 + WASM canvas)<br><sub>headless render / feature self-test only (no benchmark table)</sub> | <img src="games/maze-3d/maze3d-wasm.png" width="360" alt="maze-3d screenshot"> |
 | **[games/retro-maze-3d](games/retro-maze-3d/README.md)** — GameBoy-green first-person maze with title, stamina and timer<br><sub>headless render / feature self-test only (no benchmark table)</sub> | <img src="games/retro-maze-3d/retro-maze-wasm.png" width="360" alt="retro-maze-3d screenshot"> |
 | **[games/pacman](games/pacman/README.md)** — Faithful port of floooh/pacman.c: 28×31 maze with wall collisions, ghost house, tunnel, Blinky/Pinky/Inky/Clyde AI, frightened mode, fruit, lives and levels (native SDL3 + WASM)<br><sub>900 frames at 672x864 · `0.159 s`</sub> | <img src="games/pacman/pacman-wasm.png" width="360" alt="pacman screenshot"> |
+| **[games/neon-breakout](games/neon-breakout/README.md)** — Faithful port of awesome-goose Neon Breakout: 6×10 neon brick grid (2-hit armored top rows), angle paddle physics, combo scoring, ball trail, sparks, demo AI (native SDL3)<br><sub>900 frames at 800x600 · `0.568 s`</sub> | <img src="docs/screenshots/neon-breakout/gameplay.png" width="360" alt="neon-breakout screenshot"> |
+| **[games/sky-dash](games/sky-dash/README.md)** — Faithful port of awesome-goose Sky Dash: synthwave rooftop endless runner with double-jump, slide, drones, lasers, shield, coin arcs and parallax skyline (native SDL3)<br><sub>900 frames at 960x540 · `0.356 s`</sub> | <img src="docs/screenshots/sky-dash/gameplay.png" width="360" alt="sky-dash screenshot"> |
+| **[games/super-goose](games/super-goose/README.md)** — Faithful port of awesome-goose Super Goose Bros: 4 worlds (112×15 tile maps), checkpoints, persistent JSON save/resume, feather power-up, patrolling foes, stomp bounce (native SDL3)<br><sub>900 frames at 960x540 · `0.095 s`</sub> | <img src="docs/screenshots/super-goose/gameplay.png" width="360" alt="super-goose screenshot"> |
 | **[games/last-drop](games/last-drop/README.md)** — 3D arena slingshot port of rohit's Last Drop (buildwithblood.com): blood flood heightfield, heartbeat ring, three bosses and a procedural soundtrack (native SDL3 + WASM)<br><sub>1200 frames at 960x600 · 10.93 ms/frame (91.5 fps)</sub> | <img src="docs/screenshots/last-drop/last-drop-flood.png" width="360" alt="last-drop screenshot"> |
 | **[games/voxel-runner](games/voxel-runner/README.md)** — 3D endless cyber-highway runner, faithful port of Goose `voxel_runner`: one OpenGL 3.3 batched draw, GLSL directional/fog lighting, lane steering, jump gravity, pickups, procedural SFX<br><sub>3600 demo frames at 960x600 · 0.73 ms/frame (1363 fps)</sub> | <img src="docs/screenshots/voxel-runner/gameplay.png" width="360" alt="voxel-runner screenshot"> |
 
@@ -407,11 +410,14 @@ table, method and baseline details.
 | **[macos-computer-use](benchmarks/macos-computer-use/results.md)** | Full-display screenshot | 0.428 | 0.475 | C+ slower 1.1x |
 | **[macos-launcher](benchmarks/macos-launcher/results.md)** | Cold CLI fuzzy query over 127 apps | — | 0.00702 | — |
 | **[mu](benchmarks/mu/results.md)** | Cold start --version | 0.018 | 0.00295 | C+ faster 6.0x |
+| **[neon-breakout](benchmarks/neon-breakout/results.md)** | 900-frame demo at 800x600 | — | 0.568 | — |
 | **[pacman](benchmarks/pacman/results.md)** | 900 frames at 672x864 | — | 0.159 | — |
 | **[rivet-actors](benchmarks/rivet-actors/results.md)** | 2,000 sends, one connection | 0.094 | 0.142 | C+ slower 1.5x |
 | **[sewing-pattern](benchmarks/sewing-pattern/results.md)** | 20,000-step cloth simulation | — | 7.21 | — |
+| **[sky-dash](benchmarks/sky-dash/results.md)** | 900-frame demo at 960x540 | — | 0.356 | — |
 | **[cody](benchmarks/cody/results.md)** | Case-insensitive match count, 5 MB | 0.00558 | 0.00723 | C+ slower 1.3x |
 | **[stillroom-backend](benchmarks/stillroom-backend/results.md)** | 5,000 sequential GETs | 1.20 | 0.714 | C+ faster 1.7x |
+| **[super-goose](benchmarks/super-goose/results.md)** | 900-frame demo at 960x540 | — | 0.095 | — |
 | **[theos-reader](benchmarks/theos-reader/results.md)** | Open + index 2.2 MB book | 0.03159 | 0.01393 | C+ faster 2.3x |
 | **[tic-tac-toe](benchmarks/tic-tac-toe/results.md)** | 200 Impossible-AI games | — | 0.356 | — |
 | **[uq](benchmarks/uq/results.md)** | Convert 13 MB JSON to JSON | 0.945 | 0.661 | C+ faster 1.4x |

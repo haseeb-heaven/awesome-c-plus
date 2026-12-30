@@ -1,0 +1,679 @@
+/* game.hp — sky-dash in Modern C+: a faithful port of
+ * haseeb-heaven/awesome-goose src/games2d/sky_dash/sky_dash.goose
+ * (2D side-scrolling endless rooftop runner, MIT).
+ *
+ * World 960x540, the same rooftop generation (gap/recycle math), variable
+ * jump + double jump, fast-fall slide, hovering drones, laser barriers,
+ * coin arcs, cyan energy shield, scarf trail, particles and the three-layer
+ * synthwave skyline follow the Goose original one-to-one.  The original
+ * draws batched alpha-blended quads on the GPU; the same quads are
+ * software-rendered into the 960x540 framebuffer (games/common/fb.hp).
+ *
+ * Controls: Space/W/Up jump (double jump), Down/S slide, P pause, R restart.
+ */
+#ifndef SKY_DASH_GAME_HP
+#define SKY_DASH_GAME_HP
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include "../../common/fb.hp"
+
+#define SD_W 960
+#define SD_H 540
+#define SD_MAX_ROOFS 10
+#define SD_MAX_ENTS 40
+#define SD_MAX_PARTS 96
+#define SD_SCARF_LEN 6
+
+#define SD_ENT_NONE 0
+#define SD_ENT_LASER 1
+#define SD_ENT_DRONE 2
+#define SD_ENT_COIN 3
+#define SD_ENT_SHIELD 4
+
+struct SdRoof {
+    float x;
+    float w;
+    float y;
+    int accent_hue;
+};
+
+struct SdEntity {
+    int kind;
+    float x;
+    float y;
+    float w;
+    float h;
+    float phase;
+};
+
+struct SdParticle {
+    float x;
+    float y;
+    float vx;
+    float vy;
+    float life;
+    float max_life;
+    uint8_t r;
+    uint8_t g;
+    uint8_t b;
+};
+
+struct SdPoint {
+    float x;
+    float y;
+};
+
+class SdRng {
+public:
+    uint32_t state;
+
+    void seed(uint64_t s) {
+        uint32_t v = (uint32_t)(s ^ (s >> 32));
+        if (v == 0) v = 0x9e3779b9u;
+        this->state = v;
+    }
+    uint32_t next(void) {
+        uint32_t x = this->state;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        this->state = x;
+        return x;
+    }
+    float flt(void) {
+        return (float)((this->next() >> 8) & 0xFFFFFFu) / 16777216.0f;
+    }
+    int range(int n) {
+        int v = (int)(this->flt() * (float)n);
+        if (v < 0) v = 0;
+        if (v >= n) v = n - 1;
+        return v;
+    }
+};
+
+static inline float sd_clampf(float v, float lo, float hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+static inline float sd_minf(float a, float b) { return a < b ? a : b; }
+static inline float sd_maxf(float a, float b) { return a > b ? a : b; }
+
+static inline float sd_fract(float x) {
+    return x - floorf(x);
+}
+
+static inline void sd_quad(Framebuffer *fb, float x, float y, float w, float h,
+                           int r, int g, int b, int a, int *count) {
+    if (w <= 0.0f || h <= 0.0f || a <= 0) return;
+    if (count) (*count)++;
+    int x0 = (int)floorf(x + 0.5f);
+    int y0 = (int)floorf(y + 0.5f);
+    int x1 = (int)floorf(x + w + 0.5f);
+    int y1 = (int)floorf(y + h + 0.5f);
+    if (x1 <= x0 || y1 <= y0) return;
+    uint32_t c = rgb(r, g, b);
+    if (a >= 255) fb_rect(fb, x0, y0, x1 - x0, y1 - y0, c);
+    else fb_rect_alpha(fb, x0, y0, x1 - x0, y1 - y0, c, (float)a / 255.0f);
+}
+
+static inline void sd_neon_col(int idx, int *r, int *g, int *b) {
+    if (idx == 0) { *r = 60; *g = 225; *b = 255; return; }
+    if (idx == 1) { *r = 255; *g = 90; *b = 185; return; }
+    *r = 135; *g = 115; *b = 255;
+}
+
+class DashGame {
+public:
+    struct SdRoof roofs[SD_MAX_ROOFS];
+    struct SdEntity ents[SD_MAX_ENTS];
+    struct SdParticle parts[SD_MAX_PARTS];
+    struct SdPoint scarf[SD_SCARF_LEN];
+    SdRng prng;
+
+    float player_x;
+    float player_y; /* feet Y */
+    float vy;
+    int on_ground;
+    int jumps_left;
+    float slide_t;
+    float invuln_t;
+    int has_shield;
+    float speed;
+    float distance;
+    int coins;
+    int score;
+    int best;
+    float run_phase;
+    float time_s;
+    int game_over;
+    int paused;
+
+    int sfx_jump;
+    int sfx_coin;
+    int sfx_shield;
+
+    DashGame(void) { this->reset(1, 0); }
+    void reset(uint64_t seed, int best);
+    void spawn_parts(float x, float y, int r, int g, int b, int count);
+    int find_free_ent(void);
+    void populate_roof_entities(float rx, float rw, float ry, int seg_idx);
+    void trigger_jump(void);
+    void trigger_slide(void);
+    int find_roof_under(float px, float *roof_y);
+    void demo_autopilot(void);
+    float player_height(void);
+    void step(float dt, int demo_autopilot_on);
+    int render(Framebuffer *fb);
+    void draw_hud(Framebuffer *fb);
+};
+
+void DashGame::spawn_parts(float x, float y, int r, int g, int b, int count) {
+    int spawned = 0;
+    for (int i = 0; i < SD_MAX_PARTS; i++) {
+        if (spawned >= count) break;
+        if (this->parts[i].life <= 0.0f) {
+            float ang = this->prng.flt() * 6.28318530718f;
+            float spd = 60.0f + this->prng.flt() * 190.0f;
+            this->parts[i].x = x;
+            this->parts[i].y = y;
+            this->parts[i].vx = cosf(ang) * spd - 40.0f;
+            this->parts[i].vy = sinf(ang) * spd;
+            this->parts[i].life = 0.45f;
+            this->parts[i].max_life = 0.45f;
+            this->parts[i].r = (uint8_t)r;
+            this->parts[i].g = (uint8_t)g;
+            this->parts[i].b = (uint8_t)b;
+            spawned++;
+        }
+    }
+}
+
+int DashGame::find_free_ent(void) {
+    for (int i = 0; i < SD_MAX_ENTS; i++) {
+        if (this->ents[i].kind == SD_ENT_NONE) return i;
+    }
+    return -1;
+}
+
+void DashGame::populate_roof_entities(float rx, float rw, float ry, int seg_idx) {
+    int slot = -1;
+    for (int c = 0; c < 3; c++) {
+        slot = this->find_free_ent();
+        if (slot >= 0) {
+            this->ents[slot].kind = SD_ENT_COIN;
+            this->ents[slot].x = rx + 65.0f + (float)c * 38.0f;
+            this->ents[slot].y = ry - 48.0f - (c == 1 ? 26.0f : 0.0f);
+            this->ents[slot].w = 18.0f;
+            this->ents[slot].h = 18.0f;
+            this->ents[slot].phase = (float)c * 0.7f;
+        }
+    }
+    if (rw > 280.0f && seg_idx > 0) {
+        slot = this->find_free_ent();
+        if (slot >= 0) {
+            int roll = this->prng.range(10);
+            if (roll < 5) {
+                this->ents[slot].kind = SD_ENT_LASER;
+                this->ents[slot].x = rx + rw * 0.58f;
+                this->ents[slot].y = ry - 46.0f;
+                this->ents[slot].w = 18.0f;
+                this->ents[slot].h = 46.0f;
+                this->ents[slot].phase = 0.0f;
+            } else {
+                this->ents[slot].kind = SD_ENT_DRONE;
+                this->ents[slot].x = rx + rw * 0.60f;
+                this->ents[slot].y = ry - 64.0f;
+                this->ents[slot].w = 38.0f;
+                this->ents[slot].h = 24.0f;
+                this->ents[slot].phase = (float)seg_idx * 1.1f;
+            }
+        }
+    }
+    if (seg_idx % 4 == 2) {
+        slot = this->find_free_ent();
+        if (slot >= 0) {
+            this->ents[slot].kind = SD_ENT_SHIELD;
+            this->ents[slot].x = rx + rw - 65.0f;
+            this->ents[slot].y = ry - 95.0f;
+            this->ents[slot].w = 22.0f;
+            this->ents[slot].h = 22.0f;
+            this->ents[slot].phase = 0.5f;
+        }
+    }
+}
+
+void DashGame::reset(uint64_t seed, int best) {
+    this->prng.seed(seed);
+    for (int i = 0; i < SD_MAX_ROOFS; i++) {
+        this->roofs[i].x = 0.0f;
+        this->roofs[i].w = 0.0f;
+        this->roofs[i].y = 0.0f;
+        this->roofs[i].accent_hue = 0;
+    }
+    for (int i = 0; i < SD_MAX_ENTS; i++) {
+        this->ents[i].kind = SD_ENT_NONE;
+        this->ents[i].x = 0.0f;
+        this->ents[i].y = 0.0f;
+        this->ents[i].w = 0.0f;
+        this->ents[i].h = 0.0f;
+        this->ents[i].phase = 0.0f;
+    }
+    for (int i = 0; i < SD_MAX_PARTS; i++) {
+        this->parts[i].x = 0.0f;
+        this->parts[i].y = 0.0f;
+        this->parts[i].vx = 0.0f;
+        this->parts[i].vy = 0.0f;
+        this->parts[i].life = 0.0f;
+        this->parts[i].max_life = 0.0f;
+        this->parts[i].r = 0;
+        this->parts[i].g = 0;
+        this->parts[i].b = 0;
+    }
+    for (int i = 0; i < SD_SCARF_LEN; i++) {
+        this->scarf[i].x = 190.0f;
+        this->scarf[i].y = 360.0f;
+    }
+    this->player_x = 190.0f;
+    this->player_y = 390.0f;
+    this->vy = 0.0f;
+    this->on_ground = 1;
+    this->jumps_left = 2;
+    this->slide_t = 0.0f;
+    this->invuln_t = 0.0f;
+    this->has_shield = 0;
+    this->speed = 340.0f;
+    this->distance = 0.0f;
+    this->coins = 0;
+    this->score = 0;
+    this->best = best;
+    this->run_phase = 0.0f;
+    this->time_s = 0.0f;
+    this->game_over = 0;
+    this->paused = 0;
+    this->sfx_jump = 0;
+    this->sfx_coin = 0;
+    this->sfx_shield = 0;
+
+    float cur_x = 0.0f;
+    for (int i = 0; i < SD_MAX_ROOFS; i++) {
+        float rw = (i == 0) ? 520.0f : 290.0f + this->prng.flt() * 190.0f;
+        float ry = (i == 0) ? 390.0f : 355.0f + this->prng.flt() * 75.0f;
+        this->roofs[i].x = cur_x;
+        this->roofs[i].w = rw;
+        this->roofs[i].y = ry;
+        this->roofs[i].accent_hue = i % 3;
+        this->populate_roof_entities(cur_x, rw, ry, i);
+        float gap = (i == 0) ? 82.0f : 80.0f + this->prng.flt() * 48.0f;
+        cur_x += rw + gap;
+    }
+}
+
+void DashGame::trigger_jump(void) {
+    if (this->game_over || this->jumps_left <= 0) return;
+    int first = this->on_ground;
+    this->vy = first ? -585.0f : -540.0f;
+    this->on_ground = 0;
+    this->slide_t = 0.0f;
+    this->jumps_left -= 1;
+    this->sfx_jump = 1;
+    if (first) this->spawn_parts(this->player_x, this->player_y, 180, 220, 255, 10);
+    else this->spawn_parts(this->player_x, this->player_y, 80, 240, 255, 10);
+}
+
+void DashGame::trigger_slide(void) {
+    if (this->game_over) return;
+    if (this->on_ground) {
+        this->slide_t = 0.42f;
+    } else if (this->vy < 320.0f) {
+        this->vy = 520.0f;
+        this->slide_t = 0.30f;
+    }
+}
+
+int DashGame::find_roof_under(float px, float *roof_y) {
+    for (int i = 0; i < SD_MAX_ROOFS; i++) {
+        struct SdRoof r = this->roofs[i];
+        if (px + 12.0f >= r.x && px - 12.0f <= r.x + r.w) {
+            *roof_y = r.y;
+            return 1;
+        }
+    }
+    *roof_y = 0.0f;
+    return 0;
+}
+
+float DashGame::player_height(void) {
+    if (this->slide_t > 0.0f) return 24.0f;
+    return 46.0f;
+}
+
+void DashGame::demo_autopilot(void) {
+    float tmp_y = 0.0f;
+    int ground_ahead = this->find_roof_under(this->player_x + 48.0f, &tmp_y);
+    if (!ground_ahead && this->on_ground) {
+        this->trigger_jump();
+        return;
+    }
+    for (int i = 0; i < SD_MAX_ENTS; i++) {
+        struct SdEntity e = this->ents[i];
+        if (e.kind == SD_ENT_LASER && e.x > this->player_x && e.x < this->player_x + 125.0f) {
+            if (this->on_ground || (this->vy > 20.0f && this->jumps_left > 0)) {
+                this->trigger_jump();
+                return;
+            }
+        } else if (e.kind == SD_ENT_DRONE && e.x > this->player_x && e.x < this->player_x + 135.0f) {
+            if (this->on_ground && this->slide_t <= 0.05f) {
+                this->trigger_slide();
+                return;
+            }
+        }
+    }
+}
+
+void DashGame::step(float dt, int demo_ai) {
+    this->sfx_jump = 0;
+    this->sfx_coin = 0;
+    this->sfx_shield = 0;
+    if (this->paused || this->game_over) return;
+
+    if (demo_ai) this->demo_autopilot();
+
+    this->time_s += dt;
+    this->speed = sd_minf(340.0f + this->distance * 0.025f, 620.0f);
+    float dx = this->speed * dt;
+    this->distance += dx * 0.08f;
+    this->score = (int)this->distance * 5 + this->coins * 25;
+    if (this->score > this->best) this->best = this->score;
+
+    if (this->slide_t > 0.0f) this->slide_t = sd_maxf(this->slide_t - dt, 0.0f);
+    if (this->invuln_t > 0.0f) this->invuln_t = sd_maxf(this->invuln_t - dt, 0.0f);
+    if (this->on_ground) this->run_phase += dt * (this->speed * 0.045f);
+
+    for (int i = 0; i < SD_MAX_PARTS; i++) {
+        if (this->parts[i].life > 0.0f) {
+            this->parts[i].x += (this->parts[i].vx - this->speed * 0.35f) * dt;
+            this->parts[i].y += this->parts[i].vy * dt;
+            this->parts[i].vy += 420.0f * dt;
+            this->parts[i].life -= dt;
+        }
+    }
+
+    /* flowing scarf trail */
+    float head_y = this->player_y - this->player_height() + 10.0f;
+    for (int si = SD_SCARF_LEN - 1; si > 0; si--) {
+        this->scarf[si].x = this->scarf[si - 1].x - dx * 0.14f;
+        this->scarf[si].y = this->scarf[si - 1].y + sinf(this->time_s * 16.0f + (float)si) * 0.7f;
+    }
+    this->scarf[0].x = this->player_x - 6.0f;
+    this->scarf[0].y = head_y;
+
+    /* scroll rooftops and recycle off-screen segments */
+    float max_right = 0.0f;
+    for (int i = 0; i < SD_MAX_ROOFS; i++) {
+        this->roofs[i].x -= dx;
+        float r_end = this->roofs[i].x + this->roofs[i].w;
+        if (r_end > max_right) max_right = r_end;
+    }
+    for (int i = 0; i < SD_MAX_ROOFS; i++) {
+        if (this->roofs[i].x + this->roofs[i].w < -60.0f) {
+            float rw = 280.0f + this->prng.flt() * 210.0f;
+            float ry = 350.0f + this->prng.flt() * 80.0f;
+            float gap = 82.0f + this->prng.flt() * 54.0f;
+            float new_x = max_right + gap;
+            max_right = new_x + rw;
+            this->roofs[i].x = new_x;
+            this->roofs[i].w = rw;
+            this->roofs[i].y = ry;
+            this->roofs[i].accent_hue = (i + 1) % 3;
+            this->populate_roof_entities(new_x, rw, ry, i + 1);
+        }
+    }
+
+    /* player vertical physics & rooftop landing */
+    float prev_y = this->player_y;
+    this->vy += 1550.0f * dt;
+    this->player_y += this->vy * dt;
+
+    float roof_y = 0.0f;
+    int over_roof = this->find_roof_under(this->player_x, &roof_y);
+    if (over_roof && this->vy >= 0.0f && prev_y <= roof_y + 10.0f && this->player_y >= roof_y) {
+        this->player_y = roof_y;
+        this->vy = 0.0f;
+        this->on_ground = 1;
+        this->jumps_left = 2;
+    } else if (!over_roof || this->player_y < roof_y - 2.0f) {
+        this->on_ground = 0;
+    }
+
+    if (this->player_y > (float)SD_H + 60.0f) {
+        if (demo_ai) {
+            this->player_y = 280.0f;
+            this->vy = -120.0f;
+            this->jumps_left = 2;
+        } else {
+            this->game_over = 1;
+        }
+        return;
+    }
+
+    /* scroll & collide entities */
+    float ph = this->player_height();
+    float px0 = this->player_x - 13.0f;
+    float py0 = this->player_y - ph;
+    float px1 = this->player_x + 13.0f;
+    float py1 = this->player_y;
+
+    for (int i = 0; i < SD_MAX_ENTS; i++) {
+        if (this->ents[i].kind == SD_ENT_NONE) continue;
+        this->ents[i].x -= dx;
+        if (this->ents[i].x + this->ents[i].w < -60.0f) {
+            this->ents[i].kind = SD_ENT_NONE;
+            continue;
+        }
+        struct SdEntity e = this->ents[i];
+        float ey = e.y + (e.kind == SD_ENT_DRONE ? sinf(this->time_s * 5.0f + e.phase) * 4.0f : 0.0f);
+        if (px1 > e.x && px0 < e.x + e.w && py1 > ey && py0 < ey + e.h) {
+            if (e.kind == SD_ENT_COIN) {
+                this->ents[i].kind = SD_ENT_NONE;
+                this->coins++;
+                this->sfx_coin = 1;
+                this->spawn_parts(e.x + 9.0f, ey + 9.0f, 255, 220, 70, 8);
+            } else if (e.kind == SD_ENT_SHIELD) {
+                this->ents[i].kind = SD_ENT_NONE;
+                this->has_shield = 1;
+                this->sfx_shield = 1;
+                this->spawn_parts(e.x + 11.0f, ey + 11.0f, 80, 235, 255, 12);
+            } else if (this->invuln_t <= 0.0f) {
+                if (this->has_shield) {
+                    this->has_shield = 0;
+                    this->invuln_t = 1.0f;
+                    this->ents[i].kind = SD_ENT_NONE;
+                    this->spawn_parts(this->player_x, this->player_y - ph * 0.5f, 80, 235, 255, 18);
+                } else if (!demo_ai) {
+                    this->game_over = 1;
+                }
+            }
+        }
+    }
+}
+
+int DashGame::render(Framebuffer *fb) {
+    int n = 0;
+    fb_clear(fb, rgb(13, 13, 33));
+
+    /* 1. twilight sky bands */
+    static const int sky_cols[6][3] = {
+        {14, 12, 34}, {24, 18, 52}, {44, 24, 72},
+        {76, 32, 92}, {118, 44, 102}, {156, 66, 98},
+    };
+    float band_h = (float)SD_H / 6.0f;
+    for (int b = 0; b < 6; b++)
+        sd_quad(fb, 0.0f, (float)b * band_h, (float)SD_W, band_h + 1.0f,
+                sky_cols[b][0], sky_cols[b][1], sky_cols[b][2], 255, &n);
+
+    /* 2. twinkling stars */
+    for (int s = 0; s < 28; s++) {
+        float sx = (float)((s * 173 + 41) % 940) + 10.0f;
+        float sy = (float)((s * 97 + 19) % 210) + 16.0f;
+        int alpha = 110 + (int)((sinf(this->time_s * 3.0f + (float)s) + 1.0f) * 65.0f);
+        sd_quad(fb, sx, sy, 2.5f, 2.5f, 235, 242, 255, alpha, &n);
+    }
+
+    /* 3. segmented retro sun disc */
+    float sun_cx = 710.0f, sun_cy = 220.0f, sun_r = 86.0f;
+    float sy_off = -sun_r;
+    int slice_idx = 0;
+    while (sy_off < sun_r) {
+        if (sy_off < 12.0f || slice_idx % 3 != 0) {
+            float half_w = sqrtf(sd_maxf(sun_r * sun_r - sy_off * sy_off, 0.0f));
+            float t = (sy_off + sun_r) / (sun_r * 2.0f);
+            int r_c = 255;
+            int g_c = (int)(210.0f - t * 135.0f);
+            int b_c = (int)(95.0f + t * 65.0f);
+            sd_quad(fb, sun_cx - half_w, sun_cy + sy_off, half_w * 2.0f, 5.5f, r_c, g_c, b_c, 225, &n);
+        }
+        sy_off += 7.0f;
+        slice_idx++;
+    }
+
+    /* 4. far parallax skyline */
+    float far_off = sd_fract((this->distance * 0.35f) / 110.0f) * 110.0f;
+    for (int k = 0; k < 11; k++) {
+        float bx = (float)k * 110.0f - far_off - 40.0f;
+        float bh = 130.0f + (float)((k * 53) % 120);
+        sd_quad(fb, bx, (float)SD_H - bh - 60.0f, 92.0f, bh + 60.0f, 24, 20, 48, 255, &n);
+    }
+
+    /* 5. mid parallax towers with glowing windows */
+    float mid_off = sd_fract((this->distance * 0.75f) / 130.0f) * 130.0f;
+    for (int k = 0; k < 10; k++) {
+        float bx = (float)k * 130.0f - mid_off - 30.0f;
+        float bh = 110.0f + (float)((k * 71) % 115);
+        float by = (float)SD_H - bh;
+        sd_quad(fb, bx, by, 102.0f, bh, 30, 26, 60, 255, &n);
+        sd_quad(fb, bx, by, 102.0f, 3.0f, 85, 65, 145, 220, &n);
+        for (int wy = 0; wy < 4; wy++) {
+            for (int wx = 0; wx < 3; wx++) {
+                if ((wx + wy + k) % 2 == 0) {
+                    sd_quad(fb, bx + 14.0f + (float)wx * 28.0f, by + 16.0f + (float)wy * 20.0f,
+                            12.0f, 10.0f, 255, 200, 110, 130, &n);
+                }
+            }
+        }
+    }
+
+    /* 6. foreground rooftops */
+    for (int i = 0; i < SD_MAX_ROOFS; i++) {
+        struct SdRoof r = this->roofs[i];
+        float body_h = (float)SD_H - r.y + 40.0f;
+        sd_quad(fb, r.x, r.y, r.w, body_h, 18, 22, 36, 255, &n);
+        sd_quad(fb, r.x, r.y + 6.0f, r.w, body_h - 6.0f, 22, 27, 44, 255, &n);
+        int tr = 0, tg = 0, tb = 0;
+        sd_neon_col(r.accent_hue, &tr, &tg, &tb);
+        sd_quad(fb, r.x, r.y, r.w, 5.0f, tr, tg, tb, 255, &n);
+        float wx = r.x + 20.0f;
+        while (wx + 22.0f < r.x + r.w) {
+            sd_quad(fb, wx, r.y + 22.0f, 18.0f, 14.0f, 52, 74, 118, 175, &n);
+            wx += 38.0f;
+        }
+    }
+
+    /* 7. entities (coins, shields, lasers, drones) */
+    for (int i = 0; i < SD_MAX_ENTS; i++) {
+        struct SdEntity e = this->ents[i];
+        if (e.kind == SD_ENT_NONE) continue;
+        if (e.kind == SD_ENT_COIN) {
+            float bob = sinf(this->time_s * 6.0f + e.phase) * 4.0f;
+            sd_quad(fb, e.x - 2.0f, e.y + bob - 2.0f, e.w + 4.0f, e.h + 4.0f, 255, 215, 60, 75, &n);
+            sd_quad(fb, e.x, e.y + bob, e.w, e.h, 255, 215, 60, 255, &n);
+            sd_quad(fb, e.x + 5.0f, e.y + bob + 4.0f, e.w - 10.0f, e.h - 8.0f, 255, 248, 180, 255, &n);
+        } else if (e.kind == SD_ENT_SHIELD) {
+            float bob = sinf(this->time_s * 5.0f + e.phase) * 5.0f;
+            sd_quad(fb, e.x - 4.0f, e.y + bob - 4.0f, e.w + 8.0f, e.h + 8.0f, 60, 230, 255, 75, &n);
+            sd_quad(fb, e.x, e.y + bob, e.w, e.h, 70, 235, 255, 255, &n);
+            sd_quad(fb, e.x + 5.0f, e.y + bob + 5.0f, e.w - 10.0f, e.h - 10.0f, 230, 252, 255, 255, &n);
+        } else if (e.kind == SD_ENT_LASER) {
+            sd_quad(fb, e.x - 4.0f, e.y, e.w + 8.0f, e.h, 255, 60, 100, 75, &n);
+            sd_quad(fb, e.x, e.y, e.w, e.h, 255, 70, 115, 255, &n);
+            sd_quad(fb, e.x + 5.0f, e.y + 4.0f, e.w - 10.0f, e.h - 8.0f, 255, 220, 230, 230, &n);
+            sd_quad(fb, e.x - 4.0f, e.y + e.h - 7.0f, e.w + 8.0f, 7.0f, 90, 100, 125, 255, &n);
+        } else if (e.kind == SD_ENT_DRONE) {
+            float dy = e.y + sinf(this->time_s * 5.0f + e.phase) * 4.0f;
+            sd_quad(fb, e.x, dy, e.w, e.h, 46, 52, 74, 255, &n);
+            sd_quad(fb, e.x + 4.0f, dy + 6.0f, e.w - 8.0f, 8.0f, 255, 75, 95, 255, &n);
+            sd_quad(fb, e.x + 2.0f, dy - 4.0f, 10.0f, 4.0f, 110, 220, 255, 210, &n);
+            sd_quad(fb, e.x + e.w - 12.0f, dy - 4.0f, 10.0f, 4.0f, 110, 220, 255, 210, &n);
+        }
+    }
+
+    /* 8. neon scarf trail behind the runner */
+    for (int s = 0; s < SD_SCARF_LEN; s++) {
+        struct SdPoint p = this->scarf[s];
+        float frac = 1.0f - (float)s / (float)SD_SCARF_LEN;
+        float sz = 5.0f + 4.0f * frac;
+        int a = (int)(frac * 220.0f);
+        sd_quad(fb, p.x - sz * 0.5f, p.y - sz * 0.5f, sz, sz, 255, 78, 158, a, &n);
+    }
+
+    /* 9. runner hero */
+    float ph = this->player_height();
+    float px = this->player_x;
+    float py = this->player_y;
+    int blink_hide = this->invuln_t > 0.0f && (((int)(this->time_s * 18.0f)) % 2 == 0);
+    if (!blink_hide) {
+        if (this->has_shield)
+            sd_quad(fb, px - 22.0f, py - ph - 6.0f, 44.0f, ph + 12.0f, 70, 235, 255, 65, &n);
+        if (this->slide_t > 0.0f) {
+            sd_quad(fb, px - 18.0f, py - 22.0f, 36.0f, 16.0f, 56, 189, 248, 255, &n);
+            sd_quad(fb, px + 4.0f, py - 24.0f, 14.0f, 14.0f, 245, 248, 255, 255, &n);
+            sd_quad(fb, px + 11.0f, py - 20.0f, 8.0f, 5.0f, 80, 250, 255, 255, &n);
+        } else {
+            float stride = this->on_ground ? sinf(this->run_phase) * 8.0f : 6.0f;
+            sd_quad(fb, px - 8.0f + stride, py - 16.0f, 7.0f, 16.0f, 34, 48, 86, 255, &n);
+            sd_quad(fb, px + 1.0f - stride, py - 16.0f, 7.0f, 16.0f, 58, 84, 142, 255, &n);
+            sd_quad(fb, px - 10.0f, py - 34.0f, 20.0f, 20.0f, 56, 189, 248, 255, &n);
+            sd_quad(fb, px - 8.0f, py - 46.0f, 17.0f, 14.0f, 245, 248, 255, 255, &n);
+            sd_quad(fb, px + 1.0f, py - 42.0f, 9.0f, 5.0f, 75, 245, 255, 255, &n);
+        }
+    }
+
+    /* 10. particles */
+    for (int i = 0; i < SD_MAX_PARTS; i++) {
+        struct SdParticle p = this->parts[i];
+        if (p.life > 0.0f) {
+            int a = (int)(sd_clampf(p.life / p.max_life, 0.0f, 1.0f) * 255.0f);
+            float sz = 3.0f + 4.0f * (p.life / p.max_life);
+            sd_quad(fb, p.x - sz * 0.5f, p.y - sz * 0.5f, sz, sz, p.r, p.g, p.b, a, &n);
+        }
+    }
+    return n;
+}
+
+void DashGame::draw_hud(Framebuffer *fb) {
+    char buf[96];
+    int y = 11;
+    snprintf(buf, sizeof(buf), "SCORE: %d", this->score);
+    fb_text(fb, 16, y, buf, rgb(110, 235, 255), 2);
+    snprintf(buf, sizeof(buf), "COINS: %d", this->coins);
+    fb_text(fb, (int)(SD_W * 0.38f) - fb_text_w(buf, 2) / 2, y, buf, rgb(255, 215, 70), 2);
+    if (this->has_shield)
+        fb_text(fb, (int)(SD_W * 0.60f) - fb_text_w("SHIELD: ON", 2) / 2, y, "SHIELD: ON", rgb(80, 240, 255), 2);
+    else {
+        snprintf(buf, sizeof(buf), "DIST: %dm", (int)this->distance);
+        fb_text(fb, (int)(SD_W * 0.60f) - fb_text_w(buf, 2) / 2, y, buf, rgb(220, 230, 250), 2);
+    }
+    snprintf(buf, sizeof(buf), "BEST: %d", this->best);
+    fb_text(fb, SD_W - 16 - fb_text_w(buf, 2), y, buf, rgb(130, 240, 175), 2);
+
+    if (this->game_over || this->paused) {
+        const char *msg = this->game_over ? "WIPEOUT! Press SPACE or R to Run Again"
+                                          : "PAUSED - Press P to Resume";
+        fb_text(fb, (SD_W - fb_text_w(msg, 2)) / 2, 230, msg, rgb(255, 130, 145), 2);
+    }
+}
+#endif
