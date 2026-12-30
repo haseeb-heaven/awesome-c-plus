@@ -195,8 +195,17 @@ for s in "${shims[@]}"; do
       ;;
     fc_window_sdl.c)
       if has_module window; then
-        SOURCES+=("$s")
-        EXTRA_INCLUDES+=("${SDL3_CFLAGS[@]}")
+        # The SDL3 window shim is plain C: compile it with the host compiler
+        # like the other platform shims and link the object.  This keeps the
+        # C+ allocator instrumentation rewrite away from SDL3's opaque structs
+        # and keeps C shim analysis independent of the C+ translation units.
+        SDL_SHIM_OBJ="$PROJECT_DIR/bin/objs/fc_window_sdl.o"
+        mkdir -p "$PROJECT_DIR/bin/objs"
+        CC="${CC:-cc}"
+        OPT_FLAG="-O2"
+        [ "$MODE" = "--debug" ] && OPT_FLAG="-O0"
+        "$CC" "$OPT_FLAG" -c "$s" ${SDL3_CFLAGS[@]+"${SDL3_CFLAGS[@]}"} -o "$SDL_SHIM_OBJ"
+        SOURCES+=("$SDL_SHIM_OBJ")
       fi
       ;;
     *)
