@@ -389,7 +389,7 @@ static int cf_lb_empty(const CfFmt *st) {
 }
 
 static void cf_lb_reset(CfFmt *st) {
-    cf_buf_clear(&st->lb);
+    st->lb.clear();
     st->nbrk = 0;
     st->lb_started = 0;
     st->line_indent_override = -1;
@@ -397,12 +397,12 @@ static void cf_lb_reset(CfFmt *st) {
 
 static void cf_lb_space(CfFmt *st) {
     if (st->lb.len > 0u && st->lb.data[st->lb.len - 1u] != ' ')
-        cf_buf_putc(&st->lb, ' ');
+        st->lb.putc(' ');
 }
 
 static void cf_lb_append_n(CfFmt *st, const char *p, size_t n) {
     cf_lb_begin(st);
-    cf_buf_putn(&st->lb, p, n);
+    st->lb.putn(p, n);
 }
 
 static void cf_lb_append(CfFmt *st, const char *p) {
@@ -882,11 +882,11 @@ static void cf_do_block_comment(CfFmt *st, size_t i) {
         if (!first && a < b && s[a] == '*') {
             /* align the continuation stars under the opening slash */
             CfBuf tmp;
-            cf_buf_init(&tmp);
-            cf_buf_putc(&tmp, ' ');
-            cf_buf_putn(&tmp, s + a, b - a);
+            tmp.init();
+            tmp.putc(' ');
+            tmp.putn(s + a, b - a);
             cf_lines_push(&st->lines, tmp.data, tmp.len, st->indent, -1, 0);
-            cf_buf_free(&tmp);
+            tmp.drop();
         } else {
             cf_lines_push(&st->lines, s + a, b - a, st->indent, -1,
                           a == b ? CF_LINE_BLANK : 0);
@@ -1687,14 +1687,14 @@ static void cf_render(CfFmt *st, CfBuf *out, int eol_crlf) {
     for (i = 0; i < st->lines.count; i++) {
         CfLine *ln = &st->lines.items[i];
         if (ln->flags & CF_LINE_VERBATIM) {
-            cf_buf_putn(out, ln->text, ln->len);
+            out->putn(ln->text, ln->len);
         } else if (ln->flags & CF_LINE_BLANK) {
             /* empty line */
         } else {
-            cf_buf_spaces(out, (size_t)ln->indent * (size_t)st->opts.indent);
-            cf_buf_putn(out, ln->text, ln->len);
+            out->spaces((size_t)ln->indent * (size_t)st->opts.indent);
+            out->putn(ln->text, ln->len);
         }
-        cf_buf_puts(out, eol);
+        out->puts(eol);
     }
 }
 
@@ -1711,12 +1711,12 @@ static void cf_fmt_init(CfFmt *st, const CfTok *toks, size_t ntoks,
     st->line_indent_override = -1;
     st->cast_paren_idx = -1;
     cf_lines_init(&st->lines);
-    cf_buf_init(&st->lb);
+    st->lb.init();
 }
 
 static void cf_fmt_free(CfFmt *st) {
     cf_lines_free(&st->lines);
-    cf_buf_free(&st->lb);
+    st->lb.drop();
     free(st->brk);
     free(st->ctx);
     st->brk = (CfBrk *)0;
@@ -1796,17 +1796,20 @@ static int cf_format_text(const char *src, size_t srclen, const CfOpts *opts,
     if (st.opts.align & CF_ALIGN_COMMENTS)
         cf_align_comments(&st);
     CfBuf outb;
-    cf_buf_init(&outb);
+    outb.init();
     cf_render(&st, &outb, eol_crlf);
     cf_fmt_free(&st);
     cf_tokvec_free(&tv);
     if (outb.data == (char *)0) {
-        if (cf_buf_reserve(&outb, 1u) != 0)
+        if (outb.reserve(1u) != 0)
             return -1;
         outb.data[0] = 0;
     }
     *out = outb.data;
     *out_len = outb.len;
+    outb.data = (char *)0;
+    outb.len = 0;
+    outb.cap = 0;
     return 0;
 }
 

@@ -12,162 +12,166 @@
 #include <unistd.h>
 #include "cplus/cplus.h"
 
-typedef struct CfBuf {
+class CfBuf {
     char *data;
     size_t len;
     size_t cap;
-} CfBuf;
 
-static void cf_buf_init(CfBuf *b) {
-    b->data = (char *)0;
-    b->len = 0;
-    b->cap = 0;
-}
-
-static void cf_buf_free(CfBuf *b) {
-    free(b->data);
-    b->data = (char *)0;
-    b->len = 0;
-    b->cap = 0;
-}
-
-static int cf_buf_reserve(CfBuf *b, size_t extra) {
-    size_t need = b->len + extra + 1u;
-    if (need <= b->cap)
-        return 0;
-    size_t ncap = b->cap == 0u ? 256u : b->cap;
-    while (ncap < need) {
-        if (ncap > ((size_t)-1) / 2u)
-            return -1;
-        ncap *= 2u;
+    void init(void) {
+        this->data = (char *)0;
+        this->len = 0;
+        this->cap = 0;
     }
-    char *next = (char *)realloc(b->data, ncap);
-    if (next == (char *)0)
-        return -1;
-    b->data = next;
-    b->cap = ncap;
-    return 0;
-}
 
-static void cf_buf_putn(CfBuf *b, const char *p, size_t n) {
-    if (n == 0u)
-        return;
-    if (cf_buf_reserve(b, n) != 0)
-        abort();
-    memcpy(b->data + b->len, p, n);
-    b->len += n;
-    b->data[b->len] = 0;
-}
+    void drop(void) {
+        if (this->data != (char *)0)
+            free(this->data);
+        this->data = (char *)0;
+        this->len = 0;
+        this->cap = 0;
+    }
 
-static void cf_buf_putc(CfBuf *b, char c) {
-    if (cf_buf_reserve(b, 1u) != 0)
-        abort();
-    b->data[b->len++] = c;
-    b->data[b->len] = 0;
-}
+    int reserve(size_t extra) {
+        size_t need = this->len + extra + 1u;
+        if (need <= this->cap)
+            return 0;
+        size_t ncap = this->cap == 0u ? 256u : this->cap;
+        while (ncap < need) {
+            if (ncap > ((size_t)-1) / 2u)
+                return -1;
+            ncap *= 2u;
+        }
+        char *next = (char *)realloc(this->data, ncap);
+        if (next == (char *)0)
+            return -1;
+        this->data = next;
+        this->cap = ncap;
+        return 0;
+    }
 
-static void cf_buf_puts(CfBuf *b, const char *s) {
-    cf_buf_putn(b, s, strlen(s));
-}
+    void putn(const char *p, size_t n) {
+        if (n == 0u)
+            return;
+        if (this->reserve(n) != 0)
+            abort();
+        memcpy(this->data + this->len, p, n);
+        this->len += n;
+        this->data[this->len] = 0;
+    }
 
-static void cf_buf_spaces(CfBuf *b, size_t n) {
-    size_t i;
-    for (i = 0; i < n; i++)
-        cf_buf_putc(b, ' ');
-}
+    void putc(char c) {
+        if (this->reserve(1u) != 0)
+            abort();
+        this->data[this->len++] = c;
+        this->data[this->len] = 0;
+    }
 
-static void cf_buf_clear(CfBuf *b) {
-    b->len = 0;
-    if (b->data != (char *)0)
-        b->data[0] = 0;
-}
+    void puts(const char *s) {
+        this->putn(s, strlen(s));
+    }
+
+    void spaces(size_t n) {
+        size_t i;
+        for (i = 0; i < n; i++)
+            this->putc(' ');
+    }
+
+    void clear(void) {
+        this->len = 0;
+        if (this->data != (char *)0)
+            this->data[0] = 0;
+    }
+};
 
 /* Owned array of heap strings (used for lines and the diff). */
-typedef struct CfStrList {
+class CfStrList {
     char **items;
     size_t *lens;
     size_t count;
     size_t cap;
-} CfStrList;
 
-static void cf_slist_init(CfStrList *l) {
-    l->items = (char **)0;
-    l->lens = (size_t *)0;
-    l->count = 0;
-    l->cap = 0;
-}
-
-static void cf_slist_free(CfStrList *l) {
-    size_t i;
-    for (i = 0; i < l->count; i++)
-        free(l->items[i]);
-    free(l->items);
-    free(l->lens);
-    l->items = (char **)0;
-    l->lens = (size_t *)0;
-    l->count = 0;
-    l->cap = 0;
-}
-
-static int cf_slist_reserve(CfStrList *l, size_t want) {
-    if (want <= l->cap)
-        return 0;
-    size_t ncap = l->cap == 0u ? 16u : l->cap;
-    while (ncap < want) {
-        if (ncap > ((size_t)-1) / 2u)
-            return -1;
-        ncap *= 2u;
+    void init(void) {
+        this->items = (char **)0;
+        this->lens = (size_t *)0;
+        this->count = 0;
+        this->cap = 0;
     }
-    char **ni = (char **)realloc(l->items, ncap * sizeof(char *));
-    if (ni == (char **)0)
-        return -1;
-    l->items = ni;
-    size_t *nl = (size_t *)realloc(l->lens, ncap * sizeof(size_t));
-    if (nl == (size_t *)0)
-        return -1;
-    l->lens = nl;
-    l->cap = ncap;
-    return 0;
-}
 
-static int cf_slist_push_n(CfStrList *l, const char *p, size_t n) {
-    if (cf_slist_reserve(l, l->count + 1u) != 0)
-        return -1;
-    char *copy = (char *)malloc(n + 1u);
-    if (copy == (char *)0)
-        return -1;
-    if (n > 0u)
-        memcpy(copy, p, n);
-    copy[n] = 0;
-    l->items[l->count] = copy;
-    l->lens[l->count] = n;
-    l->count += 1u;
-    return 0;
-}
+    void drop(void) {
+        size_t i;
+        for (i = 0; i < this->count; i++)
+            free(this->items[i]);
+        free(this->items);
+        free(this->lens);
+        this->items = (char **)0;
+        this->lens = (size_t *)0;
+        this->count = 0;
+        this->cap = 0;
+    }
 
-static int cf_slist_push(CfStrList *l, const char *s) {
-    return cf_slist_push_n(l, s, strlen(s));
-}
+    int reserve(size_t want) {
+        if (want <= this->cap)
+            return 0;
+        size_t ncap = this->cap == 0u ? 16u : this->cap;
+        while (ncap < want) {
+            if (ncap > ((size_t)-1) / 2u)
+                return -1;
+            ncap *= 2u;
+        }
+        char **ni = (char **)realloc(this->items, ncap * sizeof(char *));
+        if (ni == (char **)0)
+            return -1;
+        this->items = ni;
+        size_t *nl = (size_t *)realloc(this->lens, ncap * sizeof(size_t));
+        if (nl == (size_t *)0)
+            return -1;
+        this->lens = nl;
+        this->cap = ncap;
+        return 0;
+    }
+
+    int push_n(const char *p, size_t n) {
+        if (this->reserve(this->count + 1u) != 0)
+            return -1;
+        char *copy = (char *)malloc(n + 1u);
+        if (copy == (char *)0)
+            return -1;
+        if (n > 0u)
+            memcpy(copy, p, n);
+        copy[n] = 0;
+        this->items[this->count] = copy;
+        this->lens[this->count] = n;
+        this->count += 1u;
+        return 0;
+    }
+
+    int push(const char *s) {
+        return this->push_n(s, strlen(s));
+    }
+};
 
 /* Reads a whole file (or stdin when path is "-"). Returns 0 on success. */
 static int cf_read_stream(FILE *fp, char **out, size_t *out_len) {
     CfBuf b;
-    cf_buf_init(&b);
+    b.init();
     char chunk[16384];
     size_t got;
     while ((got = fread(chunk, 1u, sizeof(chunk), fp)) > 0u)
-        cf_buf_putn(&b, chunk, got);
+        b.putn(chunk, got);
     if (ferror(fp) != 0) {
-        cf_buf_free(&b);
+        b.drop();
         return -1;
     }
     if (b.data == (char *)0) {
-        if (cf_buf_reserve(&b, 1u) != 0)
+        if (b.reserve(1u) != 0)
             return -1;
         b.data[0] = 0;
     }
     *out = b.data;
     *out_len = b.len;
+    b.data = (char *)0;
+    b.len = 0;
+    b.cap = 0;
     return 0;
 }
 
@@ -200,9 +204,9 @@ static int cf_write_path_atomic(const char *path, const char *text, size_t len,
                                 char *err, size_t errcap) {
     size_t plen = strlen(path);
     CfBuf tmp;
-    cf_buf_init(&tmp);
-    cf_buf_puts(&tmp, path);
-    cf_buf_puts(&tmp, ".cformat-tmp");
+    tmp.init();
+    tmp.puts(path);
+    tmp.puts(".cformat-tmp");
     mode_t mode = (mode_t)0644;
     struct stat st;
     if (stat(path, &st) == 0)
@@ -210,7 +214,7 @@ static int cf_write_path_atomic(const char *path, const char *text, size_t len,
     FILE *fp = fopen(tmp.data, "wb");
     if (fp == (FILE *)0) {
         snprintf(err, errcap, "cannot write '%s': %s", path, strerror(errno));
-        cf_buf_free(&tmp);
+        tmp.drop();
         return -1;
     }
     size_t wrote = len > 0u ? fwrite(text, 1u, len, fp) : 0u;
@@ -222,7 +226,7 @@ static int cf_write_path_atomic(const char *path, const char *text, size_t len,
         snprintf(err, errcap, "cannot write '%s': %s", path,
                  strerror(saved != 0 ? saved : EIO));
         unlink(tmp.data);
-        cf_buf_free(&tmp);
+        tmp.drop();
         return -1;
     }
     if (chmod(tmp.data, mode) != 0) {
@@ -231,10 +235,10 @@ static int cf_write_path_atomic(const char *path, const char *text, size_t len,
     if (rename(tmp.data, path) != 0) {
         snprintf(err, errcap, "cannot replace '%s': %s", path, strerror(errno));
         unlink(tmp.data);
-        cf_buf_free(&tmp);
+        tmp.drop();
         return -1;
     }
-    cf_buf_free(&tmp);
+    tmp.drop();
     (void)plen;
     return 0;
 }

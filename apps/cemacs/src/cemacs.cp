@@ -289,10 +289,10 @@ int main(int argc, char **argv) {
             return 1;
         }
         Str out;
-        str_init(&out);
+        out.init();
         lisp_print_val(&out, v);
         printf("%s\n", out.data ? out.data : "nil");
-        str_free(&out);
+        out.drop();
         return 0;
     }
 

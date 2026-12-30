@@ -23,35 +23,35 @@ static int json_utf8_len(const unsigned char *p, int avail) {
 }
 
 static void json_escape_into(Sb *sb, const char *s, int len) {
-    sb_putc(sb, '"');
+    sb->putc('"');
     for (int i = 0; i < len; i++) {
         unsigned char c = (unsigned char)s[i];
-        if (c == '"') sb_puts(sb, "\\\"");
-        else if (c == '\\') sb_puts(sb, "\\\\");
-        else if (c == '\n') sb_puts(sb, "\\n");
-        else if (c == '\r') sb_puts(sb, "\\r");
-        else if (c == '\t') sb_puts(sb, "\\t");
-        else if (c < 0x20) sb_printf(sb, "\\u%04x", c);
+        if (c == '"') sb->puts("\\\"");
+        else if (c == '\\') sb->puts("\\\\");
+        else if (c == '\n') sb->puts("\\n");
+        else if (c == '\r') sb->puts("\\r");
+        else if (c == '\t') sb->puts("\\t");
+        else if (c < 0x20) sb->printf("\\u%04x", c);
         else if (c >= 0x80) {
             int n = json_utf8_len((const unsigned char *)s + i, len - i);
             if (n > 0) {
-                for (int k = 0; k < n; k++) sb_putc(sb, s[i + k]);
+                for (int k = 0; k < n; k++) sb->putc(s[i + k]);
                 i += n - 1;
             } else {
-                sb_printf(sb, "\\u%04x", (unsigned int)c);
+                sb->printf("\\u%04x", (unsigned int)c);
             }
-        } else sb_putc(sb, (char)c);
+        } else sb->putc((char)c);
     }
-    sb_putc(sb, '"');
+    sb->putc('"');
 }
 
 static void json_value_into(Sb *sb, Value v) {
-    if (v.t == TY_NULL) sb_puts(sb, "null");
-    else if (v.t == TY_BOOL) sb_puts(sb, v.i ? "true" : "false");
-    else if (v.t == TY_INT) sb_printf(sb, "%lld", (long long)v.i);
+    if (v.t == TY_NULL) sb->puts("null");
+    else if (v.t == TY_BOOL) sb->puts(v.i ? "true" : "false");
+    else if (v.t == TY_INT) sb->printf("%lld", (long long)v.i);
     else if (v.t == TY_DOUBLE) {
-        if (isnan(v.d) || isinf(v.d)) sb_puts(sb, "null");
-        else sb_printf(sb, "%.15g", v.d);
+        if (isnan(v.d) || isinf(v.d)) sb->puts("null");
+        else sb->printf("%.15g", v.d);
     } else json_escape_into(sb, v.s ? v.s : "", v.slen);
 }
 
@@ -61,75 +61,75 @@ static void csv_escape_into(Sb *sb, const char *s, int len) {
         if (s[i] == ',' || s[i] == '"' || s[i] == '\n' || s[i] == '\r') need = 1;
     }
     if (!need) {
-        sb_putn(sb, s, len);
+        sb->putn(s, len);
         return;
     }
-    sb_putc(sb, '"');
+    sb->putc('"');
     for (int i = 0; i < len; i++) {
-        if (s[i] == '"') sb_putc(sb, '"');
-        sb_putc(sb, s[i]);
+        if (s[i] == '"') sb->putc('"');
+        sb->putc(s[i]);
     }
-    sb_putc(sb, '"');
+    sb->putc('"');
 }
 
 static void print_csv_result(Table *t, int show_header, Sb *out) {
     if (show_header) {
         for (int c = 0; c < t->ncols; c++) {
-            if (c > 0) sb_putc(out, ',');
+            if (c > 0) out->putc(',');
             csv_escape_into(out, t->names[c], (int)strlen(t->names[c]));
         }
-        sb_putc(out, '\n');
+        out->putc('\n');
     }
     char num[64];
     for (int r = 0; r < t->nrows; r++) {
         for (int c = 0; c < t->ncols; c++) {
-            if (c > 0) sb_putc(out, ',');
+            if (c > 0) out->putc(',');
             Value v = col_get(&t->cols[c], r);
             if (v.t == TY_NULL) continue;
             if (v.t == TY_STR) {
                 csv_escape_into(out, v.s ? v.s : "", v.slen);
             } else {
                 const char *cs = val_to_cstr(&v, num, sizeof(num));
-                sb_puts(out, cs);
+                out->puts(cs);
             }
         }
-        sb_putc(out, '\n');
+        out->putc('\n');
     }
 }
 
 static void print_json_result(Table *t, Sb *out) {
-    sb_putc(out, '[');
+    out->putc('[');
     for (int r = 0; r < t->nrows; r++) {
-        if (r > 0) sb_putc(out, ',');
-        sb_putc(out, '{');
+        if (r > 0) out->putc(',');
+        out->putc('{');
         for (int c = 0; c < t->ncols; c++) {
-            if (c > 0) sb_putc(out, ',');
+            if (c > 0) out->putc(',');
             json_escape_into(out, t->names[c], (int)strlen(t->names[c]));
-            sb_putc(out, ':');
+            out->putc(':');
             json_value_into(out, col_get(&t->cols[c], r));
         }
-        sb_putc(out, '}');
+        out->putc('}');
     }
-    sb_puts(out, "]\n");
+    out->puts("]\n");
 }
 
 static void print_ndjson_result(Table *t, Sb *out) {
     for (int r = 0; r < t->nrows; r++) {
-        sb_putc(out, '{');
+        out->putc('{');
         for (int c = 0; c < t->ncols; c++) {
-            if (c > 0) sb_putc(out, ',');
+            if (c > 0) out->putc(',');
             json_escape_into(out, t->names[c], (int)strlen(t->names[c]));
-            sb_putc(out, ':');
+            out->putc(':');
             json_value_into(out, col_get(&t->cols[c], r));
         }
-        sb_putc(out, '}');
-        sb_putc(out, '\n');
+        out->putc('}');
+        out->putc('\n');
     }
 }
 
 static void cell_to_string(Value v, Sb *b) {
     if (v.t == TY_NULL) {
-        sb_puts(b, "NULL");
+        b->puts("NULL");
         return;
     }
     val_format(b, v);
@@ -143,7 +143,7 @@ static void print_table_result(Table *t, int show_header, Sb *out) {
         if (width[c] < 1) width[c] = 1;
     }
     Sb cell;
-    sb_init(&cell);
+    cell.init();
     for (int r = 0; r < t->nrows; r++) {
         for (int c = 0; c < ncols; c++) {
             cell.n = 0;
@@ -159,51 +159,51 @@ static void print_table_result(Table *t, int show_header, Sb *out) {
     /* header */
     if (show_header) {
         for (int c = 0; c < ncols; c++) {
-            if (c == 0) sb_putc(out, ' ');
-            else sb_puts(out, " | ");
+            if (c == 0) out->putc(' ');
+            else out->puts(" | ");
             int w = (int)strlen(t->names[c]);
             int pad = width[c] - w;
             int lpad = pad / 2;
             int rpad = pad - lpad;
-            for (int i = 0; i < lpad; i++) sb_putc(out, ' ');
-            sb_puts(out, t->names[c]);
-            for (int i = 0; i < rpad; i++) sb_putc(out, ' ');
+            for (int i = 0; i < lpad; i++) out->putc(' ');
+            out->puts(t->names[c]);
+            for (int i = 0; i < rpad; i++) out->putc(' ');
         }
-        if (ncols > 0) sb_putc(out, ' ');
-        sb_putc(out, '\n');
+        if (ncols > 0) out->putc(' ');
+        out->putc('\n');
         for (int c = 0; c < ncols; c++) {
-            if (c > 0) sb_putc(out, '+');
-            for (int i = 0; i < width[c] + 2; i++) sb_putc(out, '-');
+            if (c > 0) out->putc('+');
+            for (int i = 0; i < width[c] + 2; i++) out->putc('-');
         }
-        if (ncols > 0) sb_putc(out, '\n');
+        if (ncols > 0) out->putc('\n');
     }
     for (int r = 0; r < t->nrows; r++) {
         for (int c = 0; c < ncols; c++) {
-            if (c == 0) sb_putc(out, ' ');
-            else sb_puts(out, " | ");
+            if (c == 0) out->putc(' ');
+            else out->puts(" | ");
             cell.n = 0;
             cell_to_string(col_get(&t->cols[c], r), &cell);
             int w = utf8_count(cell.p ? cell.p : "", cell.n);
             int pad = width[c] - w;
             if (right[c]) {
-                for (int i = 0; i < pad; i++) sb_putc(out, ' ');
-                sb_putn(out, cell.p ? cell.p : "", cell.n);
+                for (int i = 0; i < pad; i++) out->putc(' ');
+                out->putn(cell.p ? cell.p : "", cell.n);
             } else {
-                sb_putn(out, cell.p ? cell.p : "", cell.n);
-                for (int i = 0; i < pad; i++) sb_putc(out, ' ');
+                out->putn(cell.p ? cell.p : "", cell.n);
+                for (int i = 0; i < pad; i++) out->putc(' ');
             }
         }
-        if (ncols > 0) sb_putc(out, ' ');
-        sb_putc(out, '\n');
+        if (ncols > 0) out->putc(' ');
+        out->putc('\n');
     }
     if (ncols > 0) {
-        sb_printf(out, "(%d row%s)\n", t->nrows, t->nrows == 1 ? "" : "s");
+        out->printf("(%d row%s)\n", t->nrows, t->nrows == 1 ? "" : "s");
     }
 }
 
 static void print_plan_text(PlanNode *plan, int analyze, Sb *out) {
-    if (analyze) sb_puts(out, "EXPLAIN ANALYZE\n");
-    else sb_puts(out, "EXPLAIN\n");
+    if (analyze) out->puts("EXPLAIN ANALYZE\n");
+    else out->puts("EXPLAIN\n");
     plan_print(plan, out, 0, analyze);
 }
 

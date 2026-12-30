@@ -239,7 +239,7 @@ static void test_html_export(void) {
     CeditBuf html;
     md_init(&doc);
     md_parse(&doc, src, strlen(src));
-    cb_init(&html);
+    html.init();
     md_write_html_document(&doc, "Test <Title>", 1, &html);
     check(buf_contains(&html, "<!DOCTYPE html>"), "html doctype");
     check(buf_contains(&html, "<title>Test &lt;Title&gt;</title>"),
@@ -264,11 +264,11 @@ static void test_html_export(void) {
           "html escapes raw markup");
     check(!buf_contains(&html, "<script>"), "html has no raw script tag");
     check(!buf_contains(&html, "class=\"light\""), "dark body class");
-    cb_free(&html);
-    cb_init(&html);
+    html.drop();
+    html.init();
     md_write_html_document(&doc, "Test", 0, &html);
     check(buf_contains(&html, "class=\"light\""), "light body class");
-    cb_free(&html);
+    html.drop();
     md_drop(&doc);
 }
 
@@ -287,18 +287,18 @@ static void test_untrusted_input(void) {
     size_t i;
     md_init(&doc);
     md_parse(&doc, weird, strlen(weird));
-    cb_init(&html);
+    html.init();
     md_write_html_document(&doc, "Weird", 1, &html);
     check(html.len > 0u, "weird input produces html");
-    cb_free(&html);
+    html.drop();
     md_drop(&doc);
     md_init(&doc);
     md_parse(&doc, empty, 0u);
     check(doc.nblocks == 0u, "empty input has no blocks");
-    cb_init(&html);
+    html.init();
     md_write_html_document(&doc, "Empty", 1, &html);
     check(buf_contains(&html, "<article"), "empty input exports");
-    cb_free(&html);
+    html.drop();
     md_drop(&doc);
     /* A giant paragraph and a giant line must parse and wrap without crash. */
     {
@@ -316,10 +316,10 @@ static void test_untrusted_input(void) {
         md_init(&doc);
         md_parse(&doc, big, 20000u);
         check(doc.nblocks >= 1u, "giant paragraph parses");
-        cb_init(&out);
+        out.init();
         md_write_html_document(&doc, "Big", 1, &out);
         check(out.len > 20000u, "giant html exports");
-        cb_free(&out);
+        out.drop();
         md_drop(&doc);
         free(big);
         (void)i;

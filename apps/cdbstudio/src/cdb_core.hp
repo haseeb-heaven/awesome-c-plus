@@ -19,7 +19,157 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
-#include "cdbstudio.h"
+#include <sqlite3.h>
+#include "cplus/cplus.h"
+
+#define CDB_VERSION "1.0.0"
+#define CDB_QUERY_ROW_LIMIT 200000
+#define CDB_BROWSE_ROW_LIMIT 5000
+#define CDB_HISTORY_KEEP 500
+#define CDB_PATH_MAX 1024
+
+/* ---------- Modern C+ types (classes, state + behaviour together) ---------- */
+
+
+/* ---------- growable byte buffer ---------- */
+
+class CdbBuf {
+    CPLUS_NULLABLE char *data;
+    size_t len;
+    size_t cap;
+
+    void init(void);
+    void drop(void);
+    int reserve(size_t extra);
+    int append(const char *s, size_t n);
+    int puts(const char *s);
+    int putc(char c);
+    CPLUS_NULLABLE char *take(void);
+};
+
+/* ---------- schema metadata ---------- */
+
+class CdbColumn {
+    CPLUS_NULLABLE char *name;
+    char type[32];
+    int notnull;
+    int pk;
+    CPLUS_NULLABLE char *dflt; /* NULL when the column has no default */
+};
+
+class CdbColumnList {
+    CPLUS_NULLABLE CdbColumn *items;
+    int count;
+
+    void drop(void);
+};
+
+class CdbTableInfo {
+    CPLUS_NULLABLE char *name;
+    char kind[16]; /* "table" or "view" */
+    long long rows; /* -1 when the row count could not be read */
+    int ncols;
+};
+
+class CdbTableList {
+    CPLUS_NULLABLE CdbTableInfo *items;
+    int count;
+
+    void drop(void);
+};
+
+/* ---------- result set ---------- */
+
+class CdbResult {
+    CPLUS_NULLABLE char **cols;          /* ncols column names */
+    CPLUS_NULLABLE char **cells;         /* nrows * ncols, owned (NULL for SQL NULL) */
+    CPLUS_NULLABLE unsigned char *nulls; /* nrows * ncols, 1 when the cell is SQL NULL */
+    CPLUS_NULLABLE long long *rowids;    /* nrows rowids when has_rowid (table browse) */
+    int ncols;
+    int nrows;
+    int cap_rows;
+    int has_rowid;
+    int truncated;
+    int rows_changed;
+    double elapsed_ms;
+
+    void clear(void);
+    int add_col(const char *name);
+    int add_row(void);
+    int to_csv(const char *path, char *err, size_t errlen);
+    int to_json(const char *path, char *err, size_t errlen);
+};
+
+/* ---------- connection ---------- */
+
+typedef enum { CDB_KIND_SQLITE = 0, CDB_KIND_CSV = 1 } CdbKind;
+
+class CdbConn {
+    CPLUS_NULLABLE sqlite3 *db;
+    CdbKind kind;
+    char path[CDB_PATH_MAX];
+    char table[256]; /* CSV connections: the single imported table name */
+    int dirty;       /* CSV connection has un-saved in-memory changes */
+    int read_only;
+
+    int open(const char *target, char *err, size_t errlen);
+    int open_ex(const char *target, int allow_create, char *err, size_t errlen);
+    void close(void);
+    int tables(CdbTableList *list, char *err, size_t errlen);
+    int table_columns(const char *table, CdbColumnList *cols, char *err,
+                      size_t errlen);
+    CPLUS_NULLABLE char *table_ddl(const char *table);
+    int query(const char *sql, CdbResult *res, char *err, size_t errlen);
+    int table_data(const char *table, CdbResult *res, char *err, size_t errlen);
+    int update_cell(const char *table, long long rowid, const char *col,
+                    const char *value, int is_null, char *err, size_t errlen);
+    int insert_row(const char *table, long long *new_rowid, char *err,
+                   size_t errlen);
+    int delete_row(const char *table, long long rowid, char *err, size_t errlen);
+    int import_csv(const char *csv_path, const char *table, long long *rows_in,
+                   char *err, size_t errlen);
+    int save_csv(char *err, size_t errlen);
+};
+
+/* ---------- query history ---------- */
+
+class CdbHistEntry {
+    CPLUS_NULLABLE char *sql;
+    CPLUS_NULLABLE char *ts;
+    int ok;
+    double ms;
+    int rows;
+};
+
+class CdbHistList {
+    CPLUS_NULLABLE CdbHistEntry *items;
+    int count;
+    int cap;
+
+    void drop(void);
+    int push(const char *ts, int ok, double ms, int rows, const char *sql);
+    int load(const char *path);
+};
+
+/* ---------- engine helpers (cdb_core.hp) ---------- */
+
+void cdb_table_name_from_path(const char *path, char *out, size_t outlen);
+
+/* ---------- history helpers (cdb_core.hp) ---------- */
+
+int cdb_history_path(char *out, size_t outlen, const char *override_path);
+int cdb_history_append(const char *path, const char *sql, int ok, double ms,
+                       int rows);
+int cdb_history_clear(const char *path);
+
+/* ---------- GUI API (cdb_gui.hp) ---------- */
+
+int cdb_run_gui(const char *db_path, const char *initial_sql, int tab,
+                int frames);
+int cdb_render_frame(const char *db_path, const char *initial_sql, int tab,
+                     const char *out_bmp, int scale);
+
+
 
 static const char *cdb_err_text(int e) {
     switch (e) {
@@ -58,57 +208,57 @@ static double cdb_now_ms(void) {
 
 /* ---------- dynamic buffer ---------- */
 
-void cdb_buf_init(CdbBuf *b) {
-    b->data = NULL;
-    b->len = 0;
-    b->cap = 0;
+void CdbBuf::init(void) {
+    this->data = NULL;
+    this->len = 0;
+    this->cap = 0;
 }
 
-void cdb_buf_free(CdbBuf *b) {
-    free(b->data);
-    b->data = NULL;
-    b->len = 0;
-    b->cap = 0;
+void CdbBuf::drop(void) {
+    free(this->data);
+    this->data = NULL;
+    this->len = 0;
+    this->cap = 0;
 }
 
-int cdb_buf_reserve(CdbBuf *b, size_t extra) {
-    size_t need = b->len + extra + 1;
-    if (need <= b->cap) return 1;
-    size_t cap = b->cap == 0 ? 256 : b->cap;
+int CdbBuf::reserve(size_t extra) {
+    size_t need = this->len + extra + 1;
+    if (need <= this->cap) return 1;
+    size_t cap = this->cap == 0 ? 256 : this->cap;
     while (cap < need) {
         if (cap > (size_t)-1 / 2) return 0;
         cap *= 2;
     }
-    char *nd = (char *)realloc(b->data, cap);
+    char *nd = (char *)realloc(this->data, cap);
     if (nd == NULL) return 0;
-    b->data = nd;
-    b->cap = cap;
-    if (b->len == 0) b->data[0] = '\0';
+    this->data = nd;
+    this->cap = cap;
+    if (this->len == 0) this->data[0] = '\0';
     return 1;
 }
 
-int cdb_buf_append(CdbBuf *b, const char *s, size_t n) {
-    if (!cdb_buf_reserve(b, n)) return 0;
-    if (n > 0) memcpy(b->data + b->len, s, n);
-    b->len += n;
-    b->data[b->len] = '\0';
+int CdbBuf::append(const char *s, size_t n) {
+    if (!this->reserve(n)) return 0;
+    if (n > 0) memcpy(this->data + this->len, s, n);
+    this->len += n;
+    this->data[this->len] = '\0';
     return 1;
 }
 
-int cdb_buf_puts(CdbBuf *b, const char *s) {
-    return cdb_buf_append(b, s, strlen(s));
+int CdbBuf::puts(const char *s) {
+    return this->append(s, strlen(s));
 }
 
-int cdb_buf_putc(CdbBuf *b, char c) {
-    return cdb_buf_append(b, &c, 1);
+int CdbBuf::putc(char c) {
+    return this->append(&c, 1);
 }
 
-char *cdb_buf_take(CdbBuf *b) {
-    if (b->data == NULL) return cdb_dup("");
-    char *d = b->data;
-    b->data = NULL;
-    b->len = 0;
-    b->cap = 0;
+char *CdbBuf::take(void) {
+    if (this->data == NULL) return cdb_dup("");
+    char *d = this->data;
+    this->data = NULL;
+    this->len = 0;
+    this->cap = 0;
     return d;
 }
 
@@ -158,12 +308,12 @@ static int cdb_is_number_literal(const char *s) {
 }
 
 static void cdb_quote_ident(CdbBuf *b, const char *name) {
-    cdb_buf_putc(b, '"');
+    b->putc('"');
     for (const char *p = name; *p != '\0'; p++) {
-        if (*p == '"') cdb_buf_putc(b, '"');
-        cdb_buf_putc(b, *p);
+        if (*p == '"') b->putc('"');
+        b->putc(*p);
     }
-    cdb_buf_putc(b, '"');
+    b->putc('"');
 }
 
 static int cdb_fwrite_all(FILE *f, const char *data, size_t len) {
@@ -206,12 +356,12 @@ static int cdb_read_file(const char *path, char **out, size_t *out_len,
         return 0;
     }
     CdbBuf b;
-    cdb_buf_init(&b);
+    b.init();
     char chunk[8192];
     int ok = 1;
     for (;;) {
         size_t n = fread(chunk, 1, sizeof(chunk), f);
-        if (n > 0 && !cdb_buf_append(&b, chunk, n)) {
+        if (n > 0 && !b.append(chunk, n)) {
             cdb_set_err(err, errlen, "out of memory reading %s", path);
             ok = 0;
             break;
@@ -226,13 +376,13 @@ static int cdb_read_file(const char *path, char **out, size_t *out_len,
     }
     fclose(f);
     if (!ok) {
-        cdb_buf_free(&b);
+        b.drop();
         return 0;
     }
     *out_len = b.len;
-    *out = cdb_buf_putc(&b, '\0') ? cdb_buf_take(&b) : NULL;
+    *out = b.putc('\0') ? b.take() : NULL;
     if (*out == NULL) {
-        cdb_buf_free(&b);
+        b.drop();
         cdb_set_err(err, errlen, "out of memory reading %s", path);
         return 0;
     }
@@ -286,14 +436,14 @@ static int cdb_csv_parse(const char *data, size_t len, char delim,
         int blank = 1;
         for (;;) {
             CdbBuf f;
-            cdb_buf_init(&f);
+            f.init();
             if (i < len && data[i] == '"') {
                 i++;
                 int closed = 0;
                 while (i < len) {
                     if (data[i] == '"') {
                         if (i + 1 < len && data[i + 1] == '"') {
-                            cdb_buf_putc(&f, '"');
+                            f.putc('"');
                             i += 2;
                         } else {
                             i++;
@@ -301,13 +451,13 @@ static int cdb_csv_parse(const char *data, size_t len, char delim,
                             break;
                         }
                     } else {
-                        cdb_buf_putc(&f, data[i]);
+                        f.putc(data[i]);
                         i++;
                     }
                 }
                 if (!closed) {
                     cdb_set_err(err, errlen, "unterminated quoted field on row %d", rows + 1);
-                    cdb_buf_free(&f);
+                    f.drop();
                     rc = 0;
                     break;
                 }
@@ -315,13 +465,13 @@ static int cdb_csv_parse(const char *data, size_t len, char delim,
                     cdb_set_err(err, errlen,
                                 "unexpected character '%c' after quoted field on row %d",
                                 data[i], rows + 1);
-                    cdb_buf_free(&f);
+                    f.drop();
                     rc = 0;
                     break;
                 }
             } else {
                 while (i < len && data[i] != delim && data[i] != '\n' && data[i] != '\r') {
-                    cdb_buf_putc(&f, data[i]);
+                    f.putc(data[i]);
                     i++;
                 }
             }
@@ -329,7 +479,7 @@ static int cdb_csv_parse(const char *data, size_t len, char delim,
                 int ncap = capf == 0 ? 16 : capf * 2;
                 char **nfp = (char **)realloc(flds, (size_t)ncap * sizeof(char *));
                 if (nfp == NULL) {
-                    cdb_buf_free(&f);
+                    f.drop();
                     cdb_set_err(err, errlen, "out of memory parsing CSV");
                     rc = 0;
                     break;
@@ -339,11 +489,11 @@ static int cdb_csv_parse(const char *data, size_t len, char delim,
             }
             if (f.len > 0) blank = 0;
             if (flds == NULL) {
-                cdb_buf_free(&f);
+                f.drop();
                 rc = 0;
                 break;
             }
-            flds[nf++] = cdb_buf_take(&f);
+            flds[nf++] = f.take();
             if (i < len && data[i] == delim) {
                 i++;
                 continue;
@@ -568,17 +718,17 @@ static int cdb_import_csv_text(CdbConn *c, const char *text, size_t len,
     }
     if (ok) {
         CdbBuf ddl;
-        cdb_buf_init(&ddl);
-        cdb_buf_puts(&ddl, "CREATE TABLE ");
+        ddl.init();
+        ddl.puts("CREATE TABLE ");
         cdb_quote_ident(&ddl, tname);
-        cdb_buf_puts(&ddl, " (");
+        ddl.puts(" (");
         for (int j = 0; j < ncols; j++) {
-            if (j > 0) cdb_buf_puts(&ddl, ", ");
+            if (j > 0) ddl.puts(", ");
             cdb_quote_ident(&ddl, names[j]);
-            cdb_buf_puts(&ddl, types[j] == 'I' ? " INTEGER" : (types[j] == 'R' ? " REAL" : " TEXT"));
+            ddl.puts(types[j] == 'I' ? " INTEGER" : (types[j] == 'R' ? " REAL" : " TEXT"));
         }
-        cdb_buf_puts(&ddl, ")");
-        char *ddl_txt = cdb_buf_take(&ddl);
+        ddl.puts(")");
+        char *ddl_txt = ddl.take();
         if (sqlite3_exec(c->db, ddl_txt, NULL, NULL, NULL) != SQLITE_OK) {
             cdb_set_err(err, errlen, "create table failed: %s", sqlite3_errmsg(c->db));
             ok = 0;
@@ -587,16 +737,16 @@ static int cdb_import_csv_text(CdbConn *c, const char *text, size_t len,
     }
     if (ok) {
         CdbBuf ins;
-        cdb_buf_init(&ins);
-        cdb_buf_puts(&ins, "INSERT INTO ");
+        ins.init();
+        ins.puts("INSERT INTO ");
         cdb_quote_ident(&ins, tname);
-        cdb_buf_puts(&ins, " VALUES (");
+        ins.puts(" VALUES (");
         for (int j = 0; j < ncols; j++) {
-            if (j > 0) cdb_buf_puts(&ins, ", ");
-            cdb_buf_putc(&ins, '?');
+            if (j > 0) ins.puts(", ");
+            ins.putc('?');
         }
-        cdb_buf_puts(&ins, ")");
-        char *ins_txt = cdb_buf_take(&ins);
+        ins.puts(")");
+        char *ins_txt = ins.take();
         sqlite3_exec(c->db, "BEGIN", NULL, NULL, NULL);
         CPLUS_NULLABLE sqlite3_stmt *st = NULL;
         if (sqlite3_prepare_v2(c->db, ins_txt, -1, &st, NULL) != SQLITE_OK) {
@@ -634,13 +784,12 @@ static int cdb_import_csv_text(CdbConn *c, const char *text, size_t len,
     return 0;
 }
 
-int cdb_import_csv(CdbConn *c, const char *csv_path, const char *table,
-                   long long *rows_in, char *err, size_t errlen) {
-    if (c == NULL || c->db == NULL) {
+int CdbConn::import_csv(const char *csv_path, const char *table, long long *rows_in, char *err, size_t errlen) {
+    if (this == NULL || this->db == NULL) {
         cdb_set_err(err, errlen, "not connected");
         return 0;
     }
-    if (c->read_only) {
+    if (this->read_only) {
         cdb_set_err(err, errlen, "database is read-only");
         return 0;
     }
@@ -652,27 +801,31 @@ int cdb_import_csv(CdbConn *c, const char *csv_path, const char *table,
         cdb_table_name_from_path(csv_path, derived, sizeof(derived));
         table = derived;
     }
-    int ok = cdb_import_csv_text(c, text, len, table, rows_in, err, errlen);
+    int ok = cdb_import_csv_text(this, text, len, table, rows_in, err, errlen);
     free(text);
-    if (ok && c->kind == CDB_KIND_SQLITE) c->dirty = 0;
+    if (ok && this->kind == CDB_KIND_SQLITE) this->dirty = 0;
     return ok;
 }
 
 /* ---------- connection ---------- */
 
-int cdb_open(CdbConn *c, const char *target, char *err, size_t errlen) {
-    return cdb_open_ex(c, target, 0, err, errlen);
+int CdbConn::open(const char *target, char *err, size_t errlen) {
+    return this->open_ex(target, 0, err, errlen);
 }
 
-int cdb_open_ex(CdbConn *c, const char *target, int allow_create, char *err,
-                size_t errlen) {
-    if (c == NULL) return 0;
-    memset(c, 0, sizeof(*c));
+int CdbConn::open_ex(const char *target, int allow_create, char *err, size_t errlen) {
+    if (this == NULL) return 0;
+    this->db = NULL;
+    this->kind = CDB_KIND_SQLITE;
+    this->path[0] = '\0';
+    this->table[0] = '\0';
+    this->dirty = 0;
+    this->read_only = 0;
     if (target == NULL || target[0] == '\0') {
         cdb_set_err(err, errlen, "no database path given");
         return 0;
     }
-    snprintf(c->path, sizeof(c->path), "%s", target);
+    snprintf(this->path, sizeof(this->path), "%s", target);
     const char *dot = strrchr(target, '.');
     int is_csv = dot != NULL && (strcasecmp(dot, ".csv") == 0 || strcasecmp(dot, ".tsv") == 0 ||
                                  strcasecmp(dot, ".tab") == 0);
@@ -681,30 +834,30 @@ int cdb_open_ex(CdbConn *c, const char *target, int allow_create, char *err,
             cdb_set_err(err, errlen, "cannot read CSV file %s: %s", target, cdb_err_text(errno));
             return 0;
         }
-        if (sqlite3_open(":memory:", &c->db) != SQLITE_OK) {
-            cdb_set_err(err, errlen, "cannot open in-memory database: %s", sqlite3_errmsg(c->db));
-            sqlite3_close(c->db);
-            c->db = NULL;
+        if (sqlite3_open(":memory:", &this->db) != SQLITE_OK) {
+            cdb_set_err(err, errlen, "cannot open in-memory database: %s", sqlite3_errmsg(this->db));
+            sqlite3_close(this->db);
+            this->db = NULL;
             return 0;
         }
-        c->kind = CDB_KIND_CSV;
-        cdb_table_name_from_path(target, c->table, sizeof(c->table));
+        this->kind = CDB_KIND_CSV;
+        cdb_table_name_from_path(target, this->table, sizeof(this->table));
         CPLUS_NULLABLE char *text = NULL;
         size_t len = 0;
         if (!cdb_read_file(target, &text, &len, err, errlen)) {
-            sqlite3_close(c->db);
-            c->db = NULL;
+            sqlite3_close(this->db);
+            this->db = NULL;
             return 0;
         }
         long long rows = 0;
-        int ok = cdb_import_csv_text(c, text, len, c->table, &rows, err, errlen);
+        int ok = cdb_import_csv_text(this, text, len, this->table, &rows, err, errlen);
         free(text);
         if (!ok) {
-            sqlite3_close(c->db);
-            c->db = NULL;
+            sqlite3_close(this->db);
+            this->db = NULL;
             return 0;
         }
-        c->dirty = 0;
+        this->dirty = 0;
         return 1;
     }
     int exists = strcmp(target, ":memory:") == 0 || access(target, F_OK) == 0;
@@ -713,51 +866,51 @@ int cdb_open_ex(CdbConn *c, const char *target, int allow_create, char *err,
         return 0;
     }
     int flags = SQLITE_OPEN_READWRITE | (allow_create ? SQLITE_OPEN_CREATE : 0);
-    int rc = sqlite3_open_v2(target, &c->db, flags, NULL);
+    int rc = sqlite3_open_v2(target, &this->db, flags, NULL);
     if (rc != SQLITE_OK) {
-        if (c->db != NULL) sqlite3_close(c->db);
-        c->db = NULL;
-        rc = sqlite3_open_v2(target, &c->db, SQLITE_OPEN_READONLY, NULL);
+        if (this->db != NULL) sqlite3_close(this->db);
+        this->db = NULL;
+        rc = sqlite3_open_v2(target, &this->db, SQLITE_OPEN_READONLY, NULL);
         if (rc != SQLITE_OK) {
             cdb_set_err(err, errlen, "cannot open database %s: %s", target,
-                        c->db != NULL ? sqlite3_errmsg(c->db) : "open failed");
-            if (c->db != NULL) sqlite3_close(c->db);
-            c->db = NULL;
+                        this->db != NULL ? sqlite3_errmsg(this->db) : "open failed");
+            if (this->db != NULL) sqlite3_close(this->db);
+            this->db = NULL;
             return 0;
         }
-        c->read_only = 1;
+        this->read_only = 1;
     }
-    c->kind = CDB_KIND_SQLITE;
+    this->kind = CDB_KIND_SQLITE;
     CPLUS_NULLABLE sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(c->db, "SELECT count(*) FROM sqlite_master", -1, &st, NULL) != SQLITE_OK) {
-        cdb_set_err(err, errlen, "%s is not a SQLite database (%s)", target, sqlite3_errmsg(c->db));
-        sqlite3_close(c->db);
-        c->db = NULL;
+    if (sqlite3_prepare_v2(this->db, "SELECT count(*) FROM sqlite_master", -1, &st, NULL) != SQLITE_OK) {
+        cdb_set_err(err, errlen, "%s is not a SQLite database (%s)", target, sqlite3_errmsg(this->db));
+        sqlite3_close(this->db);
+        this->db = NULL;
         return 0;
     }
     sqlite3_step(st);
     sqlite3_finalize(st);
-    sqlite3_busy_timeout(c->db, 2000);
+    sqlite3_busy_timeout(this->db, 2000);
     return 1;
 }
 
-void cdb_close(CdbConn *c) {
-    if (c == NULL) return;
-    if (c->db != NULL) {
-        sqlite3_close(c->db);
-        c->db = NULL;
+void CdbConn::close(void) {
+    if (this == NULL) return;
+    if (this->db != NULL) {
+        sqlite3_close(this->db);
+        this->db = NULL;
     }
-    c->dirty = 0;
+    this->dirty = 0;
 }
 
 /* ---------- catalogue ---------- */
 
 static int cdb_count_rows(CdbConn *c, const char *table, long long *out) {
     CdbBuf q;
-    cdb_buf_init(&q);
-    cdb_buf_puts(&q, "SELECT COUNT(*) FROM ");
+    q.init();
+    q.puts("SELECT COUNT(*) FROM ");
     cdb_quote_ident(&q, table);
-    char *sql = cdb_buf_take(&q);
+    char *sql = q.take();
     CPLUS_NULLABLE sqlite3_stmt *st = NULL;
     int ok = 0;
     if (sqlite3_prepare_v2(c->db, sql, -1, &st, NULL) == SQLITE_OK) {
@@ -773,11 +926,11 @@ static int cdb_count_rows(CdbConn *c, const char *table, long long *out) {
 
 static int cdb_count_columns(CdbConn *c, const char *table) {
     CdbBuf q;
-    cdb_buf_init(&q);
-    cdb_buf_puts(&q, "SELECT * FROM ");
+    q.init();
+    q.puts("SELECT * FROM ");
     cdb_quote_ident(&q, table);
-    cdb_buf_puts(&q, " LIMIT 0");
-    char *sql = cdb_buf_take(&q);
+    q.puts(" LIMIT 0");
+    char *sql = q.take();
     CPLUS_NULLABLE sqlite3_stmt *st = NULL;
     int n = -1;
     if (sqlite3_prepare_v2(c->db, sql, -1, &st, NULL) == SQLITE_OK) n = sqlite3_column_count(st);
@@ -786,19 +939,19 @@ static int cdb_count_columns(CdbConn *c, const char *table) {
     return n;
 }
 
-int cdb_tables(CdbConn *c, CdbTableList *list, char *err, size_t errlen) {
+int CdbConn::tables(CdbTableList *list, char *err, size_t errlen) {
     memset(list, 0, sizeof(*list));
-    if (c == NULL || c->db == NULL) {
+    if (this == NULL || this->db == NULL) {
         cdb_set_err(err, errlen, "not connected");
         return 0;
     }
     CPLUS_NULLABLE sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(c->db,
+    if (sqlite3_prepare_v2(this->db,
                            "SELECT name, type FROM sqlite_master "
                            "WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' "
                            "ORDER BY type ASC, name COLLATE NOCASE",
                            -1, &st, NULL) != SQLITE_OK) {
-        cdb_set_err(err, errlen, "%s", sqlite3_errmsg(c->db));
+        cdb_set_err(err, errlen, "%s", sqlite3_errmsg(this->db));
         return 0;
     }
     int cap = 0;
@@ -809,7 +962,7 @@ int cdb_tables(CdbConn *c, CdbTableList *list, char *err, size_t errlen) {
             CdbTableInfo *ni = (CdbTableInfo *)realloc(list->items, (size_t)ncap * sizeof(CdbTableInfo));
             if (ni == NULL) {
                 sqlite3_finalize(st);
-                cdb_tables_free(list);
+                list->drop();
                 cdb_set_err(err, errlen, "out of memory");
                 return 0;
             }
@@ -823,51 +976,50 @@ int cdb_tables(CdbConn *c, CdbTableList *list, char *err, size_t errlen) {
         ti->name = cdb_dup(nm != NULL ? (const char *)nm : "");
         snprintf(ti->kind, sizeof(ti->kind), "%s", ty != NULL ? (const char *)ty : "table");
         ti->rows = -1;
-        cdb_count_rows(c, ti->name, &ti->rows);
-        ti->ncols = cdb_count_columns(c, ti->name);
+        cdb_count_rows(this, ti->name, &ti->rows);
+        ti->ncols = cdb_count_columns(this, ti->name);
         list->count++;
     }
     int ok = rc == SQLITE_DONE;
-    if (!ok) cdb_set_err(err, errlen, "%s", sqlite3_errmsg(c->db));
+    if (!ok) cdb_set_err(err, errlen, "%s", sqlite3_errmsg(this->db));
     sqlite3_finalize(st);
     return ok;
 }
 
-void cdb_tables_free(CdbTableList *list) {
-    if (list == NULL) return;
-    for (int i = 0; i < list->count; i++) free(list->items[i].name);
-    free(list->items);
-    list->items = NULL;
-    list->count = 0;
+void CdbTableList::drop(void) {
+    if (this == NULL) return;
+    for (int i = 0; i < this->count; i++) free(this->items[i].name);
+    free(this->items);
+    this->items = NULL;
+    this->count = 0;
 }
 
-void cdb_columns_free(CdbColumnList *cols) {
-    if (cols == NULL) return;
-    for (int i = 0; i < cols->count; i++) {
-        free(cols->items[i].name);
-        free(cols->items[i].dflt);
+void CdbColumnList::drop(void) {
+    if (this == NULL) return;
+    for (int i = 0; i < this->count; i++) {
+        free(this->items[i].name);
+        free(this->items[i].dflt);
     }
-    free(cols->items);
-    cols->items = NULL;
-    cols->count = 0;
+    free(this->items);
+    this->items = NULL;
+    this->count = 0;
 }
 
-int cdb_table_columns(CdbConn *c, const char *table, CdbColumnList *cols,
-                      char *err, size_t errlen) {
+int CdbConn::table_columns(const char *table, CdbColumnList *cols, char *err, size_t errlen) {
     memset(cols, 0, sizeof(*cols));
-    if (c == NULL || c->db == NULL) {
+    if (this == NULL || this->db == NULL) {
         cdb_set_err(err, errlen, "not connected");
         return 0;
     }
     CdbBuf q;
-    cdb_buf_init(&q);
-    cdb_buf_puts(&q, "PRAGMA table_info(");
+    q.init();
+    q.puts("PRAGMA table_info(");
     cdb_quote_ident(&q, table);
-    cdb_buf_puts(&q, ")");
-    char *sql = cdb_buf_take(&q);
+    q.puts(")");
+    char *sql = q.take();
     CPLUS_NULLABLE sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(c->db, sql, -1, &st, NULL) != SQLITE_OK) {
-        cdb_set_err(err, errlen, "%s", sqlite3_errmsg(c->db));
+    if (sqlite3_prepare_v2(this->db, sql, -1, &st, NULL) != SQLITE_OK) {
+        cdb_set_err(err, errlen, "%s", sqlite3_errmsg(this->db));
         cdb_release_sql(sql);
         return 0;
     }
@@ -880,7 +1032,7 @@ int cdb_table_columns(CdbConn *c, const char *table, CdbColumnList *cols,
             CdbColumn *ni = (CdbColumn *)realloc(cols->items, (size_t)ncap * sizeof(CdbColumn));
             if (ni == NULL) {
                 sqlite3_finalize(st);
-                cdb_columns_free(cols);
+                cols->drop();
                 cdb_set_err(err, errlen, "out of memory");
                 return 0;
             }
@@ -900,7 +1052,7 @@ int cdb_table_columns(CdbConn *c, const char *table, CdbColumnList *cols,
         cols->count++;
     }
     int ok = rc == SQLITE_DONE;
-    if (!ok) cdb_set_err(err, errlen, "%s", sqlite3_errmsg(c->db));
+    if (!ok) cdb_set_err(err, errlen, "%s", sqlite3_errmsg(this->db));
     if (ok && cols->count == 0) {
         ok = 0;
         cdb_set_err(err, errlen, "no such table or view: %s", table);
@@ -909,10 +1061,10 @@ int cdb_table_columns(CdbConn *c, const char *table, CdbColumnList *cols,
     return ok;
 }
 
-char *cdb_table_ddl(CdbConn *c, const char *table) {
-    if (c == NULL || c->db == NULL) return NULL;
+char *CdbConn::table_ddl(const char *table) {
+    if (this == NULL || this->db == NULL) return NULL;
     CPLUS_NULLABLE sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(c->db, "SELECT sql FROM sqlite_master WHERE name = ?", -1, &st, NULL) != SQLITE_OK)
+    if (sqlite3_prepare_v2(this->db, "SELECT sql FROM sqlite_master WHERE name = ?", -1, &st, NULL) != SQLITE_OK)
         return NULL;
     sqlite3_bind_text(st, 1, table, -1, SQLITE_TRANSIENT);
     CPLUS_NULLABLE char *out = NULL;
@@ -926,61 +1078,70 @@ char *cdb_table_ddl(CdbConn *c, const char *table) {
 
 /* ---------- result sets ---------- */
 
-void cdb_result_free(CdbResult *res) {
-    if (res == NULL) return;
-    if (res->cells != NULL) {
-        for (int i = 0; i < res->nrows * res->ncols; i++) free(res->cells[i]);
+void CdbResult::clear(void) {
+    if (this == NULL) return;
+    if (this->cells != NULL) {
+        for (int i = 0; i < this->nrows * this->ncols; i++) free(this->cells[i]);
     }
-    if (res->cols != NULL) {
-        for (int i = 0; i < res->ncols; i++) free(res->cols[i]);
+    if (this->cols != NULL) {
+        for (int i = 0; i < this->ncols; i++) free(this->cols[i]);
     }
-    free(res->cells);
-    free(res->cols);
-    free(res->nulls);
-    free(res->rowids);
-    memset(res, 0, sizeof(*res));
+    free(this->cells);
+    free(this->cols);
+    free(this->nulls);
+    free(this->rowids);
+    this->cols = NULL;
+    this->cells = NULL;
+    this->nulls = NULL;
+    this->rowids = NULL;
+    this->ncols = 0;
+    this->nrows = 0;
+    this->cap_rows = 0;
+    this->has_rowid = 0;
+    this->truncated = 0;
+    this->rows_changed = 0;
+    this->elapsed_ms = 0.0;
 }
 
-static int cdb_result_add_col(CdbResult *res, const char *name) {
-    char **nc = (char **)realloc(res->cols, (size_t)(res->ncols + 1) * sizeof(char *));
+int CdbResult::add_col(const char *name) {
+    char **nc = (char **)realloc(this->cols, (size_t)(this->ncols + 1) * sizeof(char *));
     if (nc == NULL) return 0;
-    res->cols = nc;
-    res->cols[res->ncols] = cdb_dup(name != NULL ? name : "");
-    res->ncols++;
+    this->cols = nc;
+    this->cols[this->ncols] = cdb_dup(name != NULL ? name : "");
+    this->ncols++;
     return 1;
 }
 
-static int cdb_result_add_row(CdbResult *res) {
-    if (res->nrows == res->cap_rows) {
-        int ncap = res->cap_rows == 0 ? 16 : res->cap_rows * 2;
-        char **ncp = (char **)realloc(res->cells, (size_t)ncap * res->ncols * sizeof(char *));
+int CdbResult::add_row(void) {
+    if (this->nrows == this->cap_rows) {
+        int ncap = this->cap_rows == 0 ? 16 : this->cap_rows * 2;
+        char **ncp = (char **)realloc(this->cells, (size_t)ncap * this->ncols * sizeof(char *));
         if (ncp == NULL) return 0;
-        res->cells = ncp;
-        unsigned char *nn = (unsigned char *)realloc(res->nulls, (size_t)ncap * res->ncols);
+        this->cells = ncp;
+        unsigned char *nn = (unsigned char *)realloc(this->nulls, (size_t)ncap * this->ncols);
         if (nn == NULL) return 0;
-        res->nulls = nn;
-        long long *nr = (long long *)realloc(res->rowids, (size_t)ncap * sizeof(long long));
+        this->nulls = nn;
+        long long *nr = (long long *)realloc(this->rowids, (size_t)ncap * sizeof(long long));
         if (nr == NULL) return 0;
-        res->rowids = nr;
-        res->cap_rows = ncap;
+        this->rowids = nr;
+        this->cap_rows = ncap;
     }
-    int base = res->nrows * res->ncols;
-    for (int i = 0; i < res->ncols; i++) {
-        res->cells[base + i] = NULL;
-        res->nulls[base + i] = 0;
+    int base = this->nrows * this->ncols;
+    for (int i = 0; i < this->ncols; i++) {
+        this->cells[base + i] = NULL;
+        this->nulls[base + i] = 0;
     }
-    res->rowids[res->nrows] = 0;
-    res->nrows++;
+    this->rowids[this->nrows] = 0;
+    this->nrows++;
     return 1;
 }
 
 /* ---------- queries ---------- */
 
-int cdb_query(CdbConn *c, const char *sql, CdbResult *res, char *err,
-              size_t errlen) {
+int CdbConn::query(const char *sql, CdbResult *res, char *err, size_t errlen) {
     if (res == NULL) return 0;
     memset(res, 0, sizeof(*res));
-    if (c == NULL || c->db == NULL) {
+    if (this == NULL || this->db == NULL) {
         cdb_set_err(err, errlen, "not connected to a database");
         return 0;
     }
@@ -1000,8 +1161,8 @@ int cdb_query(CdbConn *c, const char *sql, CdbResult *res, char *err,
         if (*tail == '\0') break;
         CPLUS_NULLABLE sqlite3_stmt *st = NULL;
         CPLUS_NULLABLE const char *next = NULL;
-        if (sqlite3_prepare_v2(c->db, tail, -1, &st, &next) != SQLITE_OK) {
-            cdb_set_err(err, errlen, "%s", sqlite3_errmsg(c->db));
+        if (sqlite3_prepare_v2(this->db, tail, -1, &st, &next) != SQLITE_OK) {
+            cdb_set_err(err, errlen, "%s", sqlite3_errmsg(this->db));
             ok = 0;
             break;
         }
@@ -1011,9 +1172,9 @@ int cdb_query(CdbConn *c, const char *sql, CdbResult *res, char *err,
         }
         int ncol = sqlite3_column_count(st);
         if (ncol > 0) {
-            cdb_result_free(res);
+            res->clear();
             for (int i = 0; i < ncol; i++) {
-                if (!cdb_result_add_col(res, sqlite3_column_name(st, i))) {
+                if (!res->add_col(sqlite3_column_name(st, i))) {
                     cdb_set_err(err, errlen, "out of memory");
                     ok = 0;
                     break;
@@ -1025,7 +1186,7 @@ int cdb_query(CdbConn *c, const char *sql, CdbResult *res, char *err,
                     res->truncated = 1;
                     break;
                 }
-                if (!cdb_result_add_row(res)) {
+                if (!res->add_row()) {
                     cdb_set_err(err, errlen, "out of memory");
                     ok = 0;
                     break;
@@ -1041,7 +1202,7 @@ int cdb_query(CdbConn *c, const char *sql, CdbResult *res, char *err,
                 }
             }
             if (ok && rc != SQLITE_ROW && rc != SQLITE_DONE) {
-                cdb_set_err(err, errlen, "%s", sqlite3_errmsg(c->db));
+                cdb_set_err(err, errlen, "%s", sqlite3_errmsg(this->db));
                 ok = 0;
             }
             touched = 1;
@@ -1050,10 +1211,10 @@ int cdb_query(CdbConn *c, const char *sql, CdbResult *res, char *err,
             while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
             }
             if (rc != SQLITE_DONE) {
-                cdb_set_err(err, errlen, "%s", sqlite3_errmsg(c->db));
+                cdb_set_err(err, errlen, "%s", sqlite3_errmsg(this->db));
                 ok = 0;
             } else {
-                int ch = sqlite3_changes(c->db);
+                int ch = sqlite3_changes(this->db);
                 changed_total += ch;
                 if (ch > 0) touched = 1;
                 const char *tt = sql ? sql : "";
@@ -1067,42 +1228,41 @@ int cdb_query(CdbConn *c, const char *sql, CdbResult *res, char *err,
         if (next == NULL || next <= tail) break;
         tail = next;
     }
-    if (!ok) cdb_result_free(res);
+    if (!ok) res->clear();
     res->rows_changed = changed_total;
     res->elapsed_ms = cdb_now_ms() - t0;
-    if (ok && touched && c->kind == CDB_KIND_CSV) c->dirty = 1;
+    if (ok && touched && this->kind == CDB_KIND_CSV) this->dirty = 1;
     return ok;
 }
 
 /* Browse a table with its rowids (needed for cell editing). Falls back to a
  * plain result without rowids for views and WITHOUT ROWID tables. */
-int cdb_table_data(CdbConn *c, const char *table, CdbResult *res, char *err,
-                   size_t errlen) {
+int CdbConn::table_data(const char *table, CdbResult *res, char *err, size_t errlen) {
     if (res == NULL) return 0;
     memset(res, 0, sizeof(*res));
-    if (c == NULL || c->db == NULL) {
+    if (this == NULL || this->db == NULL) {
         cdb_set_err(err, errlen, "not connected to a database");
         return 0;
     }
     double t0 = cdb_now_ms();
     CdbBuf q;
-    cdb_buf_init(&q);
-    cdb_buf_puts(&q, "SELECT rowid, * FROM ");
+    q.init();
+    q.puts("SELECT rowid, * FROM ");
     cdb_quote_ident(&q, table);
-    char *sql = cdb_buf_take(&q);
+    char *sql = q.take();
     CPLUS_NULLABLE sqlite3_stmt *st = NULL;
     int has_rowid = 1;
-    if (sqlite3_prepare_v2(c->db, sql, -1, &st, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(this->db, sql, -1, &st, NULL) != SQLITE_OK) {
         has_rowid = 0;
         cdb_release_sql(sql);
-        cdb_buf_init(&q);
-        cdb_buf_puts(&q, "SELECT * FROM ");
+        q.init();
+        q.puts("SELECT * FROM ");
         cdb_quote_ident(&q, table);
-        sql = cdb_buf_take(&q);
-        int rc = sqlite3_prepare_v2(c->db, sql, -1, &st, NULL);
+        sql = q.take();
+        int rc = sqlite3_prepare_v2(this->db, sql, -1, &st, NULL);
         cdb_release_sql(sql);
         if (rc != SQLITE_OK) {
-            cdb_set_err(err, errlen, "%s", sqlite3_errmsg(c->db));
+            cdb_set_err(err, errlen, "%s", sqlite3_errmsg(this->db));
             return 0;
         }
     } else {
@@ -1118,9 +1278,9 @@ int cdb_table_data(CdbConn *c, const char *table, CdbResult *res, char *err,
     if (has_rowid) {
         /* skip the synthetic rowid column, keep the real columns */
         for (int i = 1; i < ncol; i++) {
-            if (!cdb_result_add_col(res, sqlite3_column_name(st, i))) {
+            if (!res->add_col(sqlite3_column_name(st, i))) {
                 sqlite3_finalize(st);
-                cdb_result_free(res);
+                res->clear();
                 cdb_set_err(err, errlen, "out of memory");
                 return 0;
             }
@@ -1128,9 +1288,9 @@ int cdb_table_data(CdbConn *c, const char *table, CdbResult *res, char *err,
         first = 1;
     } else {
         for (int i = 0; i < ncol; i++) {
-            if (!cdb_result_add_col(res, sqlite3_column_name(st, i))) {
+            if (!res->add_col(sqlite3_column_name(st, i))) {
                 sqlite3_finalize(st);
-                cdb_result_free(res);
+                res->clear();
                 cdb_set_err(err, errlen, "out of memory");
                 return 0;
             }
@@ -1143,7 +1303,7 @@ int cdb_table_data(CdbConn *c, const char *table, CdbResult *res, char *err,
             res->truncated = 1;
             break;
         }
-        if (!cdb_result_add_row(res)) {
+        if (!res->add_row()) {
             cdb_set_err(err, errlen, "out of memory");
             ok = 0;
             break;
@@ -1160,11 +1320,11 @@ int cdb_table_data(CdbConn *c, const char *table, CdbResult *res, char *err,
         }
     }
     if (ok && rc != SQLITE_ROW && rc != SQLITE_DONE) {
-        cdb_set_err(err, errlen, "%s", sqlite3_errmsg(c->db));
+        cdb_set_err(err, errlen, "%s", sqlite3_errmsg(this->db));
         ok = 0;
     }
     sqlite3_finalize(st);
-    if (!ok) cdb_result_free(res);
+    if (!ok) res->clear();
     res->has_rowid = has_rowid;
     res->elapsed_ms = cdb_now_ms() - t0;
     return ok;
@@ -1172,40 +1332,38 @@ int cdb_table_data(CdbConn *c, const char *table, CdbResult *res, char *err,
 
 /* ---------- row editing ---------- */
 
-int cdb_update_cell(CdbConn *c, const char *table, long long rowid,
-                    const char *col, const char *value, int is_null, char *err,
-                    size_t errlen) {
-    if (c == NULL || c->db == NULL) {
+int CdbConn::update_cell(const char *table, long long rowid, const char *col, const char *value, int is_null, char *err, size_t errlen) {
+    if (this == NULL || this->db == NULL) {
         cdb_set_err(err, errlen, "not connected");
         return 0;
     }
-    if (c->read_only) {
+    if (this->read_only) {
         cdb_set_err(err, errlen, "database is read-only");
         return 0;
     }
     CdbBuf q;
-    cdb_buf_init(&q);
-    cdb_buf_puts(&q, "UPDATE ");
+    q.init();
+    q.puts("UPDATE ");
     cdb_quote_ident(&q, table);
-    cdb_buf_puts(&q, " SET ");
+    q.puts(" SET ");
     cdb_quote_ident(&q, col);
-    cdb_buf_puts(&q, " = ? WHERE rowid = ?");
-    char *sql = cdb_buf_take(&q);
+    q.puts(" = ? WHERE rowid = ?");
+    char *sql = q.take();
     CPLUS_NULLABLE sqlite3_stmt *st = NULL;
     int ok = 0;
-    if (sqlite3_prepare_v2(c->db, sql, -1, &st, NULL) != SQLITE_OK) {
-        cdb_set_err(err, errlen, "%s", sqlite3_errmsg(c->db));
+    if (sqlite3_prepare_v2(this->db, sql, -1, &st, NULL) != SQLITE_OK) {
+        cdb_set_err(err, errlen, "%s", sqlite3_errmsg(this->db));
     } else {
         if (is_null) sqlite3_bind_null(st, 1);
         else sqlite3_bind_text(st, 1, value != NULL ? value : "", -1, SQLITE_TRANSIENT);
         sqlite3_bind_int64(st, 2, rowid);
         if (sqlite3_step(st) != SQLITE_DONE) {
-            cdb_set_err(err, errlen, "%s", sqlite3_errmsg(c->db));
-        } else if (sqlite3_changes(c->db) == 0) {
+            cdb_set_err(err, errlen, "%s", sqlite3_errmsg(this->db));
+        } else if (sqlite3_changes(this->db) == 0) {
             cdb_set_err(err, errlen, "no row with rowid %lld in %s", rowid, table);
         } else {
             ok = 1;
-            if (c->kind == CDB_KIND_CSV) c->dirty = 1;
+            if (this->kind == CDB_KIND_CSV) this->dirty = 1;
         }
         sqlite3_finalize(st);
     }
@@ -1213,65 +1371,63 @@ int cdb_update_cell(CdbConn *c, const char *table, long long rowid,
     return ok;
 }
 
-int cdb_insert_row(CdbConn *c, const char *table, long long *new_rowid,
-                   char *err, size_t errlen) {
-    if (c == NULL || c->db == NULL) {
+int CdbConn::insert_row(const char *table, long long *new_rowid, char *err, size_t errlen) {
+    if (this == NULL || this->db == NULL) {
         cdb_set_err(err, errlen, "not connected");
         return 0;
     }
-    if (c->read_only) {
+    if (this->read_only) {
         cdb_set_err(err, errlen, "database is read-only");
         return 0;
     }
     CdbBuf q;
-    cdb_buf_init(&q);
-    cdb_buf_puts(&q, "INSERT INTO ");
+    q.init();
+    q.puts("INSERT INTO ");
     cdb_quote_ident(&q, table);
-    cdb_buf_puts(&q, " DEFAULT VALUES");
-    char *sql = cdb_buf_take(&q);
+    q.puts(" DEFAULT VALUES");
+    char *sql = q.take();
     CPLUS_NULLABLE char *msg = NULL;
     int ok = 0;
-    if (sqlite3_exec(c->db, sql, NULL, NULL, &msg) != SQLITE_OK) {
-        cdb_set_err(err, errlen, "%s", msg != NULL ? msg : sqlite3_errmsg(c->db));
+    if (sqlite3_exec(this->db, sql, NULL, NULL, &msg) != SQLITE_OK) {
+        cdb_set_err(err, errlen, "%s", msg != NULL ? msg : sqlite3_errmsg(this->db));
         if (msg != NULL) sqlite3_free(msg);
     } else {
         ok = 1;
-        if (new_rowid != NULL) *new_rowid = sqlite3_last_insert_rowid(c->db);
-        if (c->kind == CDB_KIND_CSV) c->dirty = 1;
+        if (new_rowid != NULL) *new_rowid = sqlite3_last_insert_rowid(this->db);
+        if (this->kind == CDB_KIND_CSV) this->dirty = 1;
     }
     cdb_release_sql(sql);
     return ok;
 }
 
-int cdb_delete_row(CdbConn *c, const char *table, long long rowid, char *err,
-                   size_t errlen) {
-    if (c == NULL || c->db == NULL) {
+int CdbConn::delete_row(const char *table, long long rowid, char *err, size_t errlen) {
+    if (this == NULL || this->db == NULL) {
         cdb_set_err(err, errlen, "not connected");
         return 0;
     }
-    if (c->read_only) {
+    if (this->read_only) {
         cdb_set_err(err, errlen, "database is read-only");
         return 0;
     }
     CdbBuf q;
-    cdb_buf_init(&q);
-    cdb_buf_puts(&q, "DELETE FROM ");
+    q.init();
+    q.puts("DELETE FROM ");
     cdb_quote_ident(&q, table);
-    cdb_buf_puts(&q, " WHERE rowid = ?");
-    char *sql = cdb_buf_take(&q);
+    q.puts(" WHERE rowid = ?");
+    char *sql = q.take();
     CPLUS_NULLABLE sqlite3_stmt *st = NULL;
     int ok = 0;
-    if (sqlite3_prepare_v2(c->db, sql, -1, &st, NULL) != SQLITE_OK) {
-        cdb_set_err(err, errlen, "%s", sqlite3_errmsg(c->db));
+    if (sqlite3_prepare_v2(this->db, sql, -1, &st, NULL) != SQLITE_OK) {
+        cdb_set_err(err, errlen, "%s", sqlite3_errmsg(this->db));
     } else {
         sqlite3_bind_int64(st, 1, rowid);
         if (sqlite3_step(st) != SQLITE_DONE) {
-            cdb_set_err(err, errlen, "%s", sqlite3_errmsg(c->db));
-        } else if (sqlite3_changes(c->db) == 0) {
+            cdb_set_err(err, errlen, "%s", sqlite3_errmsg(this->db));
+        } else if (sqlite3_changes(this->db) == 0) {
             cdb_set_err(err, errlen, "no row with rowid %lld in %s", rowid, table);
         } else {
             ok = 1;
-            if (c->kind == CDB_KIND_CSV) c->dirty = 1;
+            if (this->kind == CDB_KIND_CSV) this->dirty = 1;
         }
         sqlite3_finalize(st);
     }
@@ -1290,123 +1446,121 @@ static void cdb_csv_escape_field(CdbBuf *b, const char *s, char delim) {
         }
     }
     if (!need) {
-        cdb_buf_puts(b, s);
+        b->puts(s);
         return;
     }
-    cdb_buf_putc(b, '"');
+    b->putc('"');
     for (const char *p = s; *p != '\0'; p++) {
-        if (*p == '"') cdb_buf_putc(b, '"');
-        cdb_buf_putc(b, *p);
+        if (*p == '"') b->putc('"');
+        b->putc(*p);
     }
-    cdb_buf_putc(b, '"');
+    b->putc('"');
 }
 
 static void cdb_csv_build(const CdbResult *res, CdbBuf *b) {
     for (int i = 0; i < res->ncols; i++) {
-        if (i > 0) cdb_buf_putc(b, ',');
+        if (i > 0) b->putc(',');
         cdb_csv_escape_field(b, res->cols[i], ',');
     }
-    cdb_buf_putc(b, '\n');
+    b->putc('\n');
     for (int r = 0; r < res->nrows; r++) {
         for (int i = 0; i < res->ncols; i++) {
-            if (i > 0) cdb_buf_putc(b, ',');
+            if (i > 0) b->putc(',');
             int idx = r * res->ncols + i;
             if (!res->nulls[idx] && res->cells[idx] != NULL)
                 cdb_csv_escape_field(b, res->cells[idx], ',');
         }
-        cdb_buf_putc(b, '\n');
+        b->putc('\n');
     }
 }
 
-int cdb_result_to_csv(const CdbResult *res, const char *path, char *err,
-                      size_t errlen) {
+int CdbResult::to_csv(const char *path, char *err, size_t errlen) {
     CdbBuf b;
-    cdb_buf_init(&b);
-    cdb_csv_build(res, &b);
+    b.init();
+    cdb_csv_build(this, &b);
     int ok = cdb_write_file(path, b.data != NULL ? b.data : "", b.len, err, errlen);
-    cdb_buf_free(&b);
+    b.drop();
     return ok;
 }
 
 static void cdb_json_escape(CdbBuf *b, const char *s) {
-    cdb_buf_putc(b, '"');
+    b->putc('"');
     for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; p++) {
         switch (*p) {
-            case '"': cdb_buf_puts(b, "\\\""); break;
-            case '\\': cdb_buf_puts(b, "\\\\"); break;
-            case '\n': cdb_buf_puts(b, "\\n"); break;
-            case '\r': cdb_buf_puts(b, "\\r"); break;
-            case '\t': cdb_buf_puts(b, "\\t"); break;
-            case '\b': cdb_buf_puts(b, "\\b"); break;
-            case '\f': cdb_buf_puts(b, "\\f"); break;
+            case '"': b->puts("\\\""); break;
+            case '\\': b->puts("\\\\"); break;
+            case '\n': b->puts("\\n"); break;
+            case '\r': b->puts("\\r"); break;
+            case '\t': b->puts("\\t"); break;
+            case '\b': b->puts("\\b"); break;
+            case '\f': b->puts("\\f"); break;
             default:
                 if (*p < 0x20) {
                     char tmp[8];
                     snprintf(tmp, sizeof(tmp), "\\u%04x", (unsigned)*p);
-                    cdb_buf_puts(b, tmp);
+                    b->puts(tmp);
                 } else {
-                    cdb_buf_putc(b, (char)*p);
+                    b->putc((char)*p);
                 }
         }
     }
-    cdb_buf_putc(b, '"');
+    b->putc('"');
 }
 
 static void cdb_json_build(const CdbResult *res, CdbBuf *b) {
-    cdb_buf_puts(b, "[\n");
+    b->puts("[\n");
     for (int r = 0; r < res->nrows; r++) {
-        cdb_buf_puts(b, "  {");
+        b->puts("  {");
         for (int i = 0; i < res->ncols; i++) {
-            if (i > 0) cdb_buf_puts(b, ", ");
+            if (i > 0) b->puts(", ");
             cdb_json_escape(b, res->cols[i]);
-            cdb_buf_puts(b, ": ");
+            b->puts(": ");
             int idx = r * res->ncols + i;
             if (res->nulls[idx] || res->cells[idx] == NULL) {
-                cdb_buf_puts(b, "null");
+                b->puts("null");
             } else if (cdb_is_number_literal(res->cells[idx])) {
-                cdb_buf_puts(b, res->cells[idx]);
+                b->puts(res->cells[idx]);
             } else {
                 cdb_json_escape(b, res->cells[idx]);
             }
         }
-        cdb_buf_puts(b, r + 1 < res->nrows ? "},\n" : "}\n");
+        b->puts(r + 1 < res->nrows ? "},\n" : "}\n");
     }
-    cdb_buf_puts(b, "]\n");
+    b->puts("]\n");
 }
 
-int cdb_result_to_json(const CdbResult *res, const char *path, char *err,
-                       size_t errlen) {
+int CdbResult::to_json(const char *path, char *err, size_t errlen) {
     CdbBuf b;
-    cdb_buf_init(&b);
-    cdb_json_build(res, &b);
+    b.init();
+    cdb_json_build(this, &b);
     int ok = cdb_write_file(path, b.data != NULL ? b.data : "", b.len, err, errlen);
-    cdb_buf_free(&b);
+    b.drop();
     return ok;
 }
 
-int cdb_save_csv(CdbConn *c, char *err, size_t errlen) {
-    if (c == NULL || c->db == NULL) {
+int CdbConn::save_csv(char *err, size_t errlen) {
+    if (this == NULL || this->db == NULL) {
         cdb_set_err(err, errlen, "not connected");
         return 0;
     }
-    if (c->kind != CDB_KIND_CSV) {
+    if (this->kind != CDB_KIND_CSV) {
         cdb_set_err(err, errlen, "save is only for CSV connections");
         return 0;
     }
     CdbBuf q;
-    cdb_buf_init(&q);
-    cdb_buf_puts(&q, "SELECT * FROM ");
-    cdb_quote_ident(&q, c->table);
-    char *sql = cdb_buf_take(&q);
+    q.init();
+    q.puts("SELECT * FROM ");
+    cdb_quote_ident(&q, this->table);
+    char *sql = q.take();
     CdbResult res;
-    int ok = cdb_query(c, sql, &res, err, errlen);
+    int ok = this->query(sql, &res, err, errlen);
     cdb_release_sql(sql);
     if (!ok) return 0;
     char tmp[CDB_PATH_MAX];
-    snprintf(tmp, sizeof(tmp), "%s", c->path);
-    ok = cdb_result_to_csv(&res, tmp, err, errlen);
-    cdb_result_free(&res);
-    if (ok) c->dirty = 0;
+    snprintf(tmp, sizeof(tmp), "%s", this->path);
+    ok = res.to_csv(tmp, err, errlen);
+    res.clear();
+    if (ok) this->dirty = 0;
     return ok;
 }
 
@@ -1434,65 +1588,64 @@ int cdb_history_path(char *out, size_t outlen, const char *override_path) {
 static void cdb_hist_escape(CdbBuf *b, const char *s) {
     for (const char *p = s; *p != '\0'; p++) {
         switch (*p) {
-            case '\\': cdb_buf_puts(b, "\\\\"); break;
-            case '\t': cdb_buf_puts(b, "\\t"); break;
-            case '\n': cdb_buf_puts(b, "\\n"); break;
-            case '\r': cdb_buf_puts(b, "\\r"); break;
-            default: cdb_buf_putc(b, *p);
+            case '\\': b->puts("\\\\"); break;
+            case '\t': b->puts("\\t"); break;
+            case '\n': b->puts("\\n"); break;
+            case '\r': b->puts("\\r"); break;
+            default: b->putc(*p);
         }
     }
 }
 
 static char *cdb_hist_unescape(const char *s, size_t n) {
     CdbBuf b;
-    cdb_buf_init(&b);
+    b.init();
     for (size_t i = 0; i < n; i++) {
         if (s[i] == '\\' && i + 1 < n) {
             i++;
-            if (s[i] == 't') cdb_buf_putc(&b, '\t');
-            else if (s[i] == 'n') cdb_buf_putc(&b, '\n');
-            else if (s[i] == 'r') cdb_buf_putc(&b, '\r');
-            else cdb_buf_putc(&b, s[i]);
+            if (s[i] == 't') b.putc('\t');
+            else if (s[i] == 'n') b.putc('\n');
+            else if (s[i] == 'r') b.putc('\r');
+            else b.putc(s[i]);
         } else {
-            cdb_buf_putc(&b, s[i]);
+            b.putc(s[i]);
         }
     }
-    return cdb_buf_take(&b);
+    return b.take();
 }
 
-void cdb_history_free(CdbHistList *list) {
-    if (list == NULL) return;
-    for (int i = 0; i < list->count; i++) {
-        free(list->items[i].sql);
-        free(list->items[i].ts);
+void CdbHistList::drop(void) {
+    if (this == NULL) return;
+    for (int i = 0; i < this->count; i++) {
+        free(this->items[i].sql);
+        free(this->items[i].ts);
     }
-    free(list->items);
-    list->items = NULL;
-    list->count = 0;
-    list->cap = 0;
+    free(this->items);
+    this->items = NULL;
+    this->count = 0;
+    this->cap = 0;
 }
 
-static int cdb_history_push(CdbHistList *list, const char *ts, int ok, double ms,
-                            int rows, const char *sql) {
-    if (list->count == list->cap) {
-        int ncap = list->cap == 0 ? 64 : list->cap * 2;
-        CdbHistEntry *ni = (CdbHistEntry *)realloc(list->items, (size_t)ncap * sizeof(CdbHistEntry));
+int CdbHistList::push(const char *ts, int ok, double ms, int rows, const char *sql) {
+    if (this->count == this->cap) {
+        int ncap = this->cap == 0 ? 64 : this->cap * 2;
+        CdbHistEntry *ni = (CdbHistEntry *)realloc(this->items, (size_t)ncap * sizeof(CdbHistEntry));
         if (ni == NULL) return 0;
-        list->items = ni;
-        list->cap = ncap;
+        this->items = ni;
+        this->cap = ncap;
     }
-    CdbHistEntry *e = &list->items[list->count];
+    CdbHistEntry *e = &this->items[this->count];
     e->ts = cdb_dup(ts);
     e->sql = cdb_dup(sql);
     e->ok = ok;
     e->ms = ms;
     e->rows = rows;
-    list->count++;
+    this->count++;
     return 1;
 }
 
-int cdb_history_load(const char *path, CdbHistList *list) {
-    memset(list, 0, sizeof(*list));
+int CdbHistList::load(const char *path) {
+    memset(this, 0, sizeof(CdbHistList));
     FILE *f = fopen(path, "rb");
     if (f == NULL) return 1; /* no history yet */
     char line[16384];
@@ -1519,21 +1672,21 @@ int cdb_history_load(const char *path, CdbHistList *list) {
         double ms = atof(tabs[1] + 1);
         int rows = atoi(tabs[2] + 1);
         char *sql = cdb_hist_unescape(tabs[3] + 1, len - (size_t)(tabs[3] + 1 - line));
-        if (!cdb_history_push(list, ts, ok, ms, rows, sql)) {
+        if (!this->push(ts, ok, ms, rows, sql)) {
             cdb_release_sql(sql);
             break;
         }
         cdb_release_sql(sql);
     }
     fclose(f);
-    if (list->count > CDB_HISTORY_KEEP) {
-        int drop = list->count - CDB_HISTORY_KEEP;
+    if (this->count > CDB_HISTORY_KEEP) {
+        int drop = this->count - CDB_HISTORY_KEEP;
         for (int i = 0; i < drop; i++) {
-            free(list->items[i].sql);
-            free(list->items[i].ts);
+            free(this->items[i].sql);
+            free(this->items[i].ts);
         }
-        memmove(list->items, list->items + drop, (size_t)(list->count - drop) * sizeof(CdbHistEntry));
-        list->count -= drop;
+        memmove(this->items, this->items + drop, (size_t)(this->count - drop) * sizeof(CdbHistEntry));
+        this->count -= drop;
     }
     return 1;
 }
@@ -1546,22 +1699,22 @@ int cdb_history_append(const char *path, const char *sql, int ok, double ms,
     char ts[48];
     strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tmv);
     CdbBuf line;
-    cdb_buf_init(&line);
-    cdb_buf_puts(&line, ts);
+    line.init();
+    line.puts(ts);
     char nums[96];
     snprintf(nums, sizeof(nums), "\t%d\t%.3f\t%d\t", ok ? 1 : 0, ms, rows);
-    cdb_buf_puts(&line, nums);
+    line.puts(nums);
     cdb_hist_escape(&line, sql != NULL ? sql : "");
-    cdb_buf_putc(&line, '\n');
+    line.putc('\n');
     FILE *f = fopen(path, "ab");
     if (f == NULL) {
-        cdb_buf_free(&line);
+        line.drop();
         return 0;
     }
     size_t wrote = fwrite(line.data, 1, line.len, f);
     int bad = wrote != line.len;
     if (fclose(f) != 0) bad = 1;
-    cdb_buf_free(&line);
+    line.drop();
     return !bad;
 }
 

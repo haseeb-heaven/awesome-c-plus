@@ -62,13 +62,13 @@ static int csv_one_field(CsvScan *s, Sb *buf, int *quoted, int *record_end) {
             char c = *s->p++;
             if (c == '"') {
                 if (s->p < s->end && *s->p == '"') {
-                    sb_putc(buf, '"');
+                    buf->putc('"');
                     s->p++;
                     continue;
                 }
                 break;
             }
-            sb_putc(buf, c);
+            buf->putc(c);
         }
         /* after closing quote: delimiter, record end or EOF */
         if (s->p < s->end && *s->p == ',') {
@@ -109,7 +109,7 @@ static int csv_one_field(CsvScan *s, Sb *buf, int *quoted, int *record_end) {
             *record_end = 1;
             return 1;
         }
-        sb_putc(buf, c);
+        buf->putc(c);
     }
 }
 
@@ -211,7 +211,7 @@ static Table *csv_parse_buffer(const char *data, int len) {
     CsvRec rec;
     memset(&rec, 0, sizeof(rec));
     Sb buf;
-    sb_init(&buf);
+    buf.init();
     int line = 1;
 
     /* clear any temp allocations from earlier parse work */
@@ -236,12 +236,12 @@ static Table *csv_parse_buffer(const char *data, int len) {
         for (int j = 0; j < i; j++) {
             if (strcmp(names[i], names[j]) == 0) {
                 Sb sb;
-                sb_init(&sb);
+                sb.init();
                 int k = j + 1;
                 for (;;) {
                     sb.n = 0;
-                    sb_puts(&sb, names[i]);
-                    sb_printf(&sb, "_%d", k);
+                    sb.puts(names[i]);
+                    sb.printf("_%d", k);
                     int clash = 0;
                     for (int m = 0; m < i; m++) {
                         if (strcmp(names[m], sb.p) == 0) clash = 1;

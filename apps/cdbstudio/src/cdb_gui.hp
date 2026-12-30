@@ -9,7 +9,6 @@
 #define CDB_GUI_HP
 
 #include <SDL3/SDL.h>
-#include "cdbstudio.h"
 
 #define UI_LW 1024
 #define UI_LH 680
@@ -42,7 +41,7 @@ enum {
     BTN_CLEAR_HIST
 };
 
-typedef struct {
+class CdbApp {
     CdbConn conn;
     int connected;
     char db_label[CDB_PATH_MAX];
@@ -84,16 +83,16 @@ typedef struct {
     int hist_hits[24];
     int hist_hit_count;
     int export_seq;
-} CdbApp;
+};
 
-typedef struct {
+class UiBtn {
     float x;
     float y;
     float w;
     float h;
     int id;
     int enabled;
-} UiBtn;
+};
 
 static CdbApp g_app;
 static CPLUS_NULLABLE SDL_Renderer *g_ren = NULL;
@@ -243,9 +242,9 @@ static void app_select_table(CdbApp *a, int idx) {
     snprintf(a->grid_table, sizeof(a->grid_table), "%s", name);
     char err[384];
     err[0] = '\0';
-    cdb_result_free(&a->grid);
+    a->grid.clear();
     a->grid_loaded = 0;
-    if (cdb_table_data(&a->conn, name, &a->grid, err, sizeof(err))) {
+    if (a->conn.table_data(name, &a->grid, err, sizeof(err))) {
         a->grid_loaded = 1;
         app_grid_layout(a, &a->grid);
         a->sel_row = 0;
@@ -255,11 +254,11 @@ static void app_select_table(CdbApp *a, int idx) {
     } else {
         app_status(a, 1, "cannot open table %s: %s", name, err);
     }
-    cdb_columns_free(&a->cols);
+    a->cols.drop();
     a->cols_loaded = 0;
     a->ddl[0] = '\0';
-    if (cdb_table_columns(&a->conn, name, &a->cols, err, sizeof(err))) a->cols_loaded = 1;
-    char *ddl = cdb_table_ddl(&a->conn, name);
+    if (a->conn.table_columns(name, &a->cols, err, sizeof(err))) a->cols_loaded = 1;
+    char *ddl = a->conn.table_ddl(name);
     if (ddl != NULL) {
         snprintf(a->ddl, sizeof(a->ddl), "%s", ddl);
         free(ddl);
@@ -271,10 +270,10 @@ static void app_refresh_tables(CdbApp *a, int reload_current) {
     keep[0] = '\0';
     int had = a->sel_table >= 0 && a->sel_table < a->tables.count;
     if (had) snprintf(keep, sizeof(keep), "%s", a->tables.items[a->sel_table].name);
-    cdb_tables_free(&a->tables);
+    a->tables.drop();
     char err[384];
     err[0] = '\0';
-    if (!cdb_tables(&a->conn, &a->tables, err, sizeof(err))) {
+    if (!a->conn.tables(&a->tables, err, sizeof(err))) {
         app_status(a, 1, "cannot list tables: %s", err);
         a->sel_table = -1;
         return;
@@ -355,9 +354,9 @@ static void app_run_sql(CdbApp *a) {
     }
     char err[512];
     err[0] = '\0';
-    cdb_result_free(&a->qres);
+    a->qres.clear();
     a->qres_valid = 0;
-    if (cdb_query(&a->conn, a->sql, &a->qres, err, sizeof(err))) {
+    if (a->conn.query(a->sql, &a->qres, err, sizeof(err))) {
         a->qres_valid = 1;
         a->qerr[0] = '\0';
         a->sel_row = 0;
@@ -410,7 +409,7 @@ static void app_commit_edit(CdbApp *a) {
     char err[384];
     err[0] = '\0';
     int row = a->sel_row, c = a->sel_col;
-    if (cdb_update_cell(&a->conn, a->grid_table, rowid, colcopy, a->edit_buf, 0, err, sizeof(err))) {
+    if (a->conn.update_cell(a->grid_table, rowid, colcopy, a->edit_buf, 0, err, sizeof(err))) {
         app_reload_table(a);
         if (row < a->grid.nrows) a->sel_row = row;
         if (c < a->grid.ncols) a->sel_col = c;
@@ -429,7 +428,7 @@ static void app_add_row(CdbApp *a) {
     long long new_rowid = -1;
     char err[384];
     err[0] = '\0';
-    if (cdb_insert_row(&a->conn, a->grid_table, &new_rowid, err, sizeof(err))) {
+    if (a->conn.insert_row(a->grid_table, &new_rowid, err, sizeof(err))) {
         app_reload_table(a);
         for (int i = 0; i < a->grid.nrows; i++) {
             if (a->grid.rowids[i] == new_rowid) {
@@ -453,7 +452,7 @@ static void app_delete_row(CdbApp *a) {
     int row = a->sel_row;
     char err[384];
     err[0] = '\0';
-    if (cdb_delete_row(&a->conn, a->grid_table, rowid, err, sizeof(err))) {
+    if (a->conn.delete_row(a->grid_table, rowid, err, sizeof(err))) {
         app_reload_table(a);
         if (a->sel_row >= a->grid.nrows) a->sel_row = a->grid.nrows > 0 ? a->grid.nrows - 1 : 0;
         if (a->sel_row < 0) a->sel_row = 0;
@@ -487,8 +486,8 @@ static void app_export(CdbApp *a, int as_json, int from_query) {
              as_json ? "json" : "csv");
     char err[384];
     err[0] = '\0';
-    int ok = as_json ? cdb_result_to_json(r, path, err, sizeof(err))
-                     : cdb_result_to_csv(r, path, err, sizeof(err));
+    int ok = as_json ? r->to_json(path, err, sizeof(err))
+                     : r->to_csv(path, err, sizeof(err));
     if (ok) app_status(a, 0, "exported %d row(s) to %s", r->nrows, path);
     else app_status(a, 1, "export failed: %s", err);
 }
@@ -500,7 +499,7 @@ static void app_save_csv(CdbApp *a) {
     }
     char err[384];
     err[0] = '\0';
-    if (cdb_save_csv(&a->conn, err, sizeof(err))) app_status(a, 0, "saved %s", a->conn.path);
+    if (a->conn.save_csv(err, sizeof(err))) app_status(a, 0, "saved %s", a->conn.path);
     else app_status(a, 1, "save failed: %s", err);
 }
 
@@ -509,12 +508,12 @@ static void app_init(CdbApp *a, const char *db_path, const char *initial_sql, in
     a->sel_table = -1;
     a->tab = tab >= 0 && tab <= 3 ? tab : (initial_sql != NULL ? 1 : 0);
     cdb_history_path(a->hist_path, sizeof(a->hist_path), NULL);
-    cdb_history_load(a->hist_path, &a->hist);
+    a->hist.load(a->hist_path);
     getcwd(a->export_dir, sizeof(a->export_dir));
     if (db_path != NULL && db_path[0] != '\0') {
         char err[384];
         err[0] = '\0';
-        if (cdb_open(&a->conn, db_path, err, sizeof(err))) {
+        if (a->conn.open(db_path, err, sizeof(err))) {
             a->connected = 1;
             snprintf(a->db_label, sizeof(a->db_label), "%s", db_path);
             app_refresh_tables(a, 1);
@@ -544,12 +543,12 @@ static void app_init(CdbApp *a, const char *db_path, const char *initial_sql, in
 }
 
 static void app_shutdown(CdbApp *a) {
-    cdb_result_free(&a->grid);
-    cdb_result_free(&a->qres);
-    cdb_columns_free(&a->cols);
-    cdb_tables_free(&a->tables);
-    cdb_history_free(&a->hist);
-    if (a->connected) cdb_close(&a->conn);
+    a->grid.clear();
+    a->qres.clear();
+    a->cols.drop();
+    a->tables.drop();
+    a->hist.drop();
+    if (a->connected) a->conn.close();
     a->connected = 0;
 }
 
@@ -1056,7 +1055,7 @@ static void app_click(CdbApp *a, float mx, float my, int clicks) {
             case BTN_CLEAR_SQL: sql_clear(a); break;
             case BTN_CLEAR_HIST:
                 cdb_history_clear(a->hist_path);
-                cdb_history_free(&a->hist);
+                a->hist.drop();
                 app_status(a, 0, "history cleared");
                 break;
             default: break;
