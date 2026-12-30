@@ -1742,6 +1742,7 @@ def style_binary(tmp_path_factory):
         "-I",
         inc,
         *sources,
+        "-lm",
         "-o",
         str(out),
     ]

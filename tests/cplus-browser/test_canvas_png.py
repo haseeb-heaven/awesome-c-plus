@@ -561,6 +561,7 @@ def _build_harness(tmp_dir: Path) -> Path:
         str(SRC / "canvas" / "fc_canvas_path.cp"),
         str(SRC / "png" / "fc_png.cp"),
         str(SRC / "png" / "fc_png_decode.cp"),
+        "-lm",
         "-o", str(exe),
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True)

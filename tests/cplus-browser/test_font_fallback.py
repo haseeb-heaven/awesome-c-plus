@@ -9,6 +9,7 @@ Run: python3 -m pytest tests/cplus-browser/test_font_fallback.py
 """
 import hashlib
 import os
+import shutil
 import struct
 import subprocess
 import zlib
@@ -123,8 +124,43 @@ def _glyph_cells(img, y0, y1):
     return out
 
 
+def _host_has_cjk_font():
+    """True when the host has a system font that covers Chinese.
+
+    The browser resolves glyphs from the same font directories the shim walks
+    (/usr/share/fonts etc). A minimal Linux image often ships only DejaVu, so
+    every CJK code point falls back to .notdef and there is no fallback face
+    to verify.
+    """
+    fc_list = shutil.which("fc-list")
+    if fc_list:
+        try:
+            p = subprocess.run([fc_list, ":lang=zh", "file"], capture_output=True, text=True,
+                               timeout=30)
+            if p.returncode == 0:
+                return bool(p.stdout.strip())
+        except (OSError, subprocess.SubprocessError):
+            pass
+    dirs = ["/usr/share/fonts", "/usr/local/share/fonts",
+            os.path.expanduser("~/.local/share/fonts"), os.path.expanduser("~/.fonts"),
+            "/Library/Fonts", "/System/Library/Fonts",
+            "/System/Library/Fonts/Supplemental"]
+    hints = ("cjk", "hans", "hant", "hiragino", "pingfang", "songti", "heiti",
+             "wqy", "wenquanyi", "uming", "ukai", "mincho", "simsun", "simhei",
+             "msyh", "arialuni", "hanazono", "malgun", "nanum", "ipa")
+    for d in dirs:
+        for root, _dirs, files in os.walk(d):
+            for name in files:
+                low = name.lower()
+                if low.endswith((".ttf", ".ttc", ".otf", ".otc")) and any(h in low for h in hints):
+                    return True
+    return False
+
+
 @pytest.fixture(scope="module")
 def cjk_image(tmp_path_factory):
+    if not _host_has_cjk_font():
+        pytest.skip("no CJK-capable system font installed on this host")
     _ensure_built()
     out = os.path.join(tmp_path_factory.mktemp("fontfallback"), "cjk.png")
     p = subprocess.run([BIN, "render", PAGE, "--width", "1200", "--height", "800",

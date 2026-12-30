@@ -546,9 +546,11 @@ static int run_bench(int frames) {
     uint8_t *px = read_framebuffer(a.vp_w, a.vp_h);
     uint32_t hash = px ? fnv1a_rgb(px, a.vp_w, a.vp_h) : 0u;
     if (px) free(px);
-    printf("{\"frames\": %d, \"ms_per_frame\": %.3f, \"fps\": %.1f, \"hash\": \"%08x\", \"score\": %d, \"distance\": %d, \"best\": %d, \"speed\": %d, \"verts\": %d, \"indices\": %d}\n",
+    const char *renderer = (const char *)glGetString(GL_RENDERER);
+    printf("{\"frames\": %d, \"ms_per_frame\": %.3f, \"fps\": %.1f, \"hash\": \"%08x\", \"score\": %d, \"distance\": %d, \"best\": %d, \"speed\": %d, \"verts\": %d, \"indices\": %d, \"renderer\": \"%s\"}\n",
            frames, ms, 1000.0 / (ms > 0.0 ? ms : 1.0), hash,
-           g.score, (int)g.distance, g.best, (int)g.speed, a.mesh.vcount, a.mesh.icount);
+           g.score, (int)g.distance, g.best, (int)g.speed, a.mesh.vcount, a.mesh.icount,
+           renderer ? renderer : "unknown");
     app_close(&a);
     return 0;
 }

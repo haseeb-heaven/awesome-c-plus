@@ -86,6 +86,7 @@ def _build_tool():
         "--sanitize=none",
         str(driver_path),
         *[str(s) for s in SOURCES],
+        "-lm",
         "-o",
         str(TOOL),
     ]

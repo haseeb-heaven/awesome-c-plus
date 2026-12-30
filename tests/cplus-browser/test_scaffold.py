@@ -17,6 +17,8 @@ import subprocess
 import sys
 import tempfile
 
+import pytest
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 APP = os.path.join(ROOT, "apps", "cplus-browser")
@@ -128,6 +130,8 @@ def test_default_render_subcommand_and_options_parse():
 
 
 def test_dist_binary_matches_bin():
+    if sys.platform != "darwin" or os.uname().machine != "arm64":
+        pytest.skip("dist/cplus-browser-macos-arm64 is the committed macOS arm64 release binary")
     ensure_built()
     assert os.path.exists(DIST), "dist release binary missing"
     with open(BIN, "rb") as a, open(DIST, "rb") as b:

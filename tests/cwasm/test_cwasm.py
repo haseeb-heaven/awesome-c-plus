@@ -623,7 +623,11 @@ class TestCorpus(unittest.TestCase):
         self.assertIn("(param i32 i32 i32) (result i32)", out)
         rc, out, err = run_text("exports", path)
         self.assertEqual(rc, 0)
-        self.assertIn('func "cp_init" -> func 11', out)
+        # Function indices shift when the snake game binary is rebuilt, so
+        # check the export table structurally: every game entry point is
+        # exported as a function with some index.
+        for name in ("cp_init", "cp_reset", "cp_frame", "cp_fb", "cp_w", "cp_h", "cp_hash"):
+            self.assertRegex(out, rf'func "{name}" -> func \d+', out)
         self.assertIn('memory "memory" -> memory 0', out)
         rc, out, err = run_text("imports", path)
         self.assertEqual(rc, 0)
@@ -647,7 +651,7 @@ class TestCorpus(unittest.TestCase):
         self.assertIn("+bulk-memory", out)
         rc, out, _ = run_text("lookup", path, "snake_core_init")
         self.assertEqual(rc, 0)
-        self.assertIn("func 9", out)
+        self.assertRegex(out, r'function name "snake_core_init": func \d+ \(type \d+\)')
         self.assertIn("(result i32)", out)
         rc, out, _ = run_text("lookup", path, "no_such_symbol")
         self.assertEqual(rc, 0)
@@ -676,11 +680,26 @@ class TestCorpus(unittest.TestCase):
         self.assertIsNotNone(m)
         ndef = int(m.group(2))
         self.assertEqual(out.count("\n  (func "), ndef)
-        rc, one, _ = run_text("disassemble", path, "--func", "11")
+        rc, exports_out, _ = run_text("exports", path)
+        self.assertEqual(rc, 0)
+        m = re.search(r'func "cp_init" -> func (\d+)', exports_out)
+        self.assertIsNotNone(m, exports_out)
+        cp_init_idx = int(m.group(1))
+        rc, one, _ = run_text("disassemble", path, "--func", str(cp_init_idx))
         self.assertEqual(rc, 0)
         self.assertEqual(one.count("\n  (func "), 1)
-        self.assertIn("$cp_wasm_init", one)
-        self.assertIn("call 9", one)
+        # The single filtered function carries the name from the name section
+        # and tail-calls the game's core init.
+        rc, names_out, _ = run_text("names", path)
+        self.assertEqual(rc, 0)
+        mname = re.search(rf"func {cp_init_idx}: (\S+)", names_out)
+        self.assertIsNotNone(mname, names_out)
+        self.assertIn("$" + mname.group(1), one)
+        rc, lookup_out, _ = run_text("lookup", path, "snake_core_init")
+        self.assertEqual(rc, 0)
+        mcore = re.search(r"func (\d+)", lookup_out)
+        self.assertIsNotNone(mcore, lookup_out)
+        self.assertIn(f"call {mcore.group(1)}", one)
         rc, _, err = run_text("disassemble", path, "--func", "99999")
         self.assertEqual(rc, 1)
 
@@ -1272,8 +1291,17 @@ class TestEmbedExample(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             r2 = subprocess.run([str(out), str(CORPUS / "snake.wasm")], capture_output=True, text=True)
             self.assertEqual(r2.returncode, 0, r2.stderr)
-            self.assertIn("is valid (48 functions, 25 exports)", r2.stdout)
-            self.assertIn("function 0: SnakeGame_body_at", r2.stdout)
+            # Counts track the snake binary as it is rebuilt; compare the
+            # embedded library's report against the CLI's own summary.
+            rc, out_json, _ = run_text("validate", "--json", CORPUS / "snake.wasm")
+            self.assertEqual(rc, 0)
+            summary = json.loads(out_json)["summary"]
+            m = re.search(r"is valid \((\d+) functions, (\d+) exports\)", r2.stdout)
+            self.assertIsNotNone(m, r2.stdout)
+            self.assertEqual(int(m.group(1)), summary["functions"])
+            self.assertEqual(int(m.group(2)), summary["exports"])
+            self.assertRegex(r2.stdout, r"function 0: \S+")
+            self.assertNotIn("function 0: <unnamed>", r2.stdout)
 
 
 class TestClangCrossCheck(unittest.TestCase):
