@@ -6,6 +6,7 @@
 #define SYSMON_PROBE_HP
 
 #include <ctype.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -503,9 +504,9 @@ static int64_t sm_probe_top_procs(char *names_out, int64_t *stats_out, int64_t m
         FILE *sf = fopen(spath, "r");
         if (sf == (FILE *)0) continue;
         char line[1024];
-        bool got_line = fgets(line, sizeof(line), sf) != (char *)0;
+        bool read_ok = fgets(line, sizeof(line), sf) != (char *)0;
         fclose(sf);
-        if (!got_line) continue;
+        if (!read_ok) continue;
 
         char *lp = strchr(line, '(');
         char *rp = strrchr(line, ')');
