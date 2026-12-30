@@ -1,0 +1,210 @@
+/* game.hp — neon-breakout in Modern C+: a faithful port of
+ * haseeb-heaven/awesome-goose src/games2d/neon_breakout/neon_breakout.goose
+ * (2D GPU arcade Breakout, MIT).
+ *
+ * The game rules, world size (800x600), physics constants, the 6x10 brick
+ * grid (two armored 2-hit rows on top), combo scoring, the angle-based
+ * paddle bounce, the 10-frame ball trail and the spark bursts follow the
+ * Goose original one-to-one.  The original draws batched alpha-blended
+ * quads on the GPU; here the same quads are software-rendered into the
+ * 800x600 framebuffer (games/common/fb.hp) so the game is deterministic and
+ * playable headless.
+ *
+ * Modern C+ layout: the brick, spark, trail point and quad-batch state live
+ * in classes with their own behaviour, the collections are C+ stdlib
+ * vectors, and the HUD text is a stdlib `string` line (games/common/text.hp).
+ *
+ * Controls: Left/A, Right/D move the paddle, Space launches / pauses,
+ * R restarts, Esc quits.
+ */
+#ifndef NEON_BREAKOUT_TYPES_HP
+#define NEON_BREAKOUT_TYPES_HP
+#include <cplus/cplus.h>
+#include <math.h>
+#include "../../common/fb.hp"
+#include "../../common/text.hp"
+
+#define NB_W 800
+#define NB_H 600
+#define NB_COLS 10
+#define NB_ROWS 6
+#define NB_BRICKS 60
+#define NB_MAX_SPARKS 96
+#define NB_TRAIL 10
+
+/* input bitmasks (shared by the SDL3 window, --shot --held/--press) */
+#define NB_KEY_LEFT (1u << 2)
+#define NB_KEY_RIGHT (1u << 3)
+#define NB_KEY_A (1u << 5)
+#define NB_KEY_D (1u << 7)
+#define NB_KEY_SPACE (1u << 8)
+#define NB_KEY_R (1u << 12)
+#define NB_KEY_P (1u << 21)
+
+class NbColor {
+public:
+    int r;
+    int g;
+    int b;
+
+    NbColor(void) {
+        this->r = 0;
+        this->g = 0;
+        this->b = 0;
+    }
+    NbColor(int cr, int cg, int cb) {
+        this->r = cr;
+        this->g = cg;
+        this->b = cb;
+    }
+};
+
+class NbBrick {
+public:
+    float x;
+    float y;
+    float w;
+    float h;
+    int hp;
+    int r;
+    int g;
+    int b;
+
+    NbBrick(void) {
+        this->x = 0.0f;
+        this->y = 0.0f;
+        this->w = 0.0f;
+        this->h = 0.0f;
+        this->hp = 0;
+        this->r = 0;
+        this->g = 0;
+        this->b = 0;
+    }
+    NbBrick(float bx, float by, float bw, float bh, int bhp, int br, int bg, int bb) {
+        this->x = bx;
+        this->y = by;
+        this->w = bw;
+        this->h = bh;
+        this->hp = bhp;
+        this->r = br;
+        this->g = bg;
+        this->b = bb;
+    }
+    int alive(void) { return this->hp > 0; }
+    int armored(void) { return this->hp > 1; }
+    float center_x(void) { return this->x + this->w * 0.5f; }
+    float center_y(void) { return this->y + this->h * 0.5f; }
+};
+
+class NbSpark {
+public:
+    float x;
+    float y;
+    float vx;
+    float vy;
+    float life;
+    float max_life;
+    int r;
+    int g;
+    int b;
+
+    NbSpark(void) {
+        this->x = 0.0f;
+        this->y = 0.0f;
+        this->vx = 0.0f;
+        this->vy = 0.0f;
+        this->life = 0.0f;
+        this->max_life = 0.0f;
+        this->r = 0;
+        this->g = 0;
+        this->b = 0;
+    }
+    int alive(void) { return this->life > 0.0f; }
+    void ignite(float sx, float sy, float svx, float svy, int cr, int cg, int cb) {
+        this->x = sx;
+        this->y = sy;
+        this->vx = svx;
+        this->vy = svy;
+        this->life = 0.42f;
+        this->max_life = 0.42f;
+        this->r = cr;
+        this->g = cg;
+        this->b = cb;
+    }
+    void advance(float dt) {
+        this->x += this->vx * dt;
+        this->y += this->vy * dt;
+        this->vy += 260.0f * dt;
+        this->life -= dt;
+    }
+};
+
+class NbPoint {
+public:
+    float x;
+    float y;
+
+    NbPoint(void) {
+        this->x = 0.0f;
+        this->y = 0.0f;
+    }
+    NbPoint(float px, float py) {
+        this->x = px;
+        this->y = py;
+    }
+};
+
+/* deterministic xorshift32 PRNG, same role as the Goose `rng` for spark jitter */
+class NbRng {
+public:
+    uint32_t state;
+
+    void seed(uint64_t s) {
+        uint32_t v = (uint32_t)(s ^ (s >> 32));
+        if (v == 0) v = 0x9e3779b9u;
+        this->state = v;
+    }
+    uint32_t next(void) {
+        uint32_t x = this->state;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        this->state = x;
+        return x;
+    }
+    float flt(void) {
+        return (float)((this->next() >> 8) & 0xFFFFFFu) / 16777216.0f;
+    }
+    int range(int n) {
+        int v = (int)(this->flt() * (float)n);
+        if (v < 0) v = 0;
+        if (v >= n) v = n - 1;
+        return v;
+    }
+};
+
+/* one batched quad, alpha in 0..255, exactly like the Goose push_quad() */
+class NbBatch {
+public:
+    Framebuffer *fb;
+    int quads;
+
+    NbBatch(Framebuffer *target) {
+        this->fb = target;
+        this->quads = 0;
+    }
+    void quad(float x, float y, float w, float h, int r, int g, int b, int a) {
+        if (w <= 0.0f || h <= 0.0f || a <= 0) return;
+        this->quads++;
+        int x0 = (int)floorf(x + 0.5f);
+        int y0 = (int)floorf(y + 0.5f);
+        int x1 = (int)floorf(x + w + 0.5f);
+        int y1 = (int)floorf(y + h + 0.5f);
+        if (x1 <= x0 || y1 <= y0) return;
+        uint32_t c = rgb(r, g, b);
+        if (a >= 255) fb_rect(this->fb, x0, y0, x1 - x0, y1 - y0, c);
+        else fb_rect_alpha(this->fb, x0, y0, x1 - x0, y1 - y0, c, (float)a / 255.0f);
+    }
+};
+
+#endif

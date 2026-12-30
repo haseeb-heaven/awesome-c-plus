@@ -1,0 +1,318 @@
+/* types.hp — super-goose element classes (enemy, golden feather, coin popup,
+ * particle, save data, RNG, quad batch) for the Modern C+ port of
+ * haseeb-heaven/awesome-goose src/games2d/super_goose/super_goose.goose.
+ *
+ * A translation unit includes this header, then `stdlib/ctl/vector.hp`, then
+ * game.hp (the vector<...> specialisations are emitted by the C+ compiler
+ * where that include sits).
+ */
+#ifndef SUPER_GOOSE_TYPES_HP
+#define SUPER_GOOSE_TYPES_HP
+#include <cplus/cplus.h>
+#include <math.h>
+#include "../../common/fb.hp"
+#include "../../common/text.hp"
+
+#define SG_W 960
+#define SG_H 540
+#define SG_TILE 36.0f
+#define SG_MAP_W 112
+#define SG_MAP_H 15
+#define SG_MAX_WORLDS 4
+#define SG_MAX_TILES 1680
+#define SG_MAX_ENEMIES 16
+#define SG_MAX_POPUPS 12
+#define SG_MAX_PARTS 64
+#define SG_PI 3.14159265358979323846f
+
+class SgEnemy {
+public:
+    int alive;
+    float squish_t;
+    float x;
+    float y;
+    float vx;
+    float vy;
+    float w;
+    float h;
+
+    SgEnemy(void) {
+        this->alive = 0;
+        this->squish_t = 0.0f;
+        this->x = 0.0f;
+        this->y = 0.0f;
+        this->vx = 0.0f;
+        this->vy = 0.0f;
+        this->w = 0.0f;
+        this->h = 0.0f;
+    }
+    void place(float ex, float ey, float evx, float ew, float eh) {
+        this->alive = 1;
+        this->squish_t = 0.0f;
+        this->x = ex;
+        this->y = ey;
+        this->vx = evx;
+        this->vy = 0.0f;
+        this->w = ew;
+        this->h = eh;
+    }
+    void stomp(void) {
+        this->alive = 0;
+        this->squish_t = 0.35f;
+    }
+};
+
+class SgFeather {
+public:
+    int active;
+    float x;
+    float y;
+    float vx;
+    float vy;
+
+    SgFeather(void) {
+        this->active = 0;
+        this->x = 0.0f;
+        this->y = 0.0f;
+        this->vx = 0.0f;
+        this->vy = 0.0f;
+    }
+};
+
+class SgCoinPopup {
+public:
+    float life;
+    float x;
+    float y;
+
+    SgCoinPopup(void) {
+        this->life = 0.0f;
+        this->x = 0.0f;
+        this->y = 0.0f;
+    }
+};
+
+class SgParticle {
+public:
+    float x;
+    float y;
+    float vx;
+    float vy;
+    float life;
+    int r;
+    int g;
+    int b;
+
+    SgParticle(void) {
+        this->x = 0.0f;
+        this->y = 0.0f;
+        this->vx = 0.0f;
+        this->vy = 0.0f;
+        this->life = 0.0f;
+        this->r = 0;
+        this->g = 0;
+        this->b = 0;
+    }
+    int alive(void) { return this->life > 0.0f; }
+};
+
+/* Persistent JSON save data with the Goose schema:
+ * {"version":1,"world_num":1,"unlocked_world":1,"checkpoint":false,
+ *  "score":0,"coins":0,"big":false} */
+class SgSaveData {
+public:
+    int world_num;
+    int unlocked_world;
+    int checkpoint;
+    int score;
+    int coins;
+    int big;
+
+    SgSaveData(void) { this->defaults(); }
+
+    void defaults(void) {
+        this->world_num = 1;
+        this->unlocked_world = 1;
+        this->checkpoint = 0;
+        this->score = 0;
+        this->coins = 0;
+        this->big = 0;
+    }
+
+    int find_int(const char *text, const char *key, int *out) {
+        Text pat = Text();
+        pat.add_char('"');
+        pat.add(key);
+        pat.add_char('"');
+        const char *p = strstr(text, pat.c_str());
+        pat.drop();
+        if (p == NULL) return 0;
+        p = strchr(p + strlen(key) + 2, ':');
+        if (p == NULL) return 0;
+        p++;
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+        CPLUS_NULLABLE char *end = NULL;
+        long v = strtol(p, &end, 10);
+        if (end == p) return 0;
+        *out = (int)v;
+        return 1;
+    }
+
+    int find_bool(const char *text, const char *key, int *out) {
+        Text pat = Text();
+        pat.add_char('"');
+        pat.add(key);
+        pat.add_char('"');
+        const char *p = strstr(text, pat.c_str());
+        pat.drop();
+        if (p == NULL) return 0;
+        p = strchr(p + strlen(key) + 2, ':');
+        if (p == NULL) return 0;
+        p++;
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+        if (strncmp(p, "true", 4) == 0) { *out = 1; return 1; }
+        if (strncmp(p, "false", 5) == 0) { *out = 0; return 1; }
+        return 0;
+    }
+
+    int decode(const char *text) {
+        this->defaults();
+        if (text == NULL) return 0;
+        const char *p = text;
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+        if (*p != '{') return 0;
+        CPLUS_NULLABLE const char *last = NULL;
+        for (const char *q = text; *q != '\0'; q++) {
+            if (*q != ' ' && *q != '\t' && *q != '\n' && *q != '\r') last = q;
+        }
+        if (last == NULL || *last != '}') return 0;
+        if (!this->find_int(text, "world_num", &this->world_num)) return 0;
+        if (!this->find_int(text, "unlocked_world", &this->unlocked_world)) return 0;
+        if (!this->find_bool(text, "checkpoint", &this->checkpoint)) return 0;
+        if (!this->find_int(text, "score", &this->score)) return 0;
+        if (!this->find_int(text, "coins", &this->coins)) return 0;
+        if (!this->find_bool(text, "big", &this->big)) return 0;
+        if (this->world_num < 1) this->world_num = 1;
+        if (this->world_num > SG_MAX_WORLDS) this->world_num = SG_MAX_WORLDS;
+        if (this->unlocked_world < this->world_num) this->unlocked_world = this->world_num;
+        if (this->unlocked_world < 1) this->unlocked_world = 1;
+        if (this->unlocked_world > SG_MAX_WORLDS) this->unlocked_world = SG_MAX_WORLDS;
+        if (this->score < 0) this->score = 0;
+        if (this->coins < 0) this->coins = 0;
+        return 1;
+    }
+
+    void encode(Text *out) {
+        out->add("{\"version\":1,\"world_num\":");
+        out->add_int(this->world_num);
+        out->add(",\"unlocked_world\":");
+        out->add_int(this->unlocked_world);
+        out->add(",\"checkpoint\":");
+        out->add(this->checkpoint ? "true" : "false");
+        out->add(",\"score\":");
+        out->add_int(this->score);
+        out->add(",\"coins\":");
+        out->add_int(this->coins);
+        out->add(",\"big\":");
+        out->add(this->big ? "true" : "false");
+        out->add("}\n");
+    }
+
+    int save_file(const char *path) {
+        Text tmp_text = Text();
+        tmp_text.add(path);
+        tmp_text.add(".tmp");
+        FILE *f = fopen(tmp_text.c_str(), "wb");
+        if (f == NULL) {
+            tmp_text.drop();
+            return 0;
+        }
+        Text body = Text();
+        this->encode(&body);
+        size_t len = body.length();
+        int ok = (fwrite(body.c_str(), 1, len, f) == len);
+        if (fclose(f) != 0) ok = 0;
+        body.drop();
+        if (!ok) {
+            remove(tmp_text.c_str());
+            tmp_text.drop();
+            return 0;
+        }
+        if (rename(tmp_text.c_str(), path) != 0) {
+            remove(tmp_text.c_str());
+            tmp_text.drop();
+            return 0;
+        }
+        tmp_text.drop();
+        return 1;
+    }
+
+    int load_file(const char *path) {
+        FILE *f = fopen(path, "rb");
+        if (f == NULL) {
+            this->defaults();
+            return 0;
+        }
+        string body = string("");
+        int ch = fgetc(f);
+        while (ch != EOF) {
+            body.push_back((char)ch);
+            ch = fgetc(f);
+        }
+        fclose(f);
+        int ok = this->decode(body.c_str());
+        body.drop();
+        return ok;
+    }
+};
+
+class SgRng {
+public:
+    uint32_t state;
+
+    void seed(uint64_t s) {
+        uint32_t v = (uint32_t)(s ^ (s >> 32));
+        if (v == 0) v = 0x9e3779b9u;
+        this->state = v;
+    }
+    uint32_t next(void) {
+        uint32_t x = this->state;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        this->state = x;
+        return x;
+    }
+    float flt(void) {
+        return (float)((this->next() >> 8) & 0xFFFFFFu) / 16777216.0f;
+    }
+};
+
+/* one batched quad, alpha in 0..255, exactly like the Goose push_quad() */
+class SgBatch {
+public:
+    Framebuffer *fb;
+    int quads;
+
+    SgBatch(void) {
+        this->fb = NULL;
+        this->quads = 0;
+    }
+    void begin(Framebuffer *target) {
+        this->fb = target;
+        this->quads = 0;
+    }
+    void quad(float x, float y, float w, float h, int r, int g, int b, int a) {
+        if (w <= 0.0f || h <= 0.0f || a <= 0) return;
+        this->quads++;
+        int x0 = (int)floorf(x + 0.5f);
+        int y0 = (int)floorf(y + 0.5f);
+        int x1 = (int)floorf(x + w + 0.5f);
+        int y1 = (int)floorf(y + h + 0.5f);
+        if (x1 <= x0 || y1 <= y0) return;
+        uint32_t c = rgb(r, g, b);
+        if (a >= 255) fb_rect(this->fb, x0, y0, x1 - x0, y1 - y0, c);
+        else fb_rect_alpha(this->fb, x0, y0, x1 - x0, y1 - y0, c, (float)a / 255.0f);
+    }
+};
+#endif
