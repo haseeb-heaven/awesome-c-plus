@@ -26,7 +26,7 @@ fi
 
 RESOURCE_INCLUDE="$(clang --target=wasm32 -print-resource-dir)/include"
 CFLAGS=(-O2 -ffreestanding -ffp-contract=off -fno-builtin -nostdinc
-        -isystem "$RESOURCE_INCLUDE" -isystem "$SHIM"
+        -isystem "$RESOURCE_INCLUDE" -isystem "$SHIM" -isystem "$SHIM/sdl3inc"
         -I "$SDKDIR/third_party/ctl" -w)
 GAME_HEAP=$((24 * 1024 * 1024))
 APP_HEAP=$((48 * 1024 * 1024))
@@ -49,6 +49,11 @@ CGIMP_MEM_MAX=$((192 * 1024 * 1024))
 CODY_HEAP=$((24 * 1024 * 1024))
 CODY_MEM_INIT=$((32 * 1024 * 1024))
 CODY_MEM_MAX=$((96 * 1024 * 1024))
+# Goose GUI apps (calculator, pomodoro, e-journal, pixel-studio): each font
+# size keeps a 1024x512 glyph atlas texture (2 MiB) plus the 1 MiB framebuffer.
+CUI_HEAP=$((32 * 1024 * 1024))
+CUI_MEM_INIT=$((64 * 1024 * 1024))
+CUI_MEM_MAX=$((256 * 1024 * 1024))
 
 mkdir -p "$OUT" "$BUILD"
 MODE="all"
@@ -71,6 +76,18 @@ want() {
     --games-only) [ "$name" != "__app" ] && return 0; return 1 ;;
     *) return 0 ;;
   esac
+}
+# Goose GUI apps are built in every mode except --games-only, and by name when
+# targets are passed on the command line.
+cui_want() {
+  local name="$1"
+  local t
+  if [ "${#TARGETS[@]}" -gt 0 ]; then
+    for t in "${TARGETS[@]}"; do [ "$t" = "$name" ] && return 0; done
+    return 1
+  fi
+  [ "$MODE" = "--games-only" ] && return 1
+  return 0
 }
 
 lower() { # lower <src.cp> <out.c>
@@ -240,6 +257,67 @@ build_cody() {
   link_wasm "$OUT/cody.wasm" "$obj" "$BUILD/wasm_libc_cody.o" -- "$CODY_MEM_INIT" "$CODY_MEM_MAX"
 }
 
+# Goose GUI apps — the shared SDL3 UI toolkit (apps/common/cui.hp) built
+# against web/wasm_shim/sdl3inc/SDL3/SDL.h (software RGBA framebuffer + event queue)
+# with an embedded TrueType font and the stb headers for the glyph atlas and
+# PNG export. The app's own main.cp is lowered unmodified; the wrapper renames
+# main() away and steps the same UI/state every frame.
+build_stb_wasm() {
+  local obj="$BUILD/stb_wasm.o"
+  if [ ! -f "$obj" ] || [ "$SDKDIR/third_party/stb/stb_impl.c" -nt "$obj" ]; then
+    clang --target=wasm32 "${CFLAGS[@]}" -I "$SDKDIR/third_party/stb" -c "$SDKDIR/third_party/stb/stb_impl.c" -o "$obj"
+  fi
+}
+
+build_sdl_wasm() {
+  local obj="$BUILD/sdl3_wasm.o"
+  if [ ! -f "$obj" ] || [ "$SHIM/sdl3_wasm.c" -nt "$obj" ] || [ "$SHIM/sdl3inc/SDL3/SDL.h" -nt "$obj" ]; then
+    clang --target=wasm32 "${CFLAGS[@]}" -c "$SHIM/sdl3_wasm.c" -o "$obj"
+  fi
+}
+
+gen_font_data() {
+  local ttf="$SHIM/fonts/Barlow-Regular.ttf"
+  local out="$BUILD/font_data.c"
+  if [ ! -f "$out" ] || [ "$ttf" -nt "$out" ]; then
+    python3 - "$ttf" "$out" <<'PY'
+import sys
+src, dst = sys.argv[1], sys.argv[2]
+data = open(src, "rb").read()
+with open(dst, "w") as f:
+    f.write("/* generated from web/wasm_shim/fonts/Barlow-Regular.ttf (SIL OFL 1.1) */\n")
+    f.write("unsigned char cp_ui_font_ttf[] = {\n")
+    for i in range(0, len(data), 20):
+        f.write("  " + ",".join(str(b) for b in data[i:i + 20]) + ",\n")
+    f.write("};\nint cp_ui_font_ttf_len = %d;\n" % len(data))
+PY
+  fi
+  clang --target=wasm32 "${CFLAGS[@]}" -c "$out" -o "$BUILD/font_data.o"
+}
+
+build_cui_app() { # build_cui_app <name> <project-dir> <wrapper.c>
+  local name="$1" proj="$2" wrapper="$3"
+  local hpdir="$BUILD/hp_$name"
+  rm -rf "$hpdir"; mkdir -p "$hpdir"
+  rm -f "$BUILD/$name.c"
+  snapshot_hp "$hpdir" &
+  local watcher=$!
+  TMPDIR="$hpdir" "$CPLUS" "$proj/src/main.cp" --release --sanitize=none --no-werror --emit-c "$BUILD/$name.c" \
+    -o "$BUILD/_link_probe" -I "$SHIM/sdl3inc" -I "$SDKDIR/third_party/stb" >"$BUILD/lower.log" 2>&1 || true
+  stop_snapshot "$watcher"
+  restore_hp "$hpdir"
+  if [ ! -s "$BUILD/$name.c" ]; then
+    echo "error: c+ could not lower $proj/src/main.cp (see $BUILD/lower.log)" >&2; exit 1
+  fi
+  python3 "$SHIM/inline_hp.py" "$BUILD/$name.c"
+  local obj="$BUILD/${name}_wrap.o"
+  clang --target=wasm32 "${CFLAGS[@]}" -x c -DCP_LOWERED_SOURCE="\"$BUILD/$name.c\"" \
+    -I "$ROOT/apps/common" -I "$SDKDIR/third_party/stb" \
+    -c "$wrapper" -o "$obj"
+  link_wasm "$OUT/$name.wasm" "$obj" "$BUILD/sdl3_wasm.o" "$BUILD/wasm_libc_cui.o" "$BUILD/stb_wasm.o" "$BUILD/font_data.o" \
+    -- "$CUI_MEM_INIT" "$CUI_MEM_MAX"
+}
+
 build_app() { # build_app <name> <src.cp> [include-dir]
   local name="$1" src="$2" inc="${3:-}"
   lower "$src" "$BUILD/$name.c"
@@ -271,15 +349,22 @@ build_app_hp() {
 
 GAMES=(formula snake maze-3d retro-maze-3d pacman doom tic-tac-toe neon-breakout sky-dash super-goose voxel-runner)
 APPS=(uq cpython cplusdb mu cpip devbox sysbench sysmon)
+CUIAPPS=(calculator pomodoro e-journal pixel-studio)
 need_games_libc=0
 need_apps_libc=0
 need_cgimp=0
 need_cody=0
+need_cui=0
 if [ "${#TARGETS[@]}" -gt 0 ]; then
-  for t in "${TARGETS[@]}"; do [ "$t" = "cgimp" ] && need_cgimp=1; [ "$t" = "cody" ] && need_cody=1; done
+  for t in "${TARGETS[@]}"; do
+    [ "$t" = "cgimp" ] && need_cgimp=1
+    [ "$t" = "cody" ] && need_cody=1
+    for c in "${CUIAPPS[@]}"; do [ "$t" = "$c" ] && need_cui=1; done
+  done
 else
   [ "$MODE" = "--games-only" ] || need_cgimp=1
   [ "$MODE" = "--games-only" ] || need_cody=1
+  [ "$MODE" = "--games-only" ] || need_cui=1
 fi
 [ "$MODE" = "--apps-only" ] || for g in "${GAMES[@]}"; do want "$g" && need_games_libc=1; done
 [ "$MODE" = "--games-only" ] || for a in "${APPS[@]}"; do want "$a" && need_apps_libc=1; done
@@ -312,6 +397,18 @@ if [ "$need_cody" = "1" ]; then
   build_cody
 fi
 
+if [ "$need_cui" = "1" ]; then
+  echo "== apps (Goose GUI apps -> canvas)"
+  build_libc "$CUI_HEAP" "$BUILD/wasm_libc_cui.o"
+  build_stb_wasm
+  build_sdl_wasm
+  gen_font_data
+  if cui_want calculator; then build_cui_app calculator "$ROOT/apps/calculator" "$ROOT/apps/calculator/wasm/calculator_wasm.c"; fi
+  if cui_want pomodoro; then build_cui_app pomodoro "$ROOT/apps/pomodoro" "$ROOT/apps/pomodoro/wasm/pomodoro_wasm.c"; fi
+  if cui_want e-journal; then build_cui_app e-journal "$ROOT/apps/e-journal" "$ROOT/apps/e-journal/wasm/e_journal_wasm.c"; fi
+  if cui_want pixel-studio; then build_cui_app pixel-studio "$ROOT/apps/pixel-studio" "$ROOT/apps/pixel-studio/wasm/pixel_studio_wasm.c"; fi
+fi
+
 if [ "$need_apps_libc" = "1" ]; then
   echo "== apps / sims (terminal harness)"
   build_libc "$APP_HEAP" "$BUILD/wasm_libc_apps.o"
@@ -334,7 +431,8 @@ out = sys.argv[1]
 names = ["formula", "snake", "maze-3d", "retro-maze-3d", "pacman", "doom",
          "tic-tac-toe", "neon-breakout", "sky-dash", "super-goose", "voxel-runner",
          "cgimp", "cody", "uq", "cpython", "cplusdb", "mu", "cpip",
-         "devbox", "sysbench", "sysmon"]
+         "devbox", "sysbench", "sysmon",
+         "calculator", "pomodoro", "e-journal", "pixel-studio"]
 entries = {}
 for n in names:
     p = os.path.join(out, n + ".wasm")

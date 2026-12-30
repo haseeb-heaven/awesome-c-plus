@@ -288,6 +288,18 @@ window.CPLUS_DEMOS = [
     "wasm": "mu"
   },
   {
+    "id": "calculator",
+    "name": "calculator",
+    "category": "Desktop apps",
+    "summary": "Goose calculator ported to Modern C+: colour-coded button grid, chained arithmetic, decimals, % conversion, +/- sign toggle, backspace and division-by-zero recovery \u2014 the same C+ UI toolkit and app code as the SDL3 desktop window, rendered in the browser.",
+    "source": "apps/calculator",
+    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/calculator/README.md",
+    "run": "cd apps/calculator && ./build.sh && ./bin/calculator",
+    "mode": "browser",
+    "screenshot": "shots/calculator.png",
+    "wasm": "calculator"
+  },
+  {
     "id": "cbrowser",
     "name": "cbrowser",
     "category": "Desktop apps",
@@ -336,6 +348,18 @@ window.CPLUS_DEMOS = [
     "wasm": "cody"
   },
   {
+    "id": "e-journal",
+    "name": "e-journal",
+    "category": "Desktop apps",
+    "summary": "Goose local-first journal ported to Modern C+: two-pane notebook with search, tag pills, four themes, undo multi-line editor with word counts, create/edit/save/duplicate/delete and JSON persistence (saved to browser localStorage in the wasm build).",
+    "source": "apps/e-journal",
+    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/e-journal/README.md",
+    "run": "cd apps/e-journal && ./build.sh && ./bin/e-journal",
+    "mode": "browser",
+    "screenshot": "shots/e-journal.png",
+    "wasm": "e-journal"
+  },
+  {
     "id": "macos-launcher",
     "name": "macos-launcher",
     "category": "Desktop apps",
@@ -346,6 +370,30 @@ window.CPLUS_DEMOS = [
     "mode": "local",
     "screenshot": "shots/macos-launcher-query.png",
     "reason": "Global hotkey and AppKit window; macOS-only desktop app."
+  },
+  {
+    "id": "pixel-studio",
+    "name": "pixel-studio",
+    "category": "Desktop apps",
+    "summary": "Goose pixel-art & sprite studio ported to Modern C+: 16x16/24x24 canvas, brush/eraser/fill/eyedropper, mirror-X, 16-colour palette with RGB sliders, 16-level undo/redo, live preview and PNG/PPM export downloads in the browser.",
+    "source": "apps/pixel-studio",
+    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/pixel-studio/README.md",
+    "run": "cd apps/pixel-studio && ./build.sh && ./bin/pixel-studio",
+    "mode": "browser",
+    "screenshot": "shots/pixel-studio.png",
+    "wasm": "pixel-studio"
+  },
+  {
+    "id": "pomodoro",
+    "name": "pomodoro",
+    "category": "Desktop apps",
+    "summary": "Goose focus timer & stopwatch ported to Modern C+: Focus 25:00, Short 05:00, Long 15:00 and Stopwatch modes, anti-aliased progress ring, session counter and a WebAudio completion chime in the browser.",
+    "source": "apps/pomodoro",
+    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/pomodoro/README.md",
+    "run": "cd apps/pomodoro && ./build.sh && ./bin/pomodoro",
+    "mode": "browser",
+    "screenshot": "shots/pomodoro.png",
+    "wasm": "pomodoro"
   },
   {
     "id": "theos-reader",

@@ -83,6 +83,23 @@ wait 2
 run state              # STATE {...,"entries":5,"selected":5,"title":"My New Entry",...}
 ```
 
+## Browser (WebAssembly)
+
+The same `src/main.cp` and shared `apps/common/cui.hp` toolkit also compile to
+`web/wasm/e-journal.wasm` with `web/build-wasm.sh e-journal`: the lowered C runs
+against the wasm SDL3 shim (`web/wasm_shim/sdl3inc/SDL3/SDL.h` +
+`sdl3_wasm.c`), which paints the renderer into an RGBA framebuffer and feeds it
+pointer/keyboard/text events; the embedded Barlow font replaces the system
+font files. The wrapper `wasm/e-journal_wasm.c` renames `main()` away, reuses
+the JournalApp store, editor widgets and themes,
+and exports `cp_init/cp_frame/cp_pointer/cp_key/cp_text/cp_sound/cp_state`.
+`web/cui.js` blits the framebuffer to a canvas and forwards mouse clicks, typed title/tags/body text and Enter for newlines; the JSON database lives in the in-memory virtual FS and web/cui.js mirrors it to localStorage so entries survive reloads.
+
+Play in browser: https://haseeb-heaven.github.io/awesome-c-plus/?app=e-journal
+(or open `web/index.html?app=e-journal` locally). Verified headlessly by
+`node tests/wasm/smoke.mjs` and in real Chrome by
+`node tests/wasm/cui_browser.mjs`.
+
 ## Tests
 
 ```sh

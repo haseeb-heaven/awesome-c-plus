@@ -719,6 +719,241 @@ async function testCody() {
   check('cody close document', e.cp_doc_count() === 1 && e.cp_doc_len(0) === srcLen);
 }
 
+
+/* Goose GUI apps: the shared C+ UI toolkit (apps/common/cui.hp) rendered by
+ * the wasm SDL3 shim. Drive them like the page does: pointer clicks in canvas
+ * pixels, key/text events, then read cp_state() and the virtual file system. */
+async function openCui(name) {
+  const e = await instantiate(name);
+  for (const sym of ['cp_init', 'cp_frame', 'cp_fb', 'cp_w', 'cp_h', 'cp_hash', 'cp_pointer', 'cp_key', 'cp_text', 'cp_sound', 'cp_state'])
+    if (typeof e[sym] !== 'function') { check(`${name} exports ${sym}`, false); return null; }
+  const mem = () => new Uint8Array(e.memory.buffer);
+  const rdstr = (ptr) => {
+    const b = mem(); let end = ptr;
+    while (end < b.length && b[end]) end++;
+    return dec.decode(b.slice(ptr, end));
+  };
+  const h = {
+    e, rdstr,
+    state() { return rdstr(e.cp_state()); },
+    frame(dt = 1 / 60) { e.cp_frame(dt); },
+    move(x, y) { e.cp_pointer(Math.round(x), Math.round(y), 0); },
+    click(x, y) {
+      e.cp_pointer(Math.round(x), Math.round(y), 0);
+      e.cp_pointer(Math.round(x), Math.round(y), 1);
+      e.cp_frame(1 / 60);
+      e.cp_pointer(Math.round(x), Math.round(y), 2);
+      e.cp_frame(1 / 60);
+      e.cp_frame(1 / 60);
+    },
+    key(code, mods = 0) {
+      e.cp_key(code, mods, 1); e.cp_frame(1 / 60);
+      e.cp_key(code, mods, 0); e.cp_frame(1 / 60);
+    },
+    text(s) {
+      const bytes = enc.encode(s);
+      const p = e.shim_scratch();
+      mem().set(bytes, p);
+      e.cp_text(p, bytes.length);
+      e.cp_frame(1 / 60);
+    },
+    colors() {
+      const w = e.cp_w(), hh = e.cp_h();
+      const fb = new Uint8Array(e.memory.buffer, e.cp_fb(), w * hh * 4);
+      const set = new Set();
+      let alphaOk = true;
+      for (let i = 0; i < fb.length; i += 4 * 97) {
+        set.add((fb[i] << 16) | (fb[i + 1] << 8) | fb[i + 2]);
+        if (fb[i + 3] !== 255) alphaOk = false;
+      }
+      return { count: set.size, alphaOk };
+    },
+  };
+  return h;
+}
+
+async function testCalculatorWasm() {
+  const h = await openCui('calculator');
+  if (!h) return;
+  const e = h.e;
+  const n = e.cp_init();
+  check('calculator init', n === 360 * 480 && e.cp_w() === 360 && e.cp_h() === 480, `${e.cp_w()}x${e.cp_h()}`);
+  const PAD = 14, GAP = 8, IW = 332, IH = 452;
+  const CARD = Math.max(92, IH * 0.24), GY = PAD + CARD + GAP, GH = IH - CARD - GAP;
+  const BW = (IW - GAP * 3) / 4, BH = (GH - GAP * 4) / 5;
+  const btn = (c, r) => [PAD + c * (BW + GAP) + BW / 2, GY + r * (BH + GAP) + BH / 2];
+  h.click(...btn(0, 1)); // 7
+  h.click(...btn(3, 3)); // +
+  h.click(...btn(1, 1)); // 8
+  h.click(...btn(3, 4)); // =
+  check('calculator button arithmetic 7 + 8 = 15', h.state().includes('display=15') && h.state().includes('expr=7 + 8 ='), h.state());
+  h.click(...btn(0, 0)); // C
+  h.text('12*4'); h.key(13); // Enter
+  check('calculator keyboard 12*4', h.state().includes('display=48') && h.state().includes('expr=12 * 4 ='), h.state());
+  h.click(...btn(0, 0)); h.text('25.5'); h.key(8); // backspace -> 25.
+  check('calculator backspace', h.state().includes('display=25.;'), h.state());
+  h.text('5'); h.text('%'); // 25.5 % = 0.255
+  check('calculator percent', h.state().includes('value=0.255'), h.state());
+  h.click(...btn(0, 0)); h.click(...btn(2, 3)); h.click(...btn(3, 0)); h.click(...btn(0, 4)); h.click(...btn(3, 4));
+  check('calculator divide by zero shows Error', h.state().includes('display=Error') && h.state().includes('error=1'), h.state());
+  h.click(...btn(2, 4)); // CE
+  check('calculator CE clears error', h.state().includes('display=0') && h.state().includes('error=0'), h.state());
+  const c = h.colors();
+  check('calculator renders', c.count >= 24 && c.alphaOk, `distinct=${c.count}`);
+}
+
+async function testPomodoroWasm() {
+  const h = await openCui('pomodoro');
+  if (!h) return;
+  const e = h.e;
+  const n = e.cp_init();
+  check('pomodoro init', n === 420 * 520 && e.cp_w() === 420 && e.cp_h() === 520, `${e.cp_w()}x${e.cp_h()}`);
+  check('pomodoro starts on Focus 25:00', h.state().includes('mode=DEEP FOCUS') && h.state().includes('time=25:00'), h.state());
+  h.click(160.5, 32.0); // Short tab
+  check('pomodoro tab Short', h.state().includes('mode=SHORT BREAK') && h.state().includes('time=05:00'), h.state());
+  h.click(61.5, 32.0); // Focus
+  h.click(111.0, 436.0); // Start
+  await new Promise((r) => setTimeout(r, 120));
+  h.frame(0.016);
+  const running = /running=1/.test(h.state()) && /remaining=14[0-9][0-9]\./.test(h.state());
+  check('pomodoro start ticks', running, h.state());
+  h.click(111.0, 436.0); // Pause
+  check('pomodoro pause', h.state().includes('running=0'), h.state());
+  h.click(309.0, 436.0); // Reset
+  check('pomodoro reset', h.state().includes('remaining=1500.000'), h.state());
+  h.click(111.0, 487.0); // +1 Min
+  check('pomodoro +1 Min', h.state().includes('remaining=1560.000'), h.state());
+  h.click(309.0, 487.0); // Next Mode
+  check('pomodoro Next Mode', h.state().includes('mode=SHORT BREAK'), h.state());
+  h.key(32); // Space toggles running
+  check('pomodoro space start', h.state().includes('running=1'), h.state());
+  const c = h.colors();
+  check('pomodoro renders', c.count >= 24 && c.alphaOk, `distinct=${c.count}`);
+}
+
+async function testEJournalWasm() {
+  const h = await openCui('e-journal');
+  if (!h) return;
+  const e = h.e;
+  const n = e.cp_init();
+  check('e-journal init', n === 1020 * 660 && e.cp_w() === 1020 && e.cp_h() === 660, `${e.cp_w()}x${e.cp_h()}`);
+  check('e-journal seeds demo entries', h.state().includes('entries=4') && h.state().includes('theme=warm'), h.state());
+  const WIN_W = 996, RATIOS = [0.18, 0.095, 0.095, 0.075, 0.085, 0.085, 0.085, 0.095, 0.205];
+  const topx = (i) => 12 + RATIOS.slice(0, i).reduce((a, b) => a + b, 0) * WIN_W;
+  const topc = (i, shrink = true) => [topx(i) + (RATIOS[i] * WIN_W - (shrink ? 8 : 0)) / 2, 27];
+  h.click(...topc(2)); // Settings
+  check('e-journal opens settings', h.state().includes('view=settings'), h.state());
+  h.click(...topc(1)); // Journal
+  // The journal's tag/entry layout: click the second entry list row.
+  const SX = 12 + 10, SW = (WIN_W - 8) * 0.35 - 20;
+  const PANE_Y = 52;
+  const ENTRY_TOP = PANE_Y + 10 + 22 + 30 + 8 + 2 * (26 + 8) + 2 + 20;
+  h.click(SX + SW / 2, ENTRY_TOP + 1 * (42 + 8) + 21);
+  check('e-journal selects another entry', h.state().includes('selected=3'), h.state());
+  h.click(...topc(8, false)); // + New Entry
+  check('e-journal new draft', h.state().includes('selected=-1'), h.state());
+  const RIGHT_X = 12 + ((WIN_W - 8) * 0.35) + 8;
+  const RIGHT_W = (WIN_W - 8) - ((WIN_W - 8) * 0.35);
+  const EX = RIGHT_X + 10, EW = RIGHT_W - 20, EY0 = PANE_Y + 10;
+  h.click(EX + EW * 0.12 + (EW * 0.88) / 2, EY0 + 16); // title field
+  h.text('Smoke Entry');
+  h.click(EX + EW * 0.12 + (EW * 0.88) / 2, EY0 + 32 + 8 + 15); // tags
+  h.text('smoke, test');
+  const BODY_Y = EY0 + 32 + 8 + 30 + 8 + 22 + 8;
+  const BODY_H = (PANE_Y + (660 - 20 - (PANE_Y - 10)) - 24 - 8 - 6 - 10) - 34 - 8 - BODY_Y;
+  h.click(EX + EW / 2, BODY_Y + BODY_H / 2);
+  h.text('First line');
+  h.key(13); // Enter inserts a newline in the multiline body
+  h.text('Second line');
+  const ACTION_Y = PANE_Y + (660 - 20 - (PANE_Y - 10)) - 24 - 8 - 6 - 10 - 34 + 17;
+  const ACT_W = (EW - 3 * 8) / 4;
+  h.click(EX + ACT_W / 2, ACTION_Y); // Save
+  check('e-journal saves new entry', h.state().includes('entries=5') && h.state().includes('dirty=0'), h.state());
+  // the database JSON is in the virtual FS: read it back and reload into a new instance
+  const dbPathPtr = e.cp_db_path();
+  const dbPath = h.rdstr(dbPathPtr);
+  const pathBytes = enc.encode(dbPath + '\0');
+  const sp = e.shim_scratch();
+  new Uint8Array(e.memory.buffer).set(pathBytes, sp);
+  const dp = e.shim_vfs_ptr(sp), dlen = e.shim_vfs_len(sp);
+  check('e-journal writes the JSON database', dp > 0 && dlen > 200, `${dbPath} ${dlen} bytes`);
+  const dbText = dp > 0 ? new Uint8Array(e.memory.buffer, dp, dlen).slice() : new Uint8Array(0);
+
+  const h2 = await openCui('e-journal');
+  if (h2) {
+    const e2 = h2.e;
+    const p2 = enc.encode(dbPath + '\0');
+    const sp2 = e2.shim_scratch();
+    new Uint8Array(e2.memory.buffer).set(p2, sp2);
+    const dataPtr = sp2 + p2.length + 1;
+    new Uint8Array(e2.memory.buffer).set(dbText, dataPtr);
+    e2.shim_vfs_put(sp2, dataPtr, dbText.length);
+    e2.cp_init();
+    check('e-journal reloads the saved database', h2.state().includes('entries=5'), h2.state());
+    const c = h2.colors();
+    check('e-journal renders', c.count >= 24 && c.alphaOk, `distinct=${c.count}`);
+  }
+}
+
+async function testPixelStudioWasm() {
+  const h = await openCui('pixel-studio');
+  if (!h) return;
+  const e = h.e;
+  const n = e.cp_init();
+  check('pixel-studio init', n === 980 * 640 && e.cp_w() === 980 && e.cp_h() === 640, `${e.cp_w()}x${e.cp_h()}`);
+  check('pixel-studio loads the Goose sprite', h.state().includes('grid=16') && h.state().includes('painted=256') && h.state().includes('tool=brush'), h.state());
+  h.click(742.2, 373.0); // crimson palette swatch
+  check('pixel-studio palette select', h.state().includes('r=239') && h.state().includes('g=68') && h.state().includes('b=68'), h.state());
+  h.click(96.6, 154.0); // Eraser tool
+  check('pixel-studio eraser tool', h.state().includes('tool=eraser'), h.state());
+  h.click(867.8, 373.0); // gold (also returns to brush)
+  check('pixel-studio colour resets tool', h.state().includes('tool=brush') && h.state().includes('r=250'), h.state());
+  const cell = (i, j, grid = 16) => {
+    const side = Math.min(471.6, 512), c = side / grid;
+    return [207.2 + (471.6 - side) * 0.5 + (i + 0.5) * c, 90.2 + (528 - side) * 0.5 + (j + 0.5) * c];
+  };
+  const hist0 = Number((h.state().match(/hist_pos=(\d+)/) || [])[1]);
+  h.click(...cell(3, 3));
+  h.click(...cell(4, 4));
+  const st1 = h.state();
+  check('pixel-studio painting pushes history', Number(st1.match(/hist_pos=(\d+)/)[1]) > hist0, st1);
+  h.click(584.0, 27.0); // Undo
+  check('pixel-studio undo', h.state().includes('Undo applied.'), h.state());
+  h.click(682.0, 27.0); // Redo
+  check('pixel-studio redo', h.state().includes('Redo applied.'), h.state());
+  h.click(780.0, 27.0); // Clear
+  check('pixel-studio clear', h.state().includes('painted=0'), h.state());
+  h.click(584.0, 27.0); // Undo clear
+  check('pixel-studio undo clear', h.state().includes('painted=256'), h.state());
+  h.click(374.5, 27.0); // 24x24
+  check('pixel-studio 24x24 canvas', h.state().includes('grid=24'), h.state());
+  h.click(267.5, 27.0); // 16x16
+  h.click(900.5, 27.0); // Export...
+  check('pixel-studio export dialog', h.state().includes('dialog=1'), h.state());
+  h.click(330.0, 288.0); // PNG 16x
+  h.click(370.0, 421.0); // Save
+  let pngPath = null;
+  for (let i = 0; i < e.shim_vfs_count(); i++) {
+    const np = e.shim_vfs_name(i);
+    if (!np) continue;
+    const nm = h.rdstr(np);
+    if (nm.endsWith('.png')) pngPath = nm;
+  }
+  check('pixel-studio export writes a PNG file', !!pngPath, pngPath || 'none');
+  if (pngPath) {
+    const pb = enc.encode(pngPath + '\0');
+    const sp = e.shim_scratch();
+    new Uint8Array(e.memory.buffer).set(pb, sp);
+    const ptr = e.shim_vfs_ptr(sp), len = e.shim_vfs_len(sp);
+    const png = new Uint8Array(e.memory.buffer, ptr, len);
+    const sig = Array.from(png.slice(0, 8)).map((x) => x.toString(16).padStart(2, '0')).join('');
+    const dim = (png[16] << 24) | (png[17] << 16) | (png[18] << 8) | png[19];
+    check('pixel-studio exported PNG is a 256x256 image', sig === '89504e470d0a1a0a' && dim === 256 && len > 1000, `sig=${sig} dim=${dim} len=${len}`);
+  }
+  const c = h.colors();
+  check('pixel-studio renders', c.count >= 24 && c.alphaOk, `distinct=${c.count}`);
+}
+
 console.log('games:');
 for (const g of GAMES) await (g === 'tic-tac-toe' ? testTicTacToe() : testGame(g));
 console.log('doom:');
@@ -739,5 +974,10 @@ console.log('cgimp editor:');
 await testCgimp();
 console.log('cody editor:');
 await testCody();
+console.log('cui apps:');
+await testCalculatorWasm();
+await testPomodoroWasm();
+await testEJournalWasm();
+await testPixelStudioWasm();
 if (failures) { console.log(`\n${failures} check(s) failed`); process.exit(1); }
 console.log('\nall wasm smoke checks passed');

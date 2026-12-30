@@ -64,6 +64,23 @@ run state             # STATE {"mode":"SHORT BREAK","time":"04:5x","running":tru
 shot /tmp/pomo.png
 ```
 
+## Browser (WebAssembly)
+
+The same `src/main.cp` and shared `apps/common/cui.hp` toolkit also compile to
+`web/wasm/pomodoro.wasm` with `web/build-wasm.sh pomodoro`: the lowered C runs
+against the wasm SDL3 shim (`web/wasm_shim/sdl3inc/SDL3/SDL.h` +
+`sdl3_wasm.c`), which paints the renderer into an RGBA framebuffer and feeds it
+pointer/keyboard/text events; the embedded Barlow font replaces the system
+font files. The wrapper `wasm/pomodoro_wasm.c` renames `main()` away, reuses
+the timer state machine, progress ring, mode tabs and buttons,
+and exports `cp_init/cp_frame/cp_pointer/cp_key/cp_text/cp_sound/cp_state`.
+`web/cui.js` blits the framebuffer to a canvas and forwards mouse clicks, Space (start/pause) and R (reset); the completion chime becomes a cp_sound() event played through WebAudio.
+
+Play in browser: https://haseeb-heaven.github.io/awesome-c-plus/?app=pomodoro
+(or open `web/index.html?app=pomodoro` locally). Verified headlessly by
+`node tests/wasm/smoke.mjs` and in real Chrome by
+`node tests/wasm/cui_browser.mjs`.
+
 ## Tests
 
 ```sh

@@ -124,9 +124,11 @@ test('every screenshot resolves to a real PNG file', () => {
 
 test('showcase apps marked browser have a real wasm module in the player catalog', () => {
   const demos = loadDemos().filter((demo) => demo.origin !== 'c-plus' && demo.mode === 'browser');
-  assert.equal(demos.length, 21, 'expected the 21 WebAssembly showcase projects');
+  assert.equal(demos.length, 25, 'expected the 25 WebAssembly showcase projects');
   const wasmIds = new Set(demos.map((demo) => demo.wasm));
-  for (const id of ['snake', 'maze-3d', 'retro-maze-3d', 'pacman', 'tic-tac-toe', 'doom', 'neon-breakout', 'sky-dash', 'super-goose', 'voxel-runner', 'cgimp', 'cody', 'devbox', 'sysbench', 'sysmon']) {
+  for (const id of ['snake', 'maze-3d', 'retro-maze-3d', 'pacman', 'tic-tac-toe', 'doom',
+    'neon-breakout', 'sky-dash', 'super-goose', 'voxel-runner', 'cgimp', 'cody',
+    'devbox', 'sysbench', 'sysmon', 'calculator', 'pomodoro', 'e-journal', 'pixel-studio']) {
     assert.ok(wasmIds.has(id), 'missing browser-playable project: ' + id);
   }
   const catalogIds = playerCatalogIds();
