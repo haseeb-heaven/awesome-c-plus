@@ -1752,6 +1752,10 @@ int64_t __cplus_checked_shr_i64(int64_t a, int64_t b, unsigned bits, unsigned is
     if (is_signed) return a >> s;
     return (int64_t)((uint64_t)a >> s);
 }
+int64_t __cplus_checked_f2i_i64(double value, unsigned bits, unsigned is_signed) {
+    (void)bits; (void)is_signed;
+    return (int64_t)value;
+}
 int64_t __cplus_checked_narrow_i64(uint64_t v, unsigned src_bits, unsigned dst_bits, unsigned src_signed, unsigned dst_signed) {
     (void)src_bits; (void)src_signed;
     (void)dst_bits;

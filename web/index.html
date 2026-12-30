@@ -222,7 +222,7 @@
 
 <footer>
   <div>Everything on this page is real WebAssembly compiled from the <code>games/</code> projects
-  (formula-cplus, snake, maze-3d, retro-maze-3d, pacman, doom-cplus, tic-tac-toe) and the <code>apps/</code> projects (cgimp, cody, uq, cpython, cplusdb, mu, cpip, devbox, sysbench, sysmon).
+  (formula-cplus, snake, maze-3d, retro-maze-3d, pacman, doom-cplus, tic-tac-toe, neon-breakout, sky-dash, super-goose, voxel-runner) and the <code>apps/</code> projects (cgimp, cody, uq, cpython, cplusdb, mu, cpip, devbox, sysbench, sysmon).
   The cgimp image editor renders its canvas from a wasm RGBA buffer and the cody code editor renders its text rows from the wasm editor core; the CLI apps run their real <code>main()</code> in a virtual terminal (sysmon also renders its TUI live from its wasm frame API). Rebuild with <code>web/build-wasm.sh</code>; the wasm modules and
   this page's base64 bundle live under <code>web/wasm/</code>. Works straight from disk (<code>file://</code>) or any static server.</div>
   <div class="note">cgimp editor API: <code>cp_load_rgba</code>, <code>cp_begin_stroke</code>/<code>cp_stroke_to</code>/<code>cp_end_stroke</code>, <code>cp_rect_select</code>/<code>cp_lasso_*</code>, <code>cp_fill_at</code>, <code>cp_apply_filter</code>, <code>cp_crop</code>, <code>cp_add_layer</code>, <code>cp_undo</code>/<code>cp_redo</code>, <code>cp_fb</code>.
@@ -277,6 +277,18 @@
     { id: 'tic-tac-toe', wasm: 'tic-tac-toe', kind: 'game', name: 'tic-tac-toe', sub: 'drawn board · minimax AI',
       tagline: 'Tic-tac-toe in Modern C+: a rounded 3x3 board with animated X and O strokes, mouse hover and click-to-play, an arrow-key cursor, a deterministic AI with Easy / Medium / Impossible (perfect minimax, never loses) difficulty, a wins / draws / losses scoreboard and a New Game button. The same C+ core drives the native SDL3 window and this canvas.',
       keys: [['mouse','hover + click a cell'],['arrows','move cursor'],['Enter','place X / next round'],['1/2/3','Easy / Medium / Impossible'],['R','new game']] },
+    { id: 'neon-breakout', wasm: 'neon-breakout', kind: 'game', name: 'neon-breakout', sub: 'neon brick breaker',
+      tagline: 'Faithful port of awesome-goose Neon Breakout: 800x600 arena, 6x10 neon brick grid with two armored 2-hit rows, angle-based paddle bounce, combo scoring, 10-frame ball trail and spark bursts. Launch with Space, steer with A/D or the arrows, clear all bricks to advance.',
+      keys: [['A/D or ←/→','move the paddle'],['Space','launch / pause'],['R','new game']] },
+    { id: 'sky-dash', wasm: 'sky-dash', kind: 'game', name: 'sky-dash', sub: 'synthwave rooftop runner',
+      tagline: 'Faithful port of awesome-goose Sky Dash: an endless 960x540 synthwave rooftop run with variable jump and double jump, fast-fall slide, hovering drones, laser barriers, coin arcs, a cyan energy shield, a neon scarf trail and a segmented retro sun over a parallax skyline.',
+      keys: [['Space/W/↑','jump / double jump'],['S/↓','slide / fast fall'],['P','pause'],['R','run again']] },
+    { id: 'super-goose', wasm: 'super-goose', kind: 'game', name: 'super-goose', sub: '4-world platformer',
+      tagline: 'Faithful port of awesome-goose Super Goose Bros: four 112x15 tile worlds with flagpoles, checkpoints, pipes, ? blocks, a Golden Feather power-up, patrolling foes and stomp bounces. Pick a world with 1-4, run with A/D or the arrows and jump with Space.',
+      keys: [['A/D or ←/→','run'],['Space/W/↑','jump'],['P','pause'],['R','retry world'],['1-4','pick a world'],['N','new seed']] },
+    { id: 'voxel-runner', wasm: 'voxel-runner', kind: 'game', name: 'voxel-runner', sub: '3D cyber-highway runner',
+      tagline: 'Faithful port of awesome-goose voxel_runner: a 3D endless cyber-highway with three lanes, jump gravity, crimson monoliths, amber barriers, golden pickups (+100), synthwave skyline towers and a depth-tested software rasteriser that reproduces the desktop OpenGL lighting, fog and HUD.',
+      keys: [['A/D or ←/→','switch lane'],['Space/W/↑','jump'],['R','restart']] },
     { id: 'cgimp', wasm: 'cgimp', kind: 'editor', name: 'cgimp', sub: 'raster image editor',
       tagline: 'Layered raster image editor in Modern C+ running as WebAssembly: the same editor core as the native SDL3 build (layers, brush/pencil/eraser, rect and lasso selections, flood fill, crop, gaussian blur, sharpen, grayscale, invert, contrast, brightness, threshold and undo/redo). Load the bundled landscape sample, paint, select, fill, filter and add layers, then export the flattened document as PNG.',
       keys: [['drag','paint / select / crop'],['B N E','brush / pencil / eraser'],['R L G C','rect / lasso / fill / crop'],['[ ]','brush size'],['Ctrl+Z / Ctrl+Y','undo / redo'],['Ctrl+A / Ctrl+D / Ctrl+I','select all / none / invert'],['Esc','deselect']] },
@@ -376,7 +388,7 @@
         fpsEl.innerHTML = 'fps <b>' + s.fps.toFixed(0) + '</b>';
         framesEl.innerHTML = 'frames <b>' + s.frames + '</b>';
         if (c.wasm === 'formula') extraEl.innerHTML = 'speed <b>' + s.speed + ' km/h</b> · <b>' + (['title','garage','grid','race','done'][s.mode] || 'title') + '</b>';
-        else extraEl.innerHTML = 'framebuffer <b>960×600</b>';
+        else extraEl.innerHTML = 'framebuffer <b>' + canvas.width + '×' + canvas.height + '</b>';
       }
     }).catch(function (err) {
       els.body.appendChild(el('div', 'note', 'failed to load ' + c.wasm + '.wasm: ' + err));

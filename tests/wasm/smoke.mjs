@@ -195,6 +195,134 @@ async function testFormula3D() {
   check('formula A steers left, D steers right', aTurn > 0.5 && dTurn < -0.5, `A=${aTurn.toFixed(2)} D=${dTurn.toFixed(2)}`);
 }
 
+
+/* neon-breakout: launch the ball with Space, let it hit the brick grid. */
+async function testNeonBreakout() {
+  const e = await instantiate('neon-breakout');
+  for (const sym of ['cp_init', 'cp_reset', 'cp_frame', 'cp_fb', 'cp_w', 'cp_h', 'cp_hash', 'cp_sound', 'cp_score'])
+    if (typeof e[sym] !== 'function') { check(`neon-breakout exports ${sym}`, false); return; }
+  const n = e.cp_init();
+  const w = e.cp_w(), h = e.cp_h();
+  check('neon-breakout init', n === w * h && w === 800 && h === 600, `${w}x${h}`);
+  const h0 = e.cp_hash() >>> 0;
+  e.cp_frame(1 / 60, 0, 1 << 8); // launch
+  const h1 = e.cp_hash() >>> 0;
+  let sounds = 0;
+  for (let i = 0; i < 300; i++) { e.cp_frame(1 / 60, 0, 0); if (e.cp_sound()) sounds++; }
+  const score = e.cp_score();
+  check('neon-breakout launches and scores on bricks', e.cp_hash() !== h0 && h1 !== h0 && score > 0, `score=${score}`);
+  check('neon-breakout emits sound events', sounds > 0, `events=${sounds}`);
+  const fb = new Uint8Array(e.memory.buffer, e.cp_fb(), w * h * 4);
+  const colors = new Set();
+  let alphaOk = true;
+  for (let i = 0; i < fb.length; i += 4 * 101) {
+    colors.add((fb[i] << 16) | (fb[i + 1] << 8) | fb[i + 2]);
+    if (fb[i + 3] !== 255) alphaOk = false;
+  }
+  check('neon-breakout renders', colors.size >= 24 && alphaOk, `distinct=${colors.size}`);
+  // paddle responds to arrows, R restarts
+  const h2 = e.cp_hash() >>> 0;
+  for (let i = 0; i < 20; i++) e.cp_frame(1 / 60, 1 << 2, 0);
+  check('neon-breakout left arrow moves the paddle', e.cp_hash() !== h2);
+  e.cp_frame(1 / 60, 0, 1 << 12);
+  check('neon-breakout R resets the score', e.cp_score() === 0, `score=${e.cp_score()}`);
+}
+
+/* sky-dash: endless rooftop runner, auto-scrolls and jumps on Space. */
+async function testSkyDash() {
+  const e = await instantiate('sky-dash');
+  for (const sym of ['cp_init', 'cp_reset', 'cp_frame', 'cp_fb', 'cp_w', 'cp_h', 'cp_hash', 'cp_sound', 'cp_score'])
+    if (typeof e[sym] !== 'function') { check(`sky-dash exports ${sym}`, false); return; }
+  const n = e.cp_init();
+  const w = e.cp_w(), h = e.cp_h();
+  check('sky-dash init', n === w * h && w === 960 && h === 540, `${w}x${h}`);
+  const h0 = e.cp_hash() >>> 0;
+  e.cp_frame(1 / 60, 0, 1 << 8);
+  let sounds = 0, scored = 0;
+  for (let i = 0; i < 600; i++) {
+    e.cp_frame(1 / 60, 0, i % 60 === 0 ? 1 << 8 : 0);
+    if (e.cp_sound()) sounds++;
+    if (e.cp_score() > scored) scored = e.cp_score();
+  }
+  check('sky-dash runs and scores distance', scored > 0 && e.cp_hash() !== h0, `score=${scored}`);
+  check('sky-dash emits sound events', sounds > 0, `events=${sounds}`);
+  const fb = new Uint8Array(e.memory.buffer, e.cp_fb(), w * h * 4);
+  const colors = new Set();
+  let alphaOk = true;
+  for (let i = 0; i < fb.length; i += 4 * 101) {
+    colors.add((fb[i] << 16) | (fb[i + 1] << 8) | fb[i + 2]);
+    if (fb[i + 3] !== 255) alphaOk = false;
+  }
+  check('sky-dash renders', colors.size >= 24 && alphaOk, `distinct=${colors.size}`);
+  e.cp_frame(1 / 60, 0, 1 << 12); // R restarts
+  check('sky-dash R resets the score', e.cp_score() === 0, `score=${e.cp_score()}`);
+}
+
+/* super-goose: 4-world platformer; run right, jump and pick a world. */
+async function testSuperGoose() {
+  const e = await instantiate('super-goose');
+  for (const sym of ['cp_init', 'cp_reset', 'cp_frame', 'cp_fb', 'cp_w', 'cp_h', 'cp_hash', 'cp_sound', 'cp_score', 'cp_world'])
+    if (typeof e[sym] !== 'function') { check(`super-goose exports ${sym}`, false); return; }
+  const n = e.cp_init();
+  const w = e.cp_w(), h = e.cp_h();
+  check('super-goose init', n === w * h && w === 960 && h === 540 && e.cp_world() === 1, `${w}x${h}`);
+  const h0 = e.cp_hash() >>> 0;
+  let sounds = 0, best = 0;
+  for (let i = 0; i < 600; i++) {
+    e.cp_frame(1 / 60, 1 << 3, i % 40 === 0 ? 1 << 8 : 0);
+    if (e.cp_sound()) sounds++;
+    if (e.cp_score() > best) best = e.cp_score();
+  }
+  check('super-goose runs, jumps and scores', best > 0 && e.cp_hash() !== h0, `score=${best}`);
+  check('super-goose emits sound events', sounds > 0, `events=${sounds}`);
+  e.cp_frame(1 / 60, 0, 1 << 16); // Digit2 -> world 2
+  check('super-goose world selector', e.cp_world() === 2, `world=${e.cp_world()}`);
+  e.cp_frame(1 / 60, 0, 1 << 15); // Digit1 -> back to world 1
+  const fb = new Uint8Array(e.memory.buffer, e.cp_fb(), w * h * 4);
+  const colors = new Set();
+  let alphaOk = true;
+  for (let i = 0; i < fb.length; i += 4 * 101) {
+    colors.add((fb[i] << 16) | (fb[i + 1] << 8) | fb[i + 2]);
+    if (fb[i + 3] !== 255) alphaOk = false;
+  }
+  check('super-goose renders', colors.size >= 24 && alphaOk && e.cp_world() === 1, `distinct=${colors.size}`);
+}
+
+/* voxel-runner: software-rasterised 3D cyber-highway runner. */
+async function testVoxelRunner() {
+  const e = await instantiate('voxel-runner');
+  for (const sym of ['cp_init', 'cp_reset', 'cp_frame', 'cp_fb', 'cp_w', 'cp_h', 'cp_hash', 'cp_sound', 'cp_score'])
+    if (typeof e[sym] !== 'function') { check(`voxel-runner exports ${sym}`, false); return; }
+  const n = e.cp_init();
+  const w = e.cp_w(), h = e.cp_h();
+  check('voxel-runner init', n === w * h && w === 960 && h === 600, `${w}x${h}`);
+  const fb0 = new Uint8Array(e.memory.buffer, e.cp_fb(), w * h * 4);
+  const colors = new Set();
+  let alphaOk = true;
+  for (let i = 0; i < fb0.length; i += 4 * 101) {
+    colors.add((fb0[i] << 16) | (fb0[i + 1] << 8) | fb0[i + 2]);
+    if (fb0[i + 3] !== 255) alphaOk = false;
+  }
+  check('voxel-runner 3D scene renders', colors.size >= 24 && alphaOk, `distinct=${colors.size}`);
+  // the cyan hover-craft sits bottom-centre: a cyan-ish pixel must be lit there
+  let craft = 0;
+  for (let y = 470; y < 590; y++) for (let x = 380; x < 580; x++) {
+    const i = (y * w + x) * 4;
+    if (fb0[i] < 120 && fb0[i + 1] > 120 && fb0[i + 2] > 150) craft++;
+  }
+  check('voxel-runner draws the player craft', craft > 400, `craft px=${craft}`);
+  const h0 = e.cp_hash() >>> 0;
+  let sounds = 0;
+  for (let i = 0; i < 120; i++) {
+    e.cp_frame(1 / 60, 0, i === 10 ? 1 << 2 : 0);
+    if (e.cp_sound()) sounds++;
+  }
+  check('voxel-runner scrolls and scores', e.cp_score() >= 30 && e.cp_hash() !== h0, `score=${e.cp_score()}`);
+  check('voxel-runner emits sound events', sounds > 0, `events=${sounds}`);
+  e.cp_frame(1 / 60, 0, 1 << 12); // R restarts
+  check('voxel-runner R resets the score', e.cp_score() === 0, `score=${e.cp_score()}`);
+}
+
 async function run(name, argv, { stdin = '', files = {} } = {}) {
   // a fresh instance per command: the C+ apps keep file-scope static state that
   // a long-lived instance would carry across runs
@@ -597,6 +725,14 @@ console.log('doom:');
 await testDoom();
 console.log('formula 3D:');
 await testFormula3D();
+console.log('neon-breakout:');
+await testNeonBreakout();
+console.log('sky-dash:');
+await testSkyDash();
+console.log('super-goose:');
+await testSuperGoose();
+console.log('voxel-runner:');
+await testVoxelRunner();
 console.log('apps:');
 await testApps();
 console.log('cgimp editor:');

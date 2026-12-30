@@ -12,11 +12,14 @@ speed ramp, splitmix64 spawn timing, box-mesh geometry and the shader lighting /
 fog constants are taken directly from the Goose source. The deterministic demo
 reproduces Goose's own screenshot state (SCORE 138, DIST 38m at frame 120).
 
+▶ **[Play voxel-runner in the browser](https://haseeb-heaven.github.io/awesome-c-plus/index.html?app=voxel-runner)**
+
 ![voxel-runner gameplay](../../docs/screenshots/voxel-runner/gameplay.png)
 
 | Target | Build | Run |
 | --- | --- | --- |
 | Native (SDL3 + OpenGL 3.3 window) | `./build.sh` | `./bin/voxel-runner` |
+| WebAssembly | `../web/build-wasm.sh voxel-runner` | `../web/index.html?app=voxel-runner` |
 | Windows | `./build.ps1` (`SDL3_DIR` required; not run on Windows here) | `bin\voxel-runner.exe` |
 
 Requires SDL3 (`brew install sdl3`; Linux: `apt-get install libsdl3-dev libgl1-mesa-dev`)

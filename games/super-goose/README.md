@@ -15,11 +15,14 @@ patrolling foes, stomp bounce, warp pipes, stage select (1-4) and the
 constants and scoring are the original's, software-rendered into the same
 960x540 framebuffer and playable in an SDL3 window.
 
+▶ **[Play super-goose in the browser](https://haseeb-heaven.github.io/awesome-c-plus/index.html?app=super-goose)**
+
 ![super-goose gameplay](../../docs/screenshots/super-goose/gameplay.png)
 
 | Target | Build | Run |
 | --- | --- | --- |
 | Native (SDL3 window + C+ software framebuffer) | `./build.sh` | `./bin/super-goose` |
+| WebAssembly | `../web/build-wasm.sh super-goose` | `../web/index.html?app=super-goose` |
 | Windows | `./build.ps1` (`SDL3_DIR` required; not run on Windows here) | `bin\super-goose.exe` |
 
 ## Controls

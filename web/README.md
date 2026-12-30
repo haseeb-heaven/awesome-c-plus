@@ -39,6 +39,17 @@ the page writes shareware `web/wasm/doom1.wad` into `cp_wad_ptr()` and calls
 WebAudio. Controls: WASD/arrows move, `Ctrl`/`Enter` fire/confirm, `Space`
 use, `Tab` automap.
 
+`neon-breakout` (`web/wasm/neon-breakout.wasm`, `?app=neon-breakout`),
+`sky-dash` (`?app=sky-dash`), `super-goose` (`?app=super-goose`) and
+`voxel-runner` (`?app=voxel-runner`) are the four awesome-goose ports. Each
+build wraps the same `src/game.hp` core the SDL3 binary uses (no SDL3):
+`games/<game>/wasm/<game>_core.cp` owns the game state and framebuffer and
+`<game>_wasm.cp` exports the `cp_*` API. `voxel-runner` has no GL context in
+WebAssembly, so its core rasterises the same indexed `build_scene_mesh()`
+batch with the same view-projection matrix, directional/hemisphere lighting,
+distance fog, back-face culling and depth test, then blends `src/hud.hp`'s
+HUD over the scene. Sound ids play through `web/game.js` per-game tone maps.
+
 `cgimp` (`web/wasm/cgimp.wasm`, `?app=cgimp`) is the raster image editor from
 `apps/cgimp`: `apps/cgimp/wasm/cgimp_core.cp` includes the same `cgimp_doc.hp`
 core as the native SDL3 build (layers, selection masks, brush/fill engine,

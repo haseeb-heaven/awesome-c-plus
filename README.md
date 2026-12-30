@@ -286,19 +286,20 @@ window capture with the Wave 1 paint stream).
 | **[games/maze-3d](games/maze-3d/README.md)** — First-person 16×16 raycast maze (native SDL3 + WASM canvas)<br><sub>headless render / feature self-test only (no benchmark table)</sub> | <img src="games/maze-3d/maze3d-wasm.png" width="360" alt="maze-3d screenshot"> |
 | **[games/retro-maze-3d](games/retro-maze-3d/README.md)** — GameBoy-green first-person maze with title, stamina and timer<br><sub>headless render / feature self-test only (no benchmark table)</sub> | <img src="games/retro-maze-3d/retro-maze-wasm.png" width="360" alt="retro-maze-3d screenshot"> |
 | **[games/pacman](games/pacman/README.md)** — Faithful port of floooh/pacman.c: 28×31 maze with wall collisions, ghost house, tunnel, Blinky/Pinky/Inky/Clyde AI, frightened mode, fruit, lives and levels (native SDL3 + WASM)<br><sub>900 frames at 672x864 · `0.159 s`</sub> | <img src="games/pacman/pacman-wasm.png" width="360" alt="pacman screenshot"> |
-| **[games/neon-breakout](games/neon-breakout/README.md)** — Faithful port of awesome-goose Neon Breakout: 6×10 neon brick grid (2-hit armored top rows), angle paddle physics, combo scoring, ball trail, sparks, demo AI (native SDL3)<br><sub>900 frames at 800x600 · `0.568 s`</sub> | <img src="docs/screenshots/neon-breakout/gameplay.png" width="360" alt="neon-breakout screenshot"> |
-| **[games/sky-dash](games/sky-dash/README.md)** — Faithful port of awesome-goose Sky Dash: synthwave rooftop endless runner with double-jump, slide, drones, lasers, shield, coin arcs and parallax skyline (native SDL3)<br><sub>900 frames at 960x540 · `0.356 s`</sub> | <img src="docs/screenshots/sky-dash/gameplay.png" width="360" alt="sky-dash screenshot"> |
-| **[games/super-goose](games/super-goose/README.md)** — Faithful port of awesome-goose Super Goose Bros: 4 worlds (112×15 tile maps), checkpoints, persistent JSON save/resume, feather power-up, patrolling foes, stomp bounce (native SDL3)<br><sub>900 frames at 960x540 · `0.095 s`</sub> | <img src="docs/screenshots/super-goose/gameplay.png" width="360" alt="super-goose screenshot"> |
+| **[games/neon-breakout](games/neon-breakout/README.md)** — Faithful port of awesome-goose Neon Breakout: 6×10 neon brick grid (2-hit armored top rows), angle paddle physics, combo scoring, ball trail, sparks, demo AI — SDL3 desktop + browser WASM (Play at `web/index.html?app=neon-breakout`)<br><sub>900 frames at 800x600 · `0.568 s`</sub> | <img src="docs/screenshots/neon-breakout/gameplay.png" width="360" alt="neon-breakout screenshot"> |
+| **[games/sky-dash](games/sky-dash/README.md)** — Faithful port of awesome-goose Sky Dash: synthwave rooftop endless runner with double-jump, slide, drones, lasers, shield, coin arcs and parallax skyline — SDL3 desktop + browser WASM (Play at `web/index.html?app=sky-dash`)<br><sub>900 frames at 960x540 · `0.356 s`</sub> | <img src="docs/screenshots/sky-dash/gameplay.png" width="360" alt="sky-dash screenshot"> |
+| **[games/super-goose](games/super-goose/README.md)** — Faithful port of awesome-goose Super Goose Bros: 4 worlds (112×15 tile maps), checkpoints, persistent JSON save/resume, feather power-up, patrolling foes, stomp bounce — SDL3 desktop + browser WASM (Play at `web/index.html?app=super-goose`)<br><sub>900 frames at 960x540 · `0.095 s`</sub> | <img src="docs/screenshots/super-goose/gameplay.png" width="360" alt="super-goose screenshot"> |
 | **[games/last-drop](games/last-drop/README.md)** — 3D arena slingshot port of rohit's Last Drop (buildwithblood.com): blood flood heightfield, heartbeat ring, three bosses and a procedural soundtrack (native SDL3 + WASM)<br><sub>1200 frames at 960x600 · 10.93 ms/frame (91.5 fps)</sub> | <img src="docs/screenshots/last-drop/last-drop-flood.png" width="360" alt="last-drop screenshot"> |
-| **[games/voxel-runner](games/voxel-runner/README.md)** — 3D endless cyber-highway runner, faithful port of Goose `voxel_runner`: one OpenGL 3.3 batched draw, GLSL directional/fog lighting, lane steering, jump gravity, pickups, procedural SFX<br><sub>3600 demo frames at 960x600 · 0.73 ms/frame (1363 fps)</sub> | <img src="docs/screenshots/voxel-runner/gameplay.png" width="360" alt="voxel-runner screenshot"> |
+| **[games/voxel-runner](games/voxel-runner/README.md)** — 3D endless cyber-highway runner, faithful port of Goose `voxel_runner`: one OpenGL 3.3 batched draw, GLSL directional/fog lighting, lane steering, jump gravity, pickups, procedural SFX — SDL3 desktop + browser WASM software rasteriser (Play at `web/index.html?app=voxel-runner`)<br><sub>3600 demo frames at 960x600 · 0.73 ms/frame (1363 fps)</sub> | <img src="docs/screenshots/voxel-runner/gameplay.png" width="360" alt="voxel-runner screenshot"> |
 
 ## Run in the browser (WASM)
 
-`web/index.html` is a self-contained showcase page: **7 games** render to a
+`web/index.html` is a self-contained showcase page: **11 games** render to a
 canvas (formula-cplus, snake, maze-3d, retro-maze-3d, pacman,
-**tic-tac-toe** — mouse hover/click plus keyboard and minimax AI — and
-**doom-cplus**, the real DOOM Episode 1 with FM-synth audio) with keyboard,
-swipe, on-screen D-pad and pointer input, **1 code editor** renders to a
+**neon-breakout**, **sky-dash**, **super-goose**, **voxel-runner** (3D,
+software-rasterised), **tic-tac-toe** — mouse hover/click plus keyboard and
+minimax AI — and **doom-cplus**, the real DOOM Episode 1 with FM-synth audio)
+with keyboard, swipe, on-screen D-pad and pointer input, **1 code editor** renders to a
 canvas (**cody** — a piece-table document, find & replace with regex, syntax
 highlighting, line operations, indent detection and bracket matching),
 **1 image editor** renders to a canvas (**cgimp** — brush/pencil/eraser/fill,
@@ -318,6 +319,14 @@ The formula-cplus canvas entry is the full **3D Formula Blood** port
 `physics.hp` sources as the SDL3 desktop binary, lowered without the SDL3
 window/audio layer and driven by keyboard input in the browser (W/S
 throttle/brake, A/D steer, Shift boost, C camera, P pit, R reset, Esc pause).
+
+▶ **[Play neon-breakout in the browser](https://haseeb-heaven.github.io/awesome-c-plus/index.html?app=neon-breakout)** — the 800x600 neon brick breaker: launch with Space, steer with A/D or the arrows.
+
+▶ **[Play sky-dash in the browser](https://haseeb-heaven.github.io/awesome-c-plus/index.html?app=sky-dash)** — the synthwave rooftop endless runner: Space/W/Up to jump and double-jump, S/Down to slide.
+
+▶ **[Play super-goose in the browser](https://haseeb-heaven.github.io/awesome-c-plus/index.html?app=super-goose)** — the four-world Mario-style platformer: run with A/D or arrows, jump with Space, pick a world with 1-4.
+
+▶ **[Play voxel-runner in the browser](https://haseeb-heaven.github.io/awesome-c-plus/index.html?app=voxel-runner)** — the 3D cyber-highway runner, drawn by a software rasteriser that matches the desktop OpenGL lighting and fog.
 
 ▶ **[Play cgimp in the browser](https://haseeb-heaven.github.io/awesome-c-plus/index.html?app=cgimp)** — the raster image editor: the shared `cgimp_doc.hp` core (layers, selections, stroke engine, filters, geometry, undo/redo) compiled to wasm; load the bundled landscape sample, paint, select, filter, add layers and **Export PNG**.
 

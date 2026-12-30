@@ -44,12 +44,19 @@ Checks the browser/WASM targets of the showcase:
   line comment and undoes it with Cmd+Z, switches tabs and checks the indent
   and bracket exports of the shared core.
 
+- `smoke.mjs` drives the four awesome-goose game ports (neon-breakout,
+  sky-dash, super-goose, voxel-runner): launch, score, sounds, world
+  selection, the voxel-runner 3D craft and R-reset, and `games_browser.mjs`
+  opens `web/index.html?app=<id>` for each one in headless Chrome, checking
+  the canvas size, drawn pixels, frame advancement and keyboard input.
+
 ```sh
 python3 -m unittest tests/wasm/test_wasm.py -v
 node tests/wasm/smoke.mjs            # the node half on its own
 node tests/wasm/cgimp_browser.mjs    # headless Chrome/CDP cgimp smoke
 node tests/wasm/cody_browser.mjs    # headless Chrome/CDP cody smoke (2nd arg: screenshot path)
 node tests/wasm/tools_browser.mjs   # headless Chrome/CDP devbox/sysbench/sysmon smoke
+node tests/wasm/games_browser.mjs   # headless Chrome/CDP smoke for the four Goose games
 ```
 
 Rebuild the modules first if the C+ sources changed:
