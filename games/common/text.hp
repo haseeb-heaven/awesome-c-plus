@@ -1,0 +1,44 @@
+/* text.hp — HUD text line for the 2D games over the C+ stdlib string.
+ *
+ * The games format their HUD lines and banners here instead of fixed char
+ * buffers + snprintf: `string` owns a growable buffer from the C+ stdlib and
+ * the integer helpers append digits directly (no temporary arrays).
+ */
+#ifndef CPLUS_GAMES_TEXT_HP
+#define CPLUS_GAMES_TEXT_HP
+#include <cplus/cplus.h>
+#include "stdlib/string.hp"
+
+class Text {
+public:
+    string body;
+
+    Text(void) { this->body = string(""); }
+
+    void clear(void) { this->body.clear(); }
+
+    void add(const char *text) { this->body.append(text); }
+
+    void add_char(char ch) { this->body.push_back(ch); }
+
+    void add_uint(unsigned int value) {
+        if (value >= 10u) this->add_uint(value / 10u);
+        this->body.push_back((char)('0' + (int)(value % 10u)));
+    }
+
+    void add_int(int value) {
+        if (value < 0) {
+            this->body.push_back('-');
+            this->add_uint((unsigned int)(-(value + 1)) + 1u);
+            return;
+        }
+        this->add_uint((unsigned int)value);
+    }
+
+    const char *c_str(void) { return this->body.c_str(); }
+
+    size_t length(void) { return this->body.length(); }
+
+    void drop(void) { this->body.drop(); }
+};
+#endif

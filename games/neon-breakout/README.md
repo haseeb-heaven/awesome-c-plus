@@ -38,11 +38,11 @@ The HUD row shows `SCORE`, `COMBO` (the multiplier x1..xN), `LEVEL` and
 | Goose original (`neon_breakout.goose`) | Here (`src/game.hp`) |
 | --- | --- |
 | `WORLD_W/H = 800/600`, `COLS/ROWS = 10/6`, 60 bricks | `NB_W/NB_H`, `NB_COLS/NB_ROWS`, `NB_BRICKS` |
-| `row_color()` palette (pink, orange, yellow, teal, blue, violet) and `reset_bricks()` margin 40, gap 8, 64.8x24 bricks at y 84, rows 0-1 hp 2 | same `nb_row_color()` / `BreakoutGame::reset_bricks()` |
+| `row_color()` palette (pink, orange, yellow, teal, blue, violet) and `reset_bricks()` margin 40, gap 8, 64.8x24 bricks at y 84, rows 0-1 hp 2 | same `BreakoutGame::row_color()` / `BreakoutGame::reset_bricks()` |
 | `reset_ball()` speed `330 + (level-1)*35`, vx `*0.62`, vy `*-0.78`, trail refill | same `reset_ball()` |
 | `emit_sparks()` 80-280 px/s random burst, 0.42 s life, 260 px/s² gravity | same `emit_sparks()` + `NbRng` |
 | `step_game()`: demo AI paddle tracking (540 px/s), walls at 12/54, paddle at y 558 with `rel * 1.05` bounce, closest-point circle-vs-AABB bricks, `50 * combo` scoring, brick hp/remaining, level clear (+500), missed ball lives/GAME OVER | same `BreakoutGame::step()` one-to-one |
-| `render_geometry()`: background grid, arena walls, brick bodies + rims + armored bar, sparks, 10-frame trail, ball glow + core, paddle glow/body/highlight (RGBA byte colors) | same quads through `nb_quad()` (alpha-blended `fb_rect_alpha`) |
+| `render_geometry()`: background grid, arena walls, brick bodies + rims + armored bar, sparks, 10-frame trail, ball glow + core, paddle glow/body/highlight (RGBA byte colors) | same quads through `NbBatch::quad()` (alpha-blended `fb_rect_alpha`) |
 | `render_geometry()` vertex batch, `MAX_VERTS 8192` | `render()` returns the quad count (bounded by the same batch budget) |
 | `ui` HUD: `SCORE: n`, `COMBO: xN`, `LEVEL: n`, `LIVES: n` + GAME OVER / PAUSED / launch prompt | `draw_hud()` with the same strings/colors (C+ 5x7 bitmap font) |
 | CLI `--test`, `--demo`, `--frames N`, `--screenshot <path>` | `--selftest`/`--test`, `--demo`, `--frames N`, `--screenshot out.png` (+ `--shot out.ppm`, `--bench N`, `--held/--press/--seed`) |

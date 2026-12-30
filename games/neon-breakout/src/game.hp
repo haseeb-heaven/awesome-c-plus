@@ -10,127 +10,25 @@
  * 800x600 framebuffer (games/common/fb.hp) so the game is deterministic and
  * playable headless.
  *
+ * Modern C+ layout: the brick, spark, trail point and quad-batch state live
+ * in classes with their own behaviour (types.hp), the collections are C+
+ * stdlib vectors, and the HUD text is a stdlib `string` line
+ * (games/common/text.hp).  A translation unit includes types.hp, then
+ * `stdlib/ctl/vector.hp`, then this header.
+ *
  * Controls: Left/A, Right/D move the paddle, Space launches / pauses,
  * R restarts, Esc quits.
  */
 #ifndef NEON_BREAKOUT_GAME_HP
 #define NEON_BREAKOUT_GAME_HP
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <math.h>
-#include "../../common/fb.hp"
+#include "types.hp"
 
-#define NB_W 800
-#define NB_H 600
-#define NB_COLS 10
-#define NB_ROWS 6
-#define NB_BRICKS 60
-#define NB_MAX_SPARKS 96
-#define NB_TRAIL 10
-
-/* input bitmasks (shared by the SDL3 window, --shot --held/--press) */
-#define NB_KEY_LEFT (1u << 2)
-#define NB_KEY_RIGHT (1u << 3)
-#define NB_KEY_A (1u << 5)
-#define NB_KEY_D (1u << 7)
-#define NB_KEY_SPACE (1u << 8)
-#define NB_KEY_R (1u << 12)
-#define NB_KEY_P (1u << 21)
-
-struct NbBrick {
-    float x;
-    float y;
-    float w;
-    float h;
-    int hp;
-    uint8_t r;
-    uint8_t g;
-    uint8_t b;
-};
-
-struct NbSpark {
-    float x;
-    float y;
-    float vx;
-    float vy;
-    float life;
-    float max_life;
-    uint8_t r;
-    uint8_t g;
-    uint8_t b;
-};
-
-struct NbPoint {
-    float x;
-    float y;
-};
-
-/* deterministic xorshift32 PRNG, same role as the Goose `rng` for spark jitter */
-class NbRng {
-public:
-    uint32_t state;
-
-    void seed(uint64_t s) {
-        uint32_t v = (uint32_t)(s ^ (s >> 32));
-        if (v == 0) v = 0x9e3779b9u;
-        this->state = v;
-    }
-    uint32_t next(void) {
-        uint32_t x = this->state;
-        x ^= x << 13;
-        x ^= x >> 17;
-        x ^= x << 5;
-        this->state = x;
-        return x;
-    }
-    float flt(void) {
-        return (float)((this->next() >> 8) & 0xFFFFFFu) / 16777216.0f;
-    }
-    int range(int n) {
-        int v = (int)(this->flt() * (float)n);
-        if (v < 0) v = 0;
-        if (v >= n) v = n - 1;
-        return v;
-    }
-};
-
-static inline float nb_clampf(float v, float lo, float hi) {
-    if (v < lo) return lo;
-    if (v > hi) return hi;
-    return v;
-}
-
-static inline void nb_row_color(int r, uint8_t *cr, uint8_t *cg, uint8_t *cb) {
-    if (r == 0) { *cr = 255; *cg = 78; *cb = 125; return; }
-    if (r == 1) { *cr = 255; *cg = 145; *cb = 58; return; }
-    if (r == 2) { *cr = 250; *cg = 212; *cb = 62; return; }
-    if (r == 3) { *cr = 54; *cg = 226; *cb = 178; return; }
-    if (r == 4) { *cr = 62; *cg = 180; *cb = 255; return; }
-    *cr = 165; *cg = 112; *cb = 255;
-}
-
-/* one batched quad, alpha in 0..255, exactly like the Goose push_quad() */
-static inline void nb_quad(Framebuffer *fb, float x, float y, float w, float h,
-                           int r, int g, int b, int a, int *count) {
-    if (w <= 0.0f || h <= 0.0f || a <= 0) return;
-    if (count) (*count)++;
-    int x0 = (int)floorf(x + 0.5f);
-    int y0 = (int)floorf(y + 0.5f);
-    int x1 = (int)floorf(x + w + 0.5f);
-    int y1 = (int)floorf(y + h + 0.5f);
-    if (x1 <= x0 || y1 <= y0) return;
-    uint32_t c = rgb(r, g, b);
-    if (a >= 255) fb_rect(fb, x0, y0, x1 - x0, y1 - y0, c);
-    else fb_rect_alpha(fb, x0, y0, x1 - x0, y1 - y0, c, (float)a / 255.0f);
-}
 
 class BreakoutGame {
 public:
-    struct NbBrick bricks[NB_BRICKS];
-    struct NbSpark sparks[NB_MAX_SPARKS];
-    struct NbPoint trail[NB_TRAIL];
+    vector<NbBrick> bricks;
+    vector<NbSpark> sparks;
+    vector<NbPoint> trail;
     NbRng prng;
 
     float paddle_x;
@@ -155,11 +53,35 @@ public:
     int hit_brick;
     int hit_wall;
 
-    BreakoutGame(void) { this->reset(1); }
+    BreakoutGame(void) {
+        this->reset(1);
+    }
+
+    void drop(void) {
+        this->bricks.drop();
+        this->sparks.drop();
+        this->trail.drop();
+    }
+
+    NbColor row_color(int r) {
+        NbColor c = NbColor();
+        if (r == 0) { c.r = 255; c.g = 78; c.b = 125; }
+        else if (r == 1) { c.r = 255; c.g = 145; c.b = 58; }
+        else if (r == 2) { c.r = 250; c.g = 212; c.b = 62; }
+        else if (r == 3) { c.r = 54; c.g = 226; c.b = 178; }
+        else if (r == 4) { c.r = 62; c.g = 180; c.b = 255; }
+        else { c.r = 165; c.g = 112; c.b = 255; }
+        return c;
+    }
+
+    int brick_count(void) { return (int)this->bricks.length(); }
+    NbBrick brick(int idx) { return this->bricks.at((size_t)idx); }
+
     void reset(uint64_t seed);
     void reset_bricks(void);
     void reset_ball(void);
     void emit_sparks(float x, float y, int r, int g, int b, int count);
+    void set_brick_hp(int idx, int hp);
     void step(float dt, float move_dir, int demo_ai);
     int render(Framebuffer *fb);
     void draw_hud(Framebuffer *fb);
@@ -173,20 +95,23 @@ void BreakoutGame::reset_bricks(void) {
     float bh = 24.0f;
     float start_y = 84.0f;
     this->remaining_bricks = 0;
+    this->bricks.clear();
     for (int r = 0; r < NB_ROWS; r++) {
-        uint8_t cr = 0, cg = 0, cb = 0;
-        nb_row_color(r, &cr, &cg, &cb);
+        NbColor c = this->row_color(r);
         int hp = (r < 2) ? 2 : 1;
-        for (int c = 0; c < NB_COLS; c++) {
-            int idx = r * NB_COLS + c;
-            this->bricks[idx].x = margin_x + (float)c * (bw + gap);
-            this->bricks[idx].y = start_y + (float)r * (bh + gap);
-            this->bricks[idx].w = bw;
-            this->bricks[idx].h = bh;
-            this->bricks[idx].hp = hp;
-            this->bricks[idx].r = cr;
-            this->bricks[idx].g = cg;
-            this->bricks[idx].b = cb;
+        for (int col = 0; col < NB_COLS; col++) {
+            float bx = margin_x + (float)col * (bw + gap);
+            float by = start_y + (float)r * (bh + gap);
+            NbBrick b = NbBrick();
+            b.x = bx;
+            b.y = by;
+            b.w = bw;
+            b.h = bh;
+            b.hp = hp;
+            b.r = c.r;
+            b.g = c.g;
+            b.b = c.b;
+            this->bricks.push(b);
             this->remaining_bricks++;
         }
     }
@@ -199,9 +124,12 @@ void BreakoutGame::reset_ball(void) {
     float spd = 330.0f + (float)(this->level - 1) * 35.0f;
     this->ball_vx = spd * 0.62f;
     this->ball_vy = -spd * 0.78f;
+    this->trail.clear();
     for (int i = 0; i < NB_TRAIL; i++) {
-        this->trail[i].x = this->ball_x;
-        this->trail[i].y = this->ball_y;
+        NbPoint p = NbPoint();
+        p.x = this->ball_x;
+        p.y = this->ball_y;
+        this->trail.push(p);
     }
 }
 
@@ -226,41 +154,39 @@ void BreakoutGame::reset(uint64_t seed) {
     this->hit_brick = 0;
     this->hit_wall = 0;
     this->prng.seed(seed);
+    this->sparks.clear();
     for (int i = 0; i < NB_MAX_SPARKS; i++) {
-        this->sparks[i].x = 0.0f;
-        this->sparks[i].y = 0.0f;
-        this->sparks[i].vx = 0.0f;
-        this->sparks[i].vy = 0.0f;
-        this->sparks[i].life = 0.0f;
-        this->sparks[i].max_life = 0.0f;
-        this->sparks[i].r = 0;
-        this->sparks[i].g = 0;
-        this->sparks[i].b = 0;
+        NbSpark s = NbSpark();
+        this->sparks.push(s);
     }
+    this->trail.clear();
     for (int i = 0; i < NB_TRAIL; i++) {
-        this->trail[i].x = 400.0f;
-        this->trail[i].y = 542.0f;
+        NbPoint p = NbPoint();
+        p.x = 400.0f;
+        p.y = 542.0f;
+        this->trail.push(p);
     }
     this->reset_bricks();
     this->reset_ball();
+}
+
+void BreakoutGame::set_brick_hp(int idx, int hp) {
+    if (idx < 0 || idx >= (int)this->bricks.length()) return;
+    NbBrick b = this->bricks.at((size_t)idx);
+    b.hp = hp;
+    this->bricks.set((size_t)idx, b);
 }
 
 void BreakoutGame::emit_sparks(float x, float y, int r, int g, int b, int count) {
     int spawned = 0;
     for (int i = 0; i < NB_MAX_SPARKS; i++) {
         if (spawned >= count) break;
-        if (this->sparks[i].life <= 0.0f) {
+        NbSpark s = this->sparks.at((size_t)i);
+        if (!s.alive()) {
             float ang = this->prng.flt() * 6.28318530718f;
             float spd = 80.0f + this->prng.flt() * 200.0f;
-            this->sparks[i].x = x;
-            this->sparks[i].y = y;
-            this->sparks[i].vx = cosf(ang) * spd;
-            this->sparks[i].vy = sinf(ang) * spd;
-            this->sparks[i].life = 0.42f;
-            this->sparks[i].max_life = 0.42f;
-            this->sparks[i].r = (uint8_t)r;
-            this->sparks[i].g = (uint8_t)g;
-            this->sparks[i].b = (uint8_t)b;
+            s.ignite(x, y, cosf(ang) * spd, sinf(ang) * spd, r, g, b);
+            this->sparks.set((size_t)i, s);
             spawned++;
         }
     }
@@ -274,11 +200,10 @@ void BreakoutGame::step(float dt, float move_dir, int demo_ai) {
 
     /* sparks */
     for (int i = 0; i < NB_MAX_SPARKS; i++) {
-        if (this->sparks[i].life > 0.0f) {
-            this->sparks[i].x += this->sparks[i].vx * dt;
-            this->sparks[i].y += this->sparks[i].vy * dt;
-            this->sparks[i].vy += 260.0f * dt;
-            this->sparks[i].life -= dt;
+        NbSpark s = this->sparks.at((size_t)i);
+        if (s.alive()) {
+            s.advance(dt);
+            this->sparks.set((size_t)i, s);
         }
     }
 
@@ -306,10 +231,12 @@ void BreakoutGame::step(float dt, float move_dir, int demo_ai) {
 
     /* shift ball trail */
     for (int t = NB_TRAIL - 1; t > 0; t--) {
-        this->trail[t] = this->trail[t - 1];
+        this->trail.set((size_t)t, this->trail.at((size_t)(t - 1)));
     }
-    this->trail[0].x = this->ball_x;
-    this->trail[0].y = this->ball_y;
+    NbPoint head = NbPoint();
+    head.x = this->ball_x;
+    head.y = this->ball_y;
+    this->trail.set(0u, head);
 
     /* integrate ball */
     this->ball_x += this->ball_vx * dt;
@@ -337,7 +264,9 @@ void BreakoutGame::step(float dt, float move_dir, int demo_ai) {
         this->ball_y - this->ball_r <= py + this->paddle_h) {
         if (this->ball_x >= this->paddle_x - half_p - this->ball_r &&
             this->ball_x <= this->paddle_x + half_p + this->ball_r) {
-            float rel = nb_clampf((this->ball_x - this->paddle_x) / half_p, -0.95f, 0.95f);
+            float rel = (this->ball_x - this->paddle_x) / half_p;
+            if (rel < -0.95f) rel = -0.95f;
+            if (rel > 0.95f) rel = 0.95f;
             float spd = hypotf(this->ball_vx, this->ball_vy);
             float ang = rel * 1.05f;
             this->ball_vx = sinf(ang) * spd;
@@ -351,21 +280,26 @@ void BreakoutGame::step(float dt, float move_dir, int demo_ai) {
 
     /* brick collisions */
     for (int i = 0; i < NB_BRICKS; i++) {
-        if (this->bricks[i].hp <= 0) continue;
-        struct NbBrick b = this->bricks[i];
-        float cx = nb_clampf(this->ball_x, b.x, b.x + b.w);
-        float cy = nb_clampf(this->ball_y, b.y, b.y + b.h);
+        NbBrick b = this->bricks.at((size_t)i);
+        if (!b.alive()) continue;
+        float cx = this->ball_x;
+        if (cx < b.x) cx = b.x;
+        if (cx > b.x + b.w) cx = b.x + b.w;
+        float cy = this->ball_y;
+        if (cy < b.y) cy = b.y;
+        if (cy > b.y + b.h) cy = b.y + b.h;
         float dx = this->ball_x - cx;
         float dy = this->ball_y - cy;
         if (dx * dx + dy * dy <= this->ball_r * this->ball_r) {
             if (fabsf(dx) > fabsf(dy)) this->ball_vx = -this->ball_vx;
             else this->ball_vy = -this->ball_vy;
-            this->bricks[i].hp -= 1;
+            b.hp -= 1;
             this->combo++;
             this->score += 50 * this->combo;
             this->hit_brick = 1;
-            this->emit_sparks(b.x + b.w * 0.5f, b.y + b.h * 0.5f, b.r, b.g, b.b, 12);
-            if (this->bricks[i].hp <= 0) this->remaining_bricks -= 1;
+            this->emit_sparks(b.center_x(), b.center_y(), b.r, b.g, b.b, 12);
+            if (b.hp <= 0) this->remaining_bricks -= 1;
+            this->bricks.set((size_t)i, b);
             break;
         }
     }
@@ -393,83 +327,93 @@ void BreakoutGame::step(float dt, float move_dir, int demo_ai) {
 }
 
 int BreakoutGame::render(Framebuffer *fb) {
-    int n = 0;
+    NbBatch batch = NbBatch(fb);
     fb_clear(fb, rgb(10, 13, 23));
 
     /* cyber background grid */
     for (float gx = 40.0f; gx < (float)NB_W; gx += 40.0f)
-        nb_quad(fb, gx, 54.0f, 1.0f, (float)NB_H - 54.0f, 26, 36, 58, 120, &n);
+        batch.quad(gx, 54.0f, 1.0f, (float)NB_H - 54.0f, 26, 36, 58, 120);
     for (float gy = 94.0f; gy < (float)NB_H; gy += 40.0f)
-        nb_quad(fb, 12.0f, gy, (float)NB_W - 24.0f, 1.0f, 26, 36, 58, 120, &n);
+        batch.quad(12.0f, gy, (float)NB_W - 24.0f, 1.0f, 26, 36, 58, 120);
 
     /* arena walls */
-    nb_quad(fb, 8.0f, 50.0f, 4.0f, (float)NB_H - 50.0f, 70, 180, 255, 210, &n);
-    nb_quad(fb, (float)NB_W - 12.0f, 50.0f, 4.0f, (float)NB_H - 50.0f, 70, 180, 255, 210, &n);
-    nb_quad(fb, 8.0f, 50.0f, (float)NB_W - 16.0f, 4.0f, 70, 180, 255, 210, &n);
+    batch.quad(8.0f, 50.0f, 4.0f, (float)NB_H - 50.0f, 70, 180, 255, 210);
+    batch.quad((float)NB_W - 12.0f, 50.0f, 4.0f, (float)NB_H - 50.0f, 70, 180, 255, 210);
+    batch.quad(8.0f, 50.0f, (float)NB_W - 16.0f, 4.0f, 70, 180, 255, 210);
 
     /* bricks */
     for (int i = 0; i < NB_BRICKS; i++) {
-        struct NbBrick b = this->bricks[i];
-        if (b.hp <= 0) continue;
-        nb_quad(fb, b.x, b.y, b.w, b.h, b.r, b.g, b.b, 255, &n);
-        nb_quad(fb, b.x + 2.0f, b.y + 2.0f, b.w - 4.0f, 4.0f, 255, 255, 255, (b.hp > 1) ? 150 : 70, &n);
-        if (b.hp > 1)
-            nb_quad(fb, b.x + 10.0f, b.y + b.h * 0.5f - 2.0f, b.w - 20.0f, 4.0f, 255, 255, 255, 200, &n);
+        NbBrick b = this->bricks.at((size_t)i);
+        if (!b.alive()) continue;
+        batch.quad(b.x, b.y, b.w, b.h, b.r, b.g, b.b, 255);
+        batch.quad(b.x + 2.0f, b.y + 2.0f, b.w - 4.0f, 4.0f, 255, 255, 255, b.armored() ? 150 : 70);
+        if (b.armored())
+            batch.quad(b.x + 10.0f, b.y + b.h * 0.5f - 2.0f, b.w - 20.0f, 4.0f, 255, 255, 255, 200);
     }
 
     /* sparks */
     for (int i = 0; i < NB_MAX_SPARKS; i++) {
-        struct NbSpark s = this->sparks[i];
-        if (s.life > 0.0f) {
-            float k = nb_clampf(s.life / s.max_life, 0.0f, 1.0f);
+        NbSpark s = this->sparks.at((size_t)i);
+        if (s.alive()) {
+            float k = s.life / s.max_life;
+            if (k < 0.0f) k = 0.0f;
+            if (k > 1.0f) k = 1.0f;
             int a = (int)(k * 255.0f);
             float sz = 3.0f + 4.0f * (s.life / s.max_life);
-            nb_quad(fb, s.x - sz * 0.5f, s.y - sz * 0.5f, sz, sz, s.r, s.g, s.b, a, &n);
+            batch.quad(s.x - sz * 0.5f, s.y - sz * 0.5f, sz, sz, s.r, s.g, s.b, a);
         }
     }
 
     /* ball motion trail */
     for (int i = 0; i < NB_TRAIL; i++) {
-        struct NbPoint p = this->trail[i];
+        NbPoint p = this->trail.at((size_t)i);
         float frac = 1.0f - (float)i / (float)NB_TRAIL;
         float r = this->ball_r * (0.4f + 0.5f * frac);
         int a = (int)(frac * 120.0f);
-        nb_quad(fb, p.x - r, p.y - r, r * 2.0f, r * 2.0f, 90, 225, 255, a, &n);
+        batch.quad(p.x - r, p.y - r, r * 2.0f, r * 2.0f, 90, 225, 255, a);
     }
 
     /* ball */
-    nb_quad(fb, this->ball_x - this->ball_r - 2.0f, this->ball_y - this->ball_r - 2.0f,
-            (this->ball_r + 2.0f) * 2.0f, (this->ball_r + 2.0f) * 2.0f, 90, 225, 255, 90, &n);
-    nb_quad(fb, this->ball_x - this->ball_r, this->ball_y - this->ball_r,
-            this->ball_r * 2.0f, this->ball_r * 2.0f, 245, 252, 255, 255, &n);
+    batch.quad(this->ball_x - this->ball_r - 2.0f, this->ball_y - this->ball_r - 2.0f,
+               (this->ball_r + 2.0f) * 2.0f, (this->ball_r + 2.0f) * 2.0f, 90, 225, 255, 90);
+    batch.quad(this->ball_x - this->ball_r, this->ball_y - this->ball_r,
+               this->ball_r * 2.0f, this->ball_r * 2.0f, 245, 252, 255, 255);
 
     /* paddle */
     float px = this->paddle_x - this->paddle_w * 0.5f;
     float py = (float)NB_H - 42.0f;
-    nb_quad(fb, px - 4.0f, py - 3.0f, this->paddle_w + 8.0f, this->paddle_h + 6.0f, 50, 200, 255, 65, &n);
-    nb_quad(fb, px, py, this->paddle_w, this->paddle_h, 70, 210, 255, 255, &n);
-    nb_quad(fb, px + 6.0f, py + 2.0f, this->paddle_w - 12.0f, 4.0f, 230, 250, 255, 220, &n);
-    return n;
+    batch.quad(px - 4.0f, py - 3.0f, this->paddle_w + 8.0f, this->paddle_h + 6.0f, 50, 200, 255, 65);
+    batch.quad(px, py, this->paddle_w, this->paddle_h, 70, 210, 255, 255);
+    batch.quad(px + 6.0f, py + 2.0f, this->paddle_w - 12.0f, 4.0f, 230, 250, 255, 220);
+    return batch.quads;
 }
 
 void BreakoutGame::draw_hud(Framebuffer *fb) {
-    char buf[96];
+    Text text = Text();
     int y = 11;
-    snprintf(buf, sizeof(buf), "SCORE: %d", this->score);
-    fb_text(fb, 16, y, buf, rgb(120, 235, 255), 2);
-    snprintf(buf, sizeof(buf), "COMBO: x%d", this->combo > 1 ? this->combo : 1);
-    fb_text(fb, (int)(NB_W * 0.38f) - fb_text_w(buf, 2) / 2, y, buf, rgb(250, 204, 21), 2);
-    snprintf(buf, sizeof(buf), "LEVEL: %d", this->level);
-    fb_text(fb, (int)(NB_W * 0.60f) - fb_text_w(buf, 2) / 2, y, buf, rgb(167, 139, 250), 2);
-    snprintf(buf, sizeof(buf), "LIVES: %d", this->lives);
-    fb_text(fb, NB_W - 16 - fb_text_w(buf, 2), y, buf, rgb(248, 113, 113), 2);
+    text.add("SCORE: ");
+    text.add_int(this->score);
+    fb_text(fb, 16, y, text.c_str(), rgb(120, 235, 255), 2);
+    text.clear();
+    text.add("COMBO: x");
+    text.add_int(this->combo > 1 ? this->combo : 1);
+    fb_text(fb, (int)(NB_W * 0.38f) - fb_text_w(text.c_str(), 2) / 2, y, text.c_str(), rgb(250, 204, 21), 2);
+    text.clear();
+    text.add("LEVEL: ");
+    text.add_int(this->level);
+    fb_text(fb, (int)(NB_W * 0.60f) - fb_text_w(text.c_str(), 2) / 2, y, text.c_str(), rgb(167, 139, 250), 2);
+    text.clear();
+    text.add("LIVES: ");
+    text.add_int(this->lives);
+    fb_text(fb, NB_W - 16 - fb_text_w(text.c_str(), 2), y, text.c_str(), rgb(248, 113, 113), 2);
 
     if (this->game_over || !this->launched || this->paused) {
-        const char *msg;
-        if (this->game_over) msg = "GAME OVER - Press SPACE or R to Restart";
-        else if (this->paused) msg = "PAUSED - Press SPACE to Resume";
-        else msg = "SPACE: Launch  |  A/D or Arrows: Move  |  Esc: Quit";
-        fb_text(fb, (NB_W - fb_text_w(msg, 2)) / 2, 250, msg, rgb(240, 248, 255), 2);
+        text.clear();
+        if (this->game_over) text.add("GAME OVER - Press SPACE or R to Restart");
+        else if (this->paused) text.add("PAUSED - Press SPACE to Resume");
+        else text.add("SPACE: Launch  |  A/D or Arrows: Move  |  Esc: Quit");
+        fb_text(fb, (NB_W - fb_text_w(text.c_str(), 2)) / 2, 250, text.c_str(), rgb(240, 248, 255), 2);
     }
+    text.drop();
 }
 #endif

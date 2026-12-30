@@ -17,6 +17,8 @@
 #include <stdint.h>
 #include <math.h>
 #include <time.h>
+#include "types.hp"
+#include "stdlib/ctl/vector.hp"
 #include "game.hp"
 #include "../../common/png.hp"
 #include "../../common/stage.hp"
@@ -56,7 +58,7 @@ static int selftest(void) {
     }
 
     /* the Goose --test checks, one-to-one */
-    DashGame g;
+    DashGame g = DashGame();
     g.reset(101, 0);
     chk(g.on_ground && g.jumps_left == 2, "runner starts on ground with 2 jumps");
     g.trigger_jump();
@@ -68,82 +70,99 @@ static int selftest(void) {
     int before = g.jumps_left;
     g.trigger_jump();
     chk(g.jumps_left == before, "no third jump while airborne");
+    g.drop();
 
-    DashGame g2;
+    DashGame g2 = DashGame();
     g2.reset(202, 0);
     g2.trigger_slide();
     chk(g2.slide_t > 0.0f && g2.player_height() < 30.0f, "slide shrinks the player height to 24");
+    g2.drop();
 
-    DashGame g3;
+    DashGame g3 = DashGame();
     g3.reset(303, 0);
-    for (int i = 0; i < SD_MAX_ENTS; i++) g3.ents[i].kind = SD_ENT_NONE;
-    g3.ents[0].kind = SD_ENT_COIN;
-    g3.ents[0].x = g3.player_x; g3.ents[0].y = g3.player_y - 25.0f;
-    g3.ents[0].w = 18.0f; g3.ents[0].h = 18.0f; g3.ents[0].phase = 0.0f;
-    g3.ents[1].kind = SD_ENT_SHIELD;
-    g3.ents[1].x = g3.player_x; g3.ents[1].y = g3.player_y - 25.0f;
-    g3.ents[1].w = 22.0f; g3.ents[1].h = 22.0f; g3.ents[1].phase = 0.0f;
+    g3.clear_ents();
+    SdEntity coin = SdEntity();
+    coin.kind = SD_ENT_COIN;
+    coin.x = g3.player_x; coin.y = g3.player_y - 25.0f;
+    coin.w = 18.0f; coin.h = 18.0f; coin.phase = 0.0f;
+    g3.set_ent(0, coin);
+    SdEntity shield = SdEntity();
+    shield.kind = SD_ENT_SHIELD;
+    shield.x = g3.player_x; shield.y = g3.player_y - 25.0f;
+    shield.w = 22.0f; shield.h = 22.0f; shield.phase = 0.0f;
+    g3.set_ent(1, shield);
     g3.step(0.016f, 0);
     chk(g3.coins == 1 && g3.has_shield, "coin and shield pickup");
-    g3.ents[2].kind = SD_ENT_LASER;
-    g3.ents[2].x = g3.player_x; g3.ents[2].y = g3.player_y - 46.0f;
-    g3.ents[2].w = 18.0f; g3.ents[2].h = 46.0f; g3.ents[2].phase = 0.0f;
+    SdEntity laser = SdEntity();
+    laser.kind = SD_ENT_LASER;
+    laser.x = g3.player_x; laser.y = g3.player_y - 46.0f;
+    laser.w = 18.0f; laser.h = 46.0f; laser.phase = 0.0f;
+    g3.set_ent(2, laser);
     g3.step(0.016f, 0);
     chk(!g3.game_over && !g3.has_shield && g3.invuln_t > 0.5f, "shield absorbs a laser hit (invulnerable 1s)");
+    g3.drop();
 
     /* additional behaviour checks */
-    DashGame gl;
+    DashGame gl = DashGame();
     gl.reset(404, 0);
-    for (int i = 0; i < SD_MAX_ENTS; i++) gl.ents[i].kind = SD_ENT_NONE;
-    gl.ents[0].kind = SD_ENT_LASER;
-    gl.ents[0].x = gl.player_x; gl.ents[0].y = gl.player_y - 46.0f;
-    gl.ents[0].w = 18.0f; gl.ents[0].h = 46.0f; gl.ents[0].phase = 0.0f;
+    gl.clear_ents();
+    SdEntity gl_laser = SdEntity();
+    gl_laser.kind = SD_ENT_LASER;
+    gl_laser.x = gl.player_x; gl_laser.y = gl.player_y - 46.0f;
+    gl_laser.w = 18.0f; gl_laser.h = 46.0f; gl_laser.phase = 0.0f;
+    gl.set_ent(0, gl_laser);
     gl.step(0.016f, 0);
     chk(gl.game_over, "laser hit without a shield ends the run");
+    gl.drop();
 
-    DashGame gs;
+    DashGame gs = DashGame();
     gs.reset(505, 0);
-    chk(gs.roofs[0].x == 0.0f && gs.roofs[0].w == 520.0f && gs.roofs[0].y == 390.0f &&
-        gs.roofs[0].accent_hue == 0 && fabsf(gs.roofs[1].x - 602.0f) < 0.01f,
+    chk(gs.roof(0).x == 0.0f && gs.roof(0).w == 520.0f && gs.roof(0).y == 390.0f &&
+        gs.roof(0).accent_hue == 0 && fabsf(gs.roof(1).x - 602.0f) < 0.01f,
         "first rooftop 520 wide at y 390, next rooftop starts at x 602 (gap 82)");
     float roof_y = 0.0f;
     int under = gs.find_roof_under(190.0f, &roof_y);
     int on_spawn_roof = roof_y == 390.0f;
     int gap = gs.find_roof_under(560.0f, &roof_y);
     chk(under && on_spawn_roof && !gap, "find_roof_under: player spawn is on roof 0, x 560 is the gap");
+    gs.drop();
 
-    DashGame gf;
+    DashGame gf = DashGame();
     gf.reset(606, 0);
     gf.player_x = 560.0f;
     gf.player_y = (float)SD_H + 80.0f;
     gf.step(0.016f, 0);
     chk(gf.game_over, "falling below the rooftops ends the run");
+    gf.drop();
 
-    DashGame gsp;
+    DashGame gsp = DashGame();
     gsp.reset(707, 0);
     gsp.trigger_slide();
     gsp.trigger_slide();
     chk(gsp.slide_t > 0.0f, "slide while grounded starts a 0.42s slide");
-    DashGame gff;
+    gsp.drop();
+    DashGame gff = DashGame();
     gff.reset(808, 0);
     gff.trigger_jump();
     gff.step(0.05f, 0);
     gff.vy = 100.0f;
     gff.trigger_slide();
     chk(gff.vy == 520.0f && gff.slide_t > 0.0f, "slide in the air fast-falls at vy 520");
+    gff.drop();
 
     /* scoring: distance * 5 + coins * 25 */
-    DashGame gsc;
+    DashGame gsc = DashGame();
     gsc.reset(909, 0);
-    for (int i = 0; i < SD_MAX_ENTS; i++) gsc.ents[i].kind = SD_ENT_NONE;
+    gsc.clear_ents();
     gsc.distance = 40.0f;
     gsc.coins = 3;
     gsc.step(0.016f, 0);
     chk(gsc.score == (int)gsc.distance * 5 + 75 && gsc.best == gsc.score,
         "score = distance * 5 + coins * 25, best tracks the high score");
+    gsc.drop();
 
     /* speed ramps with distance and is capped at 620 */
-    DashGame gv;
+    DashGame gv = DashGame();
     gv.reset(111, 0);
     gv.distance = 1000.0f;
     gv.step(0.016f, 0);
@@ -151,44 +170,54 @@ static int selftest(void) {
     gv.distance = 20000.0f;
     gv.step(0.016f, 0);
     chk(gv.speed == 620.0f, "speed caps at 620");
+    gv.drop();
 
     /* the demo autopilot survives and collects coins */
-    DashGame gd;
+    DashGame gd = DashGame();
     gd.reset(909, 0);
     for (int i = 0; i < 600; i++) gd.step(1.0f / 60.0f, 1);
     chk(!gd.game_over && gd.distance > 100.0f && gd.coins > 0,
         "demo autopilot survives 10 seconds of rooftops and collects coins");
     int quads = gd.render(&fb);
     gd.draw_hud(&fb);
-    uint8_t seen[8192];
-    memset(seen, 0, sizeof(seen));
+    vector<unsigned char> seen;
+    for (int i = 0; i < 8192; i++) {
+        unsigned char zero = 0;
+        seen.push(zero);
+    }
     int colors = 0;
     for (int i = 0; i < SD_W * SD_H; i++) {
         uint32_t c = fb.px[i];
         uint32_t k = ((c >> 16) & 255u) * 64u + ((c >> 8) & 255u);
-        if (k < 8192 && !seen[k]) { seen[k] = 1; colors++; }
+        if (k < 8192 && seen.at(k) == 0) { seen.set(k, 1); colors++; }
     }
     chk(quads > 150 && quads <= 12288 / 6, "vertex batch size valid for the rendered scene");
     chk(colors > 16, "renderer produces a colourful non-empty framebuffer");
+    seen.drop();
+    gd.drop();
 
     /* deterministic 900-frame demo run: same seed -> same state + frame hash */
-    uint32_t hashes[2];
-    int scores[2];
-    int coin_counts[2];
+    vector<uint32_t> hashes;
+    vector<int> scores;
+    vector<int> coin_counts;
     for (int run = 0; run < 2; run++) {
-        DashGame rg;
+        DashGame rg = DashGame();
         rg.reset(909, 0);
         for (int i = 0; i < 900; i++) {
             rg.step(1.0f / 60.0f, 1);
             rg.render(&fb);
             rg.draw_hud(&fb);
         }
-        hashes[run] = fb_hash(&fb);
-        scores[run] = rg.score;
-        coin_counts[run] = rg.coins;
+        hashes.push(fb_hash(&fb));
+        scores.push(rg.score);
+        coin_counts.push(rg.coins);
+        rg.drop();
     }
-    chk(hashes[0] != 0 && hashes[0] == hashes[1] && scores[0] == scores[1] &&
-        coin_counts[0] == coin_counts[1], "scripted 900-frame demo run is deterministic");
+    chk(hashes.at(0) != 0 && hashes.at(0) == hashes.at(1) && scores.at(0) == scores.at(1) &&
+        coin_counts.at(0) == coin_counts.at(1), "scripted 900-frame demo run is deterministic");
+    hashes.drop();
+    scores.drop();
+    coin_counts.drop();
 
     fb_free(&fb);
     if (g_fails == 0) printf("SELFTEST PASSED (%d checks)\n", g_checks);
@@ -196,29 +225,29 @@ static int selftest(void) {
 }
 
 static int run_bench(int n) {
-    Framebuffer *fb = (Framebuffer *)malloc(sizeof(Framebuffer));
-    if (!fb || !fb_init(fb, SD_W, SD_H)) return 1;
-    DashGame g;
+    Framebuffer fb;
+    if (!fb_init(&fb, SD_W, SD_H)) return 1;
+    DashGame g = DashGame();
     g.reset(909, 0);
     double t0 = sd_now();
     for (int i = 0; i < n; i++) {
         g.step(1.0f / 60.0f, 1);
-        g.render(fb);
-        g.draw_hud(fb);
+        g.render(&fb);
+        g.draw_hud(&fb);
     }
     double ms = (sd_now() - t0) * 1000.0 / (double)n;
     printf("{\"frames\": %d, \"ms_per_frame\": %.3f, \"fps\": %.1f, \"hash\": \"%08x\", "
            "\"score\": %d, \"coins\": %d, \"distance\": %.1f, \"best\": %d}\n",
-           n, ms, 1000.0 / ms, fb_hash(fb), g.score, g.coins, g.distance, g.best);
-    fb_free(fb);
-    free(fb);
+           n, ms, 1000.0 / ms, fb_hash(&fb), g.score, g.coins, g.distance, g.best);
+    g.drop();
+    fb_free(&fb);
     return 0;
 }
 
 static int run_shot(const char *path, int frames, int demo, unsigned held, unsigned pressed, uint64_t seed) {
     Framebuffer fb;
     if (!fb_init(&fb, SD_W, SD_H)) return 1;
-    DashGame g;
+    DashGame g = DashGame();
     g.reset(seed, 0);
     for (int i = 0; i < frames; i++) {
         unsigned press = (i == 0) ? pressed : 0u;
@@ -292,7 +321,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "sky-dash: out of memory\n");
         return 1;
     }
-    DashGame game;
+    DashGame game = DashGame();
     if (!seed_set) seed = (uint64_t)time(NULL) ^ 0x5bd1e995u;
     game.reset(seed, 0);
     Stage ui = Stage("C+ Sky Dash", SD_W, SD_H);

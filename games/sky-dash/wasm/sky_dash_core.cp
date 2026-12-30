@@ -4,6 +4,8 @@
  * (double-jump), Down/S to slide, P to pause, R to restart.
  * Sound ids: 1 jump, 2 coin, 3 shield, 4 wipeout.
  */
+#include "../src/types.hp"
+#include "stdlib/ctl/vector.hp"
 #include "../src/game.hp"
 
 /* Key bit masks mirroring web/wasm_shim/game_keys.h (the wrapper passes the
@@ -49,6 +51,7 @@ int sd_core_init(void) {
         return SD_W * SD_H;
     if (!fb_init(&g_fb, SD_W, SD_H))
         return 0;
+    g_game = DashGame();
     g_game.reset(g_seed, 0);
     g_last_over = 0;
     g_ready = 1;

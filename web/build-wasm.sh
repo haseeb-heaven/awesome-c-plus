@@ -135,9 +135,24 @@ restore_hp() { # restore_hp <dir>
 # self-contained. See web/wasm_shim/flatten_hp.py.
 lower_core() { # lower_core <src.cp> <out.c> <name>
   local src="$1" out="$2" name="$3"
+  # Snapshot the transient cplus-hp-*.h headers while c+ lowers the core (same
+  # pipeline as lower()); this keeps the C+ stdlib headers as real includes so
+  # the safety analyser sees them in SDK context.
+  local hpdir="$BUILD/hp_core_$name"
+  rm -rf "$hpdir"; mkdir -p "$hpdir"
+  rm -f "$out"
+  snapshot_hp "$hpdir" &
+  local watcher=$!
+  TMPDIR="$hpdir" "$CPLUS" "$src" --release --no-werror --emit-c "$out" -o "$BUILD/_link_probe" >"$BUILD/lower.log" 2>&1 || true
+  stop_snapshot "$watcher"
+  restore_hp "$hpdir"
+  if [ -s "$out" ]; then
+    python3 "$SHIM/inline_hp.py" "$out"
+    return 0
+  fi
+  # fallback: flatten local + SDK headers then lower
   local flat="$BUILD/$name.flat.cp"
   python3 "$SHIM/flatten_hp.py" "$src" "$flat" -I "$SDKDIR" -I "$SDKDIR/stdlib"
-  rm -f "$out"
   CPLUS_KEEP_TEMP=1 "$CPLUS" "$flat" --release --no-werror --emit-c "$out" -o "$BUILD/_link_probe" >"$BUILD/lower.log" 2>&1 || true
   if [ ! -s "$out" ]; then echo "error: c+ could not lower $src (see $BUILD/lower.log)" >&2; exit 1; fi
 }
