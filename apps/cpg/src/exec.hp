@@ -391,10 +391,10 @@ static int lookup_column(Engine *E, Expr *e, RowCtx *ctx, Value *out) {
 
 static Value render_value(const Value *v) {
     Buf b = { nullptr, 0, 0 };
-    buf_init(&b);
+    b.init();
     val_render(v, &b);
     Value out = val_text_len(b.data ? b.data : "", (int)b.len);
-    buf_free(&b);
+    b.free();
     return out;
 }
 
@@ -493,10 +493,10 @@ static int eval_scalar_func(Engine *E, Expr *e, RowCtx *ctx, Value **params, int
         }
     } else if (strcmp(f, "concat") == 0) {
         Buf b = { nullptr, 0, 0 };
-        buf_init(&b);
+        b.init();
         for (int i = 0; i < na && i < 4; i++) val_render(&a[i], &b);
         *out = val_text_len(b.data ? b.data : "", (int)b.len);
-        buf_free(&b);
+        b.free();
     } else if (strcmp(f, "greatest") == 0 || strcmp(f, "least") == 0) {
         Value best = val_null();
         int have = 0;
@@ -646,11 +646,11 @@ static int eval_expr(Engine *E, Expr *e, RowCtx *ctx, Value **params, int nparam
                     Value lt = l.type == VAL_TEXT ? val_copy(&l) : render_value(&l);
                     Value rt = r.type == VAL_TEXT ? val_copy(&r) : render_value(&r);
                     Buf b = { nullptr, 0, 0 };
-                    buf_init(&b);
-                    buf_add(&b, lt.s, (size_t)lt.slen);
-                    buf_add(&b, rt.s, (size_t)rt.slen);
+                    b.init();
+                    b.add(lt.s, (size_t)lt.slen);
+                    b.add(rt.s, (size_t)rt.slen);
                     *out = val_text_len(b.data ? b.data : "", (int)b.len);
-                    buf_free(&b);
+                    b.free();
                     val_clear(&lt);
                     val_clear(&rt);
                 }
@@ -1426,15 +1426,15 @@ static int dedupe_result(Result *r) {
     int kept = 0;
     for (int i = 0; i < r->nrows; i++) {
         Buf key;
-        buf_init(&key);
+        key.init();
         for (int c = 0; c < r->ncols; c++) enc_val(&key, &r->rows[i][c]);
         int dup = 0;
         for (int j = 0; j < kept; j++) {
             Buf k2;
-            buf_init(&k2);
+            k2.init();
             for (int c = 0; c < r->ncols; c++) enc_val(&k2, &r->rows[j][c]);
             if (k2.len == key.len && memcmp(k2.data, key.data, key.len) == 0) dup = 1;
-            buf_free(&k2);
+            k2.free();
             if (dup) break;
         }
         if (dup) {
@@ -1445,7 +1445,7 @@ static int dedupe_result(Result *r) {
             if (kept != i) r->rows[kept] = r->rows[i];
             kept++;
         }
-        buf_free(&key);
+        key.free();
     }
     r->nrows = kept;
     return 0;
@@ -1464,11 +1464,11 @@ typedef struct {
 
 static char *group_key_for(Engine *E, Stmt *s, RowCtx *ctx, Value **params, int nparams, int *outlen) {
     Buf b = { nullptr, 0, 0 };
-    buf_init(&b);
+    b.init();
     for (int i = 0; i < s->ngroup; i++) {
         Value v;
         if (eval_expr(E, s->group_by[i], ctx, params, nparams, nullptr, 0, &v) != 0) {
-            buf_free(&b);
+            b.free();
             return nullptr;
         }
         enc_val(&b, &v);
@@ -1480,7 +1480,7 @@ static char *group_key_for(Engine *E, Stmt *s, RowCtx *ctx, Value **params, int 
         char *res = (char *)malloc((size_t)n + 1u);
         if (n > 0 && b.data) memcpy(res, b.data, (size_t)n);
         res[n] = 0;
-        buf_free(&b);
+        b.free();
         return res;
     }
 }
@@ -2244,7 +2244,7 @@ static int explain_stmt(Engine *E, Session *S, Stmt *s, Value **params, int npar
     Stmt *sub = s->sub;
     Buf lines[16];
     int nl = 0;
-    for (int i = 0; i < 16; i++) buf_init(&lines[i]);
+    for (int i = 0; i < 16; i++) lines[i].init();
     long long t0 = now_us();
     int rows_out = 0;
     if (sub && sub->kind == ST_SELECT) {
@@ -2252,36 +2252,36 @@ static int explain_stmt(Engine *E, Session *S, Stmt *s, Value **params, int npar
         plan_index(E, sub, params, nparams, &plan);
         const char *tname = sub->nfrom > 0 ? sub->from[0].table : "(no table)";
         if (plan.usable) {
-            buf_addf(&lines[nl++], "Index Scan using %s on %s  (cost=0.00..1.00 rows=1 width=16)", plan.ix->name, tname);
-            if (plan.desc[0]) buf_adds(&lines[nl++], plan.desc);
+            lines[nl++].addf("Index Scan using %s on %s  (cost=0.00..1.00 rows=1 width=16)", plan.ix->name, tname);
+            if (plan.desc[0]) lines[nl++].adds(plan.desc);
         } else {
-            buf_addf(&lines[nl++], "Seq Scan on %s  (cost=0.00..1.00 rows=1 width=16)", tname);
+            lines[nl++].addf("Seq Scan on %s  (cost=0.00..1.00 rows=1 width=16)", tname);
         }
-        if (sub->nfrom > 1) buf_addf(&lines[nl++], "Join: %d tables (nested loop)", sub->nfrom);
-        if (sub->where) buf_adds(&lines[nl++], "Filter: (where clause)");
-        if (sub->ngroup > 0) buf_addf(&lines[nl++], "HashAggregate: group by %d key(s)", sub->ngroup);
-        if (sub->norder > 0) buf_addf(&lines[nl++], "Sort: %d key(s)", sub->norder);
-        if (sub->limit) buf_adds(&lines[nl++], "Limit");
+        if (sub->nfrom > 1) lines[nl++].addf("Join: %d tables (nested loop)", sub->nfrom);
+        if (sub->where) lines[nl++].adds("Filter: (where clause)");
+        if (sub->ngroup > 0) lines[nl++].addf("HashAggregate: group by %d key(s)", sub->ngroup);
+        if (sub->norder > 0) lines[nl++].addf("Sort: %d key(s)", sub->norder);
+        if (sub->limit) lines[nl++].adds("Limit");
         if (s->explain_analyze) {
             Result tmp;
             if (exec_select(E, S, sub, params, nparams, &tmp) != 0) {
-                for (int i = 0; i < nl; i++) buf_free(&lines[i]);
+                for (int i = 0; i < nl; i++) lines[i].free();
                 return -1;
             }
             rows_out = tmp.nrows;
             result_free(&tmp);
             long long us = now_us() - t0;
-            buf_addf(&lines[nl++], "Planning Time: 0.010 ms");
-            buf_addf(&lines[nl++], "Execution Time: %.3f ms  (rows=%d)", (double)us / 1000.0, rows_out);
+            lines[nl++].addf("Planning Time: 0.010 ms");
+            lines[nl++].addf("Execution Time: %.3f ms  (rows=%d)", (double)us / 1000.0, rows_out);
         }
     } else {
-        buf_adds(&lines[nl++], "Utility Statement");
+        lines[nl++].adds("Utility Statement");
     }
     for (int i = 0; i < nl; i++) {
         Value *row = (Value *)calloc(1, sizeof(Value));
         row[0] = val_text_len(lines[i].data ? lines[i].data : "", (int)lines[i].len);
         result_add_row(res, row);
-        buf_free(&lines[i]);
+        lines[i].free();
     }
     str_copy(res->tag, sizeof(res->tag), "EXPLAIN");
     return 0;
@@ -2380,10 +2380,10 @@ static int exec_describe(Engine *E, const char *name, Result *res) {
         row[2] = val_bool(t->cols[c].notnull);
         if (t->cols[c].has_default) {
             Buf b = { nullptr, 0, 0 };
-            buf_init(&b);
+            b.init();
             val_render(&t->cols[c].defval, &b);
             row[3] = val_text_len(b.data ? b.data : "", (int)b.len);
-            buf_free(&b);
+            b.free();
         } else {
             row[3] = val_null();
         }

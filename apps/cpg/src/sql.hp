@@ -150,24 +150,24 @@ static void lex_next(Parser *p) {
     } else if (c == '\'') {
         lx->pos++;
         Buf b;
-        buf_init(&b);
+        b.init();
         while (lx->pos < lx->len) {
             char d = lx->src[lx->pos];
             if (d == '\'') {
                 if (lx->pos + 1 < lx->len && lx->src[lx->pos + 1] == '\'') {
-                    buf_addc(&b, '\'');
+                    b.addc('\'');
                     lx->pos += 2;
                     continue;
                 }
                 lx->pos++;
                 break;
             }
-            buf_addc(&b, d);
+            b.addc(d);
             lx->pos++;
         }
         lx->type = TT_STR;
         str_copy(lx->text, sizeof(lx->text), b.data ? b.data : "");
-        buf_free(&b);
+        b.free();
         if (lx->pos >= lx->len && (lx->len == 0 || lx->src[lx->len - 1] != '\'')) {
             parse_error(p, "42601", "unterminated quoted string");
         }

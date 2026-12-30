@@ -92,16 +92,16 @@ static Value val_copy(const Value *v) {
 static void val_render(const Value *v, Buf *out) {
     if (v->type == VAL_NULL) return;
     if (v->type == VAL_INT) {
-        buf_addf(out, "%lld", v->i);
+        out->addf("%lld", v->i);
     } else if (v->type == VAL_BOOL) {
-        buf_adds(out, v->i ? "t" : "f");
+        out->adds(v->i ? "t" : "f");
     } else if (v->type == VAL_FLOAT) {
         char tmp[64];
         snprintf(tmp, sizeof(tmp), "%.15g", v->d);
         if (!strchr(tmp, '.') && !strchr(tmp, 'e') && !strchr(tmp, 'E')) strcat(tmp, ".0");
-        buf_adds(out, tmp);
+        out->adds(tmp);
     } else if (v->type == VAL_TEXT) {
-        if (v->s) buf_add(out, v->s, (size_t)v->slen);
+        if (v->s) out->add(v->s, (size_t)v->slen);
     }
 }
 
