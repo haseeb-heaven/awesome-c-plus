@@ -303,8 +303,10 @@ canvas (**cody** — a piece-table document, find & replace with regex, syntax
 highlighting, line operations, indent detection and bracket matching),
 **1 image editor** renders to a canvas (**cgimp** — brush/pencil/eraser/fill,
 rect and lasso selection, crop, filters, layers, undo/redo and PNG export),
-and **5 CLI tools** run behind a
-small terminal (uq, cpython, cplusdb, mu --mock, cpip). Every
+and **8 CLI/TUI tools** run behind a
+small terminal (uq, cpython, cplusdb, mu --mock, cpip, devbox, sysbench, and
+sysmon, whose TUI also renders live from a simulated wasm-sandbox telemetry
+feed). Every
 `.wasm` under `web/wasm/` is compiled from the same Modern C+ sources as the
 native binaries — `c+ --emit-c`, then `clang --target=wasm32 -nostdlib` with
 the freestanding mini-libc in `web/wasm_shim/` (no emscripten, no wasi-sdk).
@@ -320,6 +322,12 @@ throttle/brake, A/D steer, Shift boost, C camera, P pit, R reset, Esc pause).
 ▶ **[Play cgimp in the browser](https://haseeb-heaven.github.io/awesome-c-plus/index.html?app=cgimp)** — the raster image editor: the shared `cgimp_doc.hp` core (layers, selections, stroke engine, filters, geometry, undo/redo) compiled to wasm; load the bundled landscape sample, paint, select, filter, add layers and **Export PNG**.
 
 ▶ **[Play cody in the browser](https://haseeb-heaven.github.io/awesome-c-plus/index.html?app=cody)** — the code editor: the shared `cody_engine.hp` core (piece-table buffer, undo/redo, find & replace with regex, highlighting, line operations, indent detection, bracket matching) compiled to wasm; type in the editor, search, toggle a line comment, switch tabs.
+
+▶ **[Play devbox in the browser](https://haseeb-heaven.github.io/awesome-c-plus/index.html?app=devbox)** — the developer Swiss-army CLI: `uuid`, `pass`, `b64`, `hash`, `stats` (on the terminal's virtual file system) and `demo`, running its real `main()` in the wasm terminal.
+
+▶ **[Play sysbench in the browser](https://haseeb-heaven.github.io/awesome-c-plus/index.html?app=sysbench)** — the CPU & memory benchmark suite: prime sieve, Mandelbrot, quicksort and memory hash as a colourised ANSI report or `--json` (`--quick` for the small sizes).
+
+▶ **[Play sysmon in the browser](https://haseeb-heaven.github.io/awesome-c-plus/index.html?app=sysmon)** — the system monitor TUI: the live view drives the real TUI frame API at 1 Hz with theme/sort/pause/scroll keys; the wasm sandbox has no kernel, so the telemetry probe reports a simulated 4-core `wasm-sandbox` machine. `--once`, `--ansi-dump` and `--test` run in the terminal tab.
 
 ▶ **[Play doom-cplus in the browser](https://haseeb-heaven.github.io/awesome-c-plus/index.html?app=doom)** — or open the [showcase gallery](https://haseeb-heaven.github.io/awesome-c-plus/showcase/) and click **Run in browser**. DOOM's shareware `doom1.wad` is shipped as a static asset at
 `web/wasm/doom1.wad` and fetched by the page (so the wasm stays 66 KB); the

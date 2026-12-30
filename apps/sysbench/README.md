@@ -60,6 +60,15 @@ JSON (`--json`):
 ]}
 ```
 
+## Run in the browser (WebAssembly)
+
+Built to `web/wasm/sysbench.wasm` by `web/build-wasm.sh` from this same source
+(`c+ --emit-c` → `clang --target=wasm32 -nostdlib` + `web/wasm_shim`). The
+benchmark loops run untouched in wasm; `--quick` uses the 200K / 256×256 / 50K /
+2 MB sizes and `--json` prints the structured report. The virtual terminal
+renders the ANSI report as coloured rows. Try it in `web/index.html`
+(`?app=sysbench`).
+
 ## Tests
 
 ```sh

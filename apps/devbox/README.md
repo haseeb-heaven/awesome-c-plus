@@ -60,6 +60,16 @@ file: src/devbox.cp
 bytes: …  lines: …  words: …  max_line: …  non_ascii: 0
 ```
 
+## Run in the browser (WebAssembly)
+
+Built to `web/wasm/devbox.wasm` by `web/build-wasm.sh` from this same source
+(`c+ --emit-c` → `clang --target=wasm32 -nostdlib` + `web/wasm_shim`). The
+virtual terminal supplies argv, the in-memory file system and stdout capture,
+so `uuid`, `pass`, `b64`, `hash`, `stats` and `demo` run the real `main()`.
+The shim's `getentropy()` draws from a page-clock-seeded splitmix64 stream,
+so UUIDs and passwords differ between calls. Try it in `web/index.html`
+(`?app=devbox`).
+
 ## Tests
 
 ```sh

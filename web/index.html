@@ -97,6 +97,14 @@
   .term-out .dim { color: var(--dim); }
   .term-out .err { color: var(--bad); }
   .term-out .cmd { color: var(--accent); }
+  .term-ansi .ansi-row { white-space: pre; font: 12px/1.25 var(--mono); min-height: 1.25em; }
+  .view-tabs { display: flex; gap: 6px; margin-bottom: 12px; }
+  .view-tab { cursor: pointer; font: 12px/1.2 var(--mono); color: #cfe0ff; background: rgba(99, 215, 255, 0.07); border: 1px solid rgba(99, 215, 255, 0.22); border-radius: 8px; padding: 6px 10px; }
+  .view-tab:hover { background: rgba(99, 215, 255, 0.16); border-color: rgba(99, 215, 255, 0.55); }
+  .view-tab.active { background: linear-gradient(180deg, rgba(99, 215, 255, 0.28), rgba(167, 139, 250, 0.18)); border-color: rgba(99, 215, 255, 0.9); color: #ffffff; }
+  .sysmon { display: flex; flex-direction: column; gap: 10px; }
+  .sysmon-keys { display: flex; flex-wrap: wrap; gap: 6px; }
+  .sysmon-screen { height: auto; min-height: 480px; padding: 12px 14px; overflow: auto; outline: none; }
   .term-line { display: flex; align-items: center; gap: 8px; border-top: 1px solid var(--line); padding: 10px 14px; background: #080c16; }
   .term-prompt { font: 600 12.5px/1 var(--mono); color: var(--accent); white-space: nowrap; }
   .term-input { flex: 1; background: transparent; border: 0; outline: none; color: var(--text); font: 12.5px/1.4 var(--mono); caret-color: var(--accent); }
@@ -214,8 +222,8 @@
 
 <footer>
   <div>Everything on this page is real WebAssembly compiled from the <code>games/</code> projects
-  (formula-cplus, snake, maze-3d, retro-maze-3d, pacman, doom-cplus, tic-tac-toe) and the <code>apps/</code> projects (cgimp, cody, uq, cpython, cplusdb, mu, cpip).
-  The cgimp image editor renders its canvas from a wasm RGBA buffer and the cody code editor renders its text rows from the wasm editor core; the CLI apps run their real <code>main()</code> in a virtual terminal. Rebuild with <code>web/build-wasm.sh</code>; the wasm modules and
+  (formula-cplus, snake, maze-3d, retro-maze-3d, pacman, doom-cplus, tic-tac-toe) and the <code>apps/</code> projects (cgimp, cody, uq, cpython, cplusdb, mu, cpip, devbox, sysbench, sysmon).
+  The cgimp image editor renders its canvas from a wasm RGBA buffer and the cody code editor renders its text rows from the wasm editor core; the CLI apps run their real <code>main()</code> in a virtual terminal (sysmon also renders its TUI live from its wasm frame API). Rebuild with <code>web/build-wasm.sh</code>; the wasm modules and
   this page's base64 bundle live under <code>web/wasm/</code>. Works straight from disk (<code>file://</code>) or any static server.</div>
   <div class="note">cgimp editor API: <code>cp_load_rgba</code>, <code>cp_begin_stroke</code>/<code>cp_stroke_to</code>/<code>cp_end_stroke</code>, <code>cp_rect_select</code>/<code>cp_lasso_*</code>, <code>cp_fill_at</code>, <code>cp_apply_filter</code>, <code>cp_crop</code>, <code>cp_add_layer</code>, <code>cp_undo</code>/<code>cp_redo</code>, <code>cp_fb</code>.
   Game API per module: <code>cp_init()</code>, <code>cp_frame(dt, held, pressed)</code>, <code>cp_pointer(x, y, down)</code> (tic-tac-toe), <code>cp_mode()</code> / <code>cp_speed()</code> (formula-cplus), <code>cp_fb()</code>, <code>cp_w()</code>, <code>cp_h()</code>.
@@ -228,6 +236,7 @@
 <script src="cgimp-sample.js"></script>
 <script src="cgimp.js"></script>
 <script src="cody.js"></script>
+<script src="sysmon.js"></script>
 <script>
 (function () {
   'use strict';
@@ -243,6 +252,7 @@
     'print(fib(10))\n';
   var DEMO_JSON = '{"project":"c-plus","wasm":true,"targets":["games","apps","cli"],"stats":{"stars":1024,"ratio":0.75}}';
   var DEMO_YAML = 'name: c-plus\nversion: 0.4.0\ntags:\n  - wasm\n  - games\n  - compilers\nfeatures:\n  memory_safe: true\n  bounds_checks: true\n';
+  var DEMO_TXT = 'alpha beta gamma\nwasm is fast\nc-plus runs in the browser\n';
 
   var CATALOG = [
     { id: 'formula', wasm: 'formula', kind: 'game', name: 'formula-cplus', sub: '3D Formula Blood — 20-car racing',
@@ -297,6 +307,20 @@
       tagline: 'Pip-like installer for Python wheels: zip extraction, RECORD SHA-256 verification and an installed manifest. Needs a wheel file to install, so the useful no-file probes are list / verify / help.',
       examples: ['cpip --help', 'cpip list --target /site', 'cpip verify --target /site'],
       welcome: 'try: help   (no wheels are preloaded; list and verify work on an empty target)' },
+    { id: 'devbox', wasm: 'devbox', kind: 'app', name: 'devbox', sub: 'UUID · base64 · hash · stats',
+      tagline: 'Developer Swiss-army CLI in Modern C+: RFC 9562 UUIDv4 / UUIDv7, secure passwords, Base64 encode/decode, the 64-bit Goose hash and file statistics. The terminal keeps a virtual file system, so the bundled /demo.txt can be analysed with devbox stats.',
+      files: { '/demo.txt': DEMO_TXT },
+      examples: ['devbox --help', 'devbox uuid -n 2', 'devbox uuid --v7', 'devbox pass -l 16 -n 2', 'devbox b64 encode "hello wasm"', 'devbox hash "hello wasm"', 'devbox stats /demo.txt', 'devbox demo', 'devbox --test'],
+      welcome: 'try: help   (demo file: /demo.txt)' },
+    { id: 'sysbench', wasm: 'sysbench', kind: 'app', name: 'sysbench', sub: 'CPU & memory benchmark suite',
+      tagline: 'Native CPU and memory micro-benchmark suite in Modern C+: prime sieve, Mandelbrot, int64 quicksort and memory-hash throughput with proportional Unicode bars or --json. The wasm build runs the real timing loops (--quick uses the 200K / 256×256 / 50K / 2 MB sizes).',
+      examples: ['sysbench --help', 'sysbench --quick --json', 'sysbench --quick --no-color', 'sysbench --test'],
+      welcome: 'try: help   (run sysbench --quick --json or --quick --no-color)' },
+    { id: 'sysmon', wasm: 'sysmon', kind: 'app', name: 'sysmon', sub: 'live system monitor TUI',
+      tagline: 'Real-time terminal UI system monitor in Modern C+: per-core CPU with sparkline, RAM breakdown, disk bars, sortable process table, 24-bit TrueColor themes and cell-diffed ANSI frames. The wasm sandbox has no kernel /proc or sysctl, so the probe reports a simulated 4-core wasm-sandbox machine and the live TUI animates from it; the same binary renders the plain --once report, --ansi-dump frame and self-tests in the terminal.',
+      live: true,
+      examples: ['sysmon --once', 'sysmon --ansi-dump', 'sysmon --test'],
+      welcome: 'try: help — or use the Live TUI tab (simulated wasm-sandbox telemetry)' },
   ];
 
   var byId = {};
@@ -378,25 +402,79 @@
     document.title = c.name + ' — C+ WASM showcase';
   }
 
-  function renderApp(c) {
-    var spec = {
+  function termSpec(c) {
+    return {
       wasm: c.wasm,
       files: c.files,
       examples: c.examples,
       help: (c.welcome ? c.welcome + '\n' : '') + 'commands:  ' + (c.examples || []).join('\n           ') + '\nbuilt-ins: help · ls · cat FILE · clear',
       welcome: c.welcome
     };
-    var handle = window.CPTerm.mount(els.body, spec);
+  }
+
+  function addExampleButton(cmd, onClick) {
+    var b = el('button', '', cmd);
+    b.type = 'button';
+    b.addEventListener('click', onClick);
+    els.examples.appendChild(b);
+  }
+
+  function renderApp(c) {
+    if (c.live && window.CPSysmon) { renderLiveApp(c); return; }
+    var handle = window.CPTerm.mount(els.body, termSpec(c));
     if (c.stdin) {
       var box = els.body.querySelector('.term-stdin-box');
       if (box) { box.value = c.stdin; }
     }
     (c.examples || []).forEach(function (cmd) {
-      var b = el('button', '', cmd);
-      b.type = 'button';
-      b.addEventListener('click', function () { handle.run(cmd); handle.focus(); });
-      els.examples.appendChild(b);
+      addExampleButton(cmd, function () { handle.run(cmd); handle.focus(); });
     });
+    document.title = c.name + ' — C+ WASM showcase';
+  }
+
+  function renderLiveApp(c) {
+    var tabs = el('div', 'view-tabs');
+    var liveBtn = el('button', 'view-tab active', 'Live TUI');
+    var termBtn = el('button', 'view-tab', 'Terminal');
+    liveBtn.type = 'button'; termBtn.type = 'button';
+    tabs.appendChild(liveBtn); tabs.appendChild(termBtn);
+    els.body.appendChild(tabs);
+    var host = el('div');
+    els.body.appendChild(host);
+    var termHandle = null;
+    var simNote = el('span');
+    simNote.innerHTML = 'telemetry <b>simulated wasm sandbox</b>';
+    els.hud.appendChild(simNote);
+
+    function showLive() {
+      window.CPSysmon.stop();
+      termHandle = null;
+      host.innerHTML = '';
+      liveBtn.classList.add('active'); termBtn.classList.remove('active');
+      simNote.style.display = '';
+      window.CPSysmon.mount(host, {}).catch(function (err) {
+        host.appendChild(el('div', 'note', 'failed to load ' + c.wasm + '.wasm: ' + err));
+      });
+    }
+    function showTerm(cmd) {
+      window.CPSysmon.stop();
+      host.innerHTML = '';
+      liveBtn.classList.remove('active'); termBtn.classList.add('active');
+      simNote.style.display = 'none';
+      termHandle = window.CPTerm.mount(host, termSpec(c));
+      if (c.stdin) {
+        var box = host.querySelector('.term-stdin-box');
+        if (box) { box.value = c.stdin; }
+      }
+      if (cmd) termHandle.run(cmd);
+      termHandle.focus();
+    }
+    liveBtn.addEventListener('click', showLive);
+    termBtn.addEventListener('click', function () { showTerm(); });
+    (c.examples || []).forEach(function (cmd) {
+      addExampleButton(cmd, function () { showTerm(cmd); });
+    });
+    showLive();
     document.title = c.name + ' — C+ WASM showcase';
   }
 
@@ -405,6 +483,7 @@
     window.CPGame.stop();
     if (window.CPGimp) window.CPGimp.stop();
     if (window.CPCody) window.CPCody.stop();
+    if (window.CPSysmon) window.CPSysmon.stop();
     markActive(c.id);
     els.title.textContent = c.name;
     els.kind.textContent = c.kind === 'game' ? 'canvas' : (c.kind === 'editor' ? 'editor' : 'terminal');

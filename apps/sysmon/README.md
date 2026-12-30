@@ -30,6 +30,21 @@ apps/sysmon/bin/sysmon --test        # self tests
 
 Windows: `build.ps1` is provided but this probe targets macOS/Linux system APIs; the Windows SDK does not ship Mach/libproc/`/proc`, so Windows is not supported by this port.
 
+## Run in the browser (WebAssembly)
+
+Built to `web/wasm/sysmon.wasm` by `web/build-wasm.sh` from this same source
+(`c+ --emit-c` → `clang --target=wasm32 -nostdlib` + `web/wasm_shim`, with
+`apps/sysmon/wasm/sysmon_wasm.c` adding the frame API). A browser has no OS
+kernel, `/proc` or `sysctl`, so `sysmon_probe.hp` has a `__wasm32__` probe
+backend that reports a simulated 4-core `wasm-sandbox` machine whose load,
+memory, disk and process numbers evolve every sample — that keeps the same
+`draw_sysmon()` / `handle_key()` TUI code rendering live. In `web/index.html`
+(`?app=sysmon`) the Live TUI tab drives `cp_tui_open` / `cp_tui_frame` /
+`cp_tui_key` at 1 Hz (keys: `t` theme, `m`/`c`/`i` sort, arrows select,
+`p` pause, `+`/`-` rate, `r` resample); the terminal tab runs `sysmon --once`,
+`--ansi-dump` (rendered from its ANSI colour + cursor addressing) and
+`--test`. The simulated data is labelled as such in the page.
+
 ## Tests
 
 ```sh

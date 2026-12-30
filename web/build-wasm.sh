@@ -251,8 +251,26 @@ build_app() { # build_app <name> <src.cp> [include-dir]
   link_wasm "$OUT/$name.wasm" "$obj" "$BUILD/wasm_libc_apps.o" -- "$APP_MEM_INIT" "$APP_MEM_MAX"
 }
 
+# build_app_hp <name> <src.cp> <include-dir> <wrapper.c>
+# Apps whose entry source includes local .hp headers (sysmon): flatten the
+# headers first so the emitted C is self-contained, and compile the app's own
+# wasm wrapper (it keeps the CLI shim and adds extra exports on top).
+build_app_hp() {
+  local name="$1" src="$2" inc="$3" wrapper="$4"
+  local flat="$BUILD/$name.flat.cp"
+  python3 "$SHIM/flatten_hp.py" "$src" "$flat" -I "$SDKDIR" -I "$SDKDIR/stdlib"
+  rm -f "$BUILD/$name.c"
+  CPLUS_KEEP_TEMP=1 "$CPLUS" "$flat" --release --no-werror --emit-c "$BUILD/$name.c" \
+    -o "$BUILD/_link_probe" >"$BUILD/lower.log" 2>&1 || true
+  if [ ! -s "$BUILD/$name.c" ]; then echo "error: c+ could not lower $src (see $BUILD/lower.log)" >&2; exit 1; fi
+  local obj="$BUILD/${name}_wrap.o"
+  clang --target=wasm32 "${CFLAGS[@]}" -x c -DCP_LOWERED_SOURCE="\"$BUILD/$name.c\"" \
+        -I "$inc" -c "$wrapper" -o "$obj"
+  link_wasm "$OUT/$name.wasm" "$obj" "$BUILD/wasm_libc_apps.o" -- "$APP_MEM_INIT" "$APP_MEM_MAX"
+}
+
 GAMES=(formula snake maze-3d retro-maze-3d pacman doom tic-tac-toe)
-APPS=(uq cpython cplusdb mu cpip)
+APPS=(uq cpython cplusdb mu cpip devbox sysbench sysmon)
 need_games_libc=0
 need_apps_libc=0
 need_cgimp=0
@@ -298,6 +316,9 @@ if [ "$need_apps_libc" = "1" ]; then
   if want cplusdb; then build_app cplusdb "$ROOT/apps/cplusdb/src/cplusdb.cp" "$ROOT/apps/cplusdb/src"; fi
   if want mu; then build_app mu "$ROOT/apps/mu/src/main.cp" "$ROOT/apps/mu/src"; fi
   if want cpip; then build_app cpip "$ROOT/apps/cpip/src/cpip.cp" "$ROOT/apps/cpip/src"; fi
+  if want devbox; then build_app devbox "$ROOT/apps/devbox/src/devbox.cp" "$ROOT/apps/devbox/src"; fi
+  if want sysbench; then build_app sysbench "$ROOT/apps/sysbench/src/sysbench.cp" "$ROOT/apps/sysbench/src"; fi
+  if want sysmon; then build_app_hp sysmon "$ROOT/apps/sysmon/src/sysmon.cp" "$ROOT/apps/sysmon/src" "$ROOT/apps/sysmon/wasm/sysmon_wasm.c"; fi
 fi
 
 echo "done -> $OUT"
@@ -307,7 +328,8 @@ python3 - "$OUT" <<'PY'
 import base64, json, os, sys
 out = sys.argv[1]
 names = ["formula", "snake", "maze-3d", "retro-maze-3d", "pacman", "doom",
-         "tic-tac-toe", "cgimp", "cody", "uq", "cpython", "cplusdb", "mu", "cpip"]
+         "tic-tac-toe", "cgimp", "cody", "uq", "cpython", "cplusdb", "mu", "cpip",
+         "devbox", "sysbench", "sysmon"]
 entries = {}
 for n in names:
     p = os.path.join(out, n + ".wasm")

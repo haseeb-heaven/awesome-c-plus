@@ -52,7 +52,34 @@ from `file://`. PNG export uses the browser's PNG encoder.
 
 CLI apps export the harness API
 (`shim_reset`, `shim_vfs_put`, `shim_set_argv`, `shim_set_stdin`, `shim_run`,
-`shim_out_ptr/len`, `shim_err_ptr/len`) on top of their lowered `main()`.
+`shim_out_ptr/len`, `shim_err_ptr/len`, `shim_out_clear`) on top of their
+lowered `main()`. `term.js` renders output that carries ANSI escapes (SGR
+truecolor and cursor addressing) as a styled screen grid instead of raw codes,
+so colourised reports and full-screen TUI dumps read properly.
+
+`devbox` (`web/wasm/devbox.wasm`, `?app=devbox`) runs the Goose devbox CLI in
+the terminal: UUIDv4/UUIDv7, passwords, Base64, the 64-bit Goose hash, file
+statistics on the virtual file system, `demo` and `--test`. The shim provides
+`getentropy()` (a page-clock-seeded splitmix64 stream) and a realtime
+`clock_gettime()` epoch base, so UUIDv7 timestamps are real.
+
+`sysbench` (`web/wasm/sysbench.wasm`, `?app=sysbench`) runs the benchmark
+suite's actual timing loops in wasm: prime sieve, Mandelbrot, quicksort and
+memory hash, with the ANSI bar report or `--json` (`--quick` for the small
+sizes, `--test` for the self-checks).
+
+`sysmon` (`web/wasm/sysmon.wasm`, `?app=sysmon`) is the system monitor TUI.
+The wasm sandbox has no kernel, `/proc` or `sysctl`, so
+`apps/sysmon/src/sysmon_probe.hp` has a `__wasm32__` probe backend that reports
+a simulated 4-core `wasm-sandbox` machine whose load, memory, disk and process
+numbers evolve every sample (labelled as simulated on the page); the same
+`draw_sysmon()` / `handle_key()` TUI code renders it. `apps/sysmon/wasm/sysmon_wasm.c`
+keeps the CLI shim and adds `cp_tui_open(w, h)`, `cp_tui_frame(dt_ms)`,
+`cp_tui_key(key)` and `cp_tui_close()`, which `web/sysmon.js` drives at 1 Hz
+for the Live TUI tab (theme `t`, sort `m`/`c`/`i`, arrows, pause `p`, rate
+`+`/`-`, resample `r`). The terminal tab runs `sysmon --once`,
+`sysmon --ansi-dump` (rendered by term.js' ANSI screen grid) and
+`sysmon --test`.
 
 `formula` is the 3D Formula Blood port (`games/formula-cplus`). Its wasm build
 lives in `games/formula-cplus/wasm/`: `formula_core.cp` includes the same
@@ -75,6 +102,7 @@ python3 -m http.server 8000          # or serve this folder
 ./build-wasm.sh                      # rebuild after a C+ source change
 ./build-wasm.sh snake pacman         # rebuild selected targets
 node ../tests/wasm/smoke.mjs         # instantiate every module and render frames
+node ../tests/wasm/tools_browser.mjs # headless Chrome: devbox/sysbench/sysmon pages
 ```
 
 The build script uses the C+ 0.4.0-alpha compiler (`c+ <src> --emit-c`, no

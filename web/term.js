@@ -59,6 +59,122 @@
     while (end < bytes.length && bytes[end]) end++;
     return decoder.decode(bytes.subarray(0, end));
   }
+
+  /* ANSI screen: renders captured output that carries SGR colours and/or
+   * cursor addressing (devbox/sysbench colour reports, sysmon --ansi-dump)
+   * into a grid of styled rows instead of leaking raw escape codes. */
+  var ANSI_BASIC = ['#000000', '#aa0000', '#00aa00', '#aa5500', '#0000aa', '#aa00aa',
+    '#00aaaa', '#aaaaaa', '#555555', '#ff5555', '#55ff55', '#ffff55',
+    '#5555ff', '#ff55ff', '#55ffff', '#ffffff'];
+  function ansiColor(idx) {
+    if (idx < 16) return ANSI_BASIC[idx < 0 ? 0 : idx];
+    if (idx < 232) {
+      var n = idx - 16;
+      var r = Math.floor(n / 36), g = Math.floor((n % 36) / 6), b = n % 6;
+      var v = [0, 95, 135, 175, 215, 255];
+      return 'rgb(' + v[r] + ',' + v[g] + ',' + v[b] + ')';
+    }
+    var g2 = 8 + (idx - 232) * 10;
+    return 'rgb(' + g2 + ',' + g2 + ',' + g2 + ')';
+  }
+  function ansiApplySgr(st, params) {
+    var ps = (params === '' ? '0' : params).split(';').map(function (x) { return parseInt(x, 10) || 0; });
+    for (var k = 0; k < ps.length; k++) {
+      var v = ps[k];
+      if (v === 0) { st.fg = null; st.bg = null; st.bold = false; }
+      else if (v === 1) st.bold = true;
+      else if (v === 22) st.bold = false;
+      else if (v >= 30 && v <= 37) st.fg = ansiColor(v - 30);
+      else if (v >= 90 && v <= 97) st.fg = ansiColor(v - 90 + 8);
+      else if (v >= 40 && v <= 47) st.bg = ansiColor(v - 40);
+      else if (v >= 100 && v <= 107) st.bg = ansiColor(v - 100 + 8);
+      else if (v === 39) st.fg = null;
+      else if (v === 49) st.bg = null;
+      else if (v === 38 && ps[k + 1] === 2) {
+        st.fg = 'rgb(' + ps[k + 2] + ',' + ps[k + 3] + ',' + ps[k + 4] + ')'; k += 4;
+      } else if (v === 48 && ps[k + 1] === 2) {
+        st.bg = 'rgb(' + ps[k + 2] + ',' + ps[k + 3] + ',' + ps[k + 4] + ')'; k += 4;
+      } else if (v === 38 && ps[k + 1] === 5) { st.fg = ansiColor(ps[k + 2]); k += 2; }
+      else if (v === 48 && ps[k + 1] === 5) { st.bg = ansiColor(ps[k + 2]); k += 2; }
+      else if (v === 2) st.bold = false;
+    }
+  }
+  function ansiRender(text) {
+    var rows = [];
+    function row(r) { while (rows.length <= r) rows.push([]); return rows[r]; }
+    var r = 0, c = 0;
+    var st = { fg: null, bg: null, bold: false };
+    var i = 0;
+    while (i < text.length) {
+      var ch = text[i];
+      if (ch === '\x1b') {
+        var next = text[i + 1];
+        if (next === '[') {
+          var j = i + 2;
+          while (j < text.length && text.charCodeAt(j) < 0x40) j++;
+          var params = text.slice(i + 2, j);
+          var final = text[j] || '';
+          if (final === 'H' || final === 'f') {
+            var ps = params.split(';');
+            var nr = parseInt(ps[0] || '1', 10) - 1;
+            var nc = parseInt(ps[1] || '1', 10) - 1;
+            if (nr >= 0) r = nr;
+            if (nc >= 0) c = nc;
+          } else if (final === 'm') {
+            ansiApplySgr(st, params);
+          } else if (final === 'J') {
+            rows = []; r = 0; c = 0;
+          }
+          i = j + 1;
+          continue;
+        }
+        if (next === ']') { // OSC ... BEL/ST
+          var k = i + 2;
+          while (k < text.length && text[k] !== '\x07' && !(text[k] === '\x1b' && text[k + 1] === '\\')) k++;
+          i = k + 1;
+          continue;
+        }
+        i += 2;
+        continue;
+      }
+      if (ch === '\n') { r++; c = 0; i++; continue; }
+      if (ch === '\r') { c = 0; i++; continue; }
+      if (ch === '\t') { c = (Math.floor(c / 8) + 1) * 8; i++; continue; }
+      var cp = text.codePointAt(i);
+      var width = cp > 0xffff ? 2 : 1;
+      row(r)[c] = { ch: text.slice(i, i + width), fg: st.fg, bg: st.bg, bold: st.bold };
+      c++;
+      i += width;
+    }
+    var frag = document.createDocumentFragment();
+    for (var y = 0; y < rows.length; y++) {
+      var line = document.createElement('div');
+      line.className = 'ansi-row';
+      var cells = rows[y];
+      var run = '', runStyle = null, runFg = null, runBg = null, runBold = false;
+      function flush() {
+        if (!run) return;
+        var span = document.createElement('span');
+        span.textContent = run;
+        if (runFg) span.style.color = runFg;
+        if (runBg) span.style.backgroundColor = runBg;
+        if (runBold) span.style.fontWeight = '600';
+        line.appendChild(span);
+        run = '';
+      }
+      for (var x = 0; x < cells.length; x++) {
+        var cell = cells[x];
+        var chx = cell ? cell.ch : ' ';
+        var fg = cell ? cell.fg : null, bg = cell ? cell.bg : null, bold = cell ? cell.bold : false;
+        if (run && (fg !== runFg || bg !== runBg || bold !== runBold)) flush();
+        runFg = fg; runBg = bg; runBold = bold;
+        run += chx;
+      }
+      flush();
+      frag.appendChild(line);
+    }
+    return frag;
+  }
   function files(obj) {
     var out = {};
     for (var i = 0; i < obj.length; i++) { var p = cstr(obj[i].mem, obj[i].ptr); if (p) out[p] = obj[i].val; }
@@ -144,10 +260,17 @@
     for (var k in spec.files || {}) state.files[k] = spec.files[k];
 
     function write(text, cls) {
-      var span = document.createElement('span');
-      if (cls) span.className = cls;
-      span.textContent = text;
-      outEl.appendChild(span);
+      if (text.indexOf('\x1b') >= 0) {
+        var wrap = document.createElement('div');
+        wrap.className = 'term-ansi' + (cls ? ' ' + cls : '');
+        wrap.appendChild(ansiRender(text));
+        outEl.appendChild(wrap);
+      } else {
+        var span = document.createElement('span');
+        if (cls) span.className = cls;
+        span.textContent = text;
+        outEl.appendChild(span);
+      }
       outEl.scrollTop = outEl.scrollHeight;
     }
     if (spec.welcome) write(spec.welcome + '\n', 'dim');
@@ -208,5 +331,6 @@
     return { run: runLine, files: state.files, focus: function () { input.focus(); } };
   }
 
+  window.CPAnsi = { render: ansiRender };
   window.CPTerm = { mount: mount, exec: exec };
 })();
