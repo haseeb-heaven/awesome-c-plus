@@ -2,36 +2,55 @@
 #define FB_H
 #include <stdint.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <cplus/cplus.h>
+#include "stdlib/vector.hp"
+#include "stdlib/string.hp"
 
-/* Modern C+ framebuffer: a class that owns its pixel buffer and releases it
- * deterministically in drop(). fb_init()/fb_free() remain as explicit helpers
- * for call sites that reuse a buffer. */
+/* Modern C+ framebuffer: the pixel storage is a C+ stdlib vector (0x00RRGGBB
+ * ints) that frees itself in drop(); the software rasteriser borrows the live
+ * buffer through pixels(). fb_init()/fb_free() remain as explicit helpers for
+ * call sites that reuse a buffer. */
 class Framebuffer {
     int w;
     int h;
-    uint32_t *px;
+    vector px;
+
+    int fill(int width, int height) {
+        size_t n = (size_t)width * (size_t)height;
+        this->px.clear();
+        if (this->px.reserve(n) != 0)
+            return 0;
+        for (size_t i = 0; i < n; i++)
+            if (this->px.push_back(0) != 0)
+                return 0;
+        return 1;
+    }
 
     Framebuffer(int width, int height) {
-        this->w = width;
-        this->h = height;
-        this->px = (uint32_t *)malloc((size_t)width * (size_t)height * sizeof(uint32_t));
-        if (this->px != NULL)
-            memset(this->px, 0, (size_t)width * (size_t)height * sizeof(uint32_t));
+        this->w = 0;
+        this->h = 0;
+        if (this->fill(width, height)) {
+            this->w = width;
+            this->h = height;
+        }
     }
     Framebuffer(void) {
         this->w = 0;
         this->h = 0;
-        this->px = NULL;
     }
-    int valid(void) { return this->px != NULL; }
+    int valid(void) { return this->px.size() == (size_t)this->w * (size_t)this->h && this->px.size() > 0; }
+    int width(void) { return this->w; }
+    int height(void) { return this->h; }
+    uint32_t *pixels(void) {
+        slice view = this->px.view();
+        return (uint32_t *)view.data();
+    }
     void drop(void) {
-        if (this->px != NULL) {
-            free(this->px);
-            this->px = NULL;
-        }
+        this->px.drop();
+        this->w = 0;
+        this->h = 0;
     }
 };
 
@@ -55,51 +74,64 @@ static inline uint32_t mixc(uint32_t a, uint32_t b, float t) {
 }
 
 static inline int fb_init(Framebuffer *fb, int w, int h) {
-    fb->w = w; fb->h = h;
-    fb->px = (uint32_t *)malloc((size_t)w * (size_t)h * sizeof(uint32_t));
-    if (!fb->px) return 0;
-    memset(fb->px, 0, (size_t)w * (size_t)h * sizeof(uint32_t));
-    return 1;
+    *fb = Framebuffer(w, h);
+    return fb->valid();
 }
-static inline void fb_free(Framebuffer *fb) { free(fb->px); fb->px = NULL; }
+static inline void fb_free(Framebuffer *fb) { fb->drop(); }
 static inline void fb_clear(Framebuffer *fb, uint32_t c) {
-    size_t n = (size_t)fb->w * (size_t)fb->h;
-    for (size_t i = 0; i < n; i++) fb->px[i] = c;
+    int w = fb->width();
+    uint32_t *pix = fb->pixels();
+    size_t n = (size_t)w * (size_t)fb->height();
+    for (size_t i = 0; i < n; i++) pix[i] = c;
 }
 static inline void fb_px(Framebuffer *fb, int x, int y, uint32_t c) {
-    if (x < 0 || y < 0 || x >= fb->w || y >= fb->h) return;
-    fb->px[(size_t)y * (size_t)fb->w + (size_t)x] = c;
+    int w = fb->width();
+    if (x < 0 || y < 0 || x >= w || y >= fb->height()) return;
+    uint32_t *pix = fb->pixels();
+    pix[(size_t)y * (size_t)w + (size_t)x] = c;
 }
 static inline void fb_blend(Framebuffer *fb, int x, int y, uint32_t c, float a) {
-    if (x < 0 || y < 0 || x >= fb->w || y >= fb->h) return;
-    uint32_t *p = fb->px + (size_t)y * (size_t)fb->w + (size_t)x;
+    int w = fb->width();
+    if (x < 0 || y < 0 || x >= w || y >= fb->height()) return;
+    uint32_t *pix = fb->pixels();
+    uint32_t *p = pix + (size_t)y * (size_t)w + (size_t)x;
     *p = mixc(*p, c, a);
 }
 static inline void fb_rect(Framebuffer *fb, int x, int y, int w, int h, uint32_t c) {
+    int fbw = fb->width(), fbh = fb->height();
     int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
-    int x1 = x + w > fb->w ? fb->w : x + w, y1 = y + h > fb->h ? fb->h : y + h;
+    int x1 = x + w > fbw ? fbw : x + w, y1 = y + h > fbh ? fbh : y + h;
+    uint32_t *pix = fb->pixels();
     for (int yy = y0; yy < y1; yy++) {
-        uint32_t *row = fb->px + (size_t)yy * (size_t)fb->w;
+        uint32_t *row = pix + (size_t)yy * (size_t)fbw;
         for (int xx = x0; xx < x1; xx++) row[xx] = c;
     }
 }
 static inline void fb_rect_alpha(Framebuffer *fb, int x, int y, int w, int h, uint32_t c, float a) {
+    int fbw = fb->width(), fbh = fb->height();
     int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
-    int x1 = x + w > fb->w ? fb->w : x + w, y1 = y + h > fb->h ? fb->h : y + h;
+    int x1 = x + w > fbw ? fbw : x + w, y1 = y + h > fbh ? fbh : y + h;
+    uint32_t *pix = fb->pixels();
     for (int yy = y0; yy < y1; yy++)
-        for (int xx = x0; xx < x1; xx++) fb_blend(fb, xx, yy, c, a);
+        for (int xx = x0; xx < x1; xx++) {
+            uint32_t *p = pix + (size_t)yy * (size_t)fbw + (size_t)xx;
+            *p = mixc(*p, c, a);
+        }
 }
 static inline void fb_frame(Framebuffer *fb, int x, int y, int w, int h, uint32_t c) {
     fb_rect(fb, x, y, w, 1, c); fb_rect(fb, x, y + h - 1, w, 1, c);
     fb_rect(fb, x, y, 1, h, c); fb_rect(fb, x + w - 1, y, 1, h, c);
 }
 static inline void fb_line(Framebuffer *fb, int x0, int y0, int x1, int y1, uint32_t c) {
+    int w = fb->width(), h = fb->height();
     int dx = x1 - x0, dy = y1 - y0;
     if (dx < 0) dx = -dx; if (dy < 0) dy = -dy;
     int sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
     int err = dx - dy;
+    uint32_t *pix = fb->pixels();
     for (int guard = 0; guard < 8192; guard++) {
-        fb_px(fb, x0, y0, c);
+        if (x0 >= 0 && y0 >= 0 && x0 < w && y0 < h)
+            pix[(size_t)y0 * (size_t)w + (size_t)x0] = c;
         if (x0 == x1 && y0 == y1) break;
         int e2 = 2 * err;
         if (e2 > -dy) { err -= dy; x0 += sx; }
@@ -172,38 +204,44 @@ static inline void fb_text_shadow(Framebuffer *fb, int x, int y, const char *s, 
 static inline int fb_text_w(const char *s, int scale) { return (int)strlen(s) * 6 * scale; }
 
 static inline int fb_ppm(Framebuffer *fb, const char *path) {
+    int w = fb->width(), h = fb->height();
     FILE *f = fopen(path, "wb");
     int ok = 1;
     if (!f) return 0;
-    if (fprintf(f, "P6\n%d %d\n255\n", fb->w, fb->h) < 0) ok = 0;
-    unsigned char *row = (unsigned char *)malloc((size_t)fb->w * 3);
-    if (!row) ok = 0;
-    for (int y = 0; y < fb->h && ok; y++) {
-        uint32_t *src = fb->px + (size_t)y * (size_t)fb->w;
-        for (int x = 0; x < fb->w; x++) {
+    if (fprintf(f, "P6\n%d %d\n255\n", w, h) < 0) ok = 0;
+    uint32_t *pix = fb->pixels();
+    string row = string("");
+    for (int y = 0; y < h && ok; y++) {
+        row.clear();
+        uint32_t *src = pix + (size_t)y * (size_t)w;
+        for (int x = 0; x < w; x++) {
             uint32_t c = src[x];
-            row[x * 3] = (unsigned char)((c >> 16) & 255);
-            row[x * 3 + 1] = (unsigned char)((c >> 8) & 255);
-            row[x * 3 + 2] = (unsigned char)(c & 255);
+            row.push_back((char)((c >> 16) & 255));
+            row.push_back((char)((c >> 8) & 255));
+            row.push_back((char)(c & 255));
         }
-        if (fwrite(row, 1, (size_t)fb->w * 3, f) != (size_t)fb->w * 3) ok = 0;
+        if (fwrite(row.c_str(), 1, row.size(), f) != row.size()) ok = 0;
     }
-    if (row) free(row);
+    row.drop();
     fclose(f);
     return ok;
 }
-static inline uint32_t fb_hash(const Framebuffer *fb) {
+static inline uint32_t fb_hash(Framebuffer *fb) {
     uint32_t h = 2166136261u;
-    size_t n = (size_t)fb->w * (size_t)fb->h;
-    for (size_t i = 0; i < n; i++) { h ^= fb->px[i]; h *= 16777619u; }
+    size_t n = (size_t)fb->width() * (size_t)fb->height();
+    uint32_t *pix = fb->pixels();
+    for (size_t i = 0; i < n; i++) { h ^= pix[i]; h *= 16777619u; }
     return h;
 }
 /* nearest-neighbour upscale: src becomes dst (dst allocated) */
-static inline int fb_scale(const Framebuffer *src, Framebuffer *dst) {
-    if (!fb_init(dst, src->w, src->h)) return 0;
-    for (int y = 0; y < dst->h; y++)
-        for (int x = 0; x < dst->w; x++)
-            dst->px[(size_t)y * (size_t)dst->w + (size_t)x] = src->px[(size_t)y * (size_t)src->w + (size_t)x];
+static inline int fb_scale(Framebuffer *src, Framebuffer *dst) {
+    int w = src->width(), h = src->height();
+    if (!fb_init(dst, w, h)) return 0;
+    uint32_t *spix = src->pixels();
+    uint32_t *dpix = dst->pixels();
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++)
+            dpix[(size_t)y * (size_t)w + (size_t)x] = spix[(size_t)y * (size_t)w + (size_t)x];
     return 1;
 }
 #endif
