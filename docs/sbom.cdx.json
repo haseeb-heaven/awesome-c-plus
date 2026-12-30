@@ -1,10 +1,10 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:289e8f9e-8683-59b8-9ff2-8dc057d5a293",
+  "serialNumber": "urn:uuid:b0ac7f4f-75f2-51f2-871e-00db390993aa",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-12-30T13:36:38+05:30",
+    "timestamp": "2026-12-30T15:13:58+05:30",
     "tools": {
       "components": [
         {
@@ -18,7 +18,7 @@
       "type": "application",
       "bom-ref": "awesome-c-plus",
       "name": "awesome-c-plus",
-      "version": "a99b12789dd1",
+      "version": "27a7cf641ed9",
       "licenses": [
         {
           "license": {
@@ -40,7 +40,7 @@
       },
       {
         "name": "cplus:project-count",
-        "value": "88"
+        "value": "92"
       },
       {
         "name": "cplus:licence-note",
@@ -257,11 +257,11 @@
         },
         {
           "name": "cplus:used-by-count",
-          "value": "28"
+          "value": "32"
         },
         {
           "name": "cplus:used-by",
-          "value": "caudacity, cblender, cdbstudio, cedit, cgimp, cinkscape, cobs, cody, cplus-browser, cpostman, cstudio, cwriter, doom-cplus, fleam-ide, formula-cplus, last-drop, macos-launcher, maze-3d, neon-breakout, pacman, retro-maze-3d, sewing-pattern, sky-dash, snake, super-goose, theos-reader, tic-tac-toe, voxel-runner"
+          "value": "calculator, caudacity, cblender, cdbstudio, cedit, cgimp, cinkscape, cobs, cody, cplus-browser, cpostman, cstudio, cwriter, doom-cplus, e-journal, fleam-ide, formula-cplus, last-drop, macos-launcher, maze-3d, neon-breakout, pacman, pixel-studio, pomodoro, retro-maze-3d, sewing-pattern, sky-dash, snake, super-goose, theos-reader, tic-tac-toe, voxel-runner"
         }
       ]
     },
@@ -336,11 +336,11 @@
         },
         {
           "name": "cplus:used-by-count",
-          "value": "4"
+          "value": "8"
         },
         {
           "name": "cplus:used-by",
-          "value": "cgimp, cplus-browser, cplus-browser-agent, cwriter"
+          "value": "calculator, cgimp, cplus-browser, cplus-browser-agent, cwriter, e-journal, pixel-studio, pomodoro"
         }
       ]
     },
@@ -378,6 +378,29 @@
         {
           "name": "cplus:used-by",
           "value": "cblender, ccurl, cgit, cinkscape, cmc, cnginx, cody, cpip, cplus-browser, cplus-browser-agent, cpm, retro-maze-3d, theos-reader"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:calculator",
+      "name": "calculator",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/calculator"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
         }
       ]
     },
@@ -1901,6 +1924,29 @@
     },
     {
       "type": "application",
+      "bom-ref": "project:e-journal",
+      "name": "e-journal",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/e-journal"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
       "bom-ref": "project:fleam-ide",
       "name": "fleam-ide",
       "version": "0.4.0-alpha",
@@ -2099,6 +2145,52 @@
         {
           "name": "cplus:path",
           "value": "games/pacman"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:pixel-studio",
+      "name": "pixel-studio",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/pixel-studio"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:pomodoro",
+      "name": "pomodoro",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/pomodoro"
         },
         {
           "name": "cplus:licence-source",
@@ -2411,6 +2503,7 @@
       "ref": "awesome-c-plus",
       "dependsOn": [
         "component:cplus-sdk",
+        "project:calculator",
         "project:catatui",
         "project:caudacity",
         "project:cawk",
@@ -2477,6 +2570,7 @@
         "project:cwriter",
         "project:devbox",
         "project:doom-cplus",
+        "project:e-journal",
         "project:fleam-ide",
         "project:formula-cplus",
         "project:last-drop",
@@ -2486,6 +2580,8 @@
         "project:mu",
         "project:neon-breakout",
         "project:pacman",
+        "project:pixel-studio",
+        "project:pomodoro",
         "project:retro-maze-3d",
         "project:rivet-actors",
         "project:sewing-pattern",
@@ -2499,6 +2595,14 @@
         "project:tic-tac-toe",
         "project:uq",
         "project:voxel-runner"
+      ]
+    },
+    {
+      "ref": "project:calculator",
+      "dependsOn": [
+        "component:cplus-sdk",
+        "component:sdl3",
+        "component:stb"
       ]
     },
     {
@@ -2939,6 +3043,14 @@
       ]
     },
     {
+      "ref": "project:e-journal",
+      "dependsOn": [
+        "component:cplus-sdk",
+        "component:sdl3",
+        "component:stb"
+      ]
+    },
+    {
       "ref": "project:fleam-ide",
       "dependsOn": [
         "component:cplus-sdk",
@@ -2999,6 +3111,22 @@
         "component:cplus-sdk",
         "component:miniaudio",
         "component:sdl3"
+      ]
+    },
+    {
+      "ref": "project:pixel-studio",
+      "dependsOn": [
+        "component:cplus-sdk",
+        "component:sdl3",
+        "component:stb"
+      ]
+    },
+    {
+      "ref": "project:pomodoro",
+      "dependsOn": [
+        "component:cplus-sdk",
+        "component:sdl3",
+        "component:stb"
       ]
     },
     {
