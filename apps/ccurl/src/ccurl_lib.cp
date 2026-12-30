@@ -36,7 +36,9 @@
 #include <openssl/err.h>
 #include <openssl/x509v3.h>
 #include <zlib.h>
-#include "cplus/cplus.h"
+#include <cplus/cplus.h>
+#include <cplus/vector.h>
+#include <cplus/string.h>
 #include "ccurl.hp"
 
 #ifdef MSG_NOSIGNAL
@@ -55,12 +57,12 @@ static double now_ms(void) {
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
 }
 
-static char * CPLUS_NULLABLE xstrdup(const char *s) {
+static char * CPLUS_NULLABLE dup_alloc(const char *s) {
     size_t n;
     char *p;
     if (!s) return NULL;
     n = strlen(s) + 1;
-    p = (char *)malloc(n);
+    p = (char *)cplus_alloc(n);
     if (p) memcpy(p, s, n);
     return p;
 }
@@ -109,77 +111,138 @@ static int has_token(const char *value, const char *token) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Growable byte buffer                                                */
+/* Cookie records and parsing helpers                                  */
 /* ------------------------------------------------------------------ */
 
-typedef struct cbuf {
-    unsigned char *data;
-    size_t len;
-    size_t cap;
-} cbuf;
+typedef struct cookie_item {
+    char name[128];
+    char value[512];
+    char domain[256];
+    char path[256];
+    long long expires; /* unix seconds, 0 = session cookie */
+    int secure;
+    int httponly;
+    int host_only;
+} cookie_item;
 
-static void cbuf_init(cbuf *b) { b->data = NULL; b->len = 0; b->cap = 0; }
+static long long days_from_civil(int y, int m, int d) {
+    long long era;
+    unsigned yoe, doy, doe;
+    y -= m <= 2;
+    era = (y >= 0 ? y : y - 399) / 400;
+    yoe = (unsigned)(y - era * 400);
+    doy = (unsigned)((153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1);
+    doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + (long long)doe - 719468;
+}
 
-static int cbuf_reserve(cbuf *b, size_t extra) {
-    size_t need, ncap;
-    unsigned char *nd;
-    if (extra > (size_t)-1 - b->len - 2) return -1;
-    need = b->len + extra + 1;
-    if (need <= b->cap) return 0;
-    ncap = b->cap ? b->cap : 256;
-    while (ncap < need) {
-        if (ncap > ((size_t)-1) / 2) { ncap = need; break; }
-        ncap *= 2;
+static long long parse_http_date(const char *s) {
+    static const char *months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                   "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    const char *p;
+    int day = 0, year = 0, hh = 0, mm = 0, ss = 0, mi = -1, i;
+    char mon[8] = {0};
+    if (!s) return 0;
+    p = strchr(s, ',');
+    p = p ? p + 1 : s;
+    while (*p == ' ') p++;
+    if (sscanf(p, "%d %3s %d %d:%d:%d", &day, mon, &year, &hh, &mm, &ss) < 6) {
+        if (sscanf(p, "%d-%3s-%d %d:%d:%d", &day, mon, &year, &hh, &mm, &ss) < 6)
+            return -1;
     }
-    nd = (unsigned char *)realloc(b->data, ncap);
-    if (!nd) return -1;
-    b->data = nd;
-    b->cap = ncap;
+    if (year < 100) year += (year < 70) ? 2000 : 1900;
+    for (i = 0; i < 12; i++) {
+        if (strncasecmp(mon, months[i], 3) == 0) { mi = i; break; }
+    }
+    if (mi < 0 || day < 1 || day > 31) return -1;
+    return days_from_civil(year, mi + 1, day) * 86400LL +
+           (long long)hh * 3600 + (long long)mm * 60 + ss;
+}
+
+static int domain_matches(const char *host, const char *domain) {
+    size_t hl = strlen(host), dl = strlen(domain);
+    if (dl == 0 || dl > hl) return 0;
+    if (strcasecmp(host, domain) == 0) return 1;
+    if (hl > dl && strcasecmp(host + hl - dl, domain) == 0 &&
+        host[hl - dl - 1] == '.')
+        return 1;
     return 0;
 }
 
-static int cbuf_append(cbuf *b, const void *p, size_t n) {
-    if (cbuf_reserve(b, n) != 0) return -1;
-    if (n) memcpy(b->data + b->len, p, n);
-    b->len += n;
-    b->data[b->len] = '\0';
-    return 0;
+static int path_matches(const char *req_path, const char *cpath) {
+    size_t cl = strlen(cpath), rl = strlen(req_path);
+    if (cl == 0) return 1;
+    if (rl < cl) return 0;
+    if (strncmp(req_path, cpath, cl) != 0) return 0;
+    if (rl == cl) return 1;
+    if (cpath[cl - 1] == '/') return 1;
+    return req_path[cl] == '/';
 }
 
-static int cbuf_puts(cbuf *b, const char *s) { return cbuf_append(b, s, strlen(s)); }
+/* ------------------------------------------------------------------ */
+/* Byte buffer and text helpers (C+ stdlib containers)                 */
+/* ------------------------------------------------------------------ */
 
-static int cbuf_putc(cbuf *b, int ch) {
-    unsigned char c = (unsigned char)ch;
-    return cbuf_append(b, &c, 1);
-}
+class ByteBuf {
+    vector<unsigned char, arena> bytes;
 
-static int cbuf_printf(cbuf *b, const char *fmt, ...) {
-    char tmp[1024];
+    ByteBuf() { }
+    void drop(void) { this->bytes.drop(); }
+    void clear(void) { this->bytes.clear(); }
+    size_t len(void) { return this->bytes.len(); }
+    unsigned char get(size_t i) { return this->bytes.get(i); }
+    void pushb(unsigned char c) { this->bytes.push(c); }
+    void append(const void *p, size_t n) {
+        const unsigned char *q = (const unsigned char *)p;
+        size_t i;
+        for (i = 0; i < n; i++) this->bytes.push(q[i]);
+    }
+    void add_str(const char *s) { size_t n = strlen(s); size_t i; for (i = 0; i < n; i++) this->bytes.push((unsigned char)s[i]); }
+};
+
+static void bytes_printf(ByteBuf *b, const char *fmt, ...) {
+    char tmp[8192];
     va_list ap;
     int n;
+    size_t l;
     va_start(ap, fmt);
     n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
     va_end(ap);
-    if (n < 0) return -1;
-    if ((size_t)n < sizeof(tmp)) return cbuf_append(b, tmp, (size_t)n);
-    if (cbuf_reserve(b, (size_t)n) != 0) return -1;
+    if (n < 0) return;
+    l = (size_t)n;
+    if (l >= sizeof(tmp)) l = sizeof(tmp) - 1;
+    b->append(tmp, l);
+}
+
+class Text {
+    string<arena> s;
+
+    Text() { }
+    void drop(void) { this->s.drop(); }
+    void clear(void) { this->s.clear(); }
+    void push(char ch) { this->s.push(ch); }
+    void append(const char *p) { this->s.append(p); }
+    void append_n(const char *p, size_t n) {
+        size_t i;
+        for (i = 0; i < n; i++) this->s.push(p[i]);
+    }
+    const char *c_str(void) { return this->s.c_str(); }
+    size_t length(void) { return this->s.length(); }
+    char pop(void) { return this->s.pop(); }
+};
+
+static void text_printf(Text *s, const char *fmt, ...) {
+    char tmp[8192];
+    va_list ap;
+    int n;
+    size_t l;
     va_start(ap, fmt);
-    vsnprintf((char *)b->data + b->len, (size_t)n + 1, fmt, ap);
+    n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
     va_end(ap);
-    b->len += (size_t)n;
-    return 0;
-}
-
-static void cbuf_reset(cbuf *b) {
-    b->len = 0;
-    if (b->data) b->data[0] = '\0';
-}
-
-static void cbuf_free(cbuf *b) {
-    free(b->data);
-    b->data = NULL;
-    b->len = 0;
-    b->cap = 0;
+    if (n < 0) return;
+    l = (size_t)n;
+    if (l >= sizeof(tmp)) l = sizeof(tmp) - 1;
+    s->append_n(tmp, l);
 }
 
 /* ------------------------------------------------------------------ */
@@ -357,17 +420,15 @@ int ccurl_url_parse(const char *url, ccurl_url *out) {
     if (*path_start == '\0' || *path_start == '#') {
         strcpy(out->path, "/");
     } else if (*path_start == '?') {
-        cbuf tb;
-        cbuf_init(&tb);
-        cbuf_putc(&tb, '/');
-        {
-            const char *e = path_start;
-            while (*e && *e != '#') e++;
-            cbuf_append(&tb, path_start, (size_t)(e - path_start));
-        }
-        if (tb.len >= sizeof(out->path)) { cbuf_free(&tb); return CCURL_ERR_URL_MALFORMED; }
-        memcpy(out->path, tb.data, tb.len + 1);
-        cbuf_free(&tb);
+        Text tb = Text();
+        const char *e = path_start;
+        size_t ti;
+        tb.push('/');
+        while (*e && *e != '#') e++;
+        for (ti = 0; ti < (size_t)(e - path_start); ti++) tb.push(path_start[ti]);
+        if (tb.length() >= sizeof(out->path)) { tb.drop(); return CCURL_ERR_URL_MALFORMED; }
+        memcpy(out->path, tb.c_str(), tb.length() + 1);
+        tb.drop();
     } else {
         const char *e = path_start;
         size_t pl;
@@ -381,12 +442,10 @@ int ccurl_url_parse(const char *url, ccurl_url *out) {
 }
 
 /* Remove "." and ".." segments from an absolute path (RFC 3986 5.2.4). */
-static void normalize_path(const char *in, char *out, size_t outsz) {
-    const char *segs[128];
-    size_t lens[128];
-    int n = 0;
+static void normalize_path(const char *in, Text *out) {
+    vector<int, arena> seg_start;
+    vector<int, arena> seg_len;
     const char *p = in;
-    size_t o = 0;
     int trailing_slash = 0;
     while (*p) {
         const char *e;
@@ -397,36 +456,36 @@ static void normalize_path(const char *in, char *out, size_t outsz) {
         if ((size_t)(e - p) == 1 && p[0] == '.') {
             /* skip */
         } else if ((size_t)(e - p) == 2 && p[0] == '.' && p[1] == '.') {
-            if (n > 0) n--;
-        } else if (n < 128) {
-            segs[n] = p;
-            lens[n] = (size_t)(e - p);
-            n++;
+            if (seg_start.len() > 0) {
+                int dropped_start = seg_start.pop();
+                int dropped_len = seg_len.pop();
+                (void)dropped_start;
+                (void)dropped_len;
+            }
+        } else {
+            seg_start.push((int)(p - in));
+            seg_len.push((int)(e - p));
         }
         trailing_slash = (*e == '/');
         p = e;
     }
-    if (outsz < 2) { if (outsz) out[0] = '\0'; return; }
-    out[0] = '/';
-    o = 1;
-    for (int i = 0; i < n; i++) {
-        size_t need = lens[i] + 2;
-        if (o + need >= outsz) break;
-        if (i > 0) out[o++] = '/';
-        memcpy(out + o, segs[i], lens[i]);
-        o += lens[i];
+    out->clear();
+    out->push('/');
+    for (size_t i = 0; i < seg_start.len(); i++) {
+        int st = seg_start.get(i);
+        int ln = seg_len.get(i);
+        if (i > 0) out->push('/');
+        out->append_n(in + st, (size_t)ln);
     }
-    if (trailing_slash && o > 1 && n > 0) {
-        if (o + 1 < outsz) out[o++] = '/';
-    }
-    out[o] = '\0';
+    if (trailing_slash && out->length() > 1 && seg_start.len() > 0) out->push('/');
+    seg_start.drop();
+    seg_len.drop();
 }
 
 int ccurl_url_resolve(const char *base, const char *location, char *out,
                       size_t outsz) {
     const char *bs, *auth_start, *q, *path_end;
     size_t prefix_len;
-    cbuf tb;
     if (!base || !location || !out || outsz == 0) return -1;
     if (*location == '\0') {
         if (strlen(base) + 1 > outsz) return -1;
@@ -442,12 +501,13 @@ int ccurl_url_resolve(const char *base, const char *location, char *out,
     if (!bs) return -1;
     auth_start = bs + 3;
     if (location[0] == '/' && location[1] == '/') {
-        cbuf_init(&tb);
-        cbuf_append(&tb, base, (size_t)(bs - base) + 1);
-        cbuf_puts(&tb, location);
-        if (tb.len + 1 > outsz) { cbuf_free(&tb); return -1; }
-        memcpy(out, tb.data, tb.len + 1);
-        cbuf_free(&tb);
+        Text tb = Text();
+        size_t i;
+        for (i = 0; i < (size_t)(bs - base) + 1; i++) tb.push(base[i]);
+        tb.append(location);
+        if (tb.length() + 1 > outsz) { tb.drop(); return -1; }
+        memcpy(out, tb.c_str(), tb.length() + 1);
+        tb.drop();
         return 0;
     }
     q = auth_start;
@@ -477,6 +537,13 @@ int ccurl_url_resolve(const char *base, const char *location, char *out,
         char base_path[2048];
         const char *pe = q;
         const char *last_slash;
+        Text tb = Text();
+        Text res = Text();
+        Text npath = Text();
+        const char *full;
+        const char *slash;
+        size_t pre;
+        size_t i;
         while (*pe && *pe != '?' && *pe != '#') pe++;
         if ((size_t)(pe - q) >= sizeof(base_path)) return -1;
         memcpy(base_path, q, (size_t)(pe - q));
@@ -484,34 +551,35 @@ int ccurl_url_resolve(const char *base, const char *location, char *out,
         last_slash = strrchr(base_path, '/');
         if (last_slash) base_path[last_slash - base_path + 1] = '\0';
         else strcpy(base_path, "/");
-        cbuf_init(&tb);
-        cbuf_append(&tb, base, prefix_len);
-        cbuf_puts(&tb, base_path);
+        for (i = 0; i < prefix_len; i++) tb.push(base[i]);
+        tb.append(base_path);
         {
             const char *le = location;
             while (*le && *le != '#') le++;
-            cbuf_append(&tb, location, (size_t)(le - location));
+            for (i = 0; i < (size_t)(le - location); i++) tb.push(location[i]);
         }
-        {
-            /* split authority from path inside tb */
-            char full[8192];
-            char npath[4096];
-            const char *slash;
-            if (tb.len >= sizeof(full)) { cbuf_free(&tb); return -1; }
-            memcpy(full, tb.data, tb.len);
-            full[tb.len] = '\0';
-            cbuf_free(&tb);
-            slash = strstr(full + prefix_len, "/");
-            if (slash) {
-                normalize_path(slash, npath, sizeof(npath));
-                if (strlen(full) + 1 > outsz) return -1;
-                snprintf(out, outsz, "%.*s%s", (int)(slash - full), full, npath);
-            } else {
-                if (strlen(full) + 1 > outsz) return -1;
-                strcpy(out, full);
-            }
-            return 0;
+        if (tb.length() >= 8192) { tb.drop(); res.drop(); return -1; }
+        full = tb.c_str();
+        slash = strstr(full + prefix_len, "/");
+        if (slash) {
+            pre = (size_t)(slash - full);
+            normalize_path(slash, &npath);
+            for (i = 0; i < pre; i++) res.push(full[i]);
+            res.append(npath.c_str());
+        } else {
+            res.append(full);
         }
+        if (res.length() + 1 > outsz) {
+            npath.drop();
+            res.drop();
+            tb.drop();
+            return -1;
+        }
+        memcpy(out, res.c_str(), res.length() + 1);
+        npath.drop();
+        res.drop();
+        tb.drop();
+        return 0;
     }
 }
 
@@ -520,358 +588,311 @@ int ccurl_url_resolve(const char *base, const char *location, char *out,
 /* ------------------------------------------------------------------ */
 
 static int inflate_with(const unsigned char *src, size_t len, int wbits,
-                        unsigned char **out, size_t *out_len) {
+                        ByteBuf *out) {
     z_stream zs;
-    cbuf b;
     int rc;
+    size_t in_off = 0;
+    unsigned char inbuf[4096];
     memset(&zs, 0, sizeof(zs));
     if (inflateInit2(&zs, wbits) != Z_OK) return -1;
-    cbuf_init(&b);
-    zs.next_in = (Bytef *)src;
-    zs.avail_in = (uInt)len;
+    zs.next_in = (Bytef *)0;
+    zs.avail_in = 0;
     for (;;) {
         unsigned char tmp[32768];
         size_t have;
+        if (zs.avail_in == 0 && in_off < len) {
+            size_t n = len - in_off;
+            if (n > sizeof(inbuf)) n = sizeof(inbuf);
+            memcpy(inbuf, src + in_off, n);
+            in_off += n;
+            zs.next_in = (Bytef *)inbuf;
+            zs.avail_in = (uInt)n;
+        }
         zs.next_out = tmp;
         zs.avail_out = (uInt)sizeof(tmp);
         rc = inflate(&zs, Z_NO_FLUSH);
         have = sizeof(tmp) - zs.avail_out;
-        if (have && cbuf_append(&b, tmp, have) != 0) { rc = Z_MEM_ERROR; break; }
+        if (have) out->append(tmp, have);
         if (rc == Z_STREAM_END) break;
         if (rc != Z_OK) break;
-        if (zs.avail_in == 0 && have == 0) break;
+        if (zs.avail_in == 0 && in_off >= len && have == 0) break;
     }
     inflateEnd(&zs);
-    if (rc != Z_STREAM_END) {
-        cbuf_free(&b);
-        return -1;
-    }
-    *out = b.data ? b.data : (unsigned char *)calloc(1, 1);
-    *out_len = b.len;
+    if (rc != Z_STREAM_END) return -1;
     return 0;
 }
 
 /* encoding: 0 = gzip (or zlib-wrapped), 1 = deflate (zlib or raw). */
+static int gunzip_raw(const unsigned char *src, size_t len, int encoding,
+                      ByteBuf *out) {
+    if (encoding == 0) return inflate_with(src, len, 15 + 32, out);
+    if (inflate_with(src, len, 15, out) == 0) return 0;
+    out->clear();
+    return inflate_with(src, len, -15, out);
+}
+
 int ccurl_gunzip(const unsigned char *src, size_t len, int encoding,
                  unsigned char **out, size_t *out_len) {
+    ByteBuf buf = ByteBuf();
+    size_t n, i;
+    unsigned char *p;
     if (!src || !out || !out_len) return -1;
-    if (encoding == 0) return inflate_with(src, len, 15 + 32, out, out_len);
-    if (inflate_with(src, len, 15, out, out_len) == 0) return 0;
-    return inflate_with(src, len, -15, out, out_len);
-}
-
-/* ------------------------------------------------------------------ */
-/* Cookies                                                             */
-/* ------------------------------------------------------------------ */
-
-typedef struct cookie_item {
-    char name[128];
-    char value[512];
-    char domain[256];
-    char path[256];
-    long long expires; /* unix seconds, 0 = session cookie */
-    int secure;
-    int httponly;
-    int host_only;
-} cookie_item;
-
-typedef struct cookie_jar {
-    cookie_item *items;
-    int count;
-    int cap;
-} cookie_jar;
-
-static void jar_free(cookie_jar *j) {
-    free(j->items);
-    j->items = NULL;
-    j->count = 0;
-    j->cap = 0;
-}
-
-static long long days_from_civil(int y, int m, int d) {
-    long long era;
-    unsigned yoe, doy, doe;
-    y -= m <= 2;
-    era = (y >= 0 ? y : y - 399) / 400;
-    yoe = (unsigned)(y - era * 400);
-    doy = (unsigned)((153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1);
-    doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    return era * 146097 + (long long)doe - 719468;
-}
-
-static long long parse_http_date(const char *s) {
-    static const char *months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
-                                   "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
-    const char *p;
-    int day = 0, year = 0, hh = 0, mm = 0, ss = 0, mi = -1, i;
-    char mon[8] = {0};
-    if (!s) return 0;
-    p = strchr(s, ',');
-    p = p ? p + 1 : s;
-    while (*p == ' ') p++;
-    if (sscanf(p, "%d %3s %d %d:%d:%d", &day, mon, &year, &hh, &mm, &ss) < 6) {
-        if (sscanf(p, "%d-%3s-%d %d:%d:%d", &day, mon, &year, &hh, &mm, &ss) < 6)
-            return -1;
-    }
-    if (year < 100) year += (year < 70) ? 2000 : 1900;
-    for (i = 0; i < 12; i++) {
-        if (strncasecmp(mon, months[i], 3) == 0) { mi = i; break; }
-    }
-    if (mi < 0 || day < 1 || day > 31) return -1;
-    return days_from_civil(year, mi + 1, day) * 86400LL +
-           (long long)hh * 3600 + (long long)mm * 60 + ss;
-}
-
-static int domain_matches(const char *host, const char *domain) {
-    size_t hl = strlen(host), dl = strlen(domain);
-    if (dl == 0 || dl > hl) return 0;
-    if (strcasecmp(host, domain) == 0) return 1;
-    if (hl > dl && strcasecmp(host + hl - dl, domain) == 0 &&
-        host[hl - dl - 1] == '.')
-        return 1;
+    if (gunzip_raw(src, len, encoding, &buf) != 0) { buf.drop(); return -1; }
+    n = buf.len();
+    p = (unsigned char *)cplus_alloc(n > 0 ? n : 1);
+    if (!p) { buf.drop(); return -1; }
+    for (i = 0; i < n; i++) p[i] = buf.get(i);
+    *out = p;
+    *out_len = n;
+    buf.drop();
     return 0;
 }
 
-static int path_matches(const char *req_path, const char *cpath) {
-    size_t cl = strlen(cpath), rl = strlen(req_path);
-    if (cl == 0) return 1;
-    if (rl < cl) return 0;
-    if (strncmp(req_path, cpath, cl) != 0) return 0;
-    if (rl == cl) return 1;
-    if (cpath[cl - 1] == '/') return 1;
-    return req_path[cl] == '/';
-}
+/* ------------------------------------------------------------------ */
+/* Cookie jar                                                          */
+/* ------------------------------------------------------------------ */
 
-static void jar_store(cookie_jar *j, const cookie_item *c) {
-    int i;
-    /* delete on expiry */
-    if (c->expires != 0 && c->expires <= (long long)time(NULL)) {
-        for (i = 0; i < j->count; i++) {
-            if (strcmp(j->items[i].name, c->name) == 0 &&
-                strcasecmp(j->items[i].domain, c->domain) == 0 &&
-                strcmp(j->items[i].path, c->path) == 0) {
-                j->items[i] = j->items[j->count - 1];
-                j->count--;
+class CookieJar {
+    vector<cookie_item, arena> items;
+
+    CookieJar() { }
+
+    void drop(void) { this->items.drop(); }
+
+    int count(void) { return (int)this->items.len(); }
+
+    void store(cookie_item *c) {
+        int i;
+        /* delete on expiry */
+        if (c->expires != 0 && c->expires <= (long long)time(NULL)) {
+            for (i = 0; i < (int)this->items.len(); i++) {
+                cookie_item it = this->items.get((size_t)i);
+                if (strcmp(it.name, c->name) == 0 &&
+                    strcasecmp(it.domain, c->domain) == 0 &&
+                    strcmp(it.path, c->path) == 0) {
+                    this->items.erase((size_t)i);
+                    return;
+                }
+            }
+            return;
+        }
+        for (i = 0; i < (int)this->items.len(); i++) {
+            cookie_item it = this->items.get((size_t)i);
+            if (strcmp(it.name, c->name) == 0 &&
+                strcasecmp(it.domain, c->domain) == 0 &&
+                strcmp(it.path, c->path) == 0) {
+                this->items.set((size_t)i, *c);
                 return;
             }
         }
-        return;
+        this->items.push(*c);
     }
-    for (i = 0; i < j->count; i++) {
-        if (strcmp(j->items[i].name, c->name) == 0 &&
-            strcasecmp(j->items[i].domain, c->domain) == 0 &&
-            strcmp(j->items[i].path, c->path) == 0) {
-            j->items[i] = *c;
-            return;
-        }
-    }
-    if (j->count >= j->cap) {
-        int ncap = j->cap ? j->cap * 2 : 16;
-        cookie_item *ni = (cookie_item *)realloc(j->items, (size_t)ncap * sizeof(cookie_item));
-        if (!ni) return;
-        j->items = ni;
-        j->cap = ncap;
-    }
-    j->items[j->count++] = *c;
-}
 
-/* Parse one Set-Cookie header value. Returns 1 if stored. */
-static int cookie_parse_set_cookie(cookie_jar *j, const char *value,
-                                   const char *host, const char *req_path,
-                                   int is_tls) {
-    cookie_item c;
-    const char *semi, *eq;
-    char attr_val[512];
-    int have_max_age = 0;
-    long long max_age = 0;
-    memset(&c, 0, sizeof(c));
-    if (!value) return 0;
-    while (*value == ' ' || *value == '\t') value++;
-    semi = strchr(value, ';');
-    eq = strchr(value, '=');
-    if (!eq || (semi && eq > semi)) return 0;
-    {
-        size_t nl = (size_t)(eq - value);
-        if (nl == 0 || nl >= sizeof(c.name)) return 0;
-        memcpy(c.name, value, nl);
-        c.name[nl] = '\0';
-        /* trim trailing spaces in name */
-        while (nl > 0 && (c.name[nl - 1] == ' ' || c.name[nl - 1] == '\t')) c.name[--nl] = '\0';
-    }
-    {
-        const char *ve = semi ? semi : value + strlen(value);
-        size_t vl = (size_t)(ve - eq - 1);
-        if (vl >= sizeof(c.value)) vl = sizeof(c.value) - 1;
-        memcpy(c.value, eq + 1, vl);
-        c.value[vl] = '\0';
-    }
-    copy_str(c.domain, sizeof(c.domain), host);
-    lower_str(c.domain);
-    c.host_only = 1;
-    c.path[0] = '\0';
-    /* Default path: directory of the request path. */
-    {
-        const char *slash = strrchr(req_path, '/');
-        if (!slash) strcpy(c.path, "/");
-        else {
-            size_t pl = (size_t)(slash - req_path) + 1;
-            if (pl >= sizeof(c.path)) pl = sizeof(c.path) - 1;
-            memcpy(c.path, req_path, pl);
-            c.path[pl] = '\0';
-            if (pl > 1 && c.path[pl - 1] == '/') c.path[pl - 1] = '\0';
-            if (c.path[0] == '\0') strcpy(c.path, "/");
-        }
-    }
-    for (semi = strchr(value, ';'); semi; semi = strchr(semi + 1, ';')) {
-        const char *a = semi + 1;
-        const char *ae;
-        const char *aeq;
-        while (*a == ' ' || *a == '\t') a++;
-        ae = strchr(a, ';');
-        if (!ae) ae = a + strlen(a);
-        aeq = memchr(a, '=', (size_t)(ae - a));
-        if (!aeq) {
-            size_t ll = (size_t)(ae - a);
-            while (ll > 0 && (a[ll - 1] == ' ' || a[ll - 1] == '\t')) ll--;
-            copy_str(attr_val, sizeof(attr_val), "");
-            if (ll < sizeof(attr_val)) {
-                memcpy(attr_val, a, ll);
-                attr_val[ll] = '\0';
-            }
-            if (strcasecmp(attr_val, "Secure") == 0) c.secure = 1;
-            else if (strcasecmp(attr_val, "HttpOnly") == 0) c.httponly = 1;
-            continue;
+    /* Parse one Set-Cookie header value. Returns 1 if stored. */
+    int parse_set_cookie(const char *value, const char *host,
+                         const char *req_path, int is_tls) {
+        cookie_item c;
+        const char *semi, *eq;
+        char attr_val[512];
+        int have_max_age = 0;
+        long long max_age = 0;
+        memset(&c, 0, sizeof(c));
+        if (!value) return 0;
+        while (*value == ' ' || *value == '\t') value++;
+        semi = strchr(value, ';');
+        eq = strchr(value, '=');
+        if (!eq || (semi && eq > semi)) return 0;
+        {
+            size_t nl = (size_t)(eq - value);
+            if (nl == 0 || nl >= sizeof(c.name)) return 0;
+            memcpy(c.name, value, nl);
+            c.name[nl] = '\0';
+            /* trim trailing spaces in name */
+            while (nl > 0 && (c.name[nl - 1] == ' ' || c.name[nl - 1] == '\t')) c.name[--nl] = '\0';
         }
         {
-            size_t nl = (size_t)(aeq - a);
-            size_t vl = (size_t)(ae - aeq - 1);
-            char name[64], val[512];
-            while (nl > 0 && (a[nl - 1] == ' ' || a[nl - 1] == '\t')) nl--;
-            if (nl >= sizeof(name)) nl = sizeof(name) - 1;
-            memcpy(name, a, nl);
-            name[nl] = '\0';
-            if (vl >= sizeof(val)) vl = sizeof(val) - 1;
-            memcpy(val, aeq + 1, vl);
-            val[vl] = '\0';
-            while (vl > 0 && (val[vl - 1] == ' ' || val[vl - 1] == '\t')) val[--vl] = '\0';
-            if (strcasecmp(name, "Domain") == 0) {
-                const char *d = val;
-                if (*d == '.') d++;
-                lower_str(val);
-                if (*d && domain_matches(host, d)) {
-                    copy_str(c.domain, sizeof(c.domain), d);
-                    c.host_only = 0;
-                } else {
-                    return 0; /* cookie for a foreign domain */
+            const char *ve = semi ? semi : value + strlen(value);
+            size_t vl = (size_t)(ve - eq - 1);
+            if (vl >= sizeof(c.value)) vl = sizeof(c.value) - 1;
+            memcpy(c.value, eq + 1, vl);
+            c.value[vl] = '\0';
+        }
+        copy_str(c.domain, sizeof(c.domain), host);
+        lower_str(c.domain);
+        c.host_only = 1;
+        c.path[0] = '\0';
+        /* Default path: directory of the request path. */
+        {
+            const char *slash = strrchr(req_path, '/');
+            if (!slash) strcpy(c.path, "/");
+            else {
+                size_t pl = (size_t)(slash - req_path) + 1;
+                if (pl >= sizeof(c.path)) pl = sizeof(c.path) - 1;
+                memcpy(c.path, req_path, pl);
+                c.path[pl] = '\0';
+                if (pl > 1 && c.path[pl - 1] == '/') c.path[pl - 1] = '\0';
+                if (c.path[0] == '\0') strcpy(c.path, "/");
+            }
+        }
+        for (semi = strchr(value, ';'); semi; semi = strchr(semi + 1, ';')) {
+            const char *a = semi + 1;
+            const char *ae;
+            const char *aeq;
+            while (*a == ' ' || *a == '\t') a++;
+            ae = strchr(a, ';');
+            if (!ae) ae = a + strlen(a);
+            aeq = memchr(a, '=', (size_t)(ae - a));
+            if (!aeq) {
+                size_t ll = (size_t)(ae - a);
+                while (ll > 0 && (a[ll - 1] == ' ' || a[ll - 1] == '\t')) ll--;
+                copy_str(attr_val, sizeof(attr_val), "");
+                if (ll < sizeof(attr_val)) {
+                    memcpy(attr_val, a, ll);
+                    attr_val[ll] = '\0';
                 }
-            } else if (strcasecmp(name, "Path") == 0) {
-                if (val[0] == '/') copy_str(c.path, sizeof(c.path), val);
-            } else if (strcasecmp(name, "Expires") == 0) {
-                long long t = parse_http_date(val);
-                if (t >= 0 && !have_max_age) c.expires = (t <= 0 ? 1 : t);
-            } else if (strcasecmp(name, "Max-Age") == 0) {
-                long long ma = strtoll(val, NULL, 10);
-                have_max_age = 1;
-                max_age = ma;
+                if (strcasecmp(attr_val, "Secure") == 0) c.secure = 1;
+                else if (strcasecmp(attr_val, "HttpOnly") == 0) c.httponly = 1;
+                continue;
+            }
+            {
+                size_t nl = (size_t)(aeq - a);
+                size_t vl = (size_t)(ae - aeq - 1);
+                char name[64], val[512];
+                while (nl > 0 && (a[nl - 1] == ' ' || a[nl - 1] == '\t')) nl--;
+                if (nl >= sizeof(name)) nl = sizeof(name) - 1;
+                memcpy(name, a, nl);
+                name[nl] = '\0';
+                if (vl >= sizeof(val)) vl = sizeof(val) - 1;
+                memcpy(val, aeq + 1, vl);
+                val[vl] = '\0';
+                while (vl > 0 && (val[vl - 1] == ' ' || val[vl - 1] == '\t')) val[--vl] = '\0';
+                if (strcasecmp(name, "Domain") == 0) {
+                    const char *d = val;
+                    if (*d == '.') d++;
+                    lower_str(val);
+                    if (*d && domain_matches(host, d)) {
+                        copy_str(c.domain, sizeof(c.domain), d);
+                        c.host_only = 0;
+                    } else {
+                        return 0; /* cookie for a foreign domain */
+                    }
+                } else if (strcasecmp(name, "Path") == 0) {
+                    if (val[0] == '/') copy_str(c.path, sizeof(c.path), val);
+                } else if (strcasecmp(name, "Expires") == 0) {
+                    long long t = parse_http_date(val);
+                    if (t >= 0 && !have_max_age) c.expires = (t <= 0 ? 1 : t);
+                } else if (strcasecmp(name, "Max-Age") == 0) {
+                    long long ma = strtoll(val, NULL, 10);
+                    have_max_age = 1;
+                    max_age = ma;
+                }
             }
         }
-    }
-    if (have_max_age) {
-        if (max_age <= 0) c.expires = 1; /* in the past -> delete */
-        else c.expires = (long long)time(NULL) + max_age;
-    }
-    if (c.secure && !is_tls) return 0;
-    jar_store(j, &c);
-    return 1;
-}
-
-static int jar_header(const cookie_jar *j, const char *host, const char *path,
-                      int is_tls, char *out, size_t outsz) {
-    size_t o = 0;
-    long long now = (long long)time(NULL);
-    int i;
-    if (outsz == 0) return 0;
-    out[0] = '\0';
-    for (i = 0; i < j->count; i++) {
-        const cookie_item *c = &j->items[i];
-        int ok;
-        if (c->expires != 0 && c->expires <= now) continue;
-        if (c->secure && !is_tls) continue;
-        ok = c->host_only ? (strcasecmp(host, c->domain) == 0)
-                          : domain_matches(host, c->domain);
-        if (!ok) continue;
-        if (!path_matches(path, c->path)) continue;
-        {
-            int n = snprintf(out + o, outsz - o, "%s%s=%s", o ? "; " : "", c->name, c->value);
-            if (n < 0 || (size_t)n >= outsz - o) return -1;
-            o += (size_t)n;
+        if (have_max_age) {
+            if (max_age <= 0) c.expires = 1; /* in the past -> delete */
+            else c.expires = (long long)time(NULL) + max_age;
         }
+        if (c.secure && !is_tls) return 0;
+        this->store(&c);
+        return 1;
     }
-    return (int)o;
-}
 
-static int jar_load_file(cookie_jar *j, const char *path) {
-    FILE *f = fopen(path, "r");
-    char line[8192];
-    if (!f) return -1;
-    while (fgets(line, sizeof(line), f)) {
-        char *p = line;
-        char *field[7];
-        int nf = 0;
-        size_t l = strlen(p);
-        while (l > 0 && (p[l - 1] == '\n' || p[l - 1] == '\r')) p[--l] = '\0';
-        if (l == 0) continue;
-        if (p[0] == '#') {
-            if (strncmp(p, "#HttpOnly_", 10) != 0) continue;
-            p += 10;
-        }
-        field[nf] = p;
-        nf = 1;
-        for (char *q = p; *q && nf < 7; q++) {
-            if (*q == '\t') {
-                *q = '\0';
-                field[nf++] = q + 1;
+    int header(const char *host, const char *path, int is_tls, char *out,
+               size_t outsz) {
+        size_t o = 0;
+        long long now = (long long)time(NULL);
+        int i;
+        if (outsz == 0) return 0;
+        out[0] = '\0';
+        for (i = 0; i < (int)this->items.len(); i++) {
+            cookie_item c = this->items.get((size_t)i);
+            int ok;
+            if (c.expires != 0 && c.expires <= now) continue;
+            if (c.secure && !is_tls) continue;
+            ok = c.host_only ? (strcasecmp(host, c.domain) == 0)
+                             : domain_matches(host, c.domain);
+            if (!ok) continue;
+            if (!path_matches(path, c.path)) continue;
+            {
+                int n = snprintf(out + o, outsz - o, "%s%s=%s", o ? "; " : "", c.name, c.value);
+                if (n < 0 || (size_t)n >= outsz - o) return -1;
+                o += (size_t)n;
             }
         }
-        if (nf < 7) continue;
-        {
-            cookie_item c;
-            memset(&c, 0, sizeof(c));
-            copy_str(c.domain, sizeof(c.domain), field[0]);
-            if (c.domain[0] == '.') memmove(c.domain, c.domain + 1, strlen(c.domain));
-            lower_str(c.domain);
-            c.host_only = (strcasecmp(field[1], "TRUE") != 0) ? 1 : 0;
-            copy_str(c.path, sizeof(c.path), field[2]);
-            c.secure = (strcasecmp(field[3], "TRUE") == 0);
-            c.expires = strtoll(field[4], NULL, 10);
-            copy_str(c.name, sizeof(c.name), field[5]);
-            copy_str(c.value, sizeof(c.value), field[6]);
-            c.httponly = 0;
-            if (c.name[0] == '\0') continue;
-            if (c.expires != 0 && c.expires <= (long long)time(NULL)) continue;
-            jar_store(j, &c);
-        }
+        return (int)o;
     }
-    fclose(f);
-    return 0;
-}
 
-static int jar_save_file(const cookie_jar *j, const char *path) {
-    FILE *f = fopen(path, "w");
-    int i;
-    if (!f) return -1;
-    fprintf(f, "# Netscape HTTP Cookie File\n");
-    fprintf(f, "# https://curl.se/docs/http-cookies.html\n");
-    fprintf(f, "# Written by ccurl %s. This file was generated by a program.\n\n", CCURL_VERSION);
-    for (i = 0; i < j->count; i++) {
-        const cookie_item *c = &j->items[i];
-        fprintf(f, "%s%s\t%s\t%s\t%s\t%lld\t%s\t%s\n",
-                c->httponly ? "#HttpOnly_" : "", c->domain,
-                c->host_only ? "FALSE" : "TRUE", c->path,
-                c->secure ? "TRUE" : "FALSE", c->expires, c->name, c->value);
+    int load_file(const char *path) {
+        FILE *f = fopen(path, "r");
+        char line[8192];
+        if (!f) return -1;
+        while (fgets(line, sizeof(line), f)) {
+            char *p = line;
+            char *field[7];
+            int nf = 0;
+            size_t l = strlen(p);
+            while (l > 0 && (p[l - 1] == '\n' || p[l - 1] == '\r')) p[--l] = '\0';
+            if (l == 0) continue;
+            if (p[0] == '#') {
+                if (strncmp(p, "#HttpOnly_", 10) != 0) continue;
+                p += 10;
+            }
+            field[nf] = p;
+            nf = 1;
+            for (char *q = p; *q && nf < 7; q++) {
+                if (*q == '\t') {
+                    *q = '\0';
+                    field[nf++] = q + 1;
+                }
+            }
+            if (nf < 7) continue;
+            {
+                cookie_item c;
+                memset(&c, 0, sizeof(c));
+                copy_str(c.domain, sizeof(c.domain), field[0]);
+                if (c.domain[0] == '.') memmove(c.domain, c.domain + 1, strlen(c.domain));
+                lower_str(c.domain);
+                c.host_only = (strcasecmp(field[1], "TRUE") != 0) ? 1 : 0;
+                copy_str(c.path, sizeof(c.path), field[2]);
+                c.secure = (strcasecmp(field[3], "TRUE") == 0);
+                c.expires = strtoll(field[4], NULL, 10);
+                copy_str(c.name, sizeof(c.name), field[5]);
+                copy_str(c.value, sizeof(c.value), field[6]);
+                c.httponly = 0;
+                if (c.name[0] == '\0') continue;
+                if (c.expires != 0 && c.expires <= (long long)time(NULL)) continue;
+                this->store(&c);
+            }
+        }
+        fclose(f);
+        return 0;
     }
-    if (fclose(f) != 0) return -1;
-    return 0;
+
+    int save_file(const char *path) {
+        FILE *f = fopen(path, "w");
+        int i;
+        if (!f) return -1;
+        fprintf(f, "# Netscape HTTP Cookie File\n");
+        fprintf(f, "# https://curl.se/docs/http-cookies.html\n");
+        fprintf(f, "# Written by ccurl %s. This file was generated by a program.\n\n", CCURL_VERSION);
+        for (i = 0; i < (int)this->items.len(); i++) {
+            cookie_item c = this->items.get((size_t)i);
+            fprintf(f, "%s%s\t%s\t%s\t%s\t%lld\t%s\t%s\n",
+                    c.httponly ? "#HttpOnly_" : "", c.domain,
+                    c.host_only ? "FALSE" : "TRUE", c.path,
+                    c.secure ? "TRUE" : "FALSE", c.expires, c.name, c.value);
+        }
+        if (fclose(f) != 0) return -1;
+        return 0;
+    }
+};
+
+static CookieJar *jar_new(void) {
+    CookieJar tmp = CookieJar();
+    CookieJar *p = (CookieJar *)cplus_alloc(sizeof(CookieJar));
+    if (!p) return NULL;
+    *p = cplus_move(tmp);
+    return p;
 }
 
 /* ------------------------------------------------------------------ */
@@ -887,12 +908,10 @@ void ccurl_opts_init(ccurl_opts *o) {
 void ccurl_opts_free(ccurl_opts *o) {
     int i;
     if (!o) return;
-    free(o->body);
-    o->body = NULL;
+    if (o->body) { cplus_release(o->body); o->body = NULL; }
     o->body_len = 0;
     for (i = 0; i < o->header_count; i++) {
-        free(o->headers[i]);
-        o->headers[i] = NULL;
+        if (o->headers[i]) { cplus_release(o->headers[i]); o->headers[i] = NULL; }
     }
     o->header_count = 0;
 }
@@ -901,7 +920,7 @@ int ccurl_opts_add_header(ccurl_opts *o, const char *line) {
     if (!o || !line) return CCURL_ERR_INIT;
     if (o->header_count >= CCURL_MAX_HEADERS) return CCURL_ERR_OUT_OF_MEMORY;
     if (strchr(line, '\r') || strchr(line, '\n')) return CCURL_ERR_URL_MALFORMED;
-    o->headers[o->header_count] = xstrdup(line);
+    o->headers[o->header_count] = dup_alloc(line);
     if (!o->headers[o->header_count]) return CCURL_ERR_OUT_OF_MEMORY;
     o->header_count++;
     return CCURL_OK;
@@ -914,8 +933,8 @@ int ccurl_opts_add_header_kv(ccurl_opts *o, const char *name, const char *value)
 }
 
 int ccurl_opts_set_body(ccurl_opts *o, const void *data, size_t len) {
-    free(o->body);
-    o->body = (char *)malloc(len + 1);
+    if (o->body) { cplus_release(o->body); o->body = NULL; }
+    o->body = (char *)cplus_alloc(len + 1);
     if (!o->body) { o->body_len = 0; return CCURL_ERR_OUT_OF_MEMORY; }
     if (len) memcpy(o->body, data, len);
     o->body[len] = '\0';
@@ -926,7 +945,9 @@ int ccurl_opts_set_body(ccurl_opts *o, const void *data, size_t len) {
 int ccurl_opts_append_body(ccurl_opts *o, const void *data, size_t len,
                            int join_with_amp) {
     size_t add = len + (join_with_amp && o->body_len > 0 ? 1 : 0);
-    char *nb = (char *)realloc(o->body, o->body_len + add + 1);
+    char *nb;
+    if (o->body) nb = (char *)cplus_realloc(o->body, o->body_len + add + 1);
+    else nb = (char *)cplus_alloc(o->body_len + add + 1);
     if (!nb) return CCURL_ERR_OUT_OF_MEMORY;
     o->body = nb;
     if (join_with_amp && o->body_len > 0) o->body[o->body_len++] = '&';
@@ -973,7 +994,7 @@ int ccurl_opts_add_form(ccurl_opts *o, const char *spec) {
         memcpy(p->name, spec, nl);
         p->name[nl] = '\0';
     }
-    v = xstrdup(eq + 1);
+    v = dup_alloc(eq + 1);
     if (!v) return CCURL_ERR_OUT_OF_MEMORY;
     /* optional ;type=... for file parts */
     if (v[0] == '@' || v[0] == '<') {
@@ -988,11 +1009,11 @@ int ccurl_opts_add_form(ccurl_opts *o, const char *spec) {
             guess_content_type(p->filename, p->content_type, sizeof(p->content_type));
         else if (p->content_type[0] == '\0')
             strcpy(p->content_type, "application/octet-stream");
-        free(v);
+        cplus_release(v);
     } else {
         p->kind = CCURL_FORM_LITERAL;
         copy_str(p->value, sizeof(p->value), v);
-        free(v);
+        cplus_release(v);
     }
     o->form_count++;
     return CCURL_OK;
@@ -1004,8 +1025,8 @@ void ccurl_response_init(ccurl_response *r) {
 
 void ccurl_response_free(ccurl_response *r) {
     if (!r) return;
-    free(r->headers);
-    free(r->body);
+    if (r->headers) { cplus_release(r->headers); r->headers = NULL; }
+    if (r->body) { cplus_release(r->body); r->body = NULL; }
     memset(r, 0, sizeof(*r));
 }
 
@@ -1047,28 +1068,21 @@ const char *ccurl_strerror(int code) {
 /* Local file helper                                                   */
 /* ------------------------------------------------------------------ */
 
-static int read_entire_file(const char *path, unsigned char **out, size_t *out_len) {
+static int read_entire_file(const char *path, ByteBuf *out) {
     FILE *f;
-    cbuf b;
     unsigned char tmp[8192];
     size_t n;
-    int fail = 0;
-    *out = NULL;
-    *out_len = 0;
+    out->clear();
     if (!path) return -1;
     f = fopen(path, "rb");
     if (!f) return -1;
-    cbuf_init(&b);
     for (;;) {
         n = fread(tmp, 1, sizeof(tmp), f);
-        if (n > 0 && cbuf_append(&b, tmp, n) != 0) { fail = 1; break; }
+        if (n > 0) out->append(tmp, n);
         if (n == 0) break;
     }
-    if (ferror(f)) fail = 1;
+    if (ferror(f)) { fclose(f); return -1; }
     fclose(f);
-    if (fail) { cbuf_free(&b); return -1; }
-    *out = b.data ? b.data : (unsigned char *)calloc(1, 1);
-    *out_len = b.len;
     return 0;
 }
 
@@ -1077,48 +1091,6 @@ static int read_entire_file(const char *path, unsigned char **out, size_t *out_l
 /* ------------------------------------------------------------------ */
 
 #define CCURL_RBUF_SIZE 16384
-
-typedef struct ccurl_conn {
-    int fd;
-    SSL_CTX *ctx;
-    SSL *ssl;
-    int is_tls;
-    int tls_verify;
-    char cacert[1024];
-    char host[256];
-    int port;
-    char peer_ip[64];
-    unsigned char rbuf[CCURL_RBUF_SIZE];
-    size_t rpos;
-    size_t rlen;
-    int tls_version_major;
-} ccurl_conn;
-
-static void conn_reset_fields(ccurl_conn *c) {
-    memset(c, 0, sizeof(*c));
-    c->fd = -1;
-}
-
-static void conn_close(ccurl_conn *c) {
-    if (!c) return;
-    if (c->ssl) {
-        SSL_shutdown(c->ssl);
-        SSL_free(c->ssl);
-        c->ssl = NULL;
-    }
-    if (c->ctx) {
-        SSL_CTX_free(c->ctx);
-        c->ctx = NULL;
-    }
-    if (c->fd >= 0) {
-        close(c->fd);
-        c->fd = -1;
-    }
-    c->is_tls = 0;
-    c->host[0] = '\0';
-    c->port = 0;
-    c->rpos = c->rlen = 0;
-}
 
 /* Wait for fd readiness until deadline (0 = forever). Returns 0 ready,
  * CCURL_ERR_TIMEOUT or CCURL_ERR_CONNECT on poll failure. */
@@ -1144,119 +1116,6 @@ static int fd_wait(int fd, int want_write, double deadline) {
     }
 }
 
-static int conn_write_all(ccurl_conn *c, const void *data, size_t len,
-                          double deadline) {
-    const unsigned char *p = (const unsigned char *)data;
-    size_t off = 0;
-    while (off < len) {
-        if (c->ssl) {
-            size_t chunk = len - off;
-            int n;
-            if (chunk > (1u << 20)) chunk = (1u << 20);
-            n = SSL_write(c->ssl, p + off, (int)chunk);
-            if (n > 0) { off += (size_t)n; continue; }
-            {
-                int e = SSL_get_error(c->ssl, n);
-                if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) {
-                    int rc = fd_wait(c->fd, e == SSL_ERROR_WANT_WRITE, deadline);
-                    if (rc != 0) return rc == CCURL_ERR_TIMEOUT ? rc : CCURL_ERR_SEND;
-                    continue;
-                }
-            }
-            return CCURL_ERR_SEND;
-        } else {
-            ssize_t n = send(c->fd, p + off, len - off, CCURL_SEND_FLAGS);
-            if (n > 0) { off += (size_t)n; continue; }
-            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                int rc = fd_wait(c->fd, 1, deadline);
-                if (rc != 0) return rc == CCURL_ERR_TIMEOUT ? rc : CCURL_ERR_SEND;
-                continue;
-            }
-            if (n < 0 && errno == EINTR) continue;
-            return CCURL_ERR_SEND;
-        }
-    }
-    return CCURL_OK;
-}
-
-/* Returns 0 with buffered data, 1 on EOF, negative error code. */
-static int conn_fill(ccurl_conn *c, double deadline) {
-    if (c->rpos < c->rlen) return 0;
-    c->rpos = c->rlen = 0;
-    for (;;) {
-        if (c->ssl) {
-            int n = SSL_read(c->ssl, c->rbuf, (int)sizeof(c->rbuf));
-            if (n > 0) { c->rlen = (size_t)n; return 0; }
-            {
-                int e = SSL_get_error(c->ssl, n);
-                if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) {
-                    int rc = fd_wait(c->fd, e == SSL_ERROR_WANT_WRITE, deadline);
-                    if (rc != 0) return rc == CCURL_ERR_TIMEOUT ? rc : CCURL_ERR_RECV;
-                    continue;
-                }
-                if (e == SSL_ERROR_ZERO_RETURN) return 1;
-            }
-            return CCURL_ERR_RECV;
-        } else {
-            ssize_t n = recv(c->fd, c->rbuf, sizeof(c->rbuf), 0);
-            if (n > 0) { c->rlen = (size_t)n; return 0; }
-            if (n == 0) return 1;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                int rc = fd_wait(c->fd, 0, deadline);
-                if (rc != 0) return rc == CCURL_ERR_TIMEOUT ? rc : CCURL_ERR_RECV;
-                continue;
-            }
-            if (errno == EINTR) continue;
-            return CCURL_ERR_RECV;
-        }
-    }
-}
-
-/* Read one CRLF/LF-terminated line into `line`. Returns 0 ok, 1 EOF with no
- * data, negative error code. */
-static int conn_read_line(ccurl_conn *c, cbuf *line, double deadline) {
-    cbuf_reset(line);
-    for (;;) {
-        int rc;
-        if (c->rpos >= c->rlen) {
-            rc = conn_fill(c, deadline);
-            if (rc != 0) return rc == 1 ? (line->len ? 0 : 1) : rc;
-        }
-        while (c->rpos < c->rlen) {
-            unsigned char ch = c->rbuf[c->rpos++];
-            if (ch == '\n') {
-                if (line->len > 0 && line->data[line->len - 1] == '\r') line->len--;
-                if (line->data) line->data[line->len] = '\0';
-                return 0;
-            }
-            if (line->len > 65536) return CCURL_ERR_RECV;
-            if (cbuf_append(line, &ch, 1) != 0) return CCURL_ERR_OUT_OF_MEMORY;
-        }
-    }
-}
-
-/* Read up to n bytes; *got holds the number read (short only on EOF). */
-static int conn_read_bytes(ccurl_conn *c, unsigned char *out, size_t n,
-                           size_t *got, double deadline) {
-    size_t off = 0;
-    while (off < n) {
-        int rc;
-        size_t avail, take;
-        if (c->rpos >= c->rlen) {
-            rc = conn_fill(c, deadline);
-            if (rc == 1) break;
-            if (rc < 0) { *got = off; return rc; }
-        }
-        avail = c->rlen - c->rpos;
-        take = avail < (n - off) ? avail : (n - off);
-        memcpy(out + off, c->rbuf + c->rpos, take);
-        c->rpos += take;
-        off += take;
-    }
-    *got = off;
-    return CCURL_OK;
-}
-
 static int is_ip_literal(const char *host) {
     unsigned char buf[16];
     if (!host) return 0;
@@ -1265,176 +1124,418 @@ static int is_ip_literal(const char *host) {
     return 0;
 }
 
-static int tls_handshake(ccurl_conn *c, const ccurl_url *u, const ccurl_opts *o,
-                         double deadline) {
+class Conn {
+    int fd;
     SSL_CTX *ctx;
     SSL *ssl;
-    int rc;
-    if (o->cacert[0]) {
-        struct stat st;
-        if (stat(o->cacert, &st) != 0) return CCURL_ERR_CA_CERT;
+    int is_tls;
+    int tls_verify;
+    char cacert[1024];
+    char host[256];
+    int port;
+    char peer_ip[64];
+    vector<unsigned char, arena> rbuf;
+    size_t rpos;
+    size_t rlen;
+    int tls_version_major;
+
+    Conn() {
+        this->fd = -1;
+        this->ctx = NULL;
+        this->ssl = NULL;
+        this->is_tls = 0;
+        this->tls_verify = 0;
+        this->cacert[0] = '\0';
+        this->host[0] = '\0';
+        this->port = 0;
+        this->peer_ip[0] = '\0';
+        this->rpos = 0;
+        this->rlen = 0;
+        this->tls_version_major = 0;
     }
-    ctx = SSL_CTX_new(TLS_client_method());
-    if (!ctx) return CCURL_ERR_TLS;
-    SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
-    if (!o->insecure) {
-        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+
+    void reset_fields(void) {
+        this->fd = -1;
+        this->ctx = NULL;
+        this->ssl = NULL;
+        this->is_tls = 0;
+        this->tls_verify = 0;
+        this->cacert[0] = '\0';
+        this->host[0] = '\0';
+        this->port = 0;
+        this->peer_ip[0] = '\0';
+        this->rpos = 0;
+        this->rlen = 0;
+        this->rbuf.clear();
+    }
+
+    void close_conn(void) {
+        if (this->ssl) {
+            SSL_shutdown(this->ssl);
+            SSL_free(this->ssl);
+            this->ssl = NULL;
+        }
+        if (this->ctx) {
+            SSL_CTX_free(this->ctx);
+            this->ctx = NULL;
+        }
+        if (this->fd >= 0) {
+            close(this->fd);
+            this->fd = -1;
+        }
+        this->is_tls = 0;
+        this->host[0] = '\0';
+        this->port = 0;
+        this->rpos = 0;
+        this->rlen = 0;
+    }
+
+    void drop(void) {
+        Conn_close_conn(this);
+        this->rbuf.drop();
+    }
+
+    int write_raw(const void *data, size_t len, double deadline) {
+        const unsigned char *p = (const unsigned char *)data;
+        size_t off = 0;
+        while (off < len) {
+            if (this->ssl) {
+                size_t chunk = len - off;
+                int n;
+                if (chunk > (1u << 20)) chunk = (1u << 20);
+                n = SSL_write(this->ssl, p + off, (int)chunk);
+                if (n > 0) { off += (size_t)n; continue; }
+                {
+                    int e = SSL_get_error(this->ssl, n);
+                    if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) {
+                        int rc = fd_wait(this->fd, e == SSL_ERROR_WANT_WRITE, deadline);
+                        if (rc != 0) return rc == CCURL_ERR_TIMEOUT ? rc : CCURL_ERR_SEND;
+                        continue;
+                    }
+                }
+                return CCURL_ERR_SEND;
+            } else {
+                ssize_t n = send(this->fd, p + off, len - off, CCURL_SEND_FLAGS);
+                if (n > 0) { off += (size_t)n; continue; }
+                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    int rc = fd_wait(this->fd, 1, deadline);
+                    if (rc != 0) return rc == CCURL_ERR_TIMEOUT ? rc : CCURL_ERR_SEND;
+                    continue;
+                }
+                if (n < 0 && errno == EINTR) continue;
+                return CCURL_ERR_SEND;
+            }
+        }
+        return CCURL_OK;
+    }
+
+    /* Returns 0 with buffered data, 1 on EOF, negative error code. */
+    int fill(double deadline) {
+        if (this->rpos < this->rlen) return 0;
+        this->rpos = 0;
+        this->rlen = 0;
+        this->rbuf.clear();
+        for (;;) {
+            unsigned char tmp[CCURL_RBUF_SIZE];
+            if (this->ssl) {
+                int n = SSL_read(this->ssl, tmp, (int)sizeof(tmp));
+                if (n > 0) {
+                    int i;
+                    for (i = 0; i < n; i++) this->rbuf.push(tmp[i]);
+                    this->rlen = (size_t)n;
+                    return 0;
+                }
+                {
+                    int e = SSL_get_error(this->ssl, n);
+                    if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) {
+                        int rc = fd_wait(this->fd, e == SSL_ERROR_WANT_WRITE, deadline);
+                        if (rc != 0) return rc == CCURL_ERR_TIMEOUT ? rc : CCURL_ERR_RECV;
+                        continue;
+                    }
+                    if (e == SSL_ERROR_ZERO_RETURN) return 1;
+                }
+                return CCURL_ERR_RECV;
+            } else {
+                ssize_t n = recv(this->fd, tmp, sizeof(tmp), 0);
+                if (n > 0) {
+                    ssize_t i;
+                    for (i = 0; i < n; i++) this->rbuf.push(tmp[i]);
+                    this->rlen = (size_t)n;
+                    return 0;
+                }
+                if (n == 0) return 1;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    int rc = fd_wait(this->fd, 0, deadline);
+                    if (rc != 0) return rc == CCURL_ERR_TIMEOUT ? rc : CCURL_ERR_RECV;
+                    continue;
+                }
+                if (errno == EINTR) continue;
+                return CCURL_ERR_RECV;
+            }
+        }
+    }
+
+    /* Read one CRLF/LF-terminated line into `line`. Returns 0 ok, 1 EOF with no
+     * data, negative error code. */
+    int read_line(Text *line, double deadline) {
+        line->clear();
+        for (;;) {
+            int rc;
+            if (this->rpos >= this->rlen) {
+                rc = Conn_fill(this, deadline);
+                if (rc != 0) return rc == 1 ? (line->length() ? 0 : 1) : rc;
+            }
+            while (this->rpos < this->rlen) {
+                unsigned char ch = this->rbuf.get(this->rpos++);
+                if (ch == '\n') {
+                    if (line->length() > 0 && line->c_str()[line->length() - 1] == '\r') {
+                        char dropped = line->pop();
+                        (void)dropped;
+                    }
+                    return 0;
+                }
+                if (line->length() > 65536) return CCURL_ERR_RECV;
+                line->push((char)ch);
+            }
+        }
+    }
+
+    /* Read up to n bytes; *got holds the number read (short only on EOF). */
+    int read_bytes(unsigned char *out, size_t n, size_t *got, double deadline) {
+        size_t off = 0;
+        while (off < n) {
+            int rc;
+            size_t avail, take, i;
+            if (this->rpos >= this->rlen) {
+                rc = Conn_fill(this, deadline);
+                if (rc == 1) break;
+                if (rc < 0) { *got = off; return rc; }
+            }
+            avail = this->rlen - this->rpos;
+            take = avail < (n - off) ? avail : (n - off);
+            for (i = 0; i < take; i++) out[off + i] = this->rbuf.get(this->rpos + i);
+            this->rpos += take;
+            off += take;
+        }
+        *got = off;
+        return CCURL_OK;
+    }
+
+    int tls_handshake(const ccurl_url *u, const ccurl_opts *o, double deadline) {
+        SSL_CTX *ctx;
+        SSL *ssl;
+        int rc;
         if (o->cacert[0]) {
-            if (SSL_CTX_load_verify_locations(ctx, o->cacert, NULL) != 1) {
-                SSL_CTX_free(ctx);
-                return CCURL_ERR_CA_CERT;
+            struct stat st;
+            if (stat(o->cacert, &st) != 0) return CCURL_ERR_CA_CERT;
+        }
+        ctx = SSL_CTX_new(TLS_client_method());
+        if (!ctx) return CCURL_ERR_TLS;
+        SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+        if (!o->insecure) {
+            SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+            if (o->cacert[0]) {
+                if (SSL_CTX_load_verify_locations(ctx, o->cacert, NULL) != 1) {
+                    SSL_CTX_free(ctx);
+                    return CCURL_ERR_CA_CERT;
+                }
+            } else {
+                if (SSL_CTX_set_default_verify_paths(ctx) != 1) {
+                    SSL_CTX_free(ctx);
+                    return CCURL_ERR_TLS;
+                }
             }
         } else {
-            if (SSL_CTX_set_default_verify_paths(ctx) != 1) {
+            SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
+        }
+        ssl = SSL_new(ctx);
+        if (!ssl) { SSL_CTX_free(ctx); return CCURL_ERR_TLS; }
+        SSL_set_fd(ssl, this->fd);
+        if (!is_ip_literal(u->host)) {
+            SSL_set_tlsext_host_name(ssl, u->host);
+            if (!o->insecure) SSL_set1_host(ssl, u->host);
+        } else if (!o->insecure) {
+            X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
+            X509_VERIFY_PARAM_set1_ip_asc(param, u->host);
+        }
+        for (;;) {
+            int n = SSL_connect(ssl);
+            if (n == 1) break;
+            rc = SSL_get_error(ssl, n);
+            if (rc == SSL_ERROR_WANT_READ || rc == SSL_ERROR_WANT_WRITE) {
+                int w = fd_wait(this->fd, rc == SSL_ERROR_WANT_WRITE, deadline);
+                if (w != 0) {
+                    SSL_free(ssl);
+                    SSL_CTX_free(ctx);
+                    return w == CCURL_ERR_TIMEOUT ? CCURL_ERR_TIMEOUT : CCURL_ERR_TLS;
+                }
+                continue;
+            }
+            if (o->insecure) {
+                SSL_free(ssl);
                 SSL_CTX_free(ctx);
                 return CCURL_ERR_TLS;
             }
-        }
-    } else {
-        SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
-    }
-    ssl = SSL_new(ctx);
-    if (!ssl) { SSL_CTX_free(ctx); return CCURL_ERR_TLS; }
-    SSL_set_fd(ssl, c->fd);
-    if (!is_ip_literal(u->host)) {
-        SSL_set_tlsext_host_name(ssl, u->host);
-        if (!o->insecure) SSL_set1_host(ssl, u->host);
-    } else if (!o->insecure) {
-        X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
-        X509_VERIFY_PARAM_set1_ip_asc(param, u->host);
-    }
-    for (;;) {
-        int n = SSL_connect(ssl);
-        if (n == 1) break;
-        rc = SSL_get_error(ssl, n);
-        if (rc == SSL_ERROR_WANT_READ || rc == SSL_ERROR_WANT_WRITE) {
-            int w = fd_wait(c->fd, rc == SSL_ERROR_WANT_WRITE, deadline);
-            if (w != 0) {
+            {
+                long vr = SSL_get_verify_result(ssl);
                 SSL_free(ssl);
                 SSL_CTX_free(ctx);
-                return w == CCURL_ERR_TIMEOUT ? CCURL_ERR_TIMEOUT : CCURL_ERR_TLS;
+                if (vr != X509_V_OK) return CCURL_ERR_PEER_VERIFY;
             }
-            continue;
-        }
-        if (o->insecure) {
-            SSL_free(ssl);
-            SSL_CTX_free(ctx);
             return CCURL_ERR_TLS;
         }
-        {
-            long vr = SSL_get_verify_result(ssl);
-            SSL_free(ssl);
-            SSL_CTX_free(ctx);
-            if (vr != X509_V_OK) return CCURL_ERR_PEER_VERIFY;
-        }
-        return CCURL_ERR_TLS;
+        this->ctx = ctx;
+        this->ssl = ssl;
+        this->is_tls = 1;
+        this->tls_verify = !o->insecure;
+        copy_str(this->cacert, sizeof(this->cacert), o->cacert);
+        return CCURL_OK;
     }
-    c->ctx = ctx;
-    c->ssl = ssl;
-    c->is_tls = 1;
-    c->tls_verify = !o->insecure;
-    copy_str(c->cacert, sizeof(c->cacert), o->cacert);
+
+    int open_conn(const ccurl_url *u, const ccurl_opts *o,
+                  double t_start, double deadline, ccurl_response *r) {
+        struct addrinfo hints, *res = NULL, *ai;
+        char portstr[16];
+        int gai, fd = -1, last_err = CCURL_ERR_CONNECT;
+        double cdeadline = deadline;
+        double t_connect = 0.0;
+        char ipbuf[64] = {0};
+        snprintf(portstr, sizeof(portstr), "%d", u->port);
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        gai = getaddrinfo(u->host, portstr, &hints, &res);
+        if (gai != 0 || !res) {
+            if (o->verbose) fprintf(stderr, "* Could not resolve host: %s\n", u->host);
+            return CCURL_ERR_RESOLVE;
+        }
+        if (o->connect_timeout_ms > 0) {
+            double cd = now_ms() + (double)o->connect_timeout_ms;
+            if (cdeadline <= 0 || cd < cdeadline) cdeadline = cd;
+        }
+        if (o->verbose) fprintf(stderr, "*   Trying %s:%d...\n", u->host, u->port);
+        for (ai = res; ai; ai = ai->ai_next) {
+            int s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+            int rc;
+            if (s < 0) continue;
+            {
+                int flags = fcntl(s, F_GETFL, 0);
+                fcntl(s, F_SETFL, flags | O_NONBLOCK);
+            }
+#ifdef SO_NOSIGPIPE
+            {
+                int one = 1;
+                setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+            }
+#endif
+            rc = connect(s, ai->ai_addr, ai->ai_addrlen);
+            if (rc != 0 && errno != EINPROGRESS) {
+                close(s);
+                continue;
+            }
+            if (rc != 0) {
+                int w = fd_wait(s, 1, cdeadline);
+                if (w != 0) {
+                    close(s);
+                    if (w == CCURL_ERR_TIMEOUT) { last_err = CCURL_ERR_TIMEOUT; break; }
+                    continue;
+                }
+                {
+                    int soerr = 0;
+                    socklen_t sl = sizeof(soerr);
+                    getsockopt(s, SOL_SOCKET, SO_ERROR, &soerr, &sl);
+                    if (soerr != 0) { close(s); continue; }
+                }
+            }
+            fd = s;
+            t_connect = now_ms();
+            if (ai->ai_family == AF_INET) {
+                struct sockaddr_in *sin = (struct sockaddr_in *)ai->ai_addr;
+                inet_ntop(AF_INET, &sin->sin_addr, ipbuf, sizeof(ipbuf));
+            } else if (ai->ai_family == AF_INET6) {
+                struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)ai->ai_addr;
+                inet_ntop(AF_INET6, &sin6->sin6_addr, ipbuf, sizeof(ipbuf));
+            }
+            break;
+        }
+        freeaddrinfo(res);
+        if (fd < 0) return last_err;
+
+        this->fd = fd;
+        copy_str(this->host, sizeof(this->host), u->host);
+        this->port = u->port;
+        copy_str(this->peer_ip, sizeof(this->peer_ip), ipbuf);
+        this->rpos = 0;
+        this->rlen = 0;
+        r->time_connect_ms = t_connect - t_start;
+        copy_str(r->remote_ip, sizeof(r->remote_ip), ipbuf);
+        r->remote_port = u->port;
+        if (o->verbose)
+            fprintf(stderr, "* Connected to %s (%s) port %d\n", u->host,
+                    ipbuf[0] ? ipbuf : "?", u->port);
+
+        if (u->is_tls) {
+            int rc = Conn_tls_handshake(this, u, o, deadline);
+            if (rc != CCURL_OK) {
+                if (o->verbose) {
+                    unsigned long e = ERR_get_error();
+                    if (e) fprintf(stderr, "* TLS error: %s\n", ERR_error_string(e, NULL));
+                    else fprintf(stderr, "* TLS handshake failed (%s)\n", ccurl_strerror(rc));
+                }
+                Conn_close_conn(this);
+                return rc;
+            }
+            r->time_appconnect_ms = now_ms() - t_start;
+            if (o->verbose) {
+                fprintf(stderr, "* TLS connection using %s / %s (verify: %s)\n",
+                        SSL_get_version(this->ssl), SSL_get_cipher_name(this->ssl),
+                        o->insecure ? "NONE" : "OK");
+            }
+        }
+        return CCURL_OK;
+    }
+};
+
+static Conn *conn_new(void) {
+    Conn tmp = Conn();
+    Conn *p = (Conn *)cplus_alloc(sizeof(Conn));
+    if (!p) return NULL;
+    *p = cplus_move(tmp);
+    return p;
+}
+
+/* Stream a Text buffer through the connection. */
+static int conn_write_string(Conn *c, Text *s, double deadline) {
+    unsigned char tmp[4096];
+    const char *p = s->c_str();
+    size_t len = s->length();
+    size_t off = 0;
+    while (off < len) {
+        size_t n = len - off;
+        size_t i;
+        int rc;
+        if (n > sizeof(tmp)) n = sizeof(tmp);
+        for (i = 0; i < n; i++) tmp[i] = (unsigned char)p[off + i];
+        rc = c->write_raw(tmp, n, deadline);
+        if (rc != CCURL_OK) return rc;
+        off += n;
+    }
     return CCURL_OK;
 }
 
-static int conn_open(ccurl_conn *c, const ccurl_url *u, const ccurl_opts *o,
-                     double t_start, double deadline, ccurl_response *r) {
-    struct addrinfo hints, *res = NULL, *ai;
-    char portstr[16];
-    int gai, fd = -1, last_err = CCURL_ERR_CONNECT;
-    double cdeadline = deadline;
-    double t_connect = 0.0;
-    char ipbuf[64] = {0};
-    snprintf(portstr, sizeof(portstr), "%d", u->port);
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    gai = getaddrinfo(u->host, portstr, &hints, &res);
-    if (gai != 0 || !res) {
-        if (o->verbose) fprintf(stderr, "* Could not resolve host: %s\n", u->host);
-        return CCURL_ERR_RESOLVE;
-    }
-    if (o->connect_timeout_ms > 0) {
-        double cd = now_ms() + (double)o->connect_timeout_ms;
-        if (cdeadline <= 0 || cd < cdeadline) cdeadline = cd;
-    }
-    if (o->verbose) fprintf(stderr, "*   Trying %s:%d...\n", u->host, u->port);
-    for (ai = res; ai; ai = ai->ai_next) {
-        int s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+/* Stream a slice of a byte buffer through the connection. */
+static int conn_write_bytes_vec(Conn *c, ByteBuf *v,
+                                size_t off, size_t len, double deadline) {
+    unsigned char tmp[4096];
+    while (len > 0) {
+        size_t n = len > sizeof(tmp) ? sizeof(tmp) : len;
+        size_t i;
         int rc;
-        if (s < 0) continue;
-        {
-            int flags = fcntl(s, F_GETFL, 0);
-            fcntl(s, F_SETFL, flags | O_NONBLOCK);
-        }
-#ifdef SO_NOSIGPIPE
-        {
-            int one = 1;
-            setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-        }
-#endif
-        rc = connect(s, ai->ai_addr, ai->ai_addrlen);
-        if (rc != 0 && errno != EINPROGRESS) {
-            close(s);
-            continue;
-        }
-        if (rc != 0) {
-            int w = fd_wait(s, 1, cdeadline);
-            if (w != 0) {
-                close(s);
-                if (w == CCURL_ERR_TIMEOUT) { last_err = CCURL_ERR_TIMEOUT; break; }
-                continue;
-            }
-            {
-                int soerr = 0;
-                socklen_t sl = sizeof(soerr);
-                getsockopt(s, SOL_SOCKET, SO_ERROR, &soerr, &sl);
-                if (soerr != 0) { close(s); continue; }
-            }
-        }
-        fd = s;
-        t_connect = now_ms();
-        if (ai->ai_family == AF_INET) {
-            struct sockaddr_in *sin = (struct sockaddr_in *)ai->ai_addr;
-            inet_ntop(AF_INET, &sin->sin_addr, ipbuf, sizeof(ipbuf));
-        } else if (ai->ai_family == AF_INET6) {
-            struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)ai->ai_addr;
-            inet_ntop(AF_INET6, &sin6->sin6_addr, ipbuf, sizeof(ipbuf));
-        }
-        break;
-    }
-    freeaddrinfo(res);
-    if (fd < 0) return last_err;
-
-    c->fd = fd;
-    copy_str(c->host, sizeof(c->host), u->host);
-    c->port = u->port;
-    copy_str(c->peer_ip, sizeof(c->peer_ip), ipbuf);
-    c->rpos = c->rlen = 0;
-    r->time_connect_ms = t_connect - t_start;
-    copy_str(r->remote_ip, sizeof(r->remote_ip), ipbuf);
-    r->remote_port = u->port;
-    if (o->verbose)
-        fprintf(stderr, "* Connected to %s (%s) port %d\n", u->host,
-                ipbuf[0] ? ipbuf : "?", u->port);
-
-    if (u->is_tls) {
-        int rc = tls_handshake(c, u, o, deadline);
-        if (rc != CCURL_OK) {
-            if (o->verbose) {
-                unsigned long e = ERR_get_error();
-                if (e) fprintf(stderr, "* TLS error: %s\n", ERR_error_string(e, NULL));
-                else fprintf(stderr, "* TLS handshake failed (%s)\n", ccurl_strerror(rc));
-            }
-            conn_close(c);
-            return rc;
-        }
-        r->time_appconnect_ms = now_ms() - t_start;
-        if (o->verbose) {
-            fprintf(stderr, "* TLS connection using %s / %s (verify: %s)\n",
-                    SSL_get_version(c->ssl), SSL_get_cipher_name(c->ssl),
-                    o->insecure ? "NONE" : "OK");
-        }
+        for (i = 0; i < n; i++) tmp[i] = v->get(off + i);
+        rc = c->write_raw(tmp, n, deadline);
+        if (rc != CCURL_OK) return rc;
+        off += n;
+        len -= n;
     }
     return CCURL_OK;
 }
@@ -1484,35 +1585,54 @@ static int custom_header_sendable(const char *line) {
 /* Session                                                             */
 /* ------------------------------------------------------------------ */
 
-struct ccurl_session {
-    ccurl_conn conn;
+class ccurl_session {
+    Conn *conn;
     int conn_valid;
-    cookie_jar jar;
+    CookieJar *jar;
     char jar_loaded_path[1024];
     long n_requests;
     long n_reuses;
     long n_connections;
+
+    ccurl_session() {
+        this->conn = NULL;
+        this->jar = NULL;
+        this->conn_valid = 0;
+        this->jar_loaded_path[0] = '\0';
+        this->n_requests = 0;
+        this->n_reuses = 0;
+        this->n_connections = 0;
+    }
+
+    void drop(void) {
+        if (this->conn) { Conn_close_conn(this->conn); this->conn = NULL; }
+        if (this->jar) { CookieJar_drop(this->jar); this->jar = NULL; }
+        this->conn_valid = 0;
+    }
 };
 
 ccurl_session *ccurl_session_new(void) {
-    ccurl_session *s = (ccurl_session *)calloc(1, sizeof(ccurl_session));
+    ccurl_session tmp = ccurl_session();
+    ccurl_session *s;
+    tmp.conn = conn_new();
+    tmp.jar = jar_new();
+    if (!tmp.conn || !tmp.jar) return NULL;
+    s = (ccurl_session *)cplus_alloc(sizeof(ccurl_session));
     if (!s) return NULL;
-    conn_reset_fields(&s->conn);
+    *s = cplus_move(tmp);
     signal(SIGPIPE, SIG_IGN);
     return s;
 }
 
 void ccurl_session_free(ccurl_session *s) {
     if (!s) return;
-    conn_close(&s->conn);
-    jar_free(&s->jar);
-    free(s);
+    s->drop();
 }
 
 int ccurl_session_cookie_load(ccurl_session *s, const char *path) {
     int rc;
     if (!s || !path) return CCURL_ERR_INIT;
-    rc = jar_load_file(&s->jar, path);
+    rc = CookieJar_load_file(s->jar, path);
     if (rc != 0) return CCURL_ERR_READ;
     copy_str(s->jar_loaded_path, sizeof(s->jar_loaded_path), path);
     return CCURL_OK;
@@ -1520,21 +1640,21 @@ int ccurl_session_cookie_load(ccurl_session *s, const char *path) {
 
 int ccurl_session_cookie_save(ccurl_session *s, const char *path) {
     if (!s || !path) return CCURL_ERR_INIT;
-    if (jar_save_file(&s->jar, path) != 0) return CCURL_ERR_WRITE;
+    if (CookieJar_save_file(s->jar, path) != 0) return CCURL_ERR_WRITE;
     return CCURL_OK;
 }
 
 int ccurl_session_cookie_add(ccurl_session *s, const char *set_cookie,
                              const char *host, const char *path, int is_tls) {
     if (!s || !set_cookie || !host) return CCURL_ERR_INIT;
-    return cookie_parse_set_cookie(&s->jar, set_cookie, host, path ? path : "/", is_tls);
+    return CookieJar_parse_set_cookie(s->jar, set_cookie, host, path ? path : "/", is_tls);
 }
 
 int ccurl_session_cookie_header(ccurl_session *s, const char *host,
                                 const char *path, int is_tls, char *out,
                                 size_t outsz) {
     if (!s) return -1;
-    return jar_header(&s->jar, host, path ? path : "/", is_tls, out, outsz);
+    return CookieJar_header(s->jar, host, path ? path : "/", is_tls, out, outsz);
 }
 
 void ccurl_session_stats(ccurl_session *s, long *requests, long *reuses,
@@ -1549,40 +1669,44 @@ void ccurl_session_stats(ccurl_session *s, long *requests, long *reuses,
 /* ------------------------------------------------------------------ */
 
 static int build_multipart_body(const ccurl_opts *o, const char *boundary,
-                                cbuf *out, char *ct, size_t ctsz) {
+                                ByteBuf *out, char *ct, size_t ctsz) {
     int i;
     for (i = 0; i < o->form_count; i++) {
         const ccurl_form_part *p = &o->forms[i];
-        unsigned char * CPLUS_NULLABLE file_data = NULL;
-        size_t file_len = 0;
+        ByteBuf file_data = ByteBuf();
         const char * CPLUS_NULLABLE data = NULL;
         size_t dlen = 0;
+        int own_data = 0;
         if (p->kind == CCURL_FORM_LITERAL) {
             data = p->value;
             dlen = strlen(p->value);
         } else {
-            if (read_entire_file(p->filename, &file_data, &file_len) != 0)
+            if (read_entire_file(p->filename, &file_data) != 0)
                 return CCURL_ERR_READ;
-            data = (const char *)file_data;
-            dlen = file_len;
+            dlen = file_data.len();
+            own_data = 1;
         }
-        cbuf_printf(out, "--%s\r\n", boundary);
+        bytes_printf(out, "--%s\r\n", boundary);
         if (p->kind == CCURL_FORM_LITERAL) {
-            cbuf_printf(out, "Content-Disposition: form-data; name=\"%s\"\r\n\r\n", p->name);
+            bytes_printf(out, "Content-Disposition: form-data; name=\"%s\"\r\n\r\n", p->name);
         } else {
             const char *base = strrchr(p->filename, '/');
             base = base ? base + 1 : p->filename;
-            cbuf_printf(out,
+            bytes_printf(out,
                         "Content-Disposition: form-data; name=\"%s\"; filename=\"%s\"\r\n",
                         p->name, base);
-            cbuf_printf(out, "Content-Type: %s\r\n\r\n",
+            bytes_printf(out, "Content-Type: %s\r\n\r\n",
                         p->content_type[0] ? p->content_type : "application/octet-stream");
         }
-        if (data && dlen) cbuf_append(out, data, dlen);
-        cbuf_puts(out, "\r\n");
-        free(file_data);
+        if (own_data) {
+            for (size_t k = 0; k < dlen; k++) out->pushb(file_data.get(k));
+            file_data.drop();
+        } else if (data && dlen) {
+            out->append(data, dlen);
+        }
+        out->add_str("\r\n");
     }
-    cbuf_printf(out, "--%s--\r\n", boundary);
+    bytes_printf(out, "--%s--\r\n", boundary);
     snprintf(ct, ctsz, "multipart/form-data; boundary=%s", boundary);
     return CCURL_OK;
 }
@@ -1599,68 +1723,62 @@ static void build_host_header(const ccurl_url *u, char *out, size_t outsz) {
     }
 }
 
-static int build_request_head(cbuf *head, const ccurl_url *u,
+static int build_request_head(Text *head, const ccurl_url *u,
                               const ccurl_opts *o, const char *method,
                               int has_body, size_t body_len, int is_chunked,
                               const char * CPLUS_NULLABLE default_ct, int auth_ok,
-                              const char *effective_user) {
+                              const char *effective_user,
+                              const char * CPLUS_NULLABLE session_cookie) {
     char hostval[300];
-    char cookie_hdr[2048];
     int i;
     build_host_header(u, hostval, sizeof(hostval));
-    cbuf_reset(head);
-    cbuf_printf(head, "%s %s HTTP/1.1\r\n", method, u->path);
+    head->clear();
+    text_printf(head, "%s %s HTTP/1.1\r\n", method, u->path);
     if (!custom_header_named(o, "Host"))
-        cbuf_printf(head, "Host: %s\r\n", hostval);
+        text_printf(head, "Host: %s\r\n", hostval);
     if (!custom_header_named(o, "User-Agent") && o->user_agent[0])
-        cbuf_printf(head, "User-Agent: %s\r\n", o->user_agent);
+        text_printf(head, "User-Agent: %s\r\n", o->user_agent);
     if (!custom_header_named(o, "Accept"))
-        cbuf_puts(head, "Accept: */*\r\n");
+        head->append("Accept: */*\r\n");
     if (o->compressed && !custom_header_named(o, "Accept-Encoding"))
-        cbuf_puts(head, "Accept-Encoding: gzip, deflate\r\n");
+        head->append("Accept-Encoding: gzip, deflate\r\n");
     if (o->referer[0] && !custom_header_named(o, "Referer"))
-        cbuf_printf(head, "Referer: %s\r\n", o->referer);
+        text_printf(head, "Referer: %s\r\n", o->referer);
     if (auth_ok && effective_user[0] && !custom_header_named(o, "Authorization")) {
         char b64[512];
         if (ccurl_base64_encode((const unsigned char *)effective_user,
                                 strlen(effective_user), b64, sizeof(b64)) > 0)
-            cbuf_printf(head, "Authorization: Basic %s\r\n", b64);
+            text_printf(head, "Authorization: Basic %s\r\n", b64);
     }
     if (!custom_header_named(o, "Cookie")) {
-        int got = 0;
-        if (o->cookie_header[0]) {
-            copy_str(cookie_hdr, sizeof(cookie_hdr), o->cookie_header);
-            got = (int)strlen(cookie_hdr);
-        } else {
-            /* jar header filled by caller into default_ct? no: filled by caller
-             * through the 'Cookie' custom path; handled in perform() below */
-        }
-        if (got > 0) cbuf_printf(head, "Cookie: %s\r\n", cookie_hdr);
+        const char *ck = o->cookie_header[0] ? o->cookie_header
+                                             : (session_cookie ? session_cookie : "");
+        if (ck[0]) text_printf(head, "Cookie: %s\r\n", ck);
     }
     if (has_body || strcmp(method, "POST") == 0 || strcmp(method, "PUT") == 0) {
         const char *ct = o->content_type[0] ? o->content_type : default_ct;
         if (ct && ct[0] && !custom_header_named(o, "Content-Type"))
-            cbuf_printf(head, "Content-Type: %s\r\n", ct);
+            text_printf(head, "Content-Type: %s\r\n", ct);
         if (is_chunked) {
             if (!custom_header_named(o, "Transfer-Encoding"))
-                cbuf_puts(head, "Transfer-Encoding: chunked\r\n");
+                head->append("Transfer-Encoding: chunked\r\n");
         } else if (has_body) {
             if (!custom_header_named(o, "Content-Length"))
-                cbuf_printf(head, "Content-Length: %zu\r\n", body_len);
+                text_printf(head, "Content-Length: %zu\r\n", body_len);
         } else {
             if (!custom_header_named(o, "Content-Length"))
-                cbuf_puts(head, "Content-Length: 0\r\n");
+                head->append("Content-Length: 0\r\n");
         }
     }
     for (i = 0; i < o->header_count; i++) {
         const char *h = o->headers[i];
         if (!custom_header_sendable(h)) continue;
-        cbuf_puts(head, h);
-        cbuf_puts(head, "\r\n");
+        head->append(h);
+        head->append("\r\n");
     }
     if (!custom_header_named(o, "Connection"))
-        cbuf_puts(head, o->keep_alive ? "Connection: keep-alive\r\n" : "Connection: close\r\n");
-    cbuf_puts(head, "\r\n");
+        head->append(o->keep_alive ? "Connection: keep-alive\r\n" : "Connection: close\r\n");
+    head->append("\r\n");
     return CCURL_OK;
 }
 
@@ -1668,7 +1786,7 @@ static int build_request_head(cbuf *head, const ccurl_url *u,
 /* Response reading                                                    */
 /* ------------------------------------------------------------------ */
 
-typedef struct hop_result {
+class Hop {
     int status;
     char version[16];
     char reason[128];
@@ -1677,22 +1795,45 @@ typedef struct hop_result {
     int is_chunked;
     long long content_length;
     int conn_close;
-    cbuf body;          /* raw (still encoded) body */
+    vector<unsigned char, arena> body; /* raw (still encoded) body */
     size_t raw_bytes;
     size_t request_bytes;
-} hop_result;
 
-static void hop_init(hop_result *h) {
-    memset(h, 0, sizeof(*h));
-    h->content_length = -1;
-    cbuf_init(&h->body);
-    strcpy(h->version, "HTTP/1.1");
-}
+    Hop() {
+        this->status = 0;
+        strcpy(this->version, "HTTP/1.1");
+        this->reason[0] = '\0';
+        this->content_type[0] = '\0';
+        this->location[0] = '\0';
+        this->is_chunked = 0;
+        this->content_length = -1;
+        this->conn_close = 0;
+        this->raw_bytes = 0;
+        this->request_bytes = 0;
+    }
 
-static void hop_free(hop_result *h) {
-    cbuf_free(&h->body);
-    h->raw_bytes = 0;
-}
+    void drop(void) { this->body.drop(); }
+
+    void reset(void) {
+        this->status = 0;
+        strcpy(this->version, "HTTP/1.1");
+        this->reason[0] = '\0';
+        this->content_type[0] = '\0';
+        this->location[0] = '\0';
+        this->is_chunked = 0;
+        this->content_length = -1;
+        this->conn_close = 0;
+        this->body.clear();
+        this->raw_bytes = 0;
+        this->request_bytes = 0;
+    }
+
+    void copy_body(ByteBuf *src) {
+        size_t i;
+        this->body.clear();
+        for (i = 0; i < src->len(); i++) this->body.push(src->get(i));
+    }
+};
 
 static int parse_status_line(const char *line, char *ver, size_t versz,
                              int *status, char *reason, size_t reasonsz) {
@@ -1753,26 +1894,25 @@ static void progress_tick(const ccurl_opts *o, size_t received, size_t total,
     }
 }
 
-static int read_chunked_body(ccurl_conn *c, hop_result *h, double deadline,
+static int read_chunked_body(Conn *c, Hop *h, double deadline,
                              const ccurl_opts *o, double t_start) {
-    cbuf line;
+    Text line = Text();
     double last_cb = 0.0;
     int rc = CCURL_OK;
-    cbuf_init(&line);
     for (;;) {
         char * CPLUS_NULLABLE endp = NULL;
         long long sz;
-        rc = conn_read_line(c, &line, deadline);
+        rc = c->read_line(&line, deadline);
         if (rc != 0) { rc = rc == 1 ? CCURL_ERR_RECV : rc; break; }
         errno = 0;
-        sz = strtoll((const char *)(line.data ? line.data : (const unsigned char *)""), &endp, 16);
-        if (errno != 0 || endp == (char *)line.data || sz < 0) { rc = CCURL_ERR_RECV; break; }
+        sz = strtoll(line.c_str(), &endp, 16);
+        if (errno != 0 || endp == line.c_str() || sz < 0) { rc = CCURL_ERR_RECV; break; }
         if (sz == 0) {
             /* trailers until blank line */
             for (;;) {
-                rc = conn_read_line(c, &line, deadline);
+                rc = c->read_line(&line, deadline);
                 if (rc != 0) { rc = rc == 1 ? CCURL_OK : rc; break; }
-                if (line.len == 0) break;
+                if (line.length() == 0) break;
             }
             break;
         }
@@ -1780,13 +1920,12 @@ static int read_chunked_body(ccurl_conn *c, hop_result *h, double deadline,
             size_t left = (size_t)sz;
             size_t got = 0;
             unsigned char tmp[8192];
-            if (cbuf_reserve(&h->body, left + 2) != 0) { rc = CCURL_ERR_OUT_OF_MEMORY; break; }
             while (left > 0) {
                 size_t want = left < sizeof(tmp) ? left : sizeof(tmp);
-                rc = conn_read_bytes(c, tmp, want, &got, deadline);
+                rc = c->read_bytes(tmp, want, &got, deadline);
                 if (rc != CCURL_OK) break;
                 if (got == 0) { rc = CCURL_ERR_PARTIAL_FILE; break; }
-                cbuf_append(&h->body, tmp, got);
+                for (size_t k = 0; k < got; k++) h->body.push(tmp[k]);
                 h->raw_bytes += got;
                 left -= got;
                 progress_tick(o, h->raw_bytes, 0, &last_cb);
@@ -1796,7 +1935,7 @@ static int read_chunked_body(ccurl_conn *c, hop_result *h, double deadline,
             {
                 size_t got2 = 0;
                 unsigned char crlf[2];
-                rc = conn_read_bytes(c, crlf, 2, &got2, deadline);
+                rc = c->read_bytes(crlf, 2, &got2, deadline);
                 if (rc != CCURL_OK) break;
                 if (got2 < 2) { rc = CCURL_ERR_PARTIAL_FILE; break; }
                 if (crlf[0] == '\r' && crlf[1] == '\n') { /* ok */ }
@@ -1805,24 +1944,23 @@ static int read_chunked_body(ccurl_conn *c, hop_result *h, double deadline,
             }
         }
     }
-    cbuf_free(&line);
+    line.drop();
     (void)t_start;
     return rc;
 }
 
-static int read_fixed_body(ccurl_conn *c, hop_result *h, double deadline,
+static int read_fixed_body(Conn *c, Hop *h, double deadline,
                            const ccurl_opts *o) {
     size_t left = (size_t)h->content_length;
     size_t got = 0;
     double last_cb = 0.0;
     unsigned char tmp[16384];
-    if (cbuf_reserve(&h->body, left) != 0) return CCURL_ERR_OUT_OF_MEMORY;
     while (left > 0) {
         size_t want = left < sizeof(tmp) ? left : sizeof(tmp);
-        int rc = conn_read_bytes(c, tmp, want, &got, deadline);
+        int rc = c->read_bytes(tmp, want, &got, deadline);
         if (rc != CCURL_OK) return rc;
         if (got == 0) return CCURL_ERR_PARTIAL_FILE;
-        cbuf_append(&h->body, tmp, got);
+        for (size_t k = 0; k < got; k++) h->body.push(tmp[k]);
         h->raw_bytes += got;
         left -= got;
         progress_tick(o, h->raw_bytes, (size_t)h->content_length, &last_cb);
@@ -1830,16 +1968,16 @@ static int read_fixed_body(ccurl_conn *c, hop_result *h, double deadline,
     return CCURL_OK;
 }
 
-static int read_eof_body(ccurl_conn *c, hop_result *h, double deadline,
+static int read_eof_body(Conn *c, Hop *h, double deadline,
                          const ccurl_opts *o) {
     size_t got = 0;
     double last_cb = 0.0;
     unsigned char tmp[16384];
     for (;;) {
-        int rc = conn_read_bytes(c, tmp, sizeof(tmp), &got, deadline);
+        int rc = c->read_bytes(tmp, sizeof(tmp), &got, deadline);
         if (rc != CCURL_OK) return rc;
         if (got == 0) break;
-        if (cbuf_append(&h->body, tmp, got) != 0) return CCURL_ERR_OUT_OF_MEMORY;
+        for (size_t k = 0; k < got; k++) h->body.push(tmp[k]);
         h->raw_bytes += got;
         progress_tick(o, h->raw_bytes, 0, &last_cb);
     }
@@ -1848,24 +1986,23 @@ static int read_eof_body(ccurl_conn *c, hop_result *h, double deadline,
 
 /* Send one request on an open connection and read the full response.
  * Appends every response header block into `all_headers`. */
-static int do_one_request(ccurl_conn *c, ccurl_session *s, const ccurl_url *u,
+static int do_one_request(Conn *c, ccurl_session *s, const ccurl_url *u,
                           const ccurl_opts *o, const char *method,
-                          const unsigned char *body, size_t body_len,
+                          ByteBuf *body, size_t body_len,
                           int auth_ok, const char *effective_user,
                           const char *form_content_type,
-                          double deadline, double t_start, cbuf *all_headers,
-                          hop_result *h) {
-    cbuf head, line, hblock;
+                          double deadline, double t_start,
+                          Text *all_headers, Hop *h) {
+    Text head = Text();
+    Text line = Text();
+    Text hblock = Text();
     int is_chunked;
     int has_body;
     int rc = CCURL_OK;
     const char * CPLUS_NULLABLE default_ct = NULL;
     char jar_cookie[2048];
-    char auth_cookie_combined[2048];
-    ccurl_opts o2;
 
-    hop_free(h);
-    hop_init(h);
+    h->reset();
     has_body = (body && (body_len > 0 || o->chunked_request)) ? 1 : 0;
     is_chunked = (o->chunked_request || custom_header_named(o, "Transfer-Encoding")) && has_body;
     if (o->form_count > 0) default_ct = form_content_type;
@@ -1877,37 +2014,16 @@ static int do_one_request(ccurl_conn *c, ccurl_session *s, const ccurl_url *u,
     if (!o->cookie_header[0]) {
         ccurl_session_cookie_header(s, u->host, u->path, u->is_tls, jar_cookie, sizeof(jar_cookie));
     }
-    auth_cookie_combined[0] = '\0';
-    if (jar_cookie[0] && !custom_header_named(o, "Cookie")) {
-        o2 = *o;
-        o2.cookie_header[0] = '\0';
-        (void)auth_cookie_combined;
-    } else {
-        o2 = *o;
-    }
-    cbuf_init(&head);
-    cbuf_init(&line);
-    cbuf_init(&hblock);
-    if (jar_cookie[0] && !o->cookie_header[0] && !custom_header_named(o, "Cookie")) {
-        /* Emit the jar cookie through a synthetic custom header appended to
-         * a shallow copy of the options. */
-        char synth[2100];
-        snprintf(synth, sizeof(synth), "Cookie: %s", jar_cookie);
-        if (o2.header_count < CCURL_MAX_HEADERS) {
-            o2.headers[o2.header_count] = xstrdup(synth);
-            o2.header_count++;
-        }
-    }
-    build_request_head(&head, u, &o2, method, has_body, body_len, is_chunked,
-                       default_ct, auth_ok, effective_user);
-    if (o2.header_count > o->header_count) free(o2.headers[o->header_count]);
+    build_request_head(&head, u, o, method, has_body, body_len, is_chunked,
+                       default_ct, auth_ok, effective_user,
+                       jar_cookie[0] ? jar_cookie : NULL);
 
     if (o->verbose) {
         fprintf(stderr, "> %s %s HTTP/1.1\n", method, u->path);
-        verbose_block(o, "> ", (const char *)head.data + 2 + strlen(method), head.len - 2);
+        verbose_block(o, "> ", head.c_str() + 2 + strlen(method), head.length() - 2);
     }
-    rc = conn_write_all(c, head.data, head.len, deadline);
-    h->request_bytes = head.len;
+    rc = conn_write_string(c, &head, deadline);
+    h->request_bytes = head.length();
     if (rc != CCURL_OK) goto out;
     if (has_body) {
         if (is_chunked) {
@@ -1917,20 +2033,20 @@ static int do_one_request(ccurl_conn *c, ccurl_session *s, const ccurl_url *u,
                 char szline[32];
                 if (n > 8192) n = 8192;
                 snprintf(szline, sizeof(szline), "%zx\r\n", n);
-                rc = conn_write_all(c, szline, strlen(szline), deadline);
+                rc = c->write_raw(szline, strlen(szline), deadline);
                 if (rc != CCURL_OK) goto out;
-                rc = conn_write_all(c, body + off, n, deadline);
+                rc = conn_write_bytes_vec(c, body, off, n, deadline);
                 if (rc != CCURL_OK) goto out;
-                rc = conn_write_all(c, "\r\n", 2, deadline);
+                rc = c->write_raw("\r\n", 2, deadline);
                 if (rc != CCURL_OK) goto out;
                 off += n;
                 h->request_bytes += strlen(szline) + n + 2;
             }
-            rc = conn_write_all(c, "0\r\n\r\n", 5, deadline);
+            rc = c->write_raw("0\r\n\r\n", 5, deadline);
             if (rc != CCURL_OK) goto out;
             h->request_bytes += 5;
         } else if (body_len > 0) {
-            rc = conn_write_all(c, body, body_len, deadline);
+            rc = conn_write_bytes_vec(c, body, 0, body_len, deadline);
             if (rc != CCURL_OK) goto out;
             h->request_bytes += body_len;
         }
@@ -1938,23 +2054,23 @@ static int do_one_request(ccurl_conn *c, ccurl_session *s, const ccurl_url *u,
 
     /* ---- status line + headers (skip 1xx interim responses) ---- */
     for (;;) {
-        cbuf_reset(&hblock);
-        rc = conn_read_line(c, &line, deadline);
+        hblock.clear();
+        rc = c->read_line(&line, deadline);
         if (rc == 1) { rc = CCURL_ERR_EMPTY_REPLY; goto out; }
         if (rc != 0) goto out;
-        while (line.len == 0) {
-            rc = conn_read_line(c, &line, deadline);
+        while (line.length() == 0) {
+            rc = c->read_line(&line, deadline);
             if (rc == 1) { rc = CCURL_ERR_EMPTY_REPLY; goto out; }
             if (rc != 0) goto out;
         }
-        if (parse_status_line((const char *)line.data, h->version, sizeof(h->version),
+        if (parse_status_line(line.c_str(), h->version, sizeof(h->version),
                               &h->status, h->reason, sizeof(h->reason)) != 0) {
             rc = CCURL_ERR_RECV;
             goto out;
         }
-        if (o->verbose) fprintf(stderr, "< %s\n", (const char *)line.data);
-        cbuf_append(&hblock, line.data, line.len);
-        cbuf_puts(&hblock, "\r\n");
+        if (o->verbose) fprintf(stderr, "< %s\n", line.c_str());
+        hblock.append(line.c_str());
+        hblock.append("\r\n");
         h->is_chunked = 0;
         h->content_length = -1;
         h->conn_close = o->keep_alive ? 0 : 1;
@@ -1962,13 +2078,13 @@ static int do_one_request(ccurl_conn *c, ccurl_session *s, const ccurl_url *u,
             int saw_keepalive = 0;
             for (;;) {
                 char hname[128], hval[2048];
-                rc = conn_read_line(c, &line, deadline);
+                rc = c->read_line(&line, deadline);
                 if (rc != 0) { rc = rc == 1 ? CCURL_ERR_RECV : rc; goto out; }
-                if (line.len == 0) break;
-                if (o->verbose) fprintf(stderr, "< %s\n", (const char *)line.data);
-                cbuf_append(&hblock, line.data, line.len);
-                cbuf_puts(&hblock, "\r\n");
-                if (split_header((const char *)line.data, hname, sizeof(hname), hval, sizeof(hval)) != 0)
+                if (line.length() == 0) break;
+                if (o->verbose) fprintf(stderr, "< %s\n", line.c_str());
+                hblock.append(line.c_str());
+                hblock.append("\r\n");
+                if (split_header(line.c_str(), hname, sizeof(hname), hval, sizeof(hval)) != 0)
                     continue;
                 if (strcasecmp(hname, "Content-Length") == 0) {
                     char * CPLUS_NULLABLE e = NULL;
@@ -1990,11 +2106,11 @@ static int do_one_request(ccurl_conn *c, ccurl_session *s, const ccurl_url *u,
             if (strcmp(h->version, "HTTP/1.0") == 0 && !saw_keepalive) h->conn_close = 1;
         }
         if (o->verbose) fprintf(stderr, "< \n");
-        cbuf_puts(&hblock, "\r\n");
+        hblock.append("\r\n");
         if (h->status >= 100 && h->status < 200 && h->status != 101) continue;
         break;
     }
-    cbuf_append(all_headers, hblock.data, hblock.len);
+    all_headers->append(hblock.c_str());
 
     /* ---- body ---- */
     {
@@ -2013,9 +2129,9 @@ static int do_one_request(ccurl_conn *c, ccurl_session *s, const ccurl_url *u,
         }
     }
 out:
-    cbuf_free(&head);
-    cbuf_free(&line);
-    cbuf_free(&hblock);
+    head.drop();
+    line.drop();
+    hblock.drop();
     return rc;
 }
 
@@ -2029,18 +2145,16 @@ static int is_redirect_status(int status) {
 
 int ccurl_perform(ccurl_session *s, const ccurl_opts *o, const char *url,
                   ccurl_response *r) {
-    cbuf body, all_headers;
-    cbuf prep;
+    ByteBuf body = ByteBuf();
+    ByteBuf sendbuf = ByteBuf();
+    ByteBuf prep = ByteBuf();
+    Text all_headers = Text();
+    Text current_url = Text();
+    Text effective_user = Text();
     char form_ct[256];
     char boundary[64];
-    char default_ct[256];
-    const unsigned char * CPLUS_NULLABLE send_body = NULL;
+    int has_send = 0;
     size_t send_len = 0;
-    int body_from_opts = 0;
-    char current_url[4096];
-    char effective_user[256];
-    char * CPLUS_NULLABLE hop_body = NULL;
-    size_t hop_body_len = 0;
     int redirects = 0;
     int max_redirs;
     int auth_ok = 1;
@@ -2052,30 +2166,25 @@ int ccurl_perform(ccurl_session *s, const ccurl_opts *o, const char *url,
     size_t total_request_bytes = 0;
     int last_reused = 0;
     int rc = CCURL_OK;
-    hop_result h;
+    Hop h = Hop();
     int first_body_done = 0;
 
     if (!s || !o || !url || !r) return CCURL_ERR_INIT;
     ccurl_response_free(r);
     ccurl_response_init(r);
-    hop_init(&h);
-    cbuf_init(&body);
-    cbuf_init(&all_headers);
-    cbuf_init(&prep);
     form_ct[0] = '\0';
     t_start = now_ms();
     if (o->max_time_ms > 0) deadline = t_start + (double)o->max_time_ms;
     max_redirs = o->max_redirects > 0 ? o->max_redirects : CCURL_DEFAULT_MAX_REDIRS;
 
-    if (strlen(url) >= sizeof(current_url)) { rc = CCURL_ERR_URL_MALFORMED; goto done; }
-    strcpy(current_url, url);
+    if (strlen(url) >= 4096) { rc = CCURL_ERR_URL_MALFORMED; goto done; }
+    current_url.append(url);
 
     if (o->cookies_in[0] && strcmp(s->jar_loaded_path, o->cookies_in) != 0) {
         rc = ccurl_session_cookie_load(s, o->cookies_in);
         if (rc != CCURL_OK) goto done;
     }
-    if (o->user[0]) copy_str(effective_user, sizeof(effective_user), o->user);
-    else effective_user[0] = '\0';
+    if (o->user[0]) effective_user.append(o->user);
 
     /* ---- prepare the request body ---- */
     if (o->form_count > 0) {
@@ -2085,32 +2194,27 @@ int ccurl_perform(ccurl_session *s, const ccurl_opts *o, const char *url,
         if (o->form_boundary[0]) copy_str(boundary, sizeof(boundary), o->form_boundary);
         rc = build_multipart_body(o, boundary, &prep, form_ct, sizeof(form_ct));
         if (rc != CCURL_OK) goto done;
-        send_body = prep.data;
-        send_len = prep.len;
+        has_send = 1;
+        send_len = prep.len();
     } else if (o->upload_path[0]) {
-        unsigned char * CPLUS_NULLABLE fd_data = NULL;
-        size_t fd_len = 0;
-        if (read_entire_file(o->upload_path, &fd_data, &fd_len) != 0) {
+        if (read_entire_file(o->upload_path, &body) != 0) {
             rc = CCURL_ERR_READ;
             goto done;
         }
-        cbuf_append(&body, fd_data, fd_len);
-        free(fd_data);
-        send_body = body.data;
-        send_len = body.len;
+        has_send = 1;
+        send_len = body.len();
     } else if (o->body) {
-        send_body = (const unsigned char *)o->body;
-        send_len = o->body_len;
-        body_from_opts = 1;
+        sendbuf.append(o->body, o->body_len);
+        has_send = 1;
+        send_len = sendbuf.len();
     }
-    (void)body_from_opts;
 
     if (o->headers_only) strcpy(method, "HEAD");
     else if (o->method[0]) copy_str(method, sizeof(method), o->method);
     else if (o->upload_path[0]) strcpy(method, "PUT");
-    else if (o->form_count > 0 || (send_body != NULL && send_len > 0)) strcpy(method, "POST");
+    else if (o->form_count > 0 || (has_send && send_len > 0)) strcpy(method, "POST");
     else strcpy(method, "GET");
-    method_uses_body = (send_body != NULL) || (o->upload_path[0] != 0) || (o->form_count > 0);
+    method_uses_body = has_send;
 
     /* ---- redirect loop ---- */
     for (;;) {
@@ -2118,32 +2222,40 @@ int ccurl_perform(ccurl_session *s, const ccurl_opts *o, const char *url,
         int attempt = 0;
         int reused = 0;
 
-        rc = ccurl_url_parse(current_url, &u);
+        rc = ccurl_url_parse(current_url.c_str(), &u);
         if (rc != CCURL_OK) goto done;
-        if (u.has_auth && effective_user[0] == '\0') {
-            snprintf(effective_user, sizeof(effective_user), "%s:%s", u.user, u.pass);
+        if (u.has_auth && effective_user.length() == 0) {
+            effective_user.clear();
+            effective_user.append(u.user);
+            effective_user.push(':');
+            effective_user.append(u.pass);
         }
 
         for (;;) {
+            ByteBuf *send = NULL;
+            if (o->form_count > 0) send = &prep;
+            else if (o->upload_path[0]) send = &body;
+            else if (o->body) send = &sendbuf;
+
             /* reuse a cached connection to the same endpoint, else open one */
             if (s->conn_valid) {
-                int matches = s->conn.is_tls == u.is_tls &&
-                              s->conn.port == u.port &&
-                              strcmp(s->conn.host, u.host) == 0;
+                int matches = s->conn->is_tls == u.is_tls &&
+                              s->conn->port == u.port &&
+                              strcmp(s->conn->host, u.host) == 0;
                 if (matches && u.is_tls) {
-                    matches = (s->conn.tls_verify == !o->insecure &&
-                               strcmp(s->conn.cacert, o->cacert) == 0);
+                    matches = (s->conn->tls_verify == !o->insecure &&
+                               strcmp(s->conn->cacert, o->cacert) == 0);
                 }
                 if (!matches) {
-                    conn_close(&s->conn);
+                    s->conn->close_conn();
                     s->conn_valid = 0;
                 }
             }
             if (s->conn_valid) {
                 reused = 1;
             } else {
-                conn_reset_fields(&s->conn);
-                rc = conn_open(&s->conn, &u, o, t_start, deadline, r);
+                s->conn->reset_fields();
+                rc = s->conn->open_conn(&u, o, t_start, deadline, r);
                 if (rc != CCURL_OK) { s->conn_valid = 0; goto done; }
                 s->n_connections++;
                 reused = 0;
@@ -2152,24 +2264,24 @@ int ccurl_perform(ccurl_session *s, const ccurl_opts *o, const char *url,
                     time_appconnect_ms = r->time_appconnect_ms;
                 }
             }
-            rc = do_one_request(&s->conn, s, &u, o, method,
-                                method_uses_body ? send_body : NULL,
+            rc = do_one_request(s->conn, s, &u, o, method,
+                                method_uses_body ? send : NULL,
                                 method_uses_body ? send_len : 0,
-                                auth_ok, effective_user, form_ct, deadline, t_start,
+                                auth_ok, effective_user.c_str(), form_ct, deadline, t_start,
                                 &all_headers, &h);
             if (rc != CCURL_OK && reused && attempt == 0 &&
                 (rc == CCURL_ERR_EMPTY_REPLY || rc == CCURL_ERR_SEND || rc == CCURL_ERR_RECV)) {
                 /* stale keep-alive connection: reconnect once */
-                conn_close(&s->conn);
+                s->conn->close_conn();
                 s->conn_valid = 0;
                 attempt = 1;
-                cbuf_reset(&all_headers);
+                all_headers.clear();
                 continue;
             }
             break;
         }
         if (rc != CCURL_OK) {
-            conn_close(&s->conn);
+            s->conn->close_conn();
             s->conn_valid = 0;
             goto done;
         }
@@ -2184,11 +2296,11 @@ int ccurl_perform(ccurl_session *s, const ccurl_opts *o, const char *url,
         if (o->follow_redirects && is_redirect_status(h.status) && h.location[0]) {
             char next_url[4096];
             ccurl_url nu;
-            if (h.conn_close) { conn_close(&s->conn); s->conn_valid = 0; }
+            if (h.conn_close) { s->conn->close_conn(); s->conn_valid = 0; }
             else { s->conn_valid = 1; }
             redirects++;
             if (redirects > max_redirs) { rc = CCURL_ERR_TOO_MANY_REDIRECTS; goto done; }
-            if (ccurl_url_resolve(current_url, h.location, next_url, sizeof(next_url)) != 0) {
+            if (ccurl_url_resolve(current_url.c_str(), h.location, next_url, sizeof(next_url)) != 0) {
                 rc = CCURL_ERR_URL_MALFORMED;
                 goto done;
             }
@@ -2205,45 +2317,27 @@ int ccurl_perform(ccurl_session *s, const ccurl_opts *o, const char *url,
                 strcpy(method, "GET");
                 method_uses_body = 0;
             }
-            copy_str(current_url, sizeof(current_url), next_url);
-            hop_free(&h);
-            hop_init(&h);
-            if (o->verbose) fprintf(stderr, "* Redirecting to: %s (status %d)\n", current_url, redirects);
+            current_url.clear();
+            current_url.append(next_url);
+            h.reset();
+            if (o->verbose) fprintf(stderr, "* Redirecting to: %s (status %d)\n", current_url.c_str(), redirects);
             continue;
         }
 
         /* ---- final response ---- */
-        hop_body = (char *)h.body.data;
-        hop_body_len = h.body.len;
-        h.body.data = NULL;
-        h.body.len = h.body.cap = 0;
         break;
     }
 
     /* ---- decompress ---- */
-    if (o->compressed && hop_body_len > 0) {
+    if (o->compressed && h.body.len() > 0) {
         char cenc[128] = "";
         const char * CPLUS_NULLABLE enc_header = NULL;
         /* find Content-Encoding in the final header block (last block) */
-        {
-            const char * CPLUS_NULLABLE last = NULL;
-            const char *p = (const char *)all_headers.data;
-            const char *end = p ? p + all_headers.len : NULL;
-            while (p && p < end) {
-                const char *ls = p;
-                const char *le = memchr(p, '\n', (size_t)(end - p));
-                if (!le) break;
-                if (le - ls >= 5 && strncmp(ls + 1, "HTTP/", 5) == 0) last = ls + 1;
-                p = le + 1;
-            }
-            (void)last;
-        }
-        /* simpler: look for Content-Encoding in the trailing header block */
-        if (all_headers.len > 0) {
-            const char *p = (const char *)all_headers.data;
+        if (all_headers.length() > 0) {
+            const char *p = all_headers.c_str();
             const char * CPLUS_NULLABLE last_http = NULL;
             const char *scan = p;
-            const char *end = p + all_headers.len;
+            const char *end = p + all_headers.length();
             while (scan < end) {
                 const char *nl = memchr(scan, '\n', (size_t)(end - scan));
                 if (!nl) break;
@@ -2273,17 +2367,22 @@ int ccurl_perform(ccurl_session *s, const ccurl_opts *o, const char *url,
         if (enc_header && (strcasecmp(enc_header, "gzip") == 0 ||
                            strcasecmp(enc_header, "x-gzip") == 0 ||
                            strcasecmp(enc_header, "deflate") == 0)) {
-            unsigned char * CPLUS_NULLABLE decoded = NULL;
-            size_t decoded_len = 0;
             int enc = strcasecmp(enc_header, "deflate") == 0 ? 1 : 0;
-            if (ccurl_gunzip((const unsigned char *)hop_body, hop_body_len, enc,
-                             &decoded, &decoded_len) != 0) {
+            size_t blen = h.body.len();
+            size_t bi;
+            unsigned char *rawp = (unsigned char *)cplus_alloc(blen > 0 ? blen : 1);
+            ByteBuf decoded = ByteBuf();
+            if (!rawp) { rc = CCURL_ERR_OUT_OF_MEMORY; goto done; }
+            for (bi = 0; bi < blen; bi++) rawp[bi] = h.body.get(bi);
+            if (gunzip_raw(rawp, blen, enc, &decoded) != 0) {
+                cplus_release(rawp);
+                decoded.drop();
                 rc = CCURL_ERR_BAD_ENCODING;
                 goto done;
             }
-            free(hop_body);
-            hop_body = (char *)decoded;
-            hop_body_len = decoded_len;
+            cplus_release(rawp);
+            h.copy_body(&decoded);
+            decoded.drop();
         }
     }
 
@@ -2291,17 +2390,25 @@ int ccurl_perform(ccurl_session *s, const ccurl_opts *o, const char *url,
     r->status = h.status;
     copy_str(r->http_version, sizeof(r->http_version), h.version);
     copy_str(r->reason, sizeof(r->reason), h.reason);
-    r->headers = (char *)all_headers.data;
-    r->header_len = all_headers.len;
-    all_headers.data = NULL;
-    all_headers.len = all_headers.cap = 0;
-    if (!r->headers) r->headers = xstrdup("");
-    r->body = (unsigned char *)hop_body;
-    r->body_len = hop_body_len;
-    hop_body = NULL;
+    r->headers = dup_alloc(all_headers.c_str());
+    r->header_len = all_headers.length();
+    if (!r->headers) r->headers = dup_alloc("");
+    if (h.body.len() > 0) {
+        size_t bi;
+        r->body = (unsigned char *)cplus_alloc(h.body.len());
+        if (r->body) {
+            for (bi = 0; bi < h.body.len(); bi++) r->body[bi] = h.body.get(bi);
+            r->body_len = h.body.len();
+        } else {
+            r->body_len = 0;
+        }
+    } else {
+        r->body = NULL;
+        r->body_len = 0;
+    }
     copy_str(r->content_type, sizeof(r->content_type), h.content_type);
     copy_str(r->location, sizeof(r->location), h.location);
-    copy_str(r->effective_url, sizeof(r->effective_url), current_url);
+    copy_str(r->effective_url, sizeof(r->effective_url), current_url.c_str());
     r->redirect_count = redirects;
     r->reused_connection = last_reused;
     r->request_bytes = total_request_bytes;
@@ -2314,7 +2421,7 @@ int ccurl_perform(ccurl_session *s, const ccurl_opts *o, const char *url,
         r->speed_bps = (double)r->raw_body_bytes / (r->time_total_ms / 1000.0);
 
     if (o->keep_alive && !h.conn_close) s->conn_valid = 1;
-    else { conn_close(&s->conn); s->conn_valid = 0; }
+    else { s->conn->close_conn(); s->conn_valid = 0; }
     s->n_requests++;
     if (last_reused) s->n_reuses++;
 
@@ -2332,17 +2439,9 @@ done:
     if (o->verbose && rc == CCURL_OK && r->status > 0) {
         fprintf(stderr, "* Connection %s\n", last_reused ? "reused (keep-alive)" : "closed");
     }
-    free(hop_body);
-    hop_free(&h);
-    cbuf_free(&body);
-    cbuf_free(&all_headers);
-    cbuf_free(&prep);
     if (rc != CCURL_OK && rc != CCURL_ERR_HTTP_ERROR) {
         /* leave a clean, empty response on transport failures */
-        if (s) { conn_close(&s->conn); s->conn_valid = 0; }
-        if (rc >= 1000 || (r->status == 0 && r->headers != NULL && rc != CCURL_ERR_HTTP_ERROR)) {
-            /* nothing */
-        }
+        if (s) { if (s->conn_valid) s->conn->close_conn(); s->conn_valid = 0; }
     }
     return rc;
 }
@@ -2449,12 +2548,13 @@ static void st_check(int cond, const char *name) {
 
 static int st_deflate(const char *src, int raw, unsigned char **out, size_t *out_len) {
     z_stream zs;
+    ByteBuf buf = ByteBuf();
+    size_t i;
+    unsigned char *p;
     memset(&zs, 0, sizeof(zs));
     if (deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, raw ? -15 : 15, 8, Z_DEFAULT_STRATEGY) != Z_OK)
         return -1;
     {
-        size_t cap = 4096, len = 0;
-        unsigned char *buf = (unsigned char *)malloc(cap);
         int rc;
         zs.next_in = (Bytef *)src;
         zs.avail_in = (uInt)strlen(src);
@@ -2465,21 +2565,17 @@ static int st_deflate(const char *src, int raw, unsigned char **out, size_t *out
             zs.avail_out = sizeof(tmp);
             rc = deflate(&zs, Z_FINISH);
             have = sizeof(tmp) - zs.avail_out;
-            if (len + have + 1 > cap) {
-                unsigned char *nb;
-                cap = (len + have + 1) * 2;
-                nb = (unsigned char *)realloc(buf, cap);
-                if (!nb) { free(buf); deflateEnd(&zs); return -1; }
-                buf = nb;
-            }
-            memcpy(buf + len, tmp, have);
-            len += have;
+            buf.append(tmp, have);
             if (rc == Z_STREAM_END) break;
-            if (rc != Z_OK) { free(buf); deflateEnd(&zs); return -1; }
+            if (rc != Z_OK) { buf.drop(); deflateEnd(&zs); return -1; }
         }
         deflateEnd(&zs);
-        *out = buf;
-        *out_len = len;
+        p = (unsigned char *)cplus_alloc(buf.len() > 0 ? buf.len() : 1);
+        if (!p) { buf.drop(); return -1; }
+        for (i = 0; i < buf.len(); i++) p[i] = buf.get(i);
+        *out = p;
+        *out_len = buf.len();
+        buf.drop();
         return 0;
     }
 }
@@ -2560,13 +2656,15 @@ int ccurl_selftest(int verbose) {
             int ok = ccurl_gunzip(comp, clen, 1, &dec, &dlen) == 0 &&
                      dlen == strlen(sample) && memcmp(dec, sample, dlen) == 0;
             st_check(ok, "deflate: zlib stream round-trip");
-            free(dec); dec = NULL; free(comp); comp = NULL;
+            if (dec) { cplus_release(dec); dec = NULL; }
+            cplus_release(comp); comp = NULL;
         } else st_check(0, "deflate: zlib stream round-trip");
         if (st_deflate(sample, 1, &comp, &clen) == 0) {
             int ok = ccurl_gunzip(comp, clen, 1, &dec, &dlen) == 0 &&
                      dlen == strlen(sample) && memcmp(dec, sample, dlen) == 0;
             st_check(ok, "deflate: raw stream fallback");
-            free(dec); dec = NULL; free(comp); comp = NULL;
+            if (dec) { cplus_release(dec); dec = NULL; }
+            cplus_release(comp); comp = NULL;
         } else st_check(0, "deflate: raw stream fallback");
         {
             /* gzip via zlib's gzip wrapper */
@@ -2585,7 +2683,7 @@ int ccurl_selftest(int verbose) {
                 st_check(ccurl_gunzip(gz, glen, 0, &dec, &dlen) == 0 &&
                          dlen == strlen(sample) && memcmp(dec, sample, dlen) == 0,
                          "gzip: round-trip");
-                free(dec); dec = NULL;
+                if (dec) { cplus_release(dec); dec = NULL; }
             }
             st_check(ccurl_gunzip((const unsigned char *)"not compressed at all", 22, 0, &dec, &dlen) != 0,
                      "gzip: garbage rejected");
@@ -2698,26 +2796,25 @@ int ccurl_selftest(int verbose) {
     {
         ccurl_url u;
         ccurl_opts o;
-        cbuf head;
+        Text head = Text();
         ccurl_opts_init(&o);
         ccurl_url_parse("http://example.com:8080/p?q=1", &u);
-        cbuf_init(&head);
         build_request_head(&head, &u, &o, "POST", 1, 11, 0,
-                           "application/x-www-form-urlencoded", 1, "user:pass");
-        st_check(strstr((char *)head.data, "POST /p?q=1 HTTP/1.1\r\n") == head.data &&
-                 strstr((char *)head.data, "Host: example.com:8080\r\n") != NULL &&
-                 strstr((char *)head.data, "Content-Length: 11\r\n") != NULL &&
-                 strstr((char *)head.data, "Authorization: Basic dXNlcjpwYXNz\r\n") != NULL,
+                           "application/x-www-form-urlencoded", 1, "user:pass", NULL);
+        st_check(strstr(head.c_str(), "POST /p?q=1 HTTP/1.1\r\n") == head.c_str() &&
+                 strstr(head.c_str(), "Host: example.com:8080\r\n") != NULL &&
+                 strstr(head.c_str(), "Content-Length: 11\r\n") != NULL &&
+                 strstr(head.c_str(), "Authorization: Basic dXNlcjpwYXNz\r\n") != NULL,
                  "request: request line, host, length, basic auth");
-        cbuf_reset(&head);
-        build_request_head(&head, &u, &o, "POST", 1, 5, 1, "text/plain", 0, "");
-        st_check(strstr((char *)head.data, "Transfer-Encoding: chunked\r\n") != NULL &&
-                 strstr((char *)head.data, "Content-Length:") == NULL,
+        head.clear();
+        build_request_head(&head, &u, &o, "POST", 1, 5, 1, "text/plain", 0, "", NULL);
+        st_check(strstr(head.c_str(), "Transfer-Encoding: chunked\r\n") != NULL &&
+                 strstr(head.c_str(), "Content-Length:") == NULL,
                  "request: chunked request has no Content-Length");
-        cbuf_reset(&head);
-        build_request_head(&head, &u, &o, "GET", 0, 0, 0, NULL, 0, "");
-        st_check(strstr((char *)head.data, "Content-Length:") == NULL &&
-                 strstr((char *)head.data, "Authorization:") == NULL,
+        head.clear();
+        build_request_head(&head, &u, &o, "GET", 0, 0, 0, NULL, 0, "", NULL);
+        st_check(strstr(head.c_str(), "Content-Length:") == NULL &&
+                 strstr(head.c_str(), "Authorization:") == NULL,
                  "request: GET has no body headers");
         {
             char hosth[64];
@@ -2731,7 +2828,7 @@ int ccurl_selftest(int verbose) {
             build_host_header(&u2, hosth, sizeof(hosth));
             st_check(strcmp(hosth, "example.com") == 0, "request: Host omits default port");
         }
-        cbuf_free(&head);
+        head.drop();
         ccurl_opts_free(&o);
     }
 
