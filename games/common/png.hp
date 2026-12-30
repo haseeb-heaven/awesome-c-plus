@@ -1,0 +1,129 @@
+/* png.hp — minimal PNG writer for the C+ software framebuffers (fb.hp).
+ *
+ * Writes an 8-bit RGB PNG with deflate "stored" blocks (RFC 1950/1951): valid
+ * PNG that every viewer opens, no external dependency, ~1.4 MB for an 800x600 frame.
+ * Used by the games' `--screenshot <path>.png` mode.
+ */
+#ifndef FB_PNG_H
+#define FB_PNG_H
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "fb.hp"
+
+static inline uint32_t png_crc32_update(uint32_t crc, const uint8_t *data, size_t len) {
+    static uint32_t table[256];
+    static int table_ready = 0;
+    if (!table_ready) {
+        for (uint32_t i = 0; i < 256; i++) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; k++)
+                c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            table[i] = c;
+        }
+        table_ready = 1;
+    }
+    for (size_t i = 0; i < len; i++)
+        crc = table[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
+    return crc;
+}
+
+static inline uint32_t png_adler32(const uint8_t *data, size_t len) {
+    uint32_t a = 1, b = 0;
+    for (size_t i = 0; i < len; i++) {
+        a = (a + data[i]) % 65521u;
+        b = (b + a) % 65521u;
+    }
+    return (b << 16) | a;
+}
+
+static inline void png_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
+}
+
+static inline int png_chunk(FILE *f, const char *type, const uint8_t *data, uint32_t len) {
+    uint8_t hdr[8];
+    png_be32(hdr, len);
+    memcpy(hdr + 4, type, 4);
+    if (fwrite(hdr, 1, 8, f) != 8) return 0;
+    if (len > 0 && fwrite(data, 1, len, f) != len) return 0;
+    uint32_t crc = png_crc32_update(0xFFFFFFFFu, hdr + 4, 4);
+    if (len > 0) crc = png_crc32_update(crc, data, len);
+    crc ^= 0xFFFFFFFFu;
+    uint8_t tail[4];
+    png_be32(tail, crc);
+    return fwrite(tail, 1, 4, f) == 4;
+}
+
+static inline int fb_png(const Framebuffer *fb, const char *path) {
+    if (fb->w <= 0 || fb->h <= 0 || fb->px == NULL) return 0;
+    size_t rowlen = (size_t)fb->w * 3u + 1u;
+    size_t rawlen = rowlen * (size_t)fb->h;
+    uint8_t *raw = (uint8_t *)malloc(rawlen);
+    if (raw == NULL) return 0;
+    for (int y = 0; y < fb->h; y++) {
+        uint8_t *dst = raw + (size_t)y * rowlen;
+        dst[0] = 0;
+        const uint32_t *src = fb->px + (size_t)y * (size_t)fb->w;
+        for (int x = 0; x < fb->w; x++) {
+            uint32_t c = src[x];
+            dst[1 + x * 3 + 0] = (uint8_t)((c >> 16) & 255);
+            dst[1 + x * 3 + 1] = (uint8_t)((c >> 8) & 255);
+            dst[1 + x * 3 + 2] = (uint8_t)(c & 255);
+        }
+    }
+    size_t nblocks = (rawlen + 65534u) / 65535u;
+    size_t zlen = 2u + rawlen + nblocks * 5u + 4u;
+    uint8_t *z = (uint8_t *)malloc(zlen);
+    if (z == NULL) {
+        free(raw);
+        return 0;
+    }
+    size_t zp = 0;
+    z[zp++] = 0x78;
+    z[zp++] = 0x01;
+    size_t off = 0;
+    while (off < rawlen) {
+        size_t chunk = rawlen - off;
+        if (chunk > 65535u) chunk = 65535u;
+        int last = (off + chunk >= rawlen) ? 1 : 0;
+        z[zp++] = last ? 0x01 : 0x00;
+        z[zp++] = (uint8_t)(chunk & 0xFF);
+        z[zp++] = (uint8_t)((chunk >> 8) & 0xFF);
+        uint32_t nlen = (uint32_t)(~chunk) & 0xFFFFu;
+        z[zp++] = (uint8_t)(nlen & 0xFF);
+        z[zp++] = (uint8_t)((nlen >> 8) & 0xFF);
+        memcpy(z + zp, raw + off, chunk);
+        zp += chunk;
+        off += chunk;
+    }
+    png_be32(z + zp, png_adler32(raw, rawlen));
+    zp += 4;
+    free(raw);
+
+    FILE *f = fopen(path, "wb");
+    int ok = 1;
+    if (f == NULL) {
+        free(z);
+        return 0;
+    }
+    static const uint8_t sig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+    if (fwrite(sig, 1, 8, f) != 8) ok = 0;
+    uint8_t ihdr[13];
+    png_be32(ihdr, (uint32_t)fb->w);
+    png_be32(ihdr + 4, (uint32_t)fb->h);
+    ihdr[8] = 8;   /* bit depth */
+    ihdr[9] = 2;   /* colour type: truecolour RGB */
+    ihdr[10] = 0;
+    ihdr[11] = 0;
+    ihdr[12] = 0;
+    if (ok) ok = png_chunk(f, "IHDR", ihdr, 13);
+    if (ok) ok = png_chunk(f, "IDAT", z, (uint32_t)zp);
+    if (ok) ok = png_chunk(f, "IEND", NULL, 0);
+    if (fclose(f) != 0) ok = 0;
+    free(z);
+    return ok;
+}
+#endif

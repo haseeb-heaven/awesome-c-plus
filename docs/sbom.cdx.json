@@ -1,10 +1,10 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:300f61fc-9fe6-5845-918f-77406a0468ac",
+  "serialNumber": "urn:uuid:e68ee2c5-9a0b-51ff-ac5b-37cd132cff10",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-12-30T12:21:16+05:30",
+    "timestamp": "2026-12-30T13:04:57+05:30",
     "tools": {
       "components": [
         {
@@ -18,7 +18,7 @@
       "type": "application",
       "bom-ref": "awesome-c-plus",
       "name": "awesome-c-plus",
-      "version": "a021a01a6bc1",
+      "version": "62e0248cf970",
       "licenses": [
         {
           "license": {
@@ -40,7 +40,7 @@
       },
       {
         "name": "cplus:project-count",
-        "value": "82"
+        "value": "85"
       },
       {
         "name": "cplus:licence-note",
@@ -257,11 +257,11 @@
         },
         {
           "name": "cplus:used-by-count",
-          "value": "25"
+          "value": "28"
         },
         {
           "name": "cplus:used-by",
-          "value": "caudacity, cblender, cdbstudio, cedit, cgimp, cinkscape, cobs, cody, cplus-browser, cpostman, cstudio, cwriter, doom-cplus, fleam-ide, formula-cplus, last-drop, macos-launcher, maze-3d, pacman, retro-maze-3d, sewing-pattern, snake, theos-reader, tic-tac-toe, voxel-runner"
+          "value": "caudacity, cblender, cdbstudio, cedit, cgimp, cinkscape, cobs, cody, cplus-browser, cpostman, cstudio, cwriter, doom-cplus, fleam-ide, formula-cplus, last-drop, macos-launcher, maze-3d, neon-breakout, pacman, retro-maze-3d, sewing-pattern, sky-dash, snake, super-goose, theos-reader, tic-tac-toe, voxel-runner"
         }
       ]
     },
@@ -2039,6 +2039,29 @@
     },
     {
       "type": "application",
+      "bom-ref": "project:neon-breakout",
+      "name": "neon-breakout",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "games/neon-breakout"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
       "bom-ref": "project:pacman",
       "name": "pacman",
       "version": "0.4.0-alpha",
@@ -2131,6 +2154,29 @@
     },
     {
       "type": "application",
+      "bom-ref": "project:sky-dash",
+      "name": "sky-dash",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "games/sky-dash"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
       "bom-ref": "project:snake",
       "name": "snake",
       "version": "0.4.0-alpha",
@@ -2168,6 +2214,29 @@
         {
           "name": "cplus:path",
           "value": "apps/stillroom-backend"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:super-goose",
+      "name": "super-goose",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "games/super-goose"
         },
         {
           "name": "cplus:licence-source",
@@ -2345,12 +2414,15 @@
         "project:macos-launcher",
         "project:maze-3d",
         "project:mu",
+        "project:neon-breakout",
         "project:pacman",
         "project:retro-maze-3d",
         "project:rivet-actors",
         "project:sewing-pattern",
+        "project:sky-dash",
         "project:snake",
         "project:stillroom-backend",
+        "project:super-goose",
         "project:theos-reader",
         "project:tic-tac-toe",
         "project:uq",
@@ -2837,6 +2909,13 @@
       ]
     },
     {
+      "ref": "project:neon-breakout",
+      "dependsOn": [
+        "component:cplus-sdk",
+        "component:sdl3"
+      ]
+    },
+    {
       "ref": "project:pacman",
       "dependsOn": [
         "component:cplus-sdk",
@@ -2866,6 +2945,13 @@
       ]
     },
     {
+      "ref": "project:sky-dash",
+      "dependsOn": [
+        "component:cplus-sdk",
+        "component:sdl3"
+      ]
+    },
+    {
       "ref": "project:snake",
       "dependsOn": [
         "component:cplus-sdk",
@@ -2876,6 +2962,13 @@
       "ref": "project:stillroom-backend",
       "dependsOn": [
         "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:super-goose",
+      "dependsOn": [
+        "component:cplus-sdk",
+        "component:sdl3"
       ]
     },
     {
