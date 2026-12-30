@@ -19,12 +19,22 @@ Checks the browser/WASM targets of the showcase:
   `cpython --json`, `cplusdb shell`, `mu --mock`, `cpip verify`), and drives
   the cgimp image-editor wasm module (load RGBA, brush/pencil strokes, rect +
   lasso selection, masked fill, flood fill, all filters, layers, undo/redo,
-  crop, composite output).
+  crop, composite output). It also runs the three Goose CLI/TUI ports: devbox
+  (`uuid` v4/v7, `pass`, `b64`, `hash`, `stats` on the virtual FS, `--test`),
+  sysbench (`--quick --json`, the ANSI text report, `--test`) and sysmon
+  (`--once`, `--ansi-dump` frame, `--test`, the non-TTY error path, and the
+  `cp_tui_open`/`cp_tui_frame`/`cp_tui_key` live-frame API including a
+  theme/sort key change).
 - when Chrome/Chromium is installed, `cgimp_browser.mjs` opens
   `web/index.html?app=cgimp` through the Chrome DevTools Protocol (no npm
   packages), dispatches real pointer events for a brush stroke, rect/lasso
   selection, fill, grayscale, undo/redo, crop and PNG export, and checks that
   each one changes pixels; the test is skipped when no Chrome is available.
+- `tools_browser.mjs` opens `?app=devbox`, `?app=sysbench` and `?app=sysmon`
+  in headless Chrome: types real commands into the terminal harness and checks
+  the output (coloured ANSI rows), drives sysmon's live TUI (ANSI grid, 1 Hz
+  telemetry refresh, theme/sort keys) and its `--once` / `--ansi-dump`
+  terminal modes.
 - `smoke.mjs` also drives the cody code-editor module (open a document, insert,
   text round-trip, undo/redo, delete, `cp_render` rows + highlight styles, find
   / count / regex, line comment, indent detection, bracket matching, second
@@ -39,6 +49,7 @@ python3 -m unittest tests/wasm/test_wasm.py -v
 node tests/wasm/smoke.mjs            # the node half on its own
 node tests/wasm/cgimp_browser.mjs    # headless Chrome/CDP cgimp smoke
 node tests/wasm/cody_browser.mjs    # headless Chrome/CDP cody smoke (2nd arg: screenshot path)
+node tests/wasm/tools_browser.mjs   # headless Chrome/CDP devbox/sysbench/sysmon smoke
 ```
 
 Rebuild the modules first if the C+ sources changed:

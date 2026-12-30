@@ -29,6 +29,10 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <sys/mman.h>
+#include <sys/random.h>
+#include <sys/ioctl.h>
+#include <poll.h>
+#include <termios.h>
 
 /* ------------------------------------------------------------------ imports */
 
@@ -1240,6 +1244,12 @@ double round(double x) {
     return x >= 0 ? floor(x + 0.5) : ceil(x - 0.5);
 }
 float roundf(float x) { return (float)round((double)x); }
+long long llround(double x) {
+    if (x >= 9.2e18 || x <= -9.2e18) return 0;
+    return (long long)round(x);
+}
+long long llroundf(float x) { return llround((double)x); }
+long lround(double x) { return (long)llround(x); }
 double sqrt(double x) { return __builtin_sqrt(x); }
 float sqrtf(float x) { return __builtin_sqrtf(x); }
 double fmin(double a, double b) { return a < b ? a : (b != b ? b : (a != a ? a : b)); }
@@ -1405,9 +1415,9 @@ time_t time(time_t *t) {
 }
 clock_t clock(void) { return (clock_t)(env_now_ms() * 1000.0); }
 int clock_gettime(int clk, struct timespec *ts) {
-    (void)clk;
     if (!ts) return -1;
     double ms = env_now_ms();
+    if (clk == CLOCK_REALTIME) ms += 1767225600000.0; /* same epoch base as time() */
     long long us = (long long)(ms * 1000.0);
     ts->tv_sec = (time_t)(us / 1000000);
     ts->tv_nsec = (long)((us % 1000000) * 1000);
@@ -1478,6 +1488,50 @@ size_t strftime(char *s, size_t max, const char *fmt, const struct tm *tm) {
 }
 unsigned int sleep(unsigned int s) { (void)s; return 0; }
 int usleep(unsigned int us) { (void)us; return 0; }
+
+/* Entropy: a splitmix64 stream seeded once from the page clock plus an
+ * incrementing counter, so UUIDs/passwords differ between calls. */
+static uint64_t g_entropy_state;
+static int g_entropy_seeded;
+
+static uint64_t entropy_u64(void) {
+    if (!g_entropy_seeded) {
+        g_entropy_state = (uint64_t)(env_now_ms() * 1000.0) ^ 0x9E3779B97F4A7C15ULL;
+        g_entropy_seeded = 1;
+    }
+    g_entropy_state += 0x9E3779B97F4A7C15ULL;
+    uint64_t z = g_entropy_state;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+int getentropy(void *buf, size_t len) {
+    if (!buf || len > 256) { errno = EIO; return -1; }
+    uint8_t *out = (uint8_t *)buf;
+    size_t i = 0;
+    while (i < len) {
+        uint64_t v = entropy_u64();
+        for (int k = 0; k < 8 && i < len; k++) out[i++] = (uint8_t)(v >> (k * 8));
+    }
+    return 0;
+}
+ssize_t getrandom(void *buf, size_t buflen, unsigned int flags) {
+    (void)flags;
+    if (getentropy(buf, buflen) != 0) return -1;
+    return (ssize_t)buflen;
+}
+
+/* Terminal/poll shims: the virtual terminal is not a tty and never queues
+ * input, so interactive TUIs fall back to their non-interactive modes. */
+int poll(struct pollfd *fds, nfds_t nfds, int timeout) {
+    (void)timeout;
+    for (nfds_t i = 0; i < nfds; i++) fds[i].revents = 0;
+    return 0;
+}
+int ioctl(int fd, unsigned long request, ...) { (void)fd; (void)request; return -1; }
+int tcgetattr(int fd, struct termios *t) { (void)fd; (void)t; errno = ENOTTY; return -1; }
+int tcsetattr(int fd, int action, const struct termios *t) { (void)fd; (void)action; (void)t; errno = ENOTTY; return -1; }
+void cfmakeraw(struct termios *t) { if (t) memset(t, 0, sizeof(*t)); }
 int access(const char *path, int mode) { (void)mode; return (vfs_find(path) || vfs_is_dir(path)) ? 0 : -1; }
 int unlink(const char *path) { return remove(path); }
 int rmdir(const char *path) { return 0; }
@@ -1751,6 +1805,7 @@ __attribute__((export_name("shim_run"))) int shim_run(int argc, int argv_ptr) {
     int rc = cp_main(g_argc, g_argv);
     return rc;
 }
+__attribute__((export_name("shim_out_clear"))) void shim_out_clear(void) { g_out_len = 0; g_out[0] = 0; }
 __attribute__((export_name("shim_out_ptr"))) int shim_out_ptr(void) { return (int)(uintptr_t)g_out; }
 __attribute__((export_name("shim_out_len"))) int shim_out_len(void) { return (int)g_out_len; }
 __attribute__((export_name("shim_err_ptr"))) int shim_err_ptr(void) { return (int)(uintptr_t)g_err; }

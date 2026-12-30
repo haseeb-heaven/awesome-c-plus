@@ -46,6 +46,7 @@ DOOM_SYMBOLS = GAME_SYMBOLS + [
     "cp_wad_ptr", "cp_load_wad", "cp_mode", "cp_level", "cp_tic",
     "cp_px", "cp_py", "cp_audio_ptr", "cp_audio_frames",
 ]
+SYSMON_SYMBOLS = APP_SYMBOLS + ["cp_tui_open", "cp_tui_frame", "cp_tui_key", "cp_tui_close"]
 TARGETS = {
     "formula": GAME_SYMBOLS,
     "snake": GAME_SYMBOLS,
@@ -61,6 +62,9 @@ TARGETS = {
     "cplusdb": APP_SYMBOLS,
     "mu": APP_SYMBOLS,
     "cpip": APP_SYMBOLS,
+    "devbox": APP_SYMBOLS,
+    "sysbench": APP_SYMBOLS,
+    "sysmon": SYSMON_SYMBOLS,
 }
 
 
@@ -211,6 +215,22 @@ class WasmArtifacts(unittest.TestCase):
         proc = subprocess.run([shutil.which("node") or "node", script, ROOT], capture_output=True, text=True, timeout=180)
         self.assertEqual(proc.returncode, 0, f"cody browser smoke failed:\n{proc.stdout}\n{proc.stderr}")
         self.assertIn("all cody browser checks passed", proc.stdout)
+
+    def test_tools_browser_smoke(self):
+        chrome_candidates = [
+            os.environ.get("CHROME_PATH"),
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "/usr/bin/google-chrome",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+        ]
+        if not any(c and os.path.exists(c) for c in chrome_candidates):
+            self.skipTest("Chrome/Chromium not installed")
+        script = os.path.join(ROOT, "tests", "wasm", "tools_browser.mjs")
+        proc = subprocess.run([shutil.which("node") or "node", script, ROOT], capture_output=True, text=True, timeout=180)
+        self.assertEqual(proc.returncode, 0, f"tools browser smoke failed:\n{proc.stdout}\n{proc.stderr}")
+        self.assertIn("all tools browser checks passed", proc.stdout)
 
     def test_node_smoke(self):
         node = shutil.which("node")

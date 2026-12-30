@@ -5,7 +5,9 @@
 #ifndef SYSMON_PROBE_HP
 #define SYSMON_PROBE_HP
 
+#include <cplus/cplus.h>
 #include <ctype.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -14,7 +16,11 @@
 #include <time.h>
 #include <unistd.h>
 
-#if defined(__APPLE__)
+#if defined(__wasm32__)
+/* The WebAssembly sandbox has no OS kernel, /proc or sysctl: the probes below
+ * report a simulated 4-core machine whose load, memory and process activity
+ * evolve every sample, so the same sysmon TUI renders live in the browser. */
+#elif defined(__APPLE__)
 #include <libproc.h>
 #include <mach/mach.h>
 #include <mach/mach_host.h>
@@ -53,17 +59,64 @@ static void sm_write_slot32(char *base, int64_t idx, const char *src) {
     memcpy(dst, src, n);
 }
 
+#if defined(__wasm32__)
+static int64_t sm_sim_calls = 0;
+static int64_t sm_sim_ticks[32 * 4];
+
+typedef struct {
+    int64_t pid;
+    char name[32];
+    int64_t rss;
+    int64_t threads;
+    int64_t cpu_ms;
+} sm_sim_proc;
+
+static int64_t sm_sim_fill_procs(sm_sim_proc *out) {
+    out[0].pid = 101; snprintf(out[0].name, 32, "%s", "wasm-sysmon");
+    out[0].rss = 48LL * 1024 * 1024; out[0].threads = 2; out[0].cpu_ms = 5300;
+    out[1].pid = 102; snprintf(out[1].name, 32, "%s", "wasm-devbox");
+    out[1].rss = 22LL * 1024 * 1024; out[1].threads = 1; out[1].cpu_ms = 900;
+    out[2].pid = 103; snprintf(out[2].name, 32, "%s", "wasm-sysbench");
+    out[2].rss = 96LL * 1024 * 1024; out[2].threads = 4; out[2].cpu_ms = 14000;
+    out[3].pid = 104; snprintf(out[3].name, 32, "%s", "c-plus");
+    out[3].rss = 310LL * 1024 * 1024; out[3].threads = 6; out[3].cpu_ms = 82000;
+    out[4].pid = 105; snprintf(out[4].name, 32, "%s", "wasm-runtime");
+    out[4].rss = 180LL * 1024 * 1024; out[4].threads = 8; out[4].cpu_ms = 24000;
+    out[5].pid = 106; snprintf(out[5].name, 32, "%s", "v8-gc");
+    out[5].rss = 140LL * 1024 * 1024; out[5].threads = 3; out[5].cpu_ms = 31000;
+    out[6].pid = 107; snprintf(out[6].name, 32, "%s", "http-server");
+    out[6].rss = 64LL * 1024 * 1024; out[6].threads = 2; out[6].cpu_ms = 4000;
+    out[7].pid = 108; snprintf(out[7].name, 32, "%s", "wasm-compiler");
+    out[7].rss = 420LL * 1024 * 1024; out[7].threads = 5; out[7].cpu_ms = 61000;
+    return 8;
+}
+
+static bool sm_sim_proc_before(const sm_sim_proc *a, const sm_sim_proc *b, int64_t sort_mode) {
+    if (sort_mode == 1) return a->cpu_ms > b->cpu_ms;
+    if (sort_mode == 2) return a->pid < b->pid;
+    return a->rss > b->rss;
+}
+#endif
+
 static int64_t sm_probe_hostname(char *out, size_t cap) {
     char buf[128];
     memset(buf, 0, sizeof(buf));
+#if defined(__wasm32__)
+    snprintf(buf, sizeof(buf), "wasm-sandbox");
+#else
     if (gethostname(buf, sizeof(buf) - 1) != 0 || buf[0] == '\0') {
         snprintf(buf, sizeof(buf), "localhost");
     }
+#endif
     return sm_copy_out(out, cap, buf);
 }
 
 static int64_t sm_probe_os_name(char *out, size_t cap) {
     char buf[128];
+#if defined(__wasm32__)
+    snprintf(buf, sizeof(buf), "WebAssembly (wasm32)");
+    return sm_copy_out(out, cap, buf);
+#else
     struct utsname u;
     memset(&u, 0, sizeof(u));
     if (uname(&u) != 0) return sm_copy_out(out, cap, "POSIX");
@@ -80,12 +133,15 @@ static int64_t sm_probe_os_name(char *out, size_t cap) {
     snprintf(buf, sizeof(buf), "%s %s (%s)", u.sysname, u.release, u.machine);
 #endif
     return sm_copy_out(out, cap, buf);
+#endif
 }
 
 static int64_t sm_probe_cpu_model(char *out, size_t cap) {
     char buf[128];
     memset(buf, 0, sizeof(buf));
-#if defined(__APPLE__)
+#if defined(__wasm32__)
+    snprintf(buf, sizeof(buf), "Wasm Virtual CPU");
+#elif defined(__APPLE__)
     size_t len = sizeof(buf) - 1;
     if (sysctlbyname("machdep.cpu.brand_string", buf, &len, NULL, 0) != 0 || buf[0] == '\0') {
         len = sizeof(buf) - 1;
@@ -121,6 +177,21 @@ static int64_t sm_probe_cpu_model(char *out, size_t cap) {
 
 static void sm_probe_sys_meta(int64_t *out) {
     for (int i = 0; i < 8; i++) out[i] = 0;
+#if defined(__wasm32__)
+    struct timespec ts;
+    memset(&ts, 0, sizeof(ts));
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    double t = (double)sm_sim_calls;
+    out[0] = 4;
+    out[1] = 4;
+    out[2] = 2LL * 3600 + 14LL * 60 + 5 + (int64_t)ts.tv_sec;
+    out[3] = 8LL * 1024 * 1024 * 1024;
+    out[4] = (int64_t)((1.35 + 0.45 * sin(t * 0.35)) * 100.0 + 0.5);
+    out[5] = (int64_t)((1.10 + 0.30 * sin(t * 0.21 + 1.0)) * 100.0 + 0.5);
+    out[6] = (int64_t)((0.95 + 0.20 * sin(t * 0.13 + 2.0)) * 100.0 + 0.5);
+    out[7] = 8;
+    return;
+#else
     double loads[3] = { 0.0, 0.0, 0.0 };
     if (getloadavg(loads, 3) < 0) {
         loads[0] = 0.0;
@@ -174,11 +245,38 @@ static void sm_probe_sys_meta(int64_t *out) {
     out[0] = 1;
     out[1] = 1;
 #endif
+#endif
 }
 
 static int64_t sm_probe_cpu_ticks(int64_t *out, int64_t max_cores) {
     if (out == (int64_t *)0 || max_cores <= 0) return 0;
-#if defined(__APPLE__)
+#if defined(__wasm32__)
+    int64_t cores = 4;
+    if (cores > max_cores) cores = max_cores;
+    sm_sim_calls++;
+    double t = (double)sm_sim_calls;
+    for (int64_t i = 0; i < cores; i++) {
+        double phase = t * 0.35 + (double)i * 1.7;
+        double busy = 0.42 + 0.26 * sin(phase) + 0.12 * sin(phase * 2.3 + 1.0);
+        if (busy < 0.06) busy = 0.06;
+        if (busy > 0.92) busy = 0.92;
+        int64_t dt = 10000;
+        int64_t dbusy = (int64_t)(busy * (double)dt);
+        int64_t dsys = dbusy / 4;
+        int64_t duser = dbusy - dsys;
+        int64_t didle = dt - dbusy;
+        sm_sim_ticks[i * 4 + 0] += duser;
+        sm_sim_ticks[i * 4 + 1] += dsys;
+        sm_sim_ticks[i * 4 + 2] += didle;
+    }
+    for (int64_t i = 0; i < cores; i++) {
+        out[i * 4 + 0] = sm_sim_ticks[i * 4 + 0];
+        out[i * 4 + 1] = sm_sim_ticks[i * 4 + 1];
+        out[i * 4 + 2] = sm_sim_ticks[i * 4 + 2];
+        out[i * 4 + 3] = sm_sim_ticks[i * 4 + 3];
+    }
+    return cores;
+#elif defined(__APPLE__)
     natural_t num_cpu = 0;
     processor_info_array_t cpu_info = NULL;
     mach_msg_type_number_t info_cnt = 0;
@@ -226,7 +324,27 @@ static int64_t sm_probe_cpu_ticks(int64_t *out, int64_t max_cores) {
 
 static void sm_probe_memory(int64_t *out) {
     for (int i = 0; i < 9; i++) out[i] = 0;
-#if defined(__APPLE__)
+#if defined(__wasm32__)
+    double t = (double)sm_sim_calls;
+    const int64_t mib = 1024LL * 1024LL;
+    int64_t total = 8192LL * mib;
+    int64_t app = (int64_t)((2200.0 + 260.0 * sin(t * 0.5)) * (double)mib);
+    int64_t wired = 760LL * mib;
+    int64_t comp = (int64_t)((420.0 + 90.0 * sin(t * 0.3 + 1.0)) * (double)mib);
+    int64_t cached = (int64_t)((1050.0 + 150.0 * sin(t * 0.2 + 2.0)) * (double)mib);
+    int64_t used = app + wired + comp;
+    if (used > total) used = total;
+    out[0] = total;
+    out[1] = used;
+    out[2] = app;
+    out[3] = wired;
+    out[4] = comp;
+    out[5] = cached;
+    out[6] = total > used ? total - used : 0;
+    out[7] = 2048LL * mib;
+    out[8] = (int64_t)((320.0 + 60.0 * sin(t * 0.4)) * (double)mib);
+    return;
+#elif defined(__APPLE__)
     uint64_t memsize = 0;
     size_t sz = sizeof(memsize);
     if (sysctlbyname("hw.memsize", &memsize, &sz, NULL, 0) != 0) memsize = 0;
@@ -303,7 +421,27 @@ static void sm_probe_memory(int64_t *out) {
 static int64_t sm_probe_disks(char *mounts_out, int64_t *stats_out, int64_t max_disks) {
     if (mounts_out == (char *)0 || stats_out == (int64_t *)0 || max_disks <= 0) return 0;
     int64_t n = 0;
-#if defined(__APPLE__)
+#if defined(__wasm32__)
+    const int64_t gib = 1024LL * 1024LL * 1024LL;
+    double t = (double)sm_sim_calls;
+    int64_t total = 64LL * gib;
+    int64_t used0 = (int64_t)((40.0 + 0.6 * sin(t * 0.25)) * (double)gib);
+    if (used0 > total) used0 = total;
+    sm_write_slot32(mounts_out, n, "/");
+    stats_out[n * 3 + 0] = total;
+    stats_out[n * 3 + 1] = used0;
+    stats_out[n * 3 + 2] = total - used0;
+    n++;
+    if (n < max_disks) {
+        int64_t used1 = (int64_t)((1.20 + 0.08 * sin(t * 0.4 + 1.0)) * (double)gib);
+        sm_write_slot32(mounts_out, n, "/work");
+        stats_out[n * 3 + 0] = total;
+        stats_out[n * 3 + 1] = used1;
+        stats_out[n * 3 + 2] = total - used1;
+        n++;
+    }
+    return n;
+#elif defined(__APPLE__)
     struct statvfs sv;
     const char *root_probe =
         (statvfs("/System/Volumes/Data", &sv) == 0) ? "/System/Volumes/Data" : "/";
@@ -434,9 +572,31 @@ static int sm_cmp_proc_pid(const void *a, const void *b) {
 static int64_t sm_probe_top_procs(char *names_out, int64_t *stats_out, int64_t max_procs,
                                   int64_t sort_mode) {
     if (names_out == (char *)0 || stats_out == (int64_t *)0 || max_procs <= 0) return 0;
+#if defined(__wasm32__)
+    sm_sim_proc sim[8];
+    int64_t count = sm_sim_fill_procs(sim);
+    for (int64_t i = 1; i < count; i++) {
+        sm_sim_proc key = sim[i];
+        int64_t j = i - 1;
+        while (j >= 0 && sm_sim_proc_before(&key, &sim[j], sort_mode)) {
+            sim[j + 1] = sim[j];
+            j--;
+        }
+        sim[j + 1] = key;
+    }
+    int64_t out_n = count < max_procs ? count : max_procs;
+    for (int64_t i = 0; i < out_n; i++) {
+        sm_write_slot32(names_out, i, sim[i].name);
+        stats_out[i * 4 + 0] = sim[i].pid;
+        stats_out[i * 4 + 1] = sim[i].rss;
+        stats_out[i * 4 + 2] = sim[i].threads;
+        stats_out[i * 4 + 3] = sim[i].cpu_ms;
+    }
+    return out_n;
+#else
     int64_t cap = 256;
     int64_t count = 0;
-    sm_proc_rec *recs = NULL;
+    CPLUS_NULLABLE sm_proc_rec *recs = (sm_proc_rec *)0;
 
 #if defined(__APPLE__)
     mach_timebase_info_data_t tb = { 1, 1 };
@@ -566,6 +726,7 @@ static int64_t sm_probe_top_procs(char *names_out, int64_t *stats_out, int64_t m
 
     free(recs);
     return out_n;
+#endif
 }
 
 #endif

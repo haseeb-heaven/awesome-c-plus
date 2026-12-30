@@ -13,7 +13,7 @@ const root = path.resolve(here, '..', '..');
 const wasmDir = process.argv[2] || path.join(root, 'web', 'wasm');
 
 const GAMES = ['formula', 'snake', 'maze-3d', 'retro-maze-3d', 'pacman', 'tic-tac-toe'];
-const APPS = ['uq', 'cpython', 'cplusdb', 'mu', 'cpip'];
+const APPS = ['uq', 'cpython', 'cplusdb', 'mu', 'cpip', 'devbox', 'sysbench', 'sysmon'];
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -267,6 +267,77 @@ async function testApps() {
   r = await run('cpip', ['cpip', 'verify', '--target', '/site']);
   check('cpip verify', r.rc === 0 && r.out.includes('Nothing installed'), r.out.trim());
 
+  r = await run('devbox', ['devbox', '--help']);
+  check('devbox help', r.rc === 0 && r.out.includes('Developer Swiss-Army CLI'));
+  r = await run('devbox', ['devbox', '--no-color', 'uuid', '-n', '2']);
+  const uuids = r.out.trim().split('\n').map((s) => s.trim()).filter(Boolean);
+  check('devbox uuid v4', r.rc === 0 && uuids.length === 2 && uuids.every((u) => /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(u)), uuids[0]);
+  r = await run('devbox', ['devbox', '--no-color', 'uuid', '--v7']);
+  check('devbox uuid v7', r.rc === 0 && /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(r.out.trim()), r.out.trim());
+  r = await run('devbox', ['devbox', '--no-color', 'pass', '-l', '16', '-n', '2']);
+  check('devbox pass', r.rc === 0 && r.out.includes('(100 bits)') && r.out.trim().split('\n').filter((s) => s.trim()).length === 2);
+  r = await run('devbox', ['devbox', 'b64', 'encode', 'hello wasm']);
+  check('devbox b64 encode', r.rc === 0 && r.out.trim() === 'aGVsbG8gd2FzbQ==', r.out.trim());
+  r = await run('devbox', ['devbox', 'b64', 'decode', 'aGVsbG8gd2FzbQ==']);
+  check('devbox b64 decode', r.rc === 0 && r.out.trim() === 'hello wasm', r.out.trim());
+  r = await run('devbox', ['devbox', 'hash', 'hello wasm']);
+  check('devbox hash', r.rc === 0 && r.out.trim() === '0xf348081912ef674a', r.out.trim());
+  r = await run('devbox', ['devbox', 'stats', '/in.txt'], { files: { '/in.txt': 'alpha beta\ngamma\n' } });
+  check('devbox stats file', r.rc === 0 && r.out.includes('bytes: 17') && r.out.includes('words: 3') && r.out.includes('lines: 2'), r.out.trim().split('\n').pop());
+  r = await run('devbox', ['devbox', '--test']);
+  check('devbox self-test', r.rc === 0 && r.out.includes('PASS devbox'), r.out.trim());
+
+  r = await run('sysbench', ['sysbench', '--help']);
+  check('sysbench help', r.rc === 0 && r.out.includes('Usage: sysbench'));
+  r = await run('sysbench', ['sysbench', '--quick', '--json']);
+  let bench = null;
+  try { bench = JSON.parse(r.out.trim()); } catch (err) {}
+  check('sysbench quick json', r.rc === 0 && !!bench && bench.mode === 'quick' && bench.results.length === 4 &&
+    bench.results.every((x) => x.elapsed_ms > 0 && x.rate > 0 && x.unit.length > 0),
+    bench ? bench.results.map((x) => `${x.name}:${x.elapsed_ms}ms`).join(', ') : r.out.trim().slice(0, 80));
+  r = await run('sysbench', ['sysbench', '--quick', '--no-color']);
+  check('sysbench quick text report', r.rc === 0 && r.out.includes('Prime Sieve (200K)') && r.out.includes('Total elapsed:') && r.out.includes('\u2588'),
+    r.out.split('\n').find((l) => l.includes('Total elapsed')) || '');
+  r = await run('sysbench', ['sysbench', '--test']);
+  check('sysbench self-test', r.rc === 0 && r.out.includes('PASS sysbench'), r.out.trim());
+
+  r = await run('sysmon', ['sysmon', '--once']);
+  check('sysmon --once', r.rc === 0 && r.out.includes('HEAVEN SYSMON') && r.out.includes('wasm-sandbox') &&
+    r.out.includes('Wasm Virtual CPU') && r.out.includes('Top Processes:') && r.out.includes('wasm-compiler'),
+    r.out.split('\n')[0]);
+  r = await run('sysmon', ['sysmon', '--ansi-dump']);
+  check('sysmon --ansi-dump frame', r.rc === 0 && r.out.includes('\x1b[1;1H') && r.out.includes('HEAVEN SYSMON') &&
+    r.out.includes('\u2500') && r.out.includes('38;2;'), `bytes=${r.out.length}`);
+  r = await run('sysmon', ['sysmon', '--test']);
+  check('sysmon self-test', r.rc === 0 && r.out.includes('PASS sysmon'), r.out.trim());
+  r = await run('sysmon', ['sysmon']);
+  check('sysmon no-tty message', r.rc === 1 && r.err.includes('requires an interactive terminal'), r.err.trim());
+
+  await testSysmonTui();
+}
+
+async function testSysmonTui() {
+  const e = await instantiate('sysmon');
+  for (const sym of ['cp_tui_open', 'cp_tui_frame', 'cp_tui_key', 'cp_tui_close'])
+    if (typeof e[sym] !== 'function') { check(`sysmon exports ${sym}`, false); return; }
+  const mem = () => new Uint8Array(e.memory.buffer);
+  const frame = () => {
+    e.shim_out_clear();
+    const n = e.cp_tui_frame(0);
+    return dec.decode(mem().slice(e.shim_out_ptr(), e.shim_out_ptr() + e.shim_out_len()));
+  };
+  check('sysmon tui open', e.cp_tui_open(80, 24) === 1);
+  const f0 = frame();
+  check('sysmon tui frame is full-screen ANSI', f0.includes('\x1b[1;1H') && f0.includes('HEAVEN SYSMON') && f0.includes('wasm-sandbox'),
+    `bytes=${f0.length}`);
+  e.cp_tui_key('c'.charCodeAt(0));       // sort by CPU
+  const f1 = frame();
+  check('sysmon tui key changes the frame', f1.length > 0 && f1 !== f0, `bytes=${f1.length}`);
+  e.cp_tui_key('t'.charCodeAt(0));       // switch theme
+  const f2 = frame();
+  check('sysmon tui theme toggle', f2 !== f1 && f2.includes('HEAVEN SYSMON'));
+  check('sysmon tui key quit', e.cp_tui_key('q'.charCodeAt(0)) === 0);
+  e.cp_tui_close();
 }
 
 async function testTicTacToe() {

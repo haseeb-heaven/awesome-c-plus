@@ -120,6 +120,42 @@ window.CPLUS_DEMOS = [
     "reason": "Interactive terminal editor; runs natively on ANSI terminals."
   },
   {
+    "id": "devbox",
+    "name": "devbox",
+    "category": "CLI & devtools",
+    "summary": "Developer Swiss-army CLI (port of Goose devbox) running in the browser: RFC 9562 UUIDv4/UUIDv7, secure passwords, base64, the 64-bit Goose hash and file stats.",
+    "source": "apps/devbox",
+    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/devbox/README.md",
+    "run": "cd apps/devbox && ./build.sh && ./bin/devbox --help",
+    "mode": "browser",
+    "screenshot": "shots/demo.png",
+    "wasm": "devbox"
+  },
+  {
+    "id": "sysbench",
+    "name": "sysbench",
+    "category": "CLI & devtools",
+    "summary": "CPU & memory micro-benchmark suite (port of Goose sysbench) running in wasm: prime sieve, Mandelbrot, quicksort, memory hash, ANSI report and --json.",
+    "source": "apps/sysbench",
+    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/sysbench/README.md",
+    "run": "cd apps/sysbench && ./build.sh && ./bin/sysbench --quick",
+    "mode": "browser",
+    "screenshot": "shots/quick.png",
+    "wasm": "sysbench"
+  },
+  {
+    "id": "sysmon",
+    "name": "sysmon",
+    "category": "CLI & devtools",
+    "summary": "Real-time terminal system monitor (port of Goose sysmon) running in the browser: the live TUI renders CPU sparkline, RAM/swap, disks and process table from a simulated wasm-sandbox telemetry feed, and the same binary runs --once and --ansi-dump.",
+    "source": "apps/sysmon",
+    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/sysmon/README.md",
+    "run": "cd apps/sysmon && ./build.sh && ./bin/sysmon",
+    "mode": "browser",
+    "screenshot": "shots/live.png",
+    "wasm": "sysmon"
+  },
+  {
     "id": "uq",
     "name": "uq",
     "category": "CLI & devtools",
