@@ -1,10 +1,10 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:10f098b0-8e70-5eec-8c71-120d156efe52",
+  "serialNumber": "urn:uuid:300f61fc-9fe6-5845-918f-77406a0468ac",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-12-28T12:33:25+05:30",
+    "timestamp": "2026-12-30T12:21:16+05:30",
     "tools": {
       "components": [
         {
@@ -18,7 +18,7 @@
       "type": "application",
       "bom-ref": "awesome-c-plus",
       "name": "awesome-c-plus",
-      "version": "767293c2259a",
+      "version": "a021a01a6bc1",
       "licenses": [
         {
           "license": {
@@ -40,7 +40,7 @@
       },
       {
         "name": "cplus:project-count",
-        "value": "81"
+        "value": "82"
       },
       {
         "name": "cplus:licence-note",
@@ -141,11 +141,11 @@
         },
         {
           "name": "cplus:used-by-count",
-          "value": "4"
+          "value": "5"
         },
         {
           "name": "cplus:used-by",
-          "value": "ccurl, cgit, cpostman, cwget"
+          "value": "ccurl, cgit, cplus-browser, cpostman, cwget"
         }
       ]
     },
@@ -257,11 +257,11 @@
         },
         {
           "name": "cplus:used-by-count",
-          "value": "24"
+          "value": "25"
         },
         {
           "name": "cplus:used-by",
-          "value": "caudacity, cblender, cdbstudio, cedit, cgimp, cinkscape, cobs, cody, cplus-browser, cpostman, cstudio, cwriter, doom-cplus, fleam-ide, formula-cplus, last-drop, macos-launcher, maze-3d, pacman, retro-maze-3d, sewing-pattern, snake, theos-reader, tic-tac-toe"
+          "value": "caudacity, cblender, cdbstudio, cedit, cgimp, cinkscape, cobs, cody, cplus-browser, cpostman, cstudio, cwriter, doom-cplus, fleam-ide, formula-cplus, last-drop, macos-launcher, maze-3d, pacman, retro-maze-3d, sewing-pattern, snake, theos-reader, tic-tac-toe, voxel-runner"
         }
       ]
     },
@@ -2243,6 +2243,29 @@
           "value": "Root LICENSE (MIT)"
         }
       ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:voxel-runner",
+      "name": "voxel-runner",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "games/voxel-runner"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
     }
   ],
   "dependencies": [
@@ -2330,7 +2353,8 @@
         "project:stillroom-backend",
         "project:theos-reader",
         "project:tic-tac-toe",
-        "project:uq"
+        "project:uq",
+        "project:voxel-runner"
       ]
     },
     {
@@ -2594,6 +2618,7 @@
       "ref": "project:cplus-browser",
       "dependsOn": [
         "component:cplus-sdk",
+        "component:libcurl",
         "component:openssl",
         "component:sdl3",
         "component:stb",
@@ -2872,6 +2897,13 @@
       "ref": "project:uq",
       "dependsOn": [
         "component:cplus-sdk"
+      ]
+    },
+    {
+      "ref": "project:voxel-runner",
+      "dependsOn": [
+        "component:cplus-sdk",
+        "component:sdl3"
       ]
     }
   ]
