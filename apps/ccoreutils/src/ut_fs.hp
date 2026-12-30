@@ -10,90 +10,149 @@ static void fs_usage_error(const char *msg) {
 
 /* ============================== ls ==================================== */
 
-typedef struct LsEntry {
-    char *name;
+class LsEntry {
+    const char *name;
     struct stat st;
     int is_link;
-    char *link_target;
-} LsEntry;
+    const char *link_target;
+};
 
 static int g_ls_time = 0;
 static int g_ls_size = 0;
 static int g_ls_reverse = 0;
 
-static int ls_compare(const void *a, const void *b) {
-    const LsEntry *ea = (const LsEntry *)a;
-    const LsEntry *eb = (const LsEntry *)b;
-    int cmp = 0;
-    if (g_ls_time) {
-        if (ea->st.st_mtime < eb->st.st_mtime) cmp = 1;
-        else if (ea->st.st_mtime > eb->st.st_mtime) cmp = -1;
-    } else if (g_ls_size) {
-        if (ea->st.st_size < eb->st.st_size) cmp = 1;
-        else if (ea->st.st_size > eb->st.st_size) cmp = -1;
-    }
-    if (cmp == 0)
-        cmp = strcmp(ea->name, eb->name);
-    return g_ls_reverse ? -cmp : cmp;
-}
-
 class LsList {
-    LsEntry *items;
-    size_t count;
-    size_t cap;
+    StrVec names;
+    StrVec targets;
+    IntVec target_flags;
+    LongVec modes;
+    LongVec sizes;
+    LongVec mtimes;
+    LongVec nlinks;
+    LongVec uids;
+    LongVec gids;
+    LongVec inos;
+    LongVec blocks;
+    LsEntry scratch;
 
-    void init(void) {
-        this->items = (LsEntry *)0;
-        this->count = 0;
-        this->cap = 0;
+    LsList() {
+        this->names = StrVec();
+        this->targets = StrVec();
+        this->target_flags = IntVec();
+        this->modes = LongVec();
+        this->sizes = LongVec();
+        this->mtimes = LongVec();
+        this->nlinks = LongVec();
+        this->uids = LongVec();
+        this->gids = LongVec();
+        this->inos = LongVec();
+        this->blocks = LongVec();
     }
 
-    size_t size(void) { return this->count; }
+    void init(void) { }
+
+    size_t size(void) { return this->names.size(); }
 
     LsEntry *at(size_t i) {
-        if (i >= this->count)
+        if (i >= this->names.size())
             return (LsEntry *)0;
-        return &this->items[i];
+        memset(&this->scratch.st, 0, sizeof(this->scratch.st));
+        this->scratch.name = this->names.at(i);
+        this->scratch.st.st_mode = (mode_t)this->modes.at(i);
+        this->scratch.st.st_size = (off_t)this->sizes.at(i);
+        this->scratch.st.st_mtime = (time_t)this->mtimes.at(i);
+        this->scratch.st.st_nlink = (nlink_t)this->nlinks.at(i);
+        this->scratch.st.st_uid = (uid_t)this->uids.at(i);
+        this->scratch.st.st_gid = (gid_t)this->gids.at(i);
+        this->scratch.st.st_ino = (ino_t)this->inos.at(i);
+        this->scratch.st.st_blocks = (blkcnt_t)this->blocks.at(i);
+        this->scratch.is_link = S_ISLNK(this->scratch.st.st_mode) ? 1 : 0;
+        this->scratch.link_target = this->target_flags.at(i) != 0 ? this->targets.at(i) : (const char *)0;
+        return &this->scratch;
     }
 
     int push(const char *name, const struct stat *st, const char *link_target) {
-        LsEntry *e;
-        if (this->count >= this->cap) {
-            size_t next = this->cap == 0 ? (size_t)16 : this->cap * 2u;
-            void *grown = stdlib_realloc(this->items, next * sizeof(LsEntry));
-            if (grown == (void *)0)
-                return -1;
-            this->items = (LsEntry *)grown;
-            this->cap = next;
-        }
-        e = &this->items[this->count];
-        e->name = cc_strdup(name);
-        if (e->name == (char *)0)
-            return -1;
-        e->st = *st;
-        e->is_link = S_ISLNK(st->st_mode) ? 1 : 0;
-        e->link_target = (char *)0;
-        if (link_target != (const char *)0) {
-            e->link_target = cc_strdup(link_target);
-            if (e->link_target == (char *)0)
-                return -1;
-        }
-        this->count += 1u;
+        this->names.push(name);
+        this->modes.push((long long)st->st_mode);
+        this->sizes.push((long long)st->st_size);
+        this->mtimes.push((long long)st->st_mtime);
+        this->nlinks.push((long long)st->st_nlink);
+        this->uids.push((long long)st->st_uid);
+        this->gids.push((long long)st->st_gid);
+        this->inos.push((long long)st->st_ino);
+        this->blocks.push((long long)st->st_blocks);
+        this->target_flags.push(link_target != (const char *)0 ? 1 : 0);
+        this->targets.push(link_target != (const char *)0 ? link_target : "");
         return 0;
     }
 
-    void drop(void) {
-        size_t i;
-        for (i = 0; i < this->count; i++) {
-            stdlib_release(this->items[i].name);
-            if (this->items[i].link_target != (char *)0)
-                stdlib_release(this->items[i].link_target);
+    void swap_entries(size_t i, size_t j) {
+        Text ni = Text();
+        Text nj = Text();
+        Text ti = Text();
+        Text tj = Text();
+        long long v;
+        ni.append(this->names.at(i));
+        nj.append(this->names.at(j));
+        ti.append(this->targets.at(i));
+        tj.append(this->targets.at(j));
+        this->names.set(i, nj.c_str());
+        this->names.set(j, ni.c_str());
+        this->targets.set(i, tj.c_str());
+        this->targets.set(j, ti.c_str());
+        ni.drop();
+        nj.drop();
+        ti.drop();
+        tj.drop();
+        v = this->target_flags.at(i); this->target_flags.set(i, this->target_flags.at(j)); this->target_flags.set(j, (int)v);
+        v = this->modes.at(i); this->modes.set(i, this->modes.at(j)); this->modes.set(j, v);
+        v = this->sizes.at(i); this->sizes.set(i, this->sizes.at(j)); this->sizes.set(j, v);
+        v = this->mtimes.at(i); this->mtimes.set(i, this->mtimes.at(j)); this->mtimes.set(j, v);
+        v = this->nlinks.at(i); this->nlinks.set(i, this->nlinks.at(j)); this->nlinks.set(j, v);
+        v = this->uids.at(i); this->uids.set(i, this->uids.at(j)); this->uids.set(j, v);
+        v = this->gids.at(i); this->gids.set(i, this->gids.at(j)); this->gids.set(j, v);
+        v = this->inos.at(i); this->inos.set(i, this->inos.at(j)); this->inos.set(j, v);
+        v = this->blocks.at(i); this->blocks.set(i, this->blocks.at(j)); this->blocks.set(j, v);
+    }
+
+    int compare(size_t a, size_t b) {
+        int cmp = 0;
+        if (g_ls_time) {
+            if (this->mtimes.at(a) < this->mtimes.at(b)) cmp = 1;
+            else if (this->mtimes.at(a) > this->mtimes.at(b)) cmp = -1;
+        } else if (g_ls_size) {
+            if (this->sizes.at(a) < this->sizes.at(b)) cmp = 1;
+            else if (this->sizes.at(a) > this->sizes.at(b)) cmp = -1;
         }
-        if (this->items != (LsEntry *)0)
-            stdlib_release(this->items);
-        this->items = (LsEntry *)0;
-        this->count = 0;
-        this->cap = 0;
+        if (cmp == 0)
+            cmp = strcmp(this->names.at(a), this->names.at(b));
+        return g_ls_reverse ? -cmp : cmp;
+    }
+
+    void sort(void) {
+        size_t n = this->names.size();
+        size_t i;
+        for (i = 1; i < n; i++) {
+            size_t j = i;
+            while (j > 0 && this->compare(j - 1u, j) > 0) {
+                this->swap_entries(j - 1u, j);
+                j -= 1u;
+            }
+        }
+    }
+
+    void drop(void) {
+        this->names.drop();
+        this->targets.drop();
+        this->target_flags.drop();
+        this->modes.drop();
+        this->sizes.drop();
+        this->mtimes.drop();
+        this->nlinks.drop();
+        this->uids.drop();
+        this->gids.drop();
+        this->inos.drop();
+        this->blocks.drop();
     }
 };
 
@@ -116,7 +175,7 @@ static void ls_append_indicator(const struct stat *st, int follow_link, char *ou
     }
 }
 
-typedef struct LsOpts {
+class LsOpts {
     int long_mode;
     int all;
     int almost_all;
@@ -128,7 +187,21 @@ typedef struct LsOpts {
     int inode;
     int blocks;
     int numeric;
-} LsOpts;
+
+    LsOpts() {
+        this->long_mode = 0;
+        this->all = 0;
+        this->almost_all = 0;
+        this->single = 1;
+        this->human = 0;
+        this->classify = 0;
+        this->recursive = 0;
+        this->directory = 0;
+        this->inode = 0;
+        this->blocks = 0;
+        this->numeric = 0;
+    }
+};
 
 static void ls_long_entry(const LsEntry *e, const LsOpts *opts, int link_w,
                           int user_w, int group_w, int size_w) {
@@ -249,7 +322,7 @@ static int ls_emit_dir(const char *dir, LsOpts *opts, int show_header) {
     if (ls_collect(dir, opts->all, opts->almost_all, opts->classify, &list, opts) != 0)
         rc = 1;
     if (list.size() > 1u)
-        qsort(list.at(0), list.size(), sizeof(LsEntry), ls_compare);
+        list.sort();
     if (opts->long_mode) {
         int link_w = 1, user_w = 1, group_w = 1, size_w = 1;
         unsigned long long total_blocks = 0;
@@ -314,14 +387,12 @@ static int ls_emit_dir(const char *dir, LsOpts *opts, int show_header) {
 }
 
 static int cc_ls(int argc, char **argv) {
-    LsOpts opts;
+    LsOpts opts = LsOpts();
     StrVec paths = StrVec();
     int i;
     int rc = 0;
     int end_opts = 0;
     int first_dir = 1;
-    memset(&opts, 0, sizeof(opts));
-    opts.single = 1;
     g_ls_time = 0;
     g_ls_size = 0;
     g_ls_reverse = 0;

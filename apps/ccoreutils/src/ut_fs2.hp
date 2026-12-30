@@ -55,7 +55,7 @@ static int cc_cat(int argc, char **argv) {
         size_t got;
         int at_start = 1;
         int cur_blank = 0;
-        Buf outb;
+        Buf outb = Buf();
         outb.init();
         if (strcmp(path, "-") == 0)
             fp = stdin;
@@ -148,13 +148,21 @@ static int cc_cat(int argc, char **argv) {
 
 /* ============================== cp ==================================== */
 
-typedef struct CpOpts {
+class CpOpts {
     int recursive;
     int force;
     int no_clobber;
     int preserve;
     int verbose;
-} CpOpts;
+
+    CpOpts() {
+        this->recursive = 0;
+        this->force = 0;
+        this->no_clobber = 0;
+        this->preserve = 0;
+        this->verbose = 0;
+    }
+};
 
 static int cp_copy_regular(const char *src, const char *dst, const struct stat *sst,
                            const CpOpts *opts) {
@@ -318,12 +326,11 @@ static int cp_copy(const char *src, const char *dst, const CpOpts *opts, int dep
 }
 
 static int cc_cp(int argc, char **argv) {
-    CpOpts opts;
+    CpOpts opts = CpOpts();
     StrVec args = StrVec();
     int i;
     int rc = 0;
     int end_opts = 0;
-    memset(&opts, 0, sizeof(opts));
     args.init();
     for (i = 1; i < argc; i++) {
         const char *arg = cc_argv_get(argv, i);
@@ -380,12 +387,11 @@ static int cc_cp(int argc, char **argv) {
 static int rm_remove_tree_internal(const char *path);
 
 static int cc_mv(int argc, char **argv) {
-    CpOpts opts;
+    CpOpts opts = CpOpts();
     StrVec args = StrVec();
     int i;
     int rc = 0;
     int end_opts = 0;
-    memset(&opts, 0, sizeof(opts));
     opts.recursive = 1;
     args.init();
     for (i = 1; i < argc; i++) {
@@ -477,12 +483,19 @@ static int cc_mv(int argc, char **argv) {
 
 /* ============================== rm ==================================== */
 
-typedef struct RmOpts {
+class RmOpts {
     int recursive;
     int force;
     int dir_ok;
     int verbose;
-} RmOpts;
+
+    RmOpts() {
+        this->recursive = 0;
+        this->force = 0;
+        this->dir_ok = 0;
+        this->verbose = 0;
+    }
+};
 
 static int rm_path(const char *path, const RmOpts *opts) {
     struct stat st;
@@ -550,20 +563,18 @@ static int rm_path(const char *path, const RmOpts *opts) {
 }
 
 static int rm_remove_tree_internal(const char *path) {
-    RmOpts opts;
-    memset(&opts, 0, sizeof(opts));
+    RmOpts opts = RmOpts();
     opts.recursive = 1;
     opts.force = 1;
     return rm_path(path, &opts);
 }
 
 static int cc_rm(int argc, char **argv) {
-    RmOpts opts;
+    RmOpts opts = RmOpts();
     StrVec paths = StrVec();
     int i;
     int rc = 0;
     int end_opts = 0;
-    memset(&opts, 0, sizeof(opts));
     paths.init();
     for (i = 1; i < argc; i++) {
         const char *arg = cc_argv_get(argv, i);

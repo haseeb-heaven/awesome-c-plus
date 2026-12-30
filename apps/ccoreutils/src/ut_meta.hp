@@ -109,11 +109,17 @@ static int chmod_apply_spec(const char *spec, mode_t current, int is_dir, mode_t
     }
 }
 
-typedef struct ChmodOpts {
+class ChmodOpts {
     int recursive;
     int verbose;
     int silent;
-} ChmodOpts;
+
+    ChmodOpts() {
+        this->recursive = 0;
+        this->verbose = 0;
+        this->silent = 0;
+    }
+};
 
 static int chmod_one(const char *spec, const char *path, const ChmodOpts *opts, int depth) {
     struct stat st;
@@ -161,13 +167,12 @@ static int chmod_one(const char *spec, const char *path, const ChmodOpts *opts, 
 }
 
 static int cc_chmod(int argc, char **argv) {
-    ChmodOpts opts;
+    ChmodOpts opts = ChmodOpts();
     StrVec paths = StrVec();
     StrVec specs = StrVec();
     int i;
     int rc = 0;
     int end_opts = 0;
-    memset(&opts, 0, sizeof(opts));
     paths.init();
     specs.init();
     for (i = 1; i < argc; i++) {
@@ -868,7 +873,7 @@ static int cc_readlink(int argc, char **argv) {
 
 /* ============================== du =================================== */
 
-typedef struct DuOpts {
+class DuOpts {
     int summarize;
     int all;
     int total;
@@ -877,43 +882,49 @@ typedef struct DuOpts {
     int apparent;
     int max_depth;
     int one_fs;
-} DuOpts;
 
-typedef struct DuInode {
+    DuOpts() {
+        this->summarize = 0;
+        this->all = 0;
+        this->total = 0;
+        this->human = 0;
+        this->unit = 1024u;
+        this->apparent = 0;
+        this->max_depth = -1;
+        this->one_fs = 0;
+    }
+};
+
+class DuInode {
     dev_t dev;
     ino_t ino;
-} DuInode;
+};
 
 class DuSeen {
-    DuInode *items;
-    size_t count;
-    size_t cap;
+    LongVec devs;
+    LongVec inos;
 
-    void init(void) { this->items = (DuInode *)0; this->count = 0; this->cap = 0; }
+    DuSeen() {
+        this->devs = LongVec();
+        this->inos = LongVec();
+    }
+
+    void init(void) { }
+
     int seen_add(dev_t dev, ino_t ino) {
         size_t i;
-        for (i = 0; i < this->count; i++) {
-            if (this->items[i].dev == dev && this->items[i].ino == ino)
+        for (i = 0; i < this->devs.size(); i++) {
+            if (this->devs.at(i) == (long long)dev && this->inos.at(i) == (long long)ino)
                 return 1;
         }
-        if (this->count >= this->cap) {
-            size_t next = this->cap == 0 ? (size_t)256 : this->cap * 2u;
-            void *g = stdlib_realloc(this->items, next * sizeof(DuInode));
-            if (g == (void *)0)
-                return 0;
-            this->items = (DuInode *)g;
-            this->cap = next;
-        }
-        this->items[this->count].dev = dev;
-        this->items[this->count].ino = ino;
-        this->count += 1u;
+        this->devs.push((long long)dev);
+        this->inos.push((long long)ino);
         return 0;
     }
+
     void drop(void) {
-        if (this->items != (DuInode *)0) stdlib_release(this->items);
-        this->items = (DuInode *)0;
-        this->count = 0;
-        this->cap = 0;
+        this->devs.drop();
+        this->inos.drop();
     }
 };
 
@@ -986,15 +997,12 @@ static unsigned long long du_walk(const char *path, const DuOpts *opts, DuSeen *
 }
 
 static int cc_du(int argc, char **argv) {
-    DuOpts opts;
+    DuOpts opts = DuOpts();
     StrVec paths = StrVec();
     DuSeen seen = DuSeen();
     int i;
     int rc = 0;
     unsigned long long grand = 0;
-    memset(&opts, 0, sizeof(opts));
-    opts.unit = 1024u;
-    opts.max_depth = -1;
     seen.init();
     paths.init();
     for (i = 1; i < argc; i++) {
@@ -1064,61 +1072,84 @@ static int cc_du(int argc, char **argv) {
 
 /* ============================== df =================================== */
 
-typedef struct DfRow {
-    char *fs;
-    char *mount;
-    char *type;
+class DfRow {
+    const char *fs;
+    const char *mount;
+    const char *type;
     unsigned long long total;
     unsigned long long used;
     unsigned long long avail;
     int pct;
-} DfRow;
+
+    DfRow() {
+        this->fs = (const char *)0;
+        this->mount = (const char *)0;
+        this->type = (const char *)0;
+        this->total = 0;
+        this->used = 0;
+        this->avail = 0;
+        this->pct = 0;
+    }
+};
 
 class DfList {
-    DfRow *items;
-    size_t count;
-    size_t cap;
+    StrVec fses;
+    StrVec mounts;
+    StrVec types;
+    LongVec totals;
+    LongVec useds;
+    LongVec avails;
+    IntVec pcts;
+    DfRow scratch;
 
-    void init(void) { this->items = (DfRow *)0; this->count = 0; this->cap = 0; }
-    size_t size(void) { return this->count; }
-    DfRow *at(size_t i) {
-        if (i >= this->count) return (DfRow *)0;
-        return &this->items[i];
+    DfList() {
+        this->fses = StrVec();
+        this->mounts = StrVec();
+        this->types = StrVec();
+        this->totals = LongVec();
+        this->useds = LongVec();
+        this->avails = LongVec();
+        this->pcts = IntVec();
     }
+
+    void init(void) { }
+
+    size_t size(void) { return this->fses.size(); }
+
+    DfRow *at(size_t i) {
+        if (i >= this->fses.size())
+            return (DfRow *)0;
+        this->scratch.fs = this->fses.at(i);
+        this->scratch.mount = this->mounts.at(i);
+        this->scratch.type = this->types.at(i);
+        this->scratch.total = (unsigned long long)this->totals.at(i);
+        this->scratch.used = (unsigned long long)this->useds.at(i);
+        this->scratch.avail = (unsigned long long)this->avails.at(i);
+        this->scratch.pct = this->pcts.at(i);
+        return &this->scratch;
+    }
+
     int push(const char *fs, const char *mount, const char *type,
              unsigned long long total, unsigned long long used, unsigned long long avail,
              int pct) {
-        DfRow *r;
-        if (this->count >= this->cap) {
-            size_t next = this->cap == 0 ? (size_t)16 : this->cap * 2u;
-            void *g = stdlib_realloc(this->items, next * sizeof(DfRow));
-            if (g == (void *)0)
-                return -1;
-            this->items = (DfRow *)g;
-            this->cap = next;
-        }
-        r = &this->items[this->count];
-        r->fs = cc_strdup(fs);
-        r->mount = cc_strdup(mount);
-        r->type = cc_strdup(type);
-        r->total = total;
-        r->used = used;
-        r->avail = avail;
-        r->pct = pct;
-        this->count += 1u;
+        this->fses.push(fs);
+        this->mounts.push(mount);
+        this->types.push(type);
+        this->totals.push((long long)total);
+        this->useds.push((long long)used);
+        this->avails.push((long long)avail);
+        this->pcts.push(pct);
         return 0;
     }
+
     void drop(void) {
-        size_t i;
-        for (i = 0; i < this->count; i++) {
-            stdlib_release(this->items[i].fs);
-            stdlib_release(this->items[i].mount);
-            stdlib_release(this->items[i].type);
-        }
-        if (this->items != (DfRow *)0) stdlib_release(this->items);
-        this->items = (DfRow *)0;
-        this->count = 0;
-        this->cap = 0;
+        this->fses.drop();
+        this->mounts.drop();
+        this->types.drop();
+        this->totals.drop();
+        this->useds.drop();
+        this->avails.drop();
+        this->pcts.drop();
     }
 };
 
