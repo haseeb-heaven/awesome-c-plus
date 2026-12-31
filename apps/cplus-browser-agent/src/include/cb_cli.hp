@@ -8,12 +8,16 @@
  * policy, 5 timeout, 6 render or worker. A bare URL defaults to https://
  * (http:// for localhost). `--no-javascript` / `--no-js` is accepted as a
  * no-op in Wave 1.
+ *
+ * Option parse state and behaviour live together in CbCliOptions; the
+ * cb_cli_* entry points below are thin wrappers over its methods.
  */
 #ifndef CB_CLI_HP
 #define CB_CLI_HP
 
 #include <stddef.h>
 #include <stdint.h>
+#include <errno.h>
 #include "cb_base.hp"
 
 #define CB_EXIT_OK 0
@@ -53,7 +57,16 @@ typedef enum CbCommand {
     CB_CMD_UNKNOWN
 } CbCommand;
 
-typedef struct CbCliOptions {
+/* ---- module-private parse helpers (implemented in cb_cli_parse.cp) ---- */
+void cli_err(CbBuf *err, const char *fmt, ...);
+int cli_parse_long(const char *s, long lo, long hi, long *out);
+int cli_parse_float(const char *s, float lo, float hi, float *out);
+int cli_set_number(const char *name, const char *val, long lo, long hi, int *dst, CbBuf *err);
+int cli_parse_viewport(const char *val, int *w, int *h);
+uint32_t cb_cli_command_from_name(const char *name);
+
+/* Command line option state: fields plus grammar initialisation and parse. */
+class CbCliOptions {
     uint32_t command;       /* CbCommand */
     const char *urls[CB_CLI_MAX_URLS];
     uint32_t url_count;
@@ -114,7 +127,439 @@ typedef struct CbCliOptions {
     int timings;          /* --timings */
     int sync;
     int stdout_tty;
-} CbCliOptions;
+
+    void init() {
+        static const CbCliOptions zero_opts = {0};
+        if (!self) return;
+        *self = zero_opts;
+        self->command = CB_CMD_NONE;
+        self->width = 1280;
+        self->height = 720;
+        self->scale = 1.0f;
+        self->quality = 80;
+        self->timeout_ms = 30000;
+        self->clock_ms = 0;
+        self->concurrency = 4;
+        self->url_count = 0;
+    }
+
+    int add_url(const char *url, CbBuf *err) {
+        if (self->url_count >= CB_CLI_MAX_URLS) {
+            cli_err(err, "too many URLs (max %d)", CB_CLI_MAX_URLS);
+            return -1;
+        }
+        self->urls[self->url_count++] = url;
+        return 0;
+    }
+
+    int parse(int argc, char **argv, CbBuf *err) {
+        int i;
+        int positional = 0;
+        int saw_viewport = 0, saw_width = 0, saw_height = 0;
+        uint32_t cmd;
+        const char *first;
+
+        self->init();
+        if (err) err->clear();
+        if (argc <= 0) return CB_EXIT_OK;
+
+        first = argv[0];
+        if (strcmp(first, "--help") == 0 || strcmp(first, "-h") == 0) {
+            self->command = CB_CMD_HELP;
+            return CB_EXIT_OK;
+        }
+        if (strcmp(first, "--version") == 0 || strcmp(first, "-V") == 0) {
+            self->command = CB_CMD_VERSION;
+            return CB_EXIT_OK;
+        }
+        if (strcmp(first, "--selftest") == 0) {
+            self->command = CB_CMD_SELFTEST;
+            return CB_EXIT_OK;
+        }
+        if (first[0] == '-') {
+            cli_err(err, "unknown command: %s (see --help)", first);
+            return CB_EXIT_USAGE;
+        }
+        cmd = cb_cli_command_from_name(first);
+        if (cmd == CB_CMD_UNKNOWN) {
+            cli_err(err, "unknown command: %s (see --help)", first);
+            return CB_EXIT_USAGE;
+        }
+        self->command = cmd;
+        i = 1;
+        while (i < argc) {
+            const char *a = argv[i];
+            if (positional) {
+                if (self->add_url(a, err) != 0) return CB_EXIT_USAGE;
+                i++;
+                continue;
+            }
+            if (strcmp(a, "--") == 0) {
+                positional = 1;
+                i++;
+                continue;
+            }
+            if (a[0] == '-' && a[1] == '-') {
+                const char *name = a + 2;
+                const char *eq = strchr(name, '=');
+                char namebuf[64];
+                size_t nlen = eq ? (size_t)(eq - name) : strlen(name);
+                const char *val = eq ? eq + 1 : NULL;
+                int is_flag = 0;
+
+                if (nlen >= sizeof(namebuf)) {
+                    cli_err(err, "unexpected argument '%s' found", a);
+                    return CB_EXIT_USAGE;
+                }
+                memcpy(namebuf, name, nlen);
+                namebuf[nlen] = '\0';
+
+#define CLI_TAKE_VALUE()                                                                     \
+    do {                                                                                     \
+        if (!val) {                                                                          \
+            if (i + 1 >= argc) {                                                             \
+                cli_err(err, "option '--%s' needs a value", namebuf);                        \
+                return CB_EXIT_USAGE;                                                        \
+            }                                                                                \
+            val = argv[++i];                                                                 \
+        }                                                                                    \
+    } while (0)
+
+#define CLI_NO_VALUE()                                                                       \
+    do {                                                                                     \
+        if (val) {                                                                           \
+            cli_err(err, "option '--%s' does not take a value", namebuf);                    \
+            return CB_EXIT_USAGE;                                                            \
+        }                                                                                    \
+    } while (0)
+
+                if (strcmp(namebuf, "help") == 0) {
+                    self->command = CB_CMD_HELP;
+                    return CB_EXIT_OK;
+                }
+                if (strcmp(namebuf, "version") == 0) {
+                    self->command = CB_CMD_VERSION;
+                    return CB_EXIT_OK;
+                }
+                if (strcmp(namebuf, "selftest") == 0) {
+                    CLI_NO_VALUE();
+                    self->command = CB_CMD_SELFTEST;
+                    i++;
+                    continue;
+                }
+                if (strcmp(namebuf, "json") == 0) {
+                    CLI_NO_VALUE();
+                    self->json = 1;
+                } else if (strcmp(namebuf, "timings") == 0) {
+                    CLI_NO_VALUE();
+                    self->timings = 1;
+                } else if (strcmp(namebuf, "sync") == 0) {
+                    CLI_NO_VALUE();
+                    self->sync = 1;
+                } else if (strcmp(namebuf, "landscape") == 0) {
+                    CLI_NO_VALUE();
+                    self->landscape = 1;
+                } else if (strcmp(namebuf, "print-background") == 0) {
+                    CLI_NO_VALUE();
+                    self->print_background = 1;
+                } else if (strcmp(namebuf, "header-footer") == 0) {
+                    CLI_NO_VALUE();
+                    self->header_footer = 1;
+                } else if (strcmp(namebuf, "full-page") == 0) {
+                    CLI_NO_VALUE();
+                    self->full_page = 1;
+                } else if (strcmp(namebuf, "transparent") == 0) {
+                    CLI_NO_VALUE();
+                    self->transparent = 1;
+                } else if (strcmp(namebuf, "no-links") == 0) {
+                    CLI_NO_VALUE();
+                    self->no_links = 1;
+                } else if (strcmp(namebuf, "no-images") == 0) {
+                    CLI_NO_VALUE();
+                    self->no_images = 1;
+                } else if (strcmp(namebuf, "prefer-markdown") == 0) {
+                    CLI_NO_VALUE();
+                    self->prefer_markdown = 1;
+                } else if (strcmp(namebuf, "main-only") == 0) {
+                    CLI_NO_VALUE();
+                    self->main_only = 1;
+                } else if (strcmp(namebuf, "insecure") == 0) {
+                    CLI_NO_VALUE();
+                    self->insecure = 1;
+                } else if (strcmp(namebuf, "no-javascript") == 0 || strcmp(namebuf, "no-js") == 0) {
+                    CLI_NO_VALUE();
+                    self->no_javascript = 1;
+                } else if (strcmp(namebuf, "dark") == 0) {
+                    CLI_NO_VALUE();
+                    self->dark = 1;
+                } else if (strcmp(namebuf, "output") == 0) {
+                    CLI_TAKE_VALUE();
+                    self->output = val;
+                } else if (strcmp(namebuf, "concurrency") == 0) {
+                    CLI_TAKE_VALUE();
+                    if (cli_set_number("concurrency", val, 1, 64, &self->concurrency, err) != 0)
+                        return CB_EXIT_USAGE;
+                } else if (strcmp(namebuf, "html") == 0) {
+                    CLI_TAKE_VALUE();
+                    self->html = val;
+                } else if (strcmp(namebuf, "viewport") == 0) {
+                    CLI_TAKE_VALUE();
+                    if (saw_width || saw_height) {
+                        cli_err(err, "choose --viewport or --width and --height");
+                        return CB_EXIT_USAGE;
+                    }
+                    if (cli_parse_viewport(val, &self->width, &self->height) != 0) {
+                        cli_err(err, "write --viewport as WIDTHxHEIGHT");
+                        return CB_EXIT_USAGE;
+                    }
+                    saw_viewport = 1;
+                } else if (strcmp(namebuf, "width") == 0) {
+                    CLI_TAKE_VALUE();
+                    if (saw_viewport) {
+                        cli_err(err, "choose --viewport or --width and --height");
+                        return CB_EXIT_USAGE;
+                    }
+                    if (cli_set_number("width", val, 1, 65535, &self->width, err) != 0)
+                        return CB_EXIT_USAGE;
+                    saw_width = 1;
+                } else if (strcmp(namebuf, "height") == 0) {
+                    CLI_TAKE_VALUE();
+                    if (saw_viewport) {
+                        cli_err(err, "choose --viewport or --width and --height");
+                        return CB_EXIT_USAGE;
+                    }
+                    if (cli_set_number("height", val, 1, 65535, &self->height, err) != 0)
+                        return CB_EXIT_USAGE;
+                    saw_height = 1;
+                } else if (strcmp(namebuf, "scale") == 0) {
+                    CLI_TAKE_VALUE();
+                    if (cli_parse_float(val, 0.1f, 8.0f, &self->scale) != 0) {
+                        cli_err(err, "invalid value '%s' for --scale (expected 0.1..8)", val ? val : "");
+                        return CB_EXIT_USAGE;
+                    }
+                } else if (strcmp(namebuf, "paper") == 0) {
+                    CLI_TAKE_VALUE();
+                    self->paper = val;
+                } else if (strcmp(namebuf, "margin") == 0) {
+                    CLI_TAKE_VALUE();
+                    self->margin = val;
+                } else if (strcmp(namebuf, "page-ranges") == 0) {
+                    CLI_TAKE_VALUE();
+                    self->page_ranges = val;
+                } else if (strcmp(namebuf, "selector") == 0) {
+                    CLI_TAKE_VALUE();
+                    self->selector = val;
+                } else if (strcmp(namebuf, "format") == 0) {
+                    CLI_TAKE_VALUE();
+                    self->format = val;
+                } else if (strcmp(namebuf, "fixed-font") == 0) {
+                    CLI_TAKE_VALUE();
+                    self->fixed_font = val;
+                } else if (strcmp(namebuf, "text-aa") == 0) {
+                    CLI_TAKE_VALUE();
+                    self->text_aa = val;
+                } else if (strcmp(namebuf, "quality") == 0) {
+                    CLI_TAKE_VALUE();
+                    if (cli_set_number("quality", val, 1, 100, &self->quality, err) != 0)
+                        return CB_EXIT_USAGE;
+                } else if (strcmp(namebuf, "animations") == 0) {
+                    CLI_TAKE_VALUE();
+                    self->animations = val;
+                } else if (strcmp(namebuf, "wait-until") == 0) {
+                    CLI_TAKE_VALUE();
+                    self->wait_until = val;
+                } else if (strcmp(namebuf, "wait-for") == 0 || strcmp(namebuf, "wait-selector") == 0) {
+                    CLI_TAKE_VALUE();
+                    self->wait_for = val;
+                } else if (strcmp(namebuf, "wait-function") == 0) {
+                    CLI_TAKE_VALUE();
+                    self->wait_function = val;
+                } else if (strcmp(namebuf, "delay-ms") == 0) {
+                    CLI_TAKE_VALUE();
+                    if (cli_set_number("delay-ms", val, 0, 600000, &self->delay_ms, err) != 0)
+                        return CB_EXIT_USAGE;
+                } else if (strcmp(namebuf, "advance-ms") == 0) {
+                    CLI_TAKE_VALUE();
+                    if (cli_set_number("advance-ms", val, 0, 600000, &self->advance_ms, err) != 0)
+                        return CB_EXIT_USAGE;
+                } else if (strcmp(namebuf, "settle-ms") == 0) {
+                    CLI_TAKE_VALUE();
+                    if (cli_set_number("settle-ms", val, 0, 600000, &self->settle_ms, err) != 0)
+                        return CB_EXIT_USAGE;
+                } else if (strcmp(namebuf, "timeout") == 0 || strcmp(namebuf, "timeout-ms") == 0) {
+                    CLI_TAKE_VALUE();
+                    if (cli_set_number("timeout", val, 1, 3600000, &self->timeout_ms, err) != 0)
+                        return CB_EXIT_USAGE;
+                } else if (strcmp(namebuf, "header") == 0) {
+                    CLI_TAKE_VALUE();
+                    if (self->header_count >= CB_CLI_MAX_HEADERS) {
+                        cli_err(err, "too many headers (max %d)", CB_CLI_MAX_HEADERS);
+                        return CB_EXIT_USAGE;
+                    }
+                    self->headers[self->header_count++] = val;
+                } else if (strcmp(namebuf, "cookie") == 0) {
+                    CLI_TAKE_VALUE();
+                    if (self->cookie_count >= CB_CLI_MAX_COOKIES) {
+                        cli_err(err, "too many cookies (max %d)", CB_CLI_MAX_COOKIES);
+                        return CB_EXIT_USAGE;
+                    }
+                    self->cookies[self->cookie_count++] = val;
+                } else if (strcmp(namebuf, "cookie-file") == 0) {
+                    CLI_TAKE_VALUE();
+                    self->cookie_file = val;
+                } else if (strcmp(namebuf, "cookie-jar") == 0) {
+                    CLI_TAKE_VALUE();
+                    self->cookie_jar = val;
+                } else if (strcmp(namebuf, "user-agent") == 0) {
+                    CLI_TAKE_VALUE();
+                    self->user_agent = val;
+                } else if (strcmp(namebuf, "language") == 0) {
+                    CLI_TAKE_VALUE();
+                    self->language = val;
+                } else if (strcmp(namebuf, "proxy") == 0) {
+                    CLI_TAKE_VALUE();
+                    self->proxy = val;
+                } else if (strcmp(namebuf, "no-proxy") == 0) {
+                    CLI_TAKE_VALUE();
+                    self->no_proxy = val;
+                } else if (strcmp(namebuf, "block") == 0) {
+                    CLI_TAKE_VALUE();
+                    if (self->block_count >= 16) {
+                        cli_err(err, "too many --block values (max 16)");
+                        return CB_EXIT_USAGE;
+                    }
+                    self->block[self->block_count++] = val;
+                } else if (strcmp(namebuf, "script") == 0) {
+                    CLI_TAKE_VALUE();
+                    self->script = val;
+                } else if (strcmp(namebuf, "spec") == 0) {
+                    CLI_TAKE_VALUE();
+                    self->spec = val;
+                } else if (strcmp(namebuf, "actions") == 0) {
+                    CLI_TAKE_VALUE();
+                    self->actions = val;
+                } else if (strcmp(namebuf, "outputs") == 0) {
+                    CLI_TAKE_VALUE();
+                    self->outputs = val;
+                } else if (strcmp(namebuf, "clock-ms") == 0) {
+                    long long v = 0;
+                    char * CPLUS_NULLABLE endp = NULL;
+                    CLI_TAKE_VALUE();
+                    errno = 0;
+                    v = strtoll(val ? val : "", &endp, 10);
+                    if (!val || endp == val || *endp != '\0' || errno == ERANGE || v < 0) {
+                        cli_err(err, "invalid value '%s' for --clock-ms", val ? val : "");
+                        return CB_EXIT_USAGE;
+                    }
+                    self->clock_ms = (int64_t)v;
+                } else if (strcmp(namebuf, "seed") == 0) {
+                    CLI_TAKE_VALUE();
+                    self->seed = val;
+                } else if (strcmp(namebuf, "timezone") == 0) {
+                    CLI_TAKE_VALUE();
+                    self->timezone = val;
+                } else {
+                    cli_err(err, "unexpected argument '%s' found", a);
+                    return CB_EXIT_USAGE;
+                }
+                (void)is_flag;
+                i++;
+                continue;
+#undef CLI_TAKE_VALUE
+#undef CLI_NO_VALUE
+            }
+            if (a[0] == '-' && a[1] != '\0') {
+                char c = a[1];
+                const char *val = a[2] ? a + 2 : NULL;
+                if (c == 'h') {
+                    self->command = CB_CMD_HELP;
+                    return CB_EXIT_OK;
+                }
+                if (c == 'V') {
+                    self->command = CB_CMD_VERSION;
+                    return CB_EXIT_OK;
+                }
+                if (c == 'o' || c == 'j' || c == 'H' || c == 'b' || c == 'A') {
+                    if (!val) {
+                        if (i + 1 >= argc) {
+                            cli_err(err, "option '-%c' needs a value", c);
+                            return CB_EXIT_USAGE;
+                        }
+                        val = argv[++i];
+                    }
+                    if (c == 'o') {
+                        self->output = val;
+                    } else if (c == 'j') {
+                        if (cli_set_number("concurrency", val, 1, 64, &self->concurrency, err) != 0)
+                            return CB_EXIT_USAGE;
+                    } else if (c == 'H') {
+                        if (self->header_count >= CB_CLI_MAX_HEADERS) {
+                            cli_err(err, "too many headers (max %d)", CB_CLI_MAX_HEADERS);
+                            return CB_EXIT_USAGE;
+                        }
+                        self->headers[self->header_count++] = val;
+                    } else if (c == 'b') {
+                        if (self->cookie_count >= CB_CLI_MAX_COOKIES) {
+                            cli_err(err, "too many cookies (max %d)", CB_CLI_MAX_COOKIES);
+                            return CB_EXIT_USAGE;
+                        }
+                        self->cookies[self->cookie_count++] = val;
+                    } else if (c == 'A') {
+                        self->user_agent = val;
+                    }
+                    i++;
+                    continue;
+                }
+                cli_err(err, "unexpected argument '%s' found", a);
+                return CB_EXIT_USAGE;
+            }
+            if (self->add_url(a, err) != 0) return CB_EXIT_USAGE;
+            i++;
+        }
+
+        /* Positional spec/script fallbacks mirroring upstream operand handling. */
+        if (self->command == CB_CMD_EXTRACT && !self->spec && self->url_count >= 2) {
+            self->spec = self->urls[--self->url_count];
+        }
+        if (self->command == CB_CMD_EVAL && !self->script && self->url_count >= 2) {
+            self->script = self->urls[--self->url_count];
+        }
+
+        if (self->url_count > 1 && self->output && strcmp(self->output, "-") != 0 &&
+            strstr(self->output, "{n}") == NULL) {
+            cli_err(err, "use {n} in --output for multiple URLs");
+            return CB_EXIT_USAGE;
+        }
+
+        if (self->cookie_jar) {
+            const char *jar = self->cookie_jar;
+            int conflict = (jar[0] == '\0' || strcmp(jar, "-") == 0 || self->url_count > 1);
+            if (!conflict && self->output && strcmp(self->output, "-") != 0) {
+                char resolved[1024];
+                const char *tmpl = self->output;
+                const char *pn = strstr(tmpl, "{n}");
+                if (pn) {
+                    size_t pre = (size_t)(pn - tmpl);
+                    size_t post = strlen(pn + 3);
+                    if (pre + 1 + post < sizeof(resolved)) {
+                        memcpy(resolved, tmpl, pre);
+                        resolved[pre] = '1';
+                        memcpy(resolved + pre + 1, pn + 3, post + 1);
+                        if (strcmp(resolved, jar) == 0) conflict = 1;
+                    }
+                } else if (strcmp(tmpl, jar) == 0) {
+                    conflict = 1;
+                }
+            }
+            if (conflict) {
+                cli_err(err, "use a separate cookie jar path with one URL");
+                return CB_EXIT_USAGE;
+            }
+        }
+
+        return CB_EXIT_OK;
+    }
+};
 
 /* Usage text and help/version strings (owned by src/cli). */
 const char *cb_cli_help(void);

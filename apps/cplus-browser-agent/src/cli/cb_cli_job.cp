@@ -23,28 +23,7 @@
 #include "../include/cb_extract.hp"
 #include "../include/cb_net.hp"
 #include "../include/cb_cli.hp"
-
-#define CB_MAX_TIMINGS 16
-
-typedef struct CbStageTiming {
-    const char *stage;
-    long long us;
-} CbStageTiming;
-
-typedef struct CbJobOut {
-    CbBuf body;
-    char content_type[96];
-    char url[2048];
-    char title[512];
-    int status;
-    uint32_t width;
-    uint32_t height;
-    int fail_exit;
-    char fail_code[32];
-    char message[512];
-    CbStageTiming timings[CB_MAX_TIMINGS];
-    int timing_count;
-} CbJobOut;
+#include "cb_cli_job_internal.hp"
 
 static long long cli_now_us(void) {
     struct timespec ts;
@@ -52,33 +31,11 @@ static long long cli_now_us(void) {
     return (long long)ts.tv_sec * 1000000LL + (long long)ts.tv_nsec / 1000LL;
 }
 
-static void job_timing(CbJobOut *out, const char *stage, long long us) {
-    if (out->timing_count >= CB_MAX_TIMINGS) return;
-    out->timings[out->timing_count].stage = stage;
-    out->timings[out->timing_count].us = us;
-    out->timing_count++;
-}
 
-static void job_init(CbJobOut *out) {
-    static const CbJobOut zero_job = {0};
-    *out = zero_job;
-    out->body.init();
-}
 
-static void job_drop(CbJobOut *out) {
-    out->body.drop();
-}
 
-static void job_fail(CbJobOut *out, int exit_code, const char *code, const char *fmt, ...) {
-    va_list ap;
-    out->fail_exit = exit_code;
-    snprintf(out->fail_code, sizeof(out->fail_code), "%s", code ? code : "internal");
-    va_start(ap, fmt);
-    vsnprintf(out->message, sizeof(out->message), fmt, ap);
-    va_end(ap);
-}
 
-static int cli_str_starts(const char *s, const char *prefix) {
+int cli_str_starts(const char *s, const char *prefix) {
     return s && strncmp(s, prefix, strlen(prefix)) == 0;
 }
 
@@ -93,7 +50,7 @@ static int cli_str_ends_ci(const char *s, const char *suffix) {
 
 static const char *CLI_B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-static void cli_b64_encode(CbBuf *out, const unsigned char *data, size_t len) {
+void cli_b64_encode(CbBuf *out, const unsigned char *data, size_t len) {
     size_t i = 0;
     while (i + 2 < len) {
         unsigned v = ((unsigned)data[i] << 16) | ((unsigned)data[i + 1] << 8) | (unsigned)data[i + 2];
@@ -113,66 +70,11 @@ static void cli_b64_encode(CbBuf *out, const unsigned char *data, size_t len) {
     }
 }
 
-static void cli_json_str(CbBuf *b, const char *s) {
+void cli_json_str(CbBuf *b, const char *s) {
     b->append_json_string(s ? s : "", s ? strlen(s) : 0);
 }
 
-static void cli_build_envelope(const CbJobOut *out, const char *request_id, CbBuf *env) {
-    char num[64];
-    int i;
-    int is_json = cli_str_starts(out->content_type, "application/json");
-    int is_text = cli_str_starts(out->content_type, "text/");
-    env->clear();
-    env->puts("{\"url\":");
-    cli_json_str(env, out->url);
-    snprintf(num, sizeof(num), ",\"status\":%d", out->status);
-    env->puts(num);
-    env->puts(",\"title\":");
-    cli_json_str(env, out->title);
-    env->puts(",\"content_type\":");
-    cli_json_str(env, out->content_type);
-    if (out->width > 0) {
-        snprintf(num, sizeof(num), ",\"width\":%u,\"height\":%u", (unsigned)out->width,
-                 (unsigned)out->height);
-        env->puts(num);
-    }
-    if (is_json && out->body.length() > 0) {
-        env->puts(",\"data\":");
-        env->append(out->body.cstr(), out->body.length());
-    } else if (is_text) {
-        env->puts(",\"content\":");
-        cli_json_str(env, out->body.cstr());
-    } else {
-        env->puts(",\"base64\":\"");
-        cli_b64_encode(env, (const unsigned char *)out->body.cstr(), out->body.length());
-        env->puts("\"");
-    }
-    env->puts(",\"notes\":[]");
-    if (out->timing_count > 0) {
-        env->puts(",\"timings\":{");
-        for (i = 0; i < out->timing_count; i++) {
-            if (i > 0) env->putc(',');
-            cli_json_str(env, out->timings[i].stage);
-            snprintf(num, sizeof(num), ":%lld", out->timings[i].us);
-            env->puts(num);
-        }
-        env->putc('}');
-    }
-    env->puts(",\"request_id\":");
-    cli_json_str(env, request_id);
-    env->puts("}\n");
-}
 
-static void cli_build_error_envelope(const CbJobOut *out, const char *request_id, CbBuf *env) {
-    env->clear();
-    env->puts("{\"error\":{\"code\":");
-    cli_json_str(env, out->fail_code);
-    env->puts(",\"message\":");
-    cli_json_str(env, out->message);
-    env->puts("},\"request_id\":");
-    cli_json_str(env, request_id);
-    env->puts("}\n");
-}
 
 static int cli_write_stdout(const char *data, size_t len) {
     if (len == 0) return 0;
@@ -388,12 +290,12 @@ static void job_run(const CbCliOptions *opts, const char *url_in, CbCookieJar *j
     long long t_fetch;
     CbNetError netrc = CB_NET_OK;
 
-    job_init(out);
+    out->init();
     raw.init();
     envbuf.init();
 
     if (!cli_command_supported(opts->command)) {
-        job_fail(out, 1, "wave1_pending",
+        out->fail(1, "wave1_pending",
                  "'%s' is not implemented yet (Wave 1 module missing from this build: %s; see "
                  "docs/plans/blood-browser-port.md)",
                  cb_cli_command_name(opts->command), cli_command_needs(opts->command));
@@ -432,7 +334,7 @@ static void job_run(const CbCliOptions *opts, const char *url_in, CbCookieJar *j
         if (netrc != CB_NET_OK) {
             char msg[512];
             snprintf(msg, sizeof(msg), "%s", err[0] ? err : "fetch failed");
-            job_fail(out, cli_net_error_exit(netrc), cli_net_error_code(netrc), "%s", msg);
+            out->fail(cli_net_error_exit(netrc), cli_net_error_code(netrc), "%s", msg);
             cb_http_response_drop(&resp);
             return;
         }
@@ -455,15 +357,15 @@ static void job_run(const CbCliOptions *opts, const char *url_in, CbCookieJar *j
         uint32_t root = CB_NODE_NONE;
         int root_failed = 0;
         if (dom.init() != 0) {
-            job_fail(out, CB_EXIT_LOAD, "internal", "out of memory parsing document");
+            out->fail(CB_EXIT_LOAD, "internal", "out of memory parsing document");
             return;
         }
         job_parse_dom(&dom, &raw, final_url);
-        job_timing(out, "fetch", t_fetch);
+        out->timing("fetch", t_fetch);
         {
             long long t_parse0 = cli_now_us();
             job_extract_title(&dom, out->title, sizeof(out->title));
-            job_timing(out, "parse", cli_now_us() - t_parse0);
+            out->timing("parse", cli_now_us() - t_parse0);
         }
         root = dom.root;
         if (opts->selector) {
@@ -476,7 +378,7 @@ static void job_run(const CbCliOptions *opts, const char *url_in, CbCookieJar *j
                 root = cb_css_select_first(&dom, dom.root, opts->selector);
 #endif
                 if (root == CB_NODE_NONE) {
-                    job_fail(out, CB_EXIT_RENDER, "no_such_element", "nothing matches %s", opts->selector);
+                    out->fail(CB_EXIT_RENDER, "no_such_element", "nothing matches %s", opts->selector);
                     root_failed = 1;
                 }
             }
@@ -486,7 +388,7 @@ static void job_run(const CbCliOptions *opts, const char *url_in, CbCookieJar *j
             if (opts->command == CB_CMD_HTML) {
                 cb_html_serialize(&dom, dom.root, &out->body);
                 snprintf(out->content_type, sizeof(out->content_type), "text/html; charset=utf-8");
-                job_timing(out, "extract", cli_now_us() - t_cmd0);
+                out->timing("extract", cli_now_us() - t_cmd0);
             } else {
 #ifdef CB_JOB_HAVE_EXTRACT
                 CbExtractOpts eopts;
@@ -500,40 +402,40 @@ static void job_run(const CbCliOptions *opts, const char *url_in, CbCookieJar *j
                 switch (opts->command) {
                     case CB_CMD_TEXT:
                         if (cb_extract_text(&dom, NULL, &eopts, &out->body) != 0)
-                            job_fail(out, CB_EXIT_RENDER, "internal", "text extraction failed");
+                            out->fail(CB_EXIT_RENDER, "internal", "text extraction failed");
                         snprintf(out->content_type, sizeof(out->content_type), "text/plain; charset=utf-8");
                         break;
                     case CB_CMD_LINKS:
                         if (cb_extract_links(&dom, NULL, &eopts, &out->body) != 0)
-                            job_fail(out, CB_EXIT_RENDER, "internal", "link extraction failed");
+                            out->fail(CB_EXIT_RENDER, "internal", "link extraction failed");
                         snprintf(out->content_type, sizeof(out->content_type), "application/json");
                         break;
                     case CB_CMD_METADATA:
                         if (cb_extract_metadata(&dom, &out->body) != 0)
-                            job_fail(out, CB_EXIT_RENDER, "internal", "metadata extraction failed");
+                            out->fail(CB_EXIT_RENDER, "internal", "metadata extraction failed");
                         snprintf(out->content_type, sizeof(out->content_type), "application/json");
                         break;
                     case CB_CMD_MARKDOWN:
                         if (cb_extract_markdown(&dom, NULL, &eopts, &out->body) != 0)
-                            job_fail(out, CB_EXIT_RENDER, "internal", "markdown extraction failed");
+                            out->fail(CB_EXIT_RENDER, "internal", "markdown extraction failed");
                         snprintf(out->content_type, sizeof(out->content_type), "text/markdown; charset=utf-8");
                         break;
                     case CB_CMD_EXTRACT:
                         if (!opts->spec || !opts->spec[0]) {
-                            job_fail(out, CB_EXIT_USAGE, "bad_request", "extract needs --spec JSON");
+                            out->fail(CB_EXIT_USAGE, "bad_request", "extract needs --spec JSON");
                         } else if (cb_extract_spec(&dom, NULL, opts->spec, &out->body) != 0) {
-                            job_fail(out, CB_EXIT_LOAD, "bad_request", "extraction specification failed");
+                            out->fail(CB_EXIT_LOAD, "bad_request", "extraction specification failed");
                         }
                         snprintf(out->content_type, sizeof(out->content_type), "application/json");
                         break;
                     case CB_CMD_TABLES: {
                         const char *fmt = opts->format ? opts->format : "json";
                         if (strcasecmp(fmt, "json") != 0 && strcasecmp(fmt, "csv") != 0) {
-                            job_fail(out, CB_EXIT_USAGE, "bad_request", "table format is csv or json");
+                            out->fail(CB_EXIT_USAGE, "bad_request", "table format is csv or json");
                         } else if (cb_extract_tables(&dom, NULL, &eopts,
                                                      strcasecmp(fmt, "csv") == 0 ? "csv" : "json",
                                                      &out->body) != 0) {
-                            job_fail(out, CB_EXIT_RENDER, "internal", "table extraction failed");
+                            out->fail(CB_EXIT_RENDER, "internal", "table extraction failed");
                         }
                         snprintf(out->content_type, sizeof(out->content_type), "%s",
                                  strcasecmp(fmt, "csv") == 0 ? "text/csv; charset=utf-8"
@@ -543,9 +445,9 @@ static void job_run(const CbCliOptions *opts, const char *url_in, CbCookieJar *j
                     default:
                         break;
                 }
-                job_timing(out, "extract", cli_now_us() - t_cmd0);
+                out->timing("extract", cli_now_us() - t_cmd0);
 #else
-                job_fail(out, 1, "wave1_pending",
+                out->fail(1, "wave1_pending",
                          "'%s' is not implemented yet (Wave 1 module missing from this build: "
                          "src/extract; see docs/plans/blood-browser-port.md)",
                          cb_cli_command_name(opts->command));
@@ -586,24 +488,24 @@ static void job_run(const CbCliOptions *opts, const char *url_in, CbCookieJar *j
                     }
                     if (cb_cascade_compute(styles, &dom, sheet_count ? sheets : NULL,
                                            sheet_count, &menv) != 0) {
-                        job_fail(out, CB_EXIT_RENDER, "internal", "style cascade failed");
+                        out->fail(CB_EXIT_RENDER, "internal", "style cascade failed");
                     }
                 }
                 if (out->fail_exit == 0 &&
                     cb_layout_compute(&layout, &dom, styles, &vp, &fonts, NULL, NULL) != 0) {
-                    job_fail(out, CB_EXIT_RENDER, "internal", "layout failed");
+                    out->fail(CB_EXIT_RENDER, "internal", "layout failed");
                 }
                 if (out->fail_exit == 0) {
                     cb_paint_opts_default(&popts);
                     memset(&canvas, 0, sizeof(canvas));
                     if (cb_paint_render_page(&canvas, &layout, &dom, styles, &fonts, &popts,
                                              opts->full_page, &out_h) != 0) {
-                        job_fail(out, CB_EXIT_RENDER, "internal", "paint failed");
+                        out->fail(CB_EXIT_RENDER, "internal", "paint failed");
                     } else {
                         int erc = jpeg ? cb_image_encode_jpeg(&canvas, opts->quality, &out->body)
                                        : cb_image_encode_png(&canvas, &out->body);
                         if (erc != 0) {
-                            job_fail(out, CB_EXIT_RENDER, "internal", "image encode failed");
+                            out->fail(CB_EXIT_RENDER, "internal", "image encode failed");
                         } else {
                             out->width = canvas.width;
                             out->height = canvas.height;
@@ -617,19 +519,19 @@ static void job_run(const CbCliOptions *opts, const char *url_in, CbCookieJar *j
                 if (styles) cb_style_table_destroy(styles);
                 cb_layout_drop(&layout);
                 cb_font_db_drop(&fonts);
-                job_timing(out, "render", cli_now_us() - t_render0);
+                out->timing("render", cli_now_us() - t_render0);
             }
 #endif
         }
     }
 #else
-    job_fail(out, 1, "wave1_pending",
+    out->fail(1, "wave1_pending",
              "'%s' is not implemented yet (Wave 1 module missing from this build: %s; see "
              "docs/plans/blood-browser-port.md)",
              cb_cli_command_name(opts->command), cli_command_needs(opts->command));
 #endif
 
-    job_timing(out, "total", cli_now_us() - t0);
+    out->timing("total", cli_now_us() - t0);
 }
 
 int cb_cli_run_jobs(const CbCliOptions *opts) {
@@ -697,7 +599,7 @@ int cb_cli_run_jobs(const CbCliOptions *opts) {
             fprintf(stderr, "cplus-browser-agent: page %d: %s: %s\n", job_index, out.fail_code,
                     out.message);
             if (json_mode) {
-                cli_build_error_envelope(&out, req_id, &env);
+                out.build_error_envelope(req_id, &env);
                 if (opts->output && strcmp(opts->output, "-") != 0) {
                     char path[1024];
                     cli_resolve_output_path(opts->output, job_index, path, sizeof(path));
@@ -714,12 +616,13 @@ int cb_cli_run_jobs(const CbCliOptions *opts) {
             const char *data;
             size_t len;
             if (json_mode) {
-                cli_build_envelope(&out, req_id, &env);
+                out.build_envelope(req_id, &env);
                 data = env.cstr();
                 len = env.length();
             } else {
-                data = out.body.cstr();
-                len = out.body.length();
+                CbBuf *ob = &out.body;
+                data = ob->cstr();
+                len = ob->length();
             }
             if (opts->output && strcmp(opts->output, "-") != 0) {
                 char path[1024];
@@ -734,7 +637,6 @@ int cb_cli_run_jobs(const CbCliOptions *opts) {
             }
         }
         if (code > max_exit) max_exit = code;
-        job_drop(&out);
     }
 
     if (opts->cookie_jar && opts->url_count <= 1 && max_exit == CB_EXIT_OK) {

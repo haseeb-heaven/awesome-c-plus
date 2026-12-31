@@ -1,0 +1,462 @@
+/* cb_net_conn.hp — module-private HTTP connection state for cb_net_http.cp.
+ *
+ * NetConn owns one request's socket, TLS state and read buffer; every
+ * operation (open, TLS handshake, write, buffered line/body reads, close)
+ * is a method on the class. Included only by src/net/cb_net_http.cp, which
+ * pulls in the POSIX and OpenSSL headers first.
+ */
+#ifndef CB_NET_CONN_HP
+#define CB_NET_CONN_HP
+
+class NetConn {
+    int fd;
+    SSL_CTX *ctx;
+    SSL *ssl;
+    unsigned char rbuf[16384];
+    size_t rpos;
+    size_t rlen;
+    int eof;
+
+    void reset() {
+        if (!self) return;
+        memset(self, 0, sizeof(*self));
+        self->fd = -1;
+    }
+
+    void close_conn() {
+        if (!self) return;
+        if (self->ssl) {
+            SSL_shutdown(self->ssl);
+            SSL_free(self->ssl);
+            self->ssl = NULL;
+        }
+        if (self->ctx) {
+            SSL_CTX_free(self->ctx);
+            self->ctx = NULL;
+        }
+        if (self->fd >= 0) {
+            close(self->fd);
+            self->fd = -1;
+        }
+        self->rpos = 0;
+        self->rlen = 0;
+        self->eof = 0;
+    }
+
+    void drop() {
+        self->close_conn();
+    }
+
+    CbNetError write_all(const void *data, size_t len, double deadline) {
+        const unsigned char *p = (const unsigned char *)data;
+        size_t off = 0;
+        while (off < len) {
+            if (self->ssl) {
+                size_t chunk = len - off;
+                int n;
+                if (chunk > (1u << 20)) chunk = (1u << 20);
+                n = SSL_write(self->ssl, p + off, (int)chunk);
+                if (n > 0) {
+                    off += (size_t)n;
+                    continue;
+                }
+                {
+                    int e = SSL_get_error(self->ssl, n);
+                    if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) {
+                        int rc = fd_wait(self->fd, e == SSL_ERROR_WANT_WRITE, deadline);
+                        if (rc != 0) return rc == CB_NET_ERR_TIMEOUT ? CB_NET_ERR_TIMEOUT : CB_NET_ERR_SEND;
+                        continue;
+                    }
+                }
+                return CB_NET_ERR_SEND;
+            } else {
+                ssize_t n;
+#ifdef MSG_NOSIGNAL
+                n = send(self->fd, p + off, len - off, MSG_NOSIGNAL);
+#else
+                n = send(self->fd, p + off, len - off, 0);
+#endif
+                if (n > 0) {
+                    off += (size_t)n;
+                    continue;
+                }
+                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    int rc = fd_wait(self->fd, 1, deadline);
+                    if (rc != 0) return rc == CB_NET_ERR_TIMEOUT ? CB_NET_ERR_TIMEOUT : CB_NET_ERR_SEND;
+                    continue;
+                }
+                if (n < 0 && errno == EINTR) continue;
+                return CB_NET_ERR_SEND;
+            }
+        }
+        return CB_NET_OK;
+    }
+
+    /* Returns 0 with buffered data, 1 on EOF, negative error code. */
+    int fill(double deadline) {
+        if (self->rpos < self->rlen) return 0;
+        if (self->eof) return 1;
+        self->rpos = 0;
+        self->rlen = 0;
+        for (;;) {
+            if (self->ssl) {
+                int n = SSL_read(self->ssl, self->rbuf, (int)sizeof(self->rbuf));
+                if (n > 0) {
+                    self->rlen = (size_t)n;
+                    return 0;
+                }
+                {
+                    int e = SSL_get_error(self->ssl, n);
+                    if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) {
+                        int rc = fd_wait(self->fd, e == SSL_ERROR_WANT_WRITE, deadline);
+                        if (rc != 0) return rc == CB_NET_ERR_TIMEOUT ? CB_NET_ERR_TIMEOUT : CB_NET_ERR_RECV;
+                        continue;
+                    }
+                    if (e == SSL_ERROR_ZERO_RETURN) {
+                        self->eof = 1;
+                        return 1;
+                    }
+                }
+                return CB_NET_ERR_RECV;
+            } else {
+                ssize_t n = recv(self->fd, self->rbuf, sizeof(self->rbuf), 0);
+                if (n > 0) {
+                    self->rlen = (size_t)n;
+                    return 0;
+                }
+                if (n == 0) {
+                    self->eof = 1;
+                    return 1;
+                }
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    int rc = fd_wait(self->fd, 0, deadline);
+                    if (rc != 0) return rc == CB_NET_ERR_TIMEOUT ? CB_NET_ERR_TIMEOUT : CB_NET_ERR_RECV;
+                    continue;
+                }
+                if (errno == EINTR) continue;
+                return CB_NET_ERR_RECV;
+            }
+        }
+    }
+
+    /* Read one line (without CR/LF). Returns 0 ok, 1 EOF with no data, <0 error. */
+    int read_line(CbBuf *line, double deadline) {
+        line->clear();
+        for (;;) {
+            int rc;
+            if (self->rpos >= self->rlen) {
+                rc = self->fill(deadline);
+                if (rc != 0) {
+                    if (rc == 1) return line->length() ? 0 : 1;
+                    return rc;
+                }
+            }
+            while (self->rpos < self->rlen) {
+                unsigned char ch = self->rbuf[self->rpos++];
+                if (ch == '\n') {
+                    size_t len = line->length();
+                    if (len > 0 && line->data[len - 1] == '\r') {
+                        line->len = len - 1;
+                        line->data[len - 1] = '\0';
+                    }
+                    return 0;
+                }
+                if (line->length() > 65536) return CB_NET_ERR_RECV;
+                if (line->putc((char)ch) != 0) return CB_NET_ERR_OOM;
+            }
+        }
+    }
+
+    CbNetError read_append(CbBuf *out, size_t count, double deadline) {
+        size_t got = 0;
+        while (got < count) {
+            int rc;
+            size_t avail, take;
+            if (self->rpos >= self->rlen) {
+                rc = self->fill(deadline);
+                if (rc != 0) return rc == 1 ? CB_NET_ERR_RECV : (CbNetError)rc;
+            }
+            avail = self->rlen - self->rpos;
+            take = avail < (count - got) ? avail : (count - got);
+            if (out->append((const char *)(self->rbuf + self->rpos), take) != 0) return CB_NET_ERR_OOM;
+            self->rpos += take;
+            got += take;
+        }
+        return CB_NET_OK;
+    }
+
+    CbNetError read_to_eof(CbBuf *out, double deadline) {
+        for (;;) {
+            int rc;
+            if (self->rpos >= self->rlen) {
+                rc = self->fill(deadline);
+                if (rc != 0) return rc == 1 ? CB_NET_OK : (CbNetError)rc;
+            }
+            if (self->rlen > self->rpos) {
+                if (out->append((const char *)(self->rbuf + self->rpos), self->rlen - self->rpos) != 0)
+                    return CB_NET_ERR_OOM;
+                self->rpos = self->rlen;
+            }
+        }
+    }
+
+    CbNetError tls_handshake(const char *host, int insecure, double deadline) {
+        SSL_CTX *ctx;
+        SSL *ssl;
+        if (!insecure) {
+            /* Try the system trust store once; older OpenSSL builds need this. */
+            SSL_CTX *probe_ctx = SSL_CTX_new(TLS_client_method());
+            if (probe_ctx) {
+                if (SSL_CTX_set_default_verify_paths(probe_ctx) != 1) {
+                    SSL_CTX_free(probe_ctx);
+                } else {
+                    SSL_CTX_free(probe_ctx);
+                }
+            }
+        }
+        ctx = SSL_CTX_new(TLS_client_method());
+        if (!ctx) return CB_NET_ERR_TLS;
+        SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+        if (!insecure) {
+            SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+            if (SSL_CTX_set_default_verify_paths(ctx) != 1) {
+                /* Continue: the handshake will fail verification with a clear error. */
+            }
+        } else {
+            SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
+        }
+        ssl = SSL_new(ctx);
+        if (!ssl) {
+            SSL_CTX_free(ctx);
+            return CB_NET_ERR_TLS;
+        }
+        SSL_set_fd(ssl, self->fd);
+        if (!net_is_ip_literal(host)) {
+            SSL_set_tlsext_host_name(ssl, host);
+            if (!insecure) SSL_set1_host(ssl, host);
+        } else if (!insecure) {
+            X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
+            X509_VERIFY_PARAM_set1_ip_asc(param, host);
+        }
+        for (;;) {
+            int n = SSL_connect(ssl);
+            if (n == 1) break;
+            {
+                int e = SSL_get_error(ssl, n);
+                if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) {
+                    int w = fd_wait(self->fd, e == SSL_ERROR_WANT_WRITE, deadline);
+                    if (w != 0) {
+                        SSL_free(ssl);
+                        SSL_CTX_free(ctx);
+                        return w == CB_NET_ERR_TIMEOUT ? CB_NET_ERR_TIMEOUT : CB_NET_ERR_TLS;
+                    }
+                    continue;
+                }
+            }
+            SSL_free(ssl);
+            SSL_CTX_free(ctx);
+            return CB_NET_ERR_TLS;
+        }
+        self->ctx = ctx;
+        self->ssl = ssl;
+        return CB_NET_OK;
+    }
+
+    CbNetError open(const CbUrl *u, const CbHttpOpts *opts, double deadline) {
+        struct addrinfo hints;
+        struct addrinfo * CPLUS_NULLABLE res = NULL;
+        struct addrinfo *ai;
+        char portstr[16];
+        int gai;
+        int fd = -1;
+        CbNetError last_err = CB_NET_ERR_CONNECT;
+
+        self->reset();
+        snprintf(portstr, sizeof(portstr), "%u", (unsigned)u->port);
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        gai = getaddrinfo(u->host, portstr, &hints, &res);
+        if (gai != 0 || !res) return CB_NET_ERR_DNS;
+
+        for (ai = res; ai; ai = ai->ai_next) {
+            int s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+            int rc;
+            int flags;
+            if (s < 0) continue;
+            flags = fcntl(s, F_GETFL, 0);
+            fcntl(s, F_SETFL, flags | O_NONBLOCK);
+#ifdef SO_NOSIGPIPE
+            {
+                int one = 1;
+                setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+            }
+#endif
+            rc = connect(s, ai->ai_addr, ai->ai_addrlen);
+            if (rc != 0 && errno != EINPROGRESS) {
+                close(s);
+                continue;
+            }
+            if (rc != 0) {
+                int w = fd_wait(s, 1, deadline);
+                if (w != 0) {
+                    close(s);
+                    if (w == CB_NET_ERR_TIMEOUT) {
+                        last_err = CB_NET_ERR_TIMEOUT;
+                        break;
+                    }
+                    continue;
+                }
+                {
+                    int soerr = 0;
+                    socklen_t sl = sizeof(soerr);
+                    getsockopt(s, SOL_SOCKET, SO_ERROR, &soerr, &sl);
+                    if (soerr != 0) {
+                        close(s);
+                        continue;
+                    }
+                }
+            }
+            fd = s;
+            break;
+        }
+        freeaddrinfo(res);
+        if (fd < 0) return last_err;
+        self->fd = fd;
+        self->rpos = 0;
+        self->rlen = 0;
+        self->eof = 0;
+        if (strcmp(u->scheme, "https") == 0) {
+            CbNetError rc = self->tls_handshake(u->host, opts->insecure, deadline);
+            if (rc != CB_NET_OK) {
+                self->close_conn();
+                return rc;
+            }
+        }
+        return CB_NET_OK;
+    }
+
+    CbNetError read_headers(CbHttpResponse *resp, int *out_status, double deadline) {
+        CbBuf line;
+        line.init();
+        for (;;) {
+            int rc = self->read_line(&line, deadline);
+            const char *s;
+            int status;
+            if (rc == 1) {
+                return CB_NET_ERR_HTTP;
+            }
+            if (rc != 0) {
+                return (CbNetError)rc;
+            }
+            s = line.cstr();
+            if (strncmp(s, "HTTP/", 5) != 0) {
+                return CB_NET_ERR_HTTP;
+            }
+            {
+                const char *sp = strchr(s, ' ');
+                if (!sp) {
+                    return CB_NET_ERR_HTTP;
+                }
+                status = atoi(sp + 1);
+                if (status < 100 || status > 999) {
+                    return CB_NET_ERR_HTTP;
+                }
+            }
+            resp->clear_headers();
+            for (;;) {
+                int rc2 = self->read_line(&line, deadline);
+                if (rc2 != 0) {
+                    return rc2 == 1 ? CB_NET_ERR_HTTP : (CbNetError)rc2;
+                }
+                if (line.length() == 0) break;
+                {
+                    const char *ls = line.cstr();
+                    const char *colon = strchr(ls, ':');
+                    if (colon) {
+                        const char *ns = ls;
+                        size_t nlen = (size_t)(colon - ls);
+                        const char *vs = colon + 1;
+                        size_t vlen = line.length() - (size_t)(vs - ls);
+                        while (nlen > 0 && (ns[nlen - 1] == ' ' || ns[nlen - 1] == '\t')) nlen--;
+                        while (vlen > 0 && (vs[0] == ' ' || vs[0] == '\t')) {
+                            vs++;
+                            vlen--;
+                        }
+                        while (vlen > 0 && (vs[vlen - 1] == ' ' || vs[vlen - 1] == '\t')) vlen--;
+                        if (resp->add_header(ns, nlen, vs, vlen) != 0) {
+                            return CB_NET_ERR_OOM;
+                        }
+                    }
+                }
+            }
+            if (status >= 100 && status < 200 && status != 101) {
+                /* Informational response: discard its headers and read the next
+                 * status line. */
+                continue;
+            }
+            *out_status = status;
+            return CB_NET_OK;
+        }
+    }
+
+    CbNetError read_chunked_body(CbBuf *body, double deadline) {
+        CbBuf line;
+        line.init();
+        for (;;) {
+            int rc = self->read_line(&line, deadline);
+            char * CPLUS_NULLABLE endp = NULL;
+            unsigned long long size;
+            if (rc != 0) {
+                return rc == 1 ? CB_NET_ERR_RECV : (CbNetError)rc;
+            }
+            size = strtoull(line.cstr(), &endp, 16);
+            if (endp == line.cstr()) {
+                return CB_NET_ERR_HTTP;
+            }
+            if (size == 0) {
+                /* Consume trailers until the empty line. */
+                for (;;) {
+                    int rt = self->read_line(&line, deadline);
+                    if (rt != 0) break;
+                    if (line.length() == 0) break;
+                }
+                break;
+            }
+            if (size > (unsigned long long)0x7fffffff) {
+                return CB_NET_ERR_HTTP;
+            }
+            {
+                CbNetError rr = self->read_append(body, (size_t)size, deadline);
+                if (rr != CB_NET_OK) {
+                    return rr;
+                }
+            }
+            /* trailing CRLF after the chunk payload */
+            rc = self->read_line(&line, deadline);
+            if (rc != 0) {
+                return rc == 1 ? CB_NET_OK : (CbNetError)rc;
+            }
+        }
+        return CB_NET_OK;
+    }
+
+    CbNetError read_body(const CbHttpResponse *resp, int status, CbBuf *body, double deadline) {
+        const char *te = cb_http_response_header(resp, "Transfer-Encoding");
+        const char *cl = cb_http_response_header(resp, "Content-Length");
+        body->clear();
+        if (status == 204 || status == 304 || (status >= 100 && status < 200)) return CB_NET_OK;
+        if (te && strcasestr(te, "chunked")) {
+            return self->read_chunked_body(body, deadline);
+        }
+        if (cl && cl[0]) {
+            long long want = strtoll(cl, NULL, 10);
+            if (want < 0) return CB_NET_ERR_HTTP;
+            if (want == 0) return CB_NET_OK;
+            return self->read_append(body, (size_t)want, deadline);
+        }
+        return self->read_to_eof(body, deadline);
+    }
+};
+
+#endif /* CB_NET_CONN_HP */

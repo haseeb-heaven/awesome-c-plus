@@ -1,0 +1,126 @@
+/* cb_cli_job_internal.hp — module-private per-job output state (CbJobOut)
+ * for the src/cli/ job pipeline in cb_cli_job.cp.
+ */
+#ifndef CB_CLI_JOB_INTERNAL_HP
+#define CB_CLI_JOB_INTERNAL_HP
+
+#include <stdio.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include "../include/cb_base.hp"
+
+#define CB_MAX_TIMINGS 16
+
+typedef struct CbStageTiming {
+    const char *stage;
+    long long us;
+} CbStageTiming;
+
+/* Helpers implemented in cb_cli_job.cp. */
+int cli_str_starts(const char *s, const char *prefix);
+void cli_b64_encode(CbBuf *out, const unsigned char *data, size_t len);
+void cli_json_str(CbBuf *b, const char *s);
+
+class CbJobOut {
+    CbBuf body;
+    char content_type[96];
+    char url[2048];
+    char title[512];
+    int status;
+    uint32_t width;
+    uint32_t height;
+    int fail_exit;
+    char fail_code[32];
+    char message[512];
+    CbStageTiming timings[CB_MAX_TIMINGS];
+    int timing_count;
+
+    void init() {
+        static const CbJobOut zero_job = {0};
+        CbBuf *b;
+        *self = zero_job;
+        b = &self->body;
+        b->init();
+    }
+
+    void drop() {
+        CbBuf *b = &self->body;
+        b->drop();
+    }
+
+    void timing(const char *stage, long long us) {
+        if (self->timing_count >= CB_MAX_TIMINGS) return;
+        self->timings[self->timing_count].stage = stage;
+        self->timings[self->timing_count].us = us;
+        self->timing_count++;
+    }
+
+    void fail(int exit_code, const char *code, const char *fmt, ...) {
+        va_list ap;
+        self->fail_exit = exit_code;
+        snprintf(self->fail_code, sizeof(self->fail_code), "%s", code ? code : "internal");
+        va_start(ap, fmt);
+        vsnprintf(self->message, sizeof(self->message), fmt, ap);
+        va_end(ap);
+    }
+
+    void build_envelope(const char *request_id, CbBuf *env) {
+        char num[64];
+        int i;
+        CbBuf *b = &self->body;
+        int is_json = cli_str_starts(self->content_type, "application/json");
+        int is_text = cli_str_starts(self->content_type, "text/");
+        env->clear();
+        env->puts("{\"url\":");
+        cli_json_str(env, self->url);
+        snprintf(num, sizeof(num), ",\"status\":%d", self->status);
+        env->puts(num);
+        env->puts(",\"title\":");
+        cli_json_str(env, self->title);
+        env->puts(",\"content_type\":");
+        cli_json_str(env, self->content_type);
+        if (self->width > 0) {
+            snprintf(num, sizeof(num), ",\"width\":%u,\"height\":%u", (unsigned)self->width,
+                     (unsigned)self->height);
+            env->puts(num);
+        }
+        if (is_json && b->length() > 0) {
+            env->puts(",\"data\":");
+            env->append(b->cstr(), b->length());
+        } else if (is_text) {
+            env->puts(",\"content\":");
+            cli_json_str(env, b->cstr());
+        } else {
+            env->puts(",\"base64\":\"");
+            cli_b64_encode(env, (const unsigned char *)b->cstr(), b->length());
+            env->puts("\"");
+        }
+        env->puts(",\"notes\":[]");
+        if (self->timing_count > 0) {
+            env->puts(",\"timings\":{");
+            for (i = 0; i < self->timing_count; i++) {
+                if (i > 0) env->putc(',');
+                cli_json_str(env, self->timings[i].stage);
+                snprintf(num, sizeof(num), ":%lld", self->timings[i].us);
+                env->puts(num);
+            }
+            env->putc('}');
+        }
+        env->puts(",\"request_id\":");
+        cli_json_str(env, request_id);
+        env->puts("}\n");
+    }
+
+    void build_error_envelope(const char *request_id, CbBuf *env) {
+        env->clear();
+        env->puts("{\"error\":{\"code\":");
+        cli_json_str(env, self->fail_code);
+        env->puts(",\"message\":");
+        cli_json_str(env, self->message);
+        env->puts("},\"request_id\":");
+        cli_json_str(env, request_id);
+        env->puts("}\n");
+    }
+};
+
+#endif /* CB_CLI_JOB_INTERNAL_HP */

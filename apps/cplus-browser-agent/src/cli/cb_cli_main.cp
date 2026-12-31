@@ -22,32 +22,7 @@
 #include "../include/cb_extract.hp"
 #include "../include/cb_net.hp"
 #include "../include/cb_cli.hp"
-
-typedef struct CbSelfState {
-    int passed;
-    int failed;
-} CbSelfState;
-
-static void cb_self_check(CbSelfState *st, int cond, const char *name) {
-    if (cond) {
-        st->passed++;
-    } else {
-        st->failed++;
-        fprintf(stderr, "selftest: FAIL %s\n", name);
-    }
-}
-
-static void cb_self_check_resolve(CbSelfState *st, const char *base, const char *href,
-                                  const char *expect, const char *name) {
-    CbUrl b;
-    CbBuf out;
-    CbNetError rc;
-    out.init();
-    rc = cb_url_parse(&b, base);
-    if (rc == CB_NET_OK) rc = cb_url_resolve(&b, href, &out);
-    cb_self_check(st, rc == CB_NET_OK && strcmp(out.cstr(), expect) == 0, name);
-    if (rc == CB_NET_OK) cb_url_drop(&b);
-}
+#include "cb_cli_main_internal.hp"
 
 static int cb_run_selftest(void) {
     CbSelfState st;
@@ -64,91 +39,91 @@ static int cb_run_selftest(void) {
     st.passed = 0;
     st.failed = 0;
 
-    cb_self_check(&st, strcmp(CB_NAME, "cplus-browser-agent") == 0, "name constant");
-    cb_self_check(&st, strncmp(CB_VERSION_BANNER, "cplus-browser-agent ", 20) == 0,
+    st.check(strcmp(CB_NAME, "cplus-browser-agent") == 0, "name constant");
+    st.check(strncmp(CB_VERSION_BANNER, "cplus-browser-agent ", 20) == 0,
                   "version banner");
 
-    cb_self_check(&st, arena.init(64) == 0, "arena init");
+    st.check(arena.init(64) == 0, "arena init");
     p1 = arena.alloc(3, 1);
     p2 = arena.alloc(8, 8);
-    cb_self_check(&st, p1 != NULL && p2 != NULL, "arena alloc");
-    cb_self_check(&st, ((uintptr_t)p2 % 8u) == 0, "arena alignment");
-    cb_self_check(&st, arena.used >= 11, "arena accounting");
+    st.check(p1 != NULL && p2 != NULL, "arena alloc");
+    st.check(((uintptr_t)p2 % 8u) == 0, "arena alignment");
+    st.check(arena.used >= 11, "arena accounting");
     arena.reset();
-    cb_self_check(&st, arena.used == 0, "arena reset");
+    st.check(arena.used == 0, "arena reset");
     arena.drop();
-    cb_self_check(&st, arena.data == NULL && arena.capacity == 0, "arena drop");
+    st.check(arena.data == NULL && arena.capacity == 0, "arena drop");
 
-    cb_self_check(&st, intern.init(256) == 0, "intern init");
+    st.check(intern.init(256) == 0, "intern init");
     id_empty = intern.get("");
     id_a = intern.get("div");
     id_b = intern.get("div");
     id_c = intern.get("span");
-    cb_self_check(&st, id_empty == 0, "intern empty is 0");
-    cb_self_check(&st, id_a != 0 && id_a == id_b, "intern deduplicates");
-    cb_self_check(&st, id_c != 0 && id_c != id_a, "intern distinct ids");
-    cb_self_check(&st, strcmp(intern.str(id_a), "div") == 0, "intern round trip");
-    cb_self_check(&st, intern.length_of(id_c) == 4, "intern length");
-    cb_self_check(&st, intern.size() == 2, "intern count");
-    cb_self_check(&st, strcmp(intern.str(0), "") == 0, "intern id 0 is empty");
+    st.check(id_empty == 0, "intern empty is 0");
+    st.check(id_a != 0 && id_a == id_b, "intern deduplicates");
+    st.check(id_c != 0 && id_c != id_a, "intern distinct ids");
+    st.check(strcmp(intern.str(id_a), "div") == 0, "intern round trip");
+    st.check(intern.length_of(id_c) == 4, "intern length");
+    st.check(intern.size() == 2, "intern count");
+    st.check(strcmp(intern.str(0), "") == 0, "intern id 0 is empty");
     intern.drop();
-    cb_self_check(&st, intern.slots == NULL && intern.entries == NULL, "intern drop");
+    st.check(intern.slots == NULL && intern.entries == NULL, "intern drop");
 
     buf.init();
-    cb_self_check(&st, buf.puts("hello") == 0, "buf puts");
-    cb_self_check(&st, buf.putc('!') == 0, "buf putc");
-    cb_self_check(&st, buf.length() == 6 && strcmp(buf.cstr(), "hello!") == 0,
+    st.check(buf.puts("hello") == 0, "buf puts");
+    st.check(buf.putc('!') == 0, "buf putc");
+    st.check(buf.length() == 6 && strcmp(buf.cstr(), "hello!") == 0,
                   "buf content");
     buf.clear();
-    cb_self_check(&st, buf.length() == 0 && buf.cstr()[0] == 0, "buf clear");
-    cb_self_check(&st, buf.append_json_string("a\"b\n", 4) == 0, "buf json string");
-    cb_self_check(&st, strcmp(buf.cstr(), "\"a\\\"b\\n\"") == 0, "buf json escape");
+    st.check(buf.length() == 0 && buf.cstr()[0] == 0, "buf clear");
+    st.check(buf.append_json_string("a\"b\n", 4) == 0, "buf json string");
+    st.check(strcmp(buf.cstr(), "\"a\\\"b\\n\"") == 0, "buf json escape");
     buf.drop();
-    cb_self_check(&st, buf.data == NULL, "buf drop");
+    st.check(buf.data == NULL, "buf drop");
 
     r = cb_rect_make(10.0f, 20.0f, 30.0f, 40.0f);
-    cb_self_check(&st, cb_rect_contains(&(r), 15.0f, 25.0f) == 1, "rect contains");
-    cb_self_check(&st, cb_rect_contains(&(r), 40.0f, 25.0f) == 0, "rect excludes right edge");
+    st.check(cb_rect_contains(&(r), 15.0f, 25.0f) == 1, "rect contains");
+    st.check(cb_rect_contains(&(r), 40.0f, 25.0f) == 0, "rect excludes right edge");
     t = cb_affine_make(1.0f, 0.0f, 0.0f, 1.0f, 5.0f, 7.0f);
     s = cb_affine_make(2.0f, 0.0f, 0.0f, 3.0f, 0.0f, 0.0f);
     m = cb_affine_mul(&(s), &t);
-    cb_self_check(&st, m.a == 2.0f && m.d == 3.0f && m.e == 5.0f && m.f == 7.0f,
+    st.check(m.a == 2.0f && m.d == 3.0f && m.e == 5.0f && m.f == 7.0f,
                   "affine multiply scale*translate");
     m = cb_affine_mul(&(t), &s);
-    cb_self_check(&st, m.a == 2.0f && m.d == 3.0f && m.e == 10.0f && m.f == 21.0f,
+    st.check(m.a == 2.0f && m.d == 3.0f && m.e == 10.0f && m.f == 21.0f,
                   "affine multiply translate*scale");
 
     /* URL parsing and resolution. */
     {
         CbUrl u;
-        cb_self_check(&st, cb_url_parse(&u, "https://Example.COM:8443/a/b?q=1#frag") == CB_NET_OK,
+        st.check(cb_url_parse(&u, "https://Example.COM:8443/a/b?q=1#frag") == CB_NET_OK,
                       "url parse ok");
-        cb_self_check(&st, strcmp(u.scheme, "https") == 0 && strcmp(u.host, "example.com") == 0 &&
+        st.check(strcmp(u.scheme, "https") == 0 && strcmp(u.host, "example.com") == 0 &&
                               u.port == 8443 && strcmp(u.path, "/a/b") == 0 &&
                               strcmp(u.query, "q=1") == 0 && strcmp(u.fragment, "frag") == 0,
                       "url parse fields");
         cb_url_to_string(&u, &buf);
-        cb_self_check(&st, strcmp(buf.cstr(), "https://example.com:8443/a/b?q=1#frag") == 0,
+        st.check(strcmp(buf.cstr(), "https://example.com:8443/a/b?q=1#frag") == 0,
                       "url to string");
         cb_url_drop(&u);
     }
     {
         CbUrl bad;
-        cb_self_check(&st, cb_url_parse(&bad, "not a url") == CB_NET_ERR_URL,
+        st.check(cb_url_parse(&bad, "not a url") == CB_NET_ERR_URL,
                       "url parse rejects garbage");
         cb_url_drop(&bad);
     }
-    cb_self_check_resolve(&st, "http://h.test/dir/page.html", "other.html", "http://h.test/dir/other.html",
+    st.check_resolve("http://h.test/dir/page.html", "other.html", "http://h.test/dir/other.html",
                           "url resolve relative");
-    cb_self_check_resolve(&st, "http://h.test/dir/page.html", "/root?x=1", "http://h.test/root?x=1",
+    st.check_resolve("http://h.test/dir/page.html", "/root?x=1", "http://h.test/root?x=1",
                           "url resolve absolute path");
-    cb_self_check_resolve(&st, "http://h.test/dir/page.html", "../up", "http://h.test/up",
+    st.check_resolve("http://h.test/dir/page.html", "../up", "http://h.test/up",
                           "url resolve dotdot");
-    cb_self_check_resolve(&st, "http://h.test/dir/page.html", "//cdn.test/x", "http://cdn.test/x",
+    st.check_resolve("http://h.test/dir/page.html", "//cdn.test/x", "http://cdn.test/x",
                           "url resolve scheme relative");
-    cb_self_check_resolve(&st, "http://h.test/dir/page.html", "mailto:a@b.c", "mailto:a@b.c",
+    st.check_resolve("http://h.test/dir/page.html", "mailto:a@b.c", "mailto:a@b.c",
                           "url resolve external scheme");
-    cb_self_check_resolve(&st, "http://h.test:8080/a/b?q=1#f", "#sec", "http://h.test:8080/a/b?q=1#sec",
+    st.check_resolve("http://h.test:8080/a/b?q=1#f", "#sec", "http://h.test:8080/a/b?q=1#sec",
                           "url resolve fragment");
 
     /* Cookie jar. */
@@ -156,11 +131,11 @@ static int cb_run_selftest(void) {
         CbCookieJar jar;
         CbUrl u;
         cb_cookie_jar_init(&jar);
-        cb_self_check(&st, cb_cookie_jar_add_pair(&jar, "a=1; b=2") == CB_NET_OK, "cookie add pair");
-        cb_self_check(&st, jar.count == 2, "cookie count");
+        st.check(cb_cookie_jar_add_pair(&jar, "a=1; b=2") == CB_NET_OK, "cookie add pair");
+        st.check(jar.count == 2, "cookie count");
         cb_url_parse(&u, "http://h.test/path");
         cb_cookie_jar_header(&jar, &u, &buf);
-        cb_self_check(&st, strcmp(buf.cstr(), "a=1; b=2") == 0, "cookie header");
+        st.check(strcmp(buf.cstr(), "a=1; b=2") == 0, "cookie header");
         cb_url_drop(&u);
         cb_cookie_jar_drop(&jar);
     }
@@ -176,17 +151,17 @@ static int cb_run_selftest(void) {
                                            225, 202, 32, 67, 6, 0, 150, 173, 29, 119};
         const char *want = "hello cplus-browser-agent\nhello cplus-browser-agent\nhello cplus-browser-agent\n";
         decoded.init();
-        cb_self_check(&st, cb_net_decode_body("gzip", gz, sizeof(gz), &decoded) == CB_NET_OK &&
+        st.check(cb_net_decode_body("gzip", gz, sizeof(gz), &decoded) == CB_NET_OK &&
                               strcmp(decoded.cstr(), want) == 0,
                       "decode gzip");
-        cb_self_check(&st, cb_net_decode_body("deflate", df, sizeof(df), &decoded) == CB_NET_OK &&
+        st.check(cb_net_decode_body("deflate", df, sizeof(df), &decoded) == CB_NET_OK &&
                               strcmp(decoded.cstr(), want) == 0,
                       "decode deflate");
-        cb_self_check(&st, cb_net_decode_body("identity", (const unsigned char *)"abc", 3, &decoded) ==
+        st.check(cb_net_decode_body("identity", (const unsigned char *)"abc", 3, &decoded) ==
                                   CB_NET_OK &&
                               strcmp(decoded.cstr(), "abc") == 0,
                       "decode identity");
-        cb_self_check(&st, cb_net_decode_body("bogus-enc", (const unsigned char *)"abc", 3, &decoded) ==
+        st.check(cb_net_decode_body("bogus-enc", (const unsigned char *)"abc", 3, &decoded) ==
                                   CB_NET_ERR_UNSUPPORTED,
                       "decode unsupported");
     }

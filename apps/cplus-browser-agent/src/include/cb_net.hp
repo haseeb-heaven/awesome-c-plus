@@ -13,12 +13,19 @@
  * Accept-Language, --insecure, --timeout. HTTP/2, cache and proxy are
  * Wave 2; their fields/declarations are present but return a clear
  * unsupported error until implemented.
+ *
+ * State types are Modern C+ classes with methods inline in this header:
+ * CbUrl, CbCookie, CbCookieJar and CbHttpResponse. The cb_* entry points
+ * below stay as thin compatibility wrappers over those methods.
  */
 #ifndef CB_NET_HP
 #define CB_NET_HP
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <time.h>
+#include <strings.h>
 #include "cb_base.hp"
 
 /* Error codes returned by cb_http_fetch / cb_net_read_file. Keep in sync
@@ -41,16 +48,6 @@ typedef enum CbNetError {
     CB_NET_ERR_OOM = 13
 } CbNetError;
 
-typedef struct CbUrl {
-    char *scheme; /* "http" or "https" (lowercase) */
-    char *host;   /* hostname, IPv6 without brackets */
-    uint16_t port;/* explicit or scheme default */
-    char *path;   /* starts with '/', "" is normalised to "/" */
-    char *query;  /* without leading '?', NULL when absent */
-    char *fragment; /* without leading '#', NULL when absent */
-    char *userinfo; /* "user:pass" or NULL */
-} CbUrl;
-
 typedef struct CbHttpOpts {
     const char *method;          /* "GET" (default) or "POST" */
     const char *body;            /* request body bytes, NULL when none */
@@ -72,7 +69,920 @@ typedef struct CbHttpHeader {
     char *value;
 } CbHttpHeader;
 
-typedef struct CbHttpResponse {
+typedef struct CbCookieJar CbCookieJar;
+
+/* ---- module-private helpers (implemented in the net .cp files) ---- */
+char * CPLUS_NULLABLE cb_url_strndup(const char *s, size_t n);
+char * CPLUS_NULLABLE cb_url_strdup(const char *s);
+char * CPLUS_NULLABLE cb_url_strndup_lower(const char *s, size_t n);
+int cb_url_is_alpha(int c);
+int cb_url_is_digit(int c);
+int cb_url_scheme_char(int c);
+size_t cb_url_scheme_prefix(const char *s);
+int cb_url_parse_port(const char *s, size_t n, uint16_t *out);
+void cb_url_normalize_path(const char *path, CbBuf *out);
+
+char * CPLUS_NULLABLE ck_strndup(const char *s, size_t n);
+char * CPLUS_NULLABLE ck_strdup(const char *s);
+char * CPLUS_NULLABLE ck_strdup_lower(const char *s);
+void ck_trim_span(const char **s, size_t *len);
+int64_t ck_parse_http_date(const char *s);
+int ck_write_json_string(FILE *f, const char *s);
+int ck_domain_matches(const char *cookie_domain, const char *host);
+int ck_path_matches(const char *cookie_path, const char *path);
+CbNetError ck_json_load(CbCookieJar *jar, const char *text);
+
+char * CPLUS_NULLABLE net_strndup(const char *s, size_t n);
+
+/* URL: state and behaviour live together. */
+class CbUrl {
+    char *scheme; /* "http" or "https" (lowercase) */
+    char *host;   /* hostname, IPv6 without brackets */
+    uint16_t port;/* explicit or scheme default */
+    char *path;   /* starts with '/', "" is normalised to "/" */
+    char *query;  /* without leading '?', NULL when absent */
+    char *fragment; /* without leading '#', NULL when absent */
+    char *userinfo; /* "user:pass" or NULL */
+
+    void drop() {
+        if (!self) return;
+        cb_free_mem(self->scheme);
+        cb_free_mem(self->host);
+        cb_free_mem(self->path);
+        cb_free_mem(self->query);
+        cb_free_mem(self->fragment);
+        cb_free_mem(self->userinfo);
+        self->scheme = NULL;
+        self->host = NULL;
+        self->path = NULL;
+        self->query = NULL;
+        self->fragment = NULL;
+        self->userinfo = NULL;
+        self->port = 0;
+    }
+
+    CbNetError parse(const char *text) {
+        char * CPLUS_NULLABLE work = NULL;
+        char *p, *rest, * CPLUS_NULLABLE hash, * CPLUS_NULLABLE qmark, * CPLUS_NULLABLE slash, *at, *hostpart;
+        char * CPLUS_NULLABLE authority = NULL;
+        size_t scheme_len, tlen, i;
+        uint16_t port = 0;
+        int is_https = 0;
+
+        if (!self) return CB_NET_ERR_URL;
+        memset(self, 0, sizeof(*self));
+        if (!text) return CB_NET_ERR_URL;
+
+        /* Trim surrounding whitespace. */
+        while (*text == ' ' || *text == '\t' || *text == '\r' || *text == '\n') text++;
+        tlen = strlen(text);
+        while (tlen > 0 && (text[tlen - 1] == ' ' || text[tlen - 1] == '\t' || text[tlen - 1] == '\r' ||
+                            text[tlen - 1] == '\n'))
+            tlen--;
+        if (tlen == 0) return CB_NET_ERR_URL;
+        work = cb_url_strndup(text, tlen);
+        if (!work) return CB_NET_ERR_URL;
+
+        p = strstr(work, "://");
+        if (!p) {
+            cb_free_mem(work);
+            return CB_NET_ERR_URL;
+        }
+        scheme_len = (size_t)(p - work);
+        if (scheme_len == 0) {
+            cb_free_mem(work);
+            return CB_NET_ERR_URL;
+        }
+        for (i = 0; i < scheme_len; i++) {
+            if (i == 0 ? !cb_url_is_alpha((unsigned char)work[i]) : !cb_url_scheme_char((unsigned char)work[i])) {
+                cb_free_mem(work);
+                return CB_NET_ERR_URL;
+            }
+        }
+        self->scheme = cb_url_strndup_lower(work, scheme_len);
+        if (!self->scheme) {
+            cb_free_mem(work);
+            return CB_NET_ERR_URL;
+        }
+        if (strcmp(self->scheme, "http") == 0) {
+            port = 80;
+        } else if (strcmp(self->scheme, "https") == 0) {
+            port = 443;
+            is_https = 1;
+        } else {
+            self->drop();
+            cb_free_mem(work);
+            return CB_NET_ERR_URL;
+        }
+
+        rest = p + 3;
+
+        /* Fragment is split first: everything after the first '#'. */
+        hash = strchr(rest, '#');
+        if (hash) {
+            if (hash[1] != '\0') {
+                self->fragment = cb_url_strdup(hash + 1);
+                if (!self->fragment) goto fail;
+            }
+            *hash = '\0';
+        }
+
+        /* Query is everything after the first '?' in the authority+path part. */
+        qmark = strchr(rest, '?');
+        if (qmark) {
+            if (qmark[1] != '\0') {
+                self->query = cb_url_strdup(qmark + 1);
+                if (!self->query) goto fail;
+            }
+            *qmark = '\0';
+        }
+
+        slash = strchr(rest, '/');
+        if (slash) {
+            authority = cb_url_strndup(rest, (size_t)(slash - rest));
+            self->path = cb_url_strdup(slash);
+        } else {
+            authority = cb_url_strdup(rest);
+            self->path = cb_url_strdup("/");
+        }
+        if (!authority || !self->path) {
+            goto fail;
+        }
+
+        at = strrchr(authority, '@');
+        if (at) {
+            if (at != authority) {
+                self->userinfo = cb_url_strndup(authority, (size_t)(at - authority));
+                if (!self->userinfo) {
+                    goto fail;
+                }
+            }
+            hostpart = at + 1;
+        } else {
+            hostpart = authority;
+        }
+
+        if (hostpart[0] == '[') {
+            char *close = strchr(hostpart, ']');
+            if (!close) {
+                goto fail;
+            }
+            self->host = cb_url_strndup_lower(hostpart + 1, (size_t)(close - hostpart - 1));
+            if (!self->host) {
+                goto fail;
+            }
+            if (close[1] == ':') {
+                if (cb_url_parse_port(close + 2, strlen(close + 2), &port) != 0) {
+                    goto fail;
+                }
+            } else if (close[1] != '\0') {
+                goto fail;
+            }
+        } else {
+            char *colon = strrchr(hostpart, ':');
+            if (colon) {
+                if (cb_url_parse_port(colon + 1, strlen(colon + 1), &port) != 0) {
+                    goto fail;
+                }
+                self->host = cb_url_strndup_lower(hostpart, (size_t)(colon - hostpart));
+            } else {
+                self->host = cb_url_strndup_lower(hostpart, strlen(hostpart));
+            }
+            if (!self->host) {
+                goto fail;
+            }
+        }
+        cb_free_mem(authority);
+        authority = NULL;
+        cb_free_mem(work);
+        work = NULL;
+
+        if (self->host[0] == '\0') goto fail;
+        self->port = port;
+        (void)is_https;
+        return CB_NET_OK;
+
+    fail:
+        cb_free_mem(authority);
+        cb_free_mem(work);
+        self->drop();
+        return CB_NET_ERR_URL;
+    }
+
+    int is_default_port() {
+        if (!self || !self->scheme) return 0;
+        if (strcmp(self->scheme, "http") == 0) return self->port == 80;
+        if (strcmp(self->scheme, "https") == 0) return self->port == 443;
+        return 0;
+    }
+
+    void write_authority(CbBuf *out) {
+        char portbuf[16];
+        if (self->userinfo && self->userinfo[0]) {
+            out->puts(self->userinfo);
+            out->putc('@');
+        }
+        if (self->host && strchr(self->host, ':')) {
+            out->putc('[');
+            out->puts(self->host);
+            out->putc(']');
+        } else if (self->host) {
+            out->puts(self->host);
+        }
+        if (!self->is_default_port()) {
+            snprintf(portbuf, sizeof(portbuf), ":%u", (unsigned)self->port);
+            out->puts(portbuf);
+        }
+    }
+
+    void to_string(CbBuf *out) {
+        if (!out) return;
+        out->clear();
+        if (!self || !self->scheme) return;
+        out->puts(self->scheme);
+        out->puts("://");
+        self->write_authority(out);
+        if (self->path && self->path[0]) {
+            if (self->path[0] != '/') out->putc('/');
+            out->puts(self->path);
+        } else {
+            out->putc('/');
+        }
+        if (self->query) {
+            out->putc('?');
+            out->puts(self->query);
+        }
+        if (self->fragment) {
+            out->putc('#');
+            out->puts(self->fragment);
+        }
+    }
+
+    CbNetError resolve(const char *href, CbBuf *out) {
+        char * CPLUS_NULLABLE h = NULL;
+        size_t hlen, prefix;
+        const char *p;
+        CbBuf tmp;
+        CbNetError rc = CB_NET_OK;
+        char * CPLUS_NULLABLE keepq = NULL;
+
+        if (!out) return CB_NET_ERR_URL;
+        out->clear();
+        if (!href) return CB_NET_ERR_URL;
+        while (*href == ' ' || *href == '\t' || *href == '\r' || *href == '\n') href++;
+        hlen = strlen(href);
+        while (hlen > 0 && (href[hlen - 1] == ' ' || href[hlen - 1] == '\t' || href[hlen - 1] == '\r' ||
+                            href[hlen - 1] == '\n'))
+            hlen--;
+        h = cb_url_strndup(href, hlen);
+        if (!h) return CB_NET_ERR_OOM;
+
+        prefix = cb_url_scheme_prefix(h);
+        if (prefix > 0) {
+            /* Absolute URL with a scheme (http, https, mailto, data, ...). */
+            out->append(h, hlen);
+            cb_free_mem(h);
+            return CB_NET_OK;
+        }
+
+        if (!self || !self->scheme || !self->host) {
+            out->append(h, hlen);
+            cb_free_mem(h);
+            return CB_NET_OK;
+        }
+
+        tmp.init();
+
+        if (hlen == 0) {
+            out->puts(self->scheme);
+            out->puts("://");
+            self->write_authority(out);
+            cb_url_normalize_path(self->path ? self->path : "/", &tmp);
+            out->puts(tmp.cstr());
+            if (self->query) {
+                out->putc('?');
+                out->puts(self->query);
+            }
+            cb_free_mem(h);
+            return CB_NET_OK;
+        }
+
+        if (h[0] == '/' && h[1] == '/') {
+            out->puts(self->scheme);
+            out->putc(':');
+            p = strchr(h, '#');
+            if (p) {
+                out->append(h, (size_t)(p - h));
+                out->append(p, hlen - (size_t)(p - h));
+            } else {
+                out->append(h, hlen);
+            }
+            cb_free_mem(h);
+            return CB_NET_OK;
+        }
+
+        out->puts(self->scheme);
+        out->puts("://");
+        self->write_authority(out);
+
+        if (h[0] == '#') {
+            cb_url_normalize_path(self->path ? self->path : "/", &tmp);
+            out->puts(tmp.cstr());
+            if (self->query) {
+                out->putc('?');
+                out->puts(self->query);
+            }
+            out->append(h, hlen);
+            cb_free_mem(h);
+            return CB_NET_OK;
+        }
+
+        if (h[0] == '?') {
+            cb_url_normalize_path(self->path ? self->path : "/", &tmp);
+            out->puts(tmp.cstr());
+            out->append(h, hlen);
+            cb_free_mem(h);
+            return CB_NET_OK;
+        }
+
+        if (h[0] == '/') {
+            char *cut = strchr(h, '?');
+            keepq = NULL;
+            if (cut) {
+                *cut = '\0';
+                keepq = cut;
+            }
+            cb_url_normalize_path(h, &tmp);
+            out->puts(tmp.cstr());
+            if (keepq) {
+                out->putc('?');
+                out->puts(keepq + 1);
+            }
+            cb_free_mem(h);
+            return CB_NET_OK;
+        }
+
+        {
+            /* Relative path: merge with the base directory. */
+            char *cut = strchr(h, '?');
+            const char *bpath = (self->path && self->path[0]) ? self->path : "/";
+            const char *lastslash = strrchr(bpath, '/');
+            size_t dirlen = lastslash ? (size_t)(lastslash - bpath + 1) : 1;
+            char *merged;
+            keepq = NULL;
+            if (cut) {
+                *cut = '\0';
+                keepq = cut;
+            }
+            merged = (char *)cb_alloc(dirlen + strlen(h) + 2);
+            if (!merged) {
+                cb_free_mem(h);
+                return CB_NET_ERR_OOM;
+            }
+            if (!lastslash) {
+                merged[0] = '/';
+                strcpy(merged + 1, h);
+            } else {
+                memcpy(merged, bpath, dirlen);
+                strcpy(merged + dirlen, h);
+            }
+            cb_url_normalize_path(merged, &tmp);
+            out->puts(tmp.cstr());
+            if (keepq) {
+                out->putc('?');
+                out->puts(keepq + 1);
+            }
+            cb_free_mem(merged);
+        }
+
+        cb_free_mem(h);
+        return rc;
+    }
+};
+
+/* One cookie record: owned strings plus the matching attributes. */
+class CbCookie {
+    char *name;
+    char *value;
+    char *domain;
+    char *path;
+    int secure;
+    int64_t expires_unix;
+    int http_only;
+
+    void release() {
+        if (!self) return;
+        cb_free_mem(self->name);
+        cb_free_mem(self->value);
+        cb_free_mem(self->domain);
+        cb_free_mem(self->path);
+        self->name = NULL;
+        self->value = NULL;
+        self->domain = NULL;
+        self->path = NULL;
+    }
+};
+
+/* Cookie jar: owned cookie records plus pair/file/header operations. */
+class CbCookieJar {
+    CbCookie *cookies;
+    uint32_t count;
+    uint32_t capacity;
+
+    void init() {
+        if (!self) return;
+        self->cookies = NULL;
+        self->count = 0;
+        self->capacity = 0;
+    }
+
+    void drop() {
+        uint32_t i;
+        if (!self) return;
+        for (i = 0; i < self->count; i++) {
+            CbCookie *c = &self->cookies[i];
+            c->release();
+        }
+        cb_free_mem(self->cookies);
+        self->cookies = NULL;
+        self->count = 0;
+        self->capacity = 0;
+    }
+
+    CbNetError append(const char *name, const char *value, const char *domain, const char *path,
+                      int secure, int64_t expires_unix, int http_only) {
+        uint32_t i;
+        CbCookie *slot;
+        char *ndom = ck_strdup_lower(domain && domain[0] ? domain : "");
+        char *ndef = (path && path[0]) ? ck_strdup(path) : ck_strdup("/");
+        if (!ndom || !ndef) {
+            cb_free_mem(ndom);
+            cb_free_mem(ndef);
+            return CB_NET_ERR_OOM;
+        }
+        for (i = 0; i < self->count; i++) {
+            CbCookie *c = &self->cookies[i];
+            if (strcmp(c->name, name) == 0 && strcasecmp(c->domain, ndom) == 0 &&
+                strcmp(c->path, ndef) == 0) {
+                char *nv = ck_strdup(value ? value : "");
+                if (!nv) {
+                    cb_free_mem(ndom);
+                    cb_free_mem(ndef);
+                    return CB_NET_ERR_OOM;
+                }
+                cb_free_mem(c->value);
+                c->value = nv;
+                c->secure = secure;
+                c->expires_unix = expires_unix;
+                c->http_only = http_only;
+                cb_free_mem(ndom);
+                cb_free_mem(ndef);
+                return CB_NET_OK;
+            }
+        }
+        if (self->count == self->capacity) {
+            uint32_t ncap = self->capacity ? self->capacity * 2u : 8u;
+            CbCookie *grown = (CbCookie *)cb_realloc_mem(self->cookies, (size_t)ncap * sizeof(CbCookie));
+            if (!grown) {
+                cb_free_mem(ndom);
+                cb_free_mem(ndef);
+                return CB_NET_ERR_OOM;
+            }
+            self->cookies = grown;
+            self->capacity = ncap;
+        }
+        slot = &self->cookies[self->count];
+        slot->name = ck_strdup(name);
+        slot->value = ck_strdup(value ? value : "");
+        slot->domain = ndom;
+        slot->path = ndef;
+        slot->secure = secure;
+        slot->expires_unix = expires_unix;
+        slot->http_only = http_only;
+        if (!slot->name || !slot->value) {
+            cb_free_mem(slot->name);
+            cb_free_mem(slot->value);
+            cb_free_mem(slot->domain);
+            cb_free_mem(slot->path);
+            return CB_NET_ERR_OOM;
+        }
+        self->count++;
+        return CB_NET_OK;
+    }
+
+    CbNetError add_text(const char *text, size_t len, int64_t now_unix) {
+        const char *part;
+        const char *end;
+        char * CPLUS_NULLABLE name = NULL;
+        char * CPLUS_NULLABLE value = NULL;
+        char * CPLUS_NULLABLE domain = NULL;
+        char * CPLUS_NULLABLE path = NULL;
+        int64_t expires = 0;
+        int secure = 0, http_only = 0;
+        CbNetError rc = CB_NET_OK;
+
+        part = text;
+        end = text + len;
+        while (part <= end) {
+            const char *semi = part;
+            const char *pstart;
+            size_t plen;
+            while (semi < end && *semi != ';') semi++;
+            pstart = part;
+            plen = (size_t)(semi - part);
+            ck_trim_span(&pstart, &plen);
+            part = semi + 1;
+
+            if (plen == 0) {
+                if (semi >= end) break;
+                continue;
+            }
+            if (!name) {
+                const char *eq = (const char *)memchr(pstart, '=', plen);
+                size_t nlen;
+                if (!eq) {
+                    rc = CB_NET_ERR_URL;
+                    goto done;
+                }
+                nlen = (size_t)(eq - pstart);
+                {
+                    const char *ns = pstart;
+                    ck_trim_span(&ns, &nlen);
+                    name = ck_strndup(ns, nlen);
+                }
+                {
+                    const char *vs = eq + 1;
+                    size_t vlen = (size_t)((pstart + plen) - vs);
+                    ck_trim_span(&vs, &vlen);
+                    value = ck_strndup(vs, vlen);
+                }
+                if (!name || !value) {
+                    rc = CB_NET_ERR_OOM;
+                    goto done;
+                }
+            } else {
+                const char *eq = (const char *)memchr(pstart, '=', plen);
+                size_t klen = eq ? (size_t)(eq - pstart) : plen;
+                const char *ks = pstart;
+                ck_trim_span(&ks, &klen);
+                if (eq && klen == 4 && strncasecmp(ks, "path", 4) == 0) {
+                    const char *vs = eq + 1;
+                    size_t vlen = (size_t)((pstart + plen) - vs);
+                    ck_trim_span(&vs, &vlen);
+                    cb_free_mem(path);
+                    path = ck_strndup(vs, vlen);
+                } else if (eq && klen == 6 && strncasecmp(ks, "domain", 6) == 0) {
+                    const char *vs = eq + 1;
+                    size_t vlen = (size_t)((pstart + plen) - vs);
+                    ck_trim_span(&vs, &vlen);
+                    cb_free_mem(domain);
+                    domain = ck_strndup(vs, vlen);
+                } else if (eq && klen == 7 && strncasecmp(ks, "max-age", 7) == 0) {
+                    const char *vs = eq + 1;
+                    size_t vlen = (size_t)((pstart + plen) - vs);
+                    ck_trim_span(&vs, &vlen);
+                    expires = now_unix + (int64_t)strtoll(vs, NULL, 10);
+                } else if (eq && klen == 7 && strncasecmp(ks, "expires", 7) == 0) {
+                    const char *vs = eq + 1;
+                    size_t vlen = (size_t)((pstart + plen) - vs);
+                    char tmp[128];
+                    ck_trim_span(&vs, &vlen);
+                    if (vlen >= sizeof(tmp)) vlen = sizeof(tmp) - 1;
+                    memcpy(tmp, vs, vlen);
+                    tmp[vlen] = '\0';
+                    expires = ck_parse_http_date(tmp);
+                } else if (klen == 6 && strncasecmp(ks, "secure", 6) == 0) {
+                    secure = 1;
+                } else if (klen == 8 && strncasecmp(ks, "httponly", 8) == 0) {
+                    http_only = 1;
+                } else if (klen == 8 && strncasecmp(ks, "samesite", 8) == 0) {
+                    /* accepted and ignored */
+                } else if (eq) {
+                    /* Another name=value pair in a -b argument: flush the
+                     * previous cookie (with its attributes) first. */
+                    const char *vs = eq + 1;
+                    size_t vlen = (size_t)((pstart + plen) - vs);
+                    rc = self->append(name, value, domain ? domain : "", path ? path : "/", secure,
+                                      expires, http_only);
+                    if (rc != CB_NET_OK) goto done;
+                    cb_free_mem(name);
+                    cb_free_mem(value);
+                    cb_free_mem(domain);
+                    cb_free_mem(path);
+                    name = NULL;
+                    value = NULL;
+                    domain = NULL;
+                    path = NULL;
+                    secure = 0;
+                    http_only = 0;
+                    expires = 0;
+                    ck_trim_span(&vs, &vlen);
+                    name = ck_strndup(ks, klen);
+                    value = ck_strndup(vs, vlen);
+                    if (!name || !value) {
+                        rc = CB_NET_ERR_OOM;
+                        goto done;
+                    }
+                }
+            }
+            if (semi >= end) break;
+        }
+
+        if (!name) {
+            rc = CB_NET_ERR_URL;
+            goto done;
+        }
+        rc = self->append(name, value, domain ? domain : "", path ? path : "/", secure, expires,
+                          http_only);
+
+    done:
+        cb_free_mem(name);
+        cb_free_mem(value);
+        cb_free_mem(domain);
+        cb_free_mem(path);
+        return rc;
+    }
+
+    CbNetError load_file(const char *path) {
+        FILE *f;
+        char * CPLUS_NULLABLE data = NULL;
+        size_t len = 0, cap = 0;
+        CbNetError rc = CB_NET_OK;
+        char linebuf[4096];
+        int json_mode = 0;
+
+        if (!self || !path) return CB_NET_ERR_URL;
+        f = fopen(path, "rb");
+        if (!f) return CB_NET_ERR_IO;
+        /* Peek at the first non-space byte to decide JSON vs line file. */
+        {
+            int ch;
+            do {
+                ch = fgetc(f);
+            } while (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\xef' || ch == '\xbb' ||
+                     ch == '\xbf');
+            if (ch == '{' || ch == '[') json_mode = 1;
+            if (json_mode) {
+                cap = 1024;
+                data = (char *)cb_alloc(cap);
+                if (!data) {
+                    rc = CB_NET_ERR_OOM;
+                    goto close_ret;
+                }
+                data[len++] = (char)ch;
+                while (!feof(f)) {
+                    size_t n;
+                    if (len + 512 > cap) {
+                        char *grown;
+                        cap *= 2;
+                        grown = (char *)cb_realloc_mem(data, cap);
+                        if (!grown) {
+                            rc = CB_NET_ERR_OOM;
+                            goto close_ret;
+                        }
+                        data = grown;
+                    }
+                    n = fread(data + len, 1, 512, f);
+                    len += n;
+                    if (n == 0) break;
+                }
+                memcpy(data + len, "", 1);
+                rc = ck_json_load(self, data);
+                goto close_ret;
+            }
+            rewind(f);
+        }
+        /* Line-oriented file: Netscape or name=value lines. */
+        while (fgets(linebuf, (int)sizeof(linebuf), f)) {
+            char *line = linebuf;
+            size_t ll = strlen(line);
+            while (ll > 0 && (line[ll - 1] == '\n' || line[ll - 1] == '\r')) line[--ll] = '\0';
+            if (ll == 0) continue;
+            {
+                int http_only = 0;
+                const char *work = line;
+                char *fields[7];
+                int field_count = 0;
+                char *scan;
+                if (strncmp(work, "#HttpOnly_", 10) == 0) {
+                    http_only = 1;
+                    work += 10;
+                } else if (work[0] == '#') {
+                    continue;
+                }
+                scan = (char *)work;
+                while (field_count < 7) {
+                    char *tab = strchr(scan, '\t');
+                    fields[field_count++] = scan;
+                    if (!tab) break;
+                    *tab = '\0';
+                    scan = tab + 1;
+                }
+                if (field_count == 7) {
+                    char *host = fields[0];
+                    int tailmatch = strcmp(fields[1], "TRUE") == 0;
+                    char * CPLUS_NULLABLE dom;
+                    if (tailmatch && host[0] != '.') {
+                        dom = (char *)cb_alloc(strlen(host) + 2);
+                        if (!dom) {
+                            rc = CB_NET_ERR_OOM;
+                            break;
+                        }
+                        dom[0] = '.';
+                        strcpy(dom + 1, host);
+                    } else {
+                        dom = ck_strdup(host);
+                    }
+                    rc = self->append(fields[5], fields[6], dom ? dom : "", fields[2],
+                                      strcmp(fields[3], "TRUE") == 0, (int64_t)strtoll(fields[4], NULL, 10),
+                                      http_only);
+                    cb_free_mem(dom);
+                    if (rc != CB_NET_OK) break;
+                } else {
+                    rc = self->add_text(line, strlen(line), (int64_t)time(NULL));
+                    if (rc != CB_NET_OK) break;
+                }
+            }
+        }
+    close_ret:
+        fclose(f);
+        cb_free_mem(data);
+        return rc;
+    }
+
+    CbNetError save_file(const char *path, int json) {
+        FILE *f;
+        uint32_t i;
+        if (!self || !path) return CB_NET_ERR_URL;
+        f = fopen(path, "wb");
+        if (!f) return CB_NET_ERR_IO;
+        if (json) {
+            fputc('[', f);
+            for (i = 0; i < self->count; i++) {
+                const CbCookie *c = &self->cookies[i];
+                if (i > 0) fputc(',', f);
+                fputs("{\"name\":", f);
+                ck_write_json_string(f, c->name);
+                fputs(",\"value\":", f);
+                ck_write_json_string(f, c->value);
+                fputs(",\"domain\":", f);
+                ck_write_json_string(f, c->domain);
+                fputs(",\"path\":", f);
+                ck_write_json_string(f, c->path);
+                fputs(",\"secure\":", f);
+                fputs(c->secure ? "true" : "false", f);
+                fprintf(f, ",\"expires\":%lld,\"http_only\":%s}", (long long)c->expires_unix,
+                        c->http_only ? "true" : "false");
+            }
+            fputs("]\n", f);
+        } else {
+            fputs("# Netscape HTTP Cookie File\n", f);
+            for (i = 0; i < self->count; i++) {
+                const CbCookie *c = &self->cookies[i];
+                const char *dom = (c->domain && c->domain[0]) ? c->domain : "";
+                if (c->http_only) fputs("#HttpOnly_", f);
+                fprintf(f, "%s\t%s\t%s\t%s\t%lld\t%s\t%s\n", dom,
+                        (dom[0] == '.') ? "TRUE" : "FALSE", c->path && c->path[0] ? c->path : "/",
+                        c->secure ? "TRUE" : "FALSE", (long long)c->expires_unix, c->name, c->value);
+            }
+        }
+        if (ferror(f)) {
+            fclose(f);
+            return CB_NET_ERR_IO;
+        }
+        fclose(f);
+        return CB_NET_OK;
+    }
+
+    int header(const CbUrl *url, CbBuf *out) {
+        uint32_t i;
+        int count = 0;
+        int64_t now;
+        int is_https;
+        if (out) out->clear();
+        if (!self || !url || !out) return 0;
+        now = (int64_t)time(NULL);
+        is_https = url->scheme && strcmp(url->scheme, "https") == 0;
+        for (i = 0; i < self->count; i++) {
+            const CbCookie *c = &self->cookies[i];
+            if (c->expires_unix > 0 && c->expires_unix <= now) continue;
+            if (c->secure && !is_https) continue;
+            if (!ck_domain_matches(c->domain, url->host)) continue;
+            if (!ck_path_matches(c->path, url->path)) continue;
+            if (count > 0) out->puts("; ");
+            out->puts(c->name);
+            out->putc('=');
+            out->puts(c->value);
+            count++;
+        }
+        return count;
+    }
+
+    void add_set_cookie(const CbUrl *url, const char *header_value) {
+        const char *p;
+        const char *semi;
+        char * CPLUS_NULLABLE name = NULL;
+        char * CPLUS_NULLABLE value = NULL;
+        char * CPLUS_NULLABLE domain = NULL;
+        char * CPLUS_NULLABLE path = NULL;
+        int secure = 0, http_only = 0;
+        int64_t expires = 0;
+        int64_t now = (int64_t)time(NULL);
+        int saw_domain = 0;
+        size_t len;
+
+        if (!self || !url || !header_value) return;
+        semi = strchr(header_value, ';');
+        len = semi ? (size_t)(semi - header_value) : strlen(header_value);
+        {
+            const char *eq = (const char *)memchr(header_value, '=', len);
+            if (!eq) return;
+            {
+                const char *ns = header_value;
+                size_t nlen = (size_t)(eq - header_value);
+                const char *vs = eq + 1;
+                size_t vlen = len - nlen - 1;
+                ck_trim_span(&ns, &nlen);
+                ck_trim_span(&vs, &vlen);
+                name = ck_strndup(ns, nlen);
+                value = ck_strndup(vs, vlen);
+            }
+        }
+        if (!name || !value) {
+            goto done;
+        }
+        p = semi;
+        while (p && *p == ';') {
+            const char *start = p + 1;
+            const char *next = strchr(start, ';');
+            size_t plen = next ? (size_t)(next - start) : strlen(start);
+            const char *ps = start;
+            const char *eq;
+            ck_trim_span(&ps, &plen);
+            eq = (const char *)memchr(ps, '=', plen);
+            if (eq) {
+                const char *ks = ps;
+                size_t klen = (size_t)(eq - ps);
+                const char *vs = eq + 1;
+                size_t vlen = (size_t)((ps + plen) - vs);
+                ck_trim_span(&ks, &klen);
+                ck_trim_span(&vs, &vlen);
+                if (klen == 6 && strncasecmp(ks, "domain", 6) == 0) {
+                    cb_free_mem(domain);
+                    domain = ck_strndup(vs, vlen);
+                    saw_domain = 1;
+                } else if (klen == 4 && strncasecmp(ks, "path", 4) == 0) {
+                    cb_free_mem(path);
+                    path = ck_strndup(vs, vlen);
+                } else if (klen == 7 && strncasecmp(ks, "max-age", 7) == 0) {
+                    char tmp[32];
+                    size_t cl = vlen < sizeof(tmp) - 1 ? vlen : sizeof(tmp) - 1;
+                    memcpy(tmp, vs, cl);
+                    tmp[cl] = '\0';
+                    expires = now + (int64_t)strtoll(tmp, NULL, 10);
+                } else if (klen == 7 && strncasecmp(ks, "expires", 7) == 0) {
+                    char tmp[128];
+                    size_t cl = vlen < sizeof(tmp) - 1 ? vlen : sizeof(tmp) - 1;
+                    memcpy(tmp, vs, cl);
+                    tmp[cl] = '\0';
+                    expires = ck_parse_http_date(tmp);
+                }
+            } else {
+                if (plen == 6 && strncasecmp(ps, "secure", 6) == 0) secure = 1;
+                if (plen == 8 && strncasecmp(ps, "httponly", 8) == 0) http_only = 1;
+            }
+            p = next;
+        }
+        if (!saw_domain) {
+            cb_free_mem(domain);
+            domain = ck_strdup(url->host ? url->host : "");
+        }
+        if (!path || path[0] == '\0') {
+            cb_free_mem(path);
+            path = ck_strdup("/");
+            if (path && url->path && url->path[0] == '/' && strcmp(url->path, "/") != 0) {
+                const char *last = strrchr(url->path, '/');
+                if (last && last != url->path) {
+                    size_t dl = (size_t)(last - url->path);
+                    char *dir = ck_strndup(url->path, dl);
+                    if (dir) {
+                        cb_free_mem(path);
+                        path = dir;
+                    }
+                }
+            }
+        }
+        self->append(name, value, domain ? domain : "", path ? path : "/", secure, expires, http_only);
+    done:
+        cb_free_mem(name);
+        cb_free_mem(value);
+        cb_free_mem(domain);
+        cb_free_mem(path);
+    }
+};
+
+/* HTTP response: status, headers, decoded body and cleanup. */
+class CbHttpResponse {
     int status;           /* final HTTP status code */
     char *final_url;      /* URL after redirects */
     char *content_type;   /* Content-Type header value or NULL */
@@ -81,7 +991,66 @@ typedef struct CbHttpResponse {
     unsigned char *body;  /* decoded body bytes (owned) */
     size_t body_len;
     int truncated;        /* reserved */
-} CbHttpResponse;
+
+    void drop() {
+        uint32_t i;
+        if (!self) return;
+        for (i = 0; i < self->header_count; i++) {
+            cb_free_mem(self->headers[i].name);
+            cb_free_mem(self->headers[i].value);
+        }
+        cb_free_mem(self->headers);
+        cb_free_mem(self->final_url);
+        cb_free_mem(self->content_type);
+        cb_free_mem(self->body);
+        memset(self, 0, sizeof(*self));
+    }
+
+    int add_header(const char *name, size_t name_len, const char *value, size_t value_len) {
+        CbHttpHeader *grown;
+        char *n, *v;
+        if (self->header_count == 0x7fffffff) return -1;
+        grown = (CbHttpHeader *)cb_realloc_mem(self->headers,
+                                               (size_t)(self->header_count + 1) * sizeof(CbHttpHeader));
+        if (!grown) return -1;
+        self->headers = grown;
+        n = net_strndup(name, name_len);
+        v = net_strndup(value, value_len);
+        if (!n || !v) {
+            cb_free_mem(n);
+            cb_free_mem(v);
+            return -1;
+        }
+        self->headers[self->header_count].name = n;
+        self->headers[self->header_count].value = v;
+        self->header_count++;
+        return 0;
+    }
+
+    void clear_headers() {
+        uint32_t i;
+        for (i = 0; i < self->header_count; i++) {
+            cb_free_mem(self->headers[i].name);
+            cb_free_mem(self->headers[i].value);
+        }
+        cb_free_mem(self->headers);
+        self->headers = NULL;
+        self->header_count = 0;
+        cb_free_mem(self->content_type);
+        self->content_type = NULL;
+    }
+
+    const char * CPLUS_NULLABLE header(const char *name) {
+        uint32_t i;
+        if (!self || !name) return NULL;
+        for (i = 0; i < self->header_count; i++) {
+            if (strcasecmp(self->headers[i].name, name) == 0) return self->headers[i].value;
+        }
+        return NULL;
+    }
+};
+
+const char * CPLUS_NULLABLE cb_http_response_header(const CbHttpResponse *resp, const char *name);
 
 void cb_http_opts_init(CbHttpOpts *opts);
 
@@ -94,24 +1063,8 @@ CbNetError cb_url_resolve(const CbUrl *base, const char *href, CbBuf *out);
 /* "http://host:port/path?query" into `out` (cleared first). */
 void cb_url_to_string(const CbUrl *url, CbBuf *out);
 
-/* Cookie jar. `cb_cookie_jar_load_netscape` reads a Netscape cookie file or
+/* Cookie jar. `cb_cookie_jar_load_file` reads a Netscape cookie file or
  * name=value lines; `cb_cookie_jar_load_json` reads a JSON object/array. */
-typedef struct CbCookie {
-    char *name;
-    char *value;
-    char *domain;
-    char *path;
-    int secure;
-    int64_t expires_unix;
-    int http_only;
-} CbCookie;
-
-typedef struct CbCookieJar {
-    CbCookie *cookies;
-    uint32_t count;
-    uint32_t capacity;
-} CbCookieJar;
-
 void cb_cookie_jar_init(CbCookieJar *jar);
 void cb_cookie_jar_drop(CbCookieJar *jar);
 /* Adds "a=b" or `name=value; ...` pairs from a CLI -b value. */
@@ -120,6 +1073,7 @@ CbNetError cb_cookie_jar_load_file(CbCookieJar *jar, const char *path);
 CbNetError cb_cookie_jar_save_file(const CbCookieJar *jar, const char *path, int json);
 /* Builds the Cookie header value for `url` into `out` (cleared first). */
 int cb_cookie_jar_header(const CbCookieJar *jar, const CbUrl *url, CbBuf *out);
+void cb_cookie_jar_add_set_cookie(CbCookieJar *jar, const CbUrl *url, const char *header_value);
 
 /* Fetch. `jar` (optional) supplies and receives cookies; `wg` (optional)
  * holds a request group of headers/UA applied to every request. On success
