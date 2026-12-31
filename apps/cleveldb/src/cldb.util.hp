@@ -9,6 +9,7 @@
 #define CLDB_UTIL_HP
 
 #include <cplus/cplus.h>
+#include <stdbool.h>
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -248,83 +249,93 @@ static int cldb_decode_varint64(const unsigned char *p, int n, uint64_t *out) {
 /* growable byte buffer                                                */
 /* ------------------------------------------------------------------ */
 
-typedef struct Buf {
+class Buf {
+public:
     unsigned char *data;
     size_t len;
     size_t cap;
-} Buf;
 
-static void buf_init(Buf *b) {
-    b->data = (unsigned char *)0;
-    b->len = 0;
-    b->cap = 0;
-}
-
-static void buf_free(Buf *b) {
-    free(b->data);
-    b->data = (unsigned char *)0;
-    b->len = 0;
-    b->cap = 0;
-}
-
-static void buf_clear(Buf *b) {
-    b->len = 0;
-}
-
-static int buf_reserve(Buf *b, size_t extra) {
-    if (b->len + extra <= b->cap) return 0;
-    size_t ncap = b->cap > 0 ? b->cap : 256u;
-    while (ncap < b->len + extra) {
-        if (ncap > (size_t)1 << 40) return -1;
-        ncap *= 2u;
+    Buf() {
+        this->data = (unsigned char *)0;
+        this->len = 0;
+        this->cap = 0;
     }
-    unsigned char *grown = (unsigned char *)realloc(b->data, ncap);
-    if (!grown) return -1;
-    b->data = grown;
-    b->cap = ncap;
-    return 0;
-}
 
-static int buf_append(Buf *b, const void *p, size_t n) {
-    if (buf_reserve(b, n) != 0) return -1;
-    if (n > 0) memcpy(b->data + b->len, p, n);
-    b->len += n;
-    return 0;
-}
+    void init(void) {
+        this->data = (unsigned char *)0;
+        this->len = 0;
+        this->cap = 0;
+    }
 
-static int buf_append_byte(Buf *b, unsigned char c) {
-    return buf_append(b, &c, 1);
-}
+    void drop(void) {
+        free(this->data);
+        this->data = (unsigned char *)0;
+        this->len = 0;
+        this->cap = 0;
+    }
 
-static int buf_append_u32(Buf *b, uint32_t v) {
-    unsigned char t[4];
-    cldb_store32(t, v);
-    return buf_append(b, t, 4);
-}
+    void clear(void) {
+        this->len = 0;
+    }
 
-static int buf_append_u64(Buf *b, uint64_t v) {
-    unsigned char t[8];
-    cldb_store64(t, v);
-    return buf_append(b, t, 8);
-}
+    int reserve(size_t extra) {
+        if (this->len + extra <= this->cap) return 0;
+        size_t ncap = this->cap > 0 ? this->cap : 256u;
+        while (ncap < this->len + extra) {
+            if (ncap > (size_t)1 << 40) return -1;
+            ncap *= 2u;
+        }
+        unsigned char *grown = (unsigned char *)realloc(this->data, ncap);
+        if (!grown) return -1;
+        this->data = grown;
+        this->cap = ncap;
+        return 0;
+    }
 
-static int buf_append_varint32(Buf *b, uint32_t v) {
-    unsigned char t[5];
-    int n = cldb_encode_varint32(t, v);
-    return buf_append(b, t, (size_t)n);
-}
+    int append(const void *p, size_t n) {
+        if (this->reserve(n) != 0) return -1;
+        if (n > 0) memcpy(this->data + this->len, p, n);
+        this->len += n;
+        return 0;
+    }
 
-static int buf_append_varint64(Buf *b, uint64_t v) {
-    unsigned char t[10];
-    int n = cldb_encode_varint64(t, v);
-    return buf_append(b, t, (size_t)n);
-}
+    int append_byte(unsigned char c) {
+        return this->append(&c, 1);
+    }
+
+    int append_u32(uint32_t v) {
+        unsigned char t[4];
+        cldb_store32(t, v);
+        return this->append(t, 4);
+    }
+
+    int append_u64(uint64_t v) {
+        unsigned char t[8];
+        cldb_store64(t, v);
+        return this->append(t, 8);
+    }
+
+    int append_varint32(uint32_t v) {
+        unsigned char t[5];
+        int n = cldb_encode_varint32(t, v);
+        return this->append(t, (size_t)n);
+    }
+
+    int append_varint64(uint64_t v) {
+        unsigned char t[10];
+        int n = cldb_encode_varint64(t, v);
+        return this->append(t, (size_t)n);
+    }
+};
 
 /* ------------------------------------------------------------------ */
 /* internal keys: user key bytes + 8-byte tag (seq << 8 | kind)        */
 /* ------------------------------------------------------------------ */
 
-typedef struct IEntry {
+static uint64_t cldb_ikey_tag(const char *ikey, int ilen);
+
+class IEntry {
+public:
     const char *ukey;
     int uklen;
     const char *val;
@@ -333,22 +344,33 @@ typedef struct IEntry {
     unsigned char kind;
     const char *ikey;
     int ilen;
-} IEntry;
+
+    IEntry() {
+        this->ukey = (const char *)0;
+        this->uklen = 0;
+        this->val = (const char *)0;
+        this->vlen = 0;
+        this->seq = 0;
+        this->kind = 0;
+        this->ikey = (const char *)0;
+        this->ilen = 0;
+    }
+
+    void fill(const char *ikey, int ilen, const char *val, int vlen) {
+        uint64_t tag = cldb_ikey_tag(ikey, ilen);
+        this->ikey = ikey;
+        this->ilen = ilen;
+        this->ukey = ikey;
+        this->uklen = ilen - CLDB_TAG_SIZE;
+        this->seq = tag >> 8;
+        this->kind = (unsigned char)(tag & 0xFFu);
+        this->val = val;
+        this->vlen = vlen;
+    }
+};
 
 static uint64_t cldb_ikey_tag(const char *ikey, int ilen) {
     return cldb_load64((const unsigned char *)ikey + (ilen - CLDB_TAG_SIZE));
-}
-
-static void cldb_ientry_fill(IEntry *e, const char *ikey, int ilen, const char *val, int vlen) {
-    uint64_t tag = cldb_ikey_tag(ikey, ilen);
-    e->ikey = ikey;
-    e->ilen = ilen;
-    e->ukey = ikey;
-    e->uklen = ilen - CLDB_TAG_SIZE;
-    e->seq = tag >> 8;
-    e->kind = (unsigned char)(tag & 0xFFu);
-    e->val = val;
-    e->vlen = vlen;
 }
 
 static int cldb_cmp_bytes(const char *a, int alen, const char *b, int blen) {
@@ -422,77 +444,98 @@ static uint32_t cldb_hash32(const void *data, int len) {
 /* write-batch encoding                                                */
 /* ------------------------------------------------------------------ */
 
-typedef struct MemOp {
+class MemOp {
+public:
     unsigned char kind;
     char *key;
     int klen;
     char *val;
     int vlen;
-} MemOp;
 
-typedef struct OpList {
+    MemOp() {
+        this->kind = 0;
+        this->key = (char *)0;
+        this->klen = 0;
+        this->val = (char *)0;
+        this->vlen = 0;
+    }
+
+    void drop(void) {
+        free(this->key);
+        free(this->val);
+        this->key = (char *)0;
+        this->val = (char *)0;
+        this->klen = 0;
+        this->vlen = 0;
+    }
+};
+
+class OpList {
+public:
     MemOp *items;
     int len;
     int cap;
-} OpList;
 
-static void oplist_init(OpList *l) {
-    l->items = (MemOp *)0;
-    l->len = 0;
-    l->cap = 0;
-}
+    OpList() {
+        this->items = (MemOp *)0;
+        this->len = 0;
+        this->cap = 0;
+    }
 
-static void oplist_free(OpList *l) {
-    for (int i = 0; i < l->len; i++) {
-        free(l->items[i].key);
-        free(l->items[i].val);
+    void init(void) {
+        this->items = (MemOp *)0;
+        this->len = 0;
+        this->cap = 0;
     }
-    free(l->items);
-    l->items = (MemOp *)0;
-    l->len = 0;
-    l->cap = 0;
-}
 
-static int oplist_add(OpList *l, unsigned char kind, const char *k, int klen, const char *v,
-                      int vlen) {
-    if (l->len == l->cap) {
-        int ncap = l->cap > 0 ? l->cap * 2 : 16;
-        MemOp *grown = (MemOp *)realloc(l->items, sizeof(MemOp) * (size_t)ncap);
-        if (!grown) return -1;
-        l->items = grown;
-        l->cap = ncap;
+    void drop(void) {
+        for (int i = 0; i < this->len; i++) this->items[i].drop();
+        free(this->items);
+        this->items = (MemOp *)0;
+        this->len = 0;
+        this->cap = 0;
     }
-    char *kc = (char *)malloc(klen > 0 ? (size_t)klen : 1);
-    if (!kc) return -1;
-    if (klen > 0 && k) memcpy(kc, k, (size_t)klen);
-    char *vc = (char *)malloc(vlen > 0 ? (size_t)vlen : 1);
-    if (!vc) {
-        free(kc);
-        return -1;
+
+    int add(unsigned char kind, const char *k, int klen, const char *v, int vlen) {
+        if (this->len == this->cap) {
+            int ncap = this->cap > 0 ? this->cap * 2 : 16;
+            MemOp *grown = (MemOp *)realloc(this->items, sizeof(MemOp) * (size_t)ncap);
+            if (!grown) return -1;
+            this->items = grown;
+            this->cap = ncap;
+        }
+        char *kc = (char *)malloc(klen > 0 ? (size_t)klen : 1);
+        if (!kc) return -1;
+        if (klen > 0 && k) memcpy(kc, k, (size_t)klen);
+        char *vc = (char *)malloc(vlen > 0 ? (size_t)vlen : 1);
+        if (!vc) {
+            free(kc);
+            return -1;
+        }
+        if (vlen > 0 && v) memcpy(vc, v, (size_t)vlen);
+        MemOp *op = &this->items[this->len];
+        op->kind = kind;
+        op->key = kc;
+        op->klen = klen;
+        op->val = vc;
+        op->vlen = vlen;
+        this->len++;
+        return 0;
     }
-    if (vlen > 0 && v) memcpy(vc, v, (size_t)vlen);
-    MemOp *op = &l->items[l->len];
-    op->kind = kind;
-    op->key = kc;
-    op->klen = klen;
-    op->val = vc;
-    op->vlen = vlen;
-    l->len++;
-    return 0;
-}
+};
 
 static int batch_encode(const OpList *ops, uint64_t seq, Buf *out) {
-    buf_clear(out);
-    if (buf_append_u64(out, seq) != 0) return -1;
-    if (buf_append_u32(out, (uint32_t)ops->len) != 0) return -1;
+    out->clear();
+    if (out->append_u64(seq) != 0) return -1;
+    if (out->append_u32((uint32_t)ops->len) != 0) return -1;
     for (int i = 0; i < ops->len; i++) {
         const MemOp *op = &ops->items[i];
         unsigned char kind = op->kind;
-        if (buf_append_byte(out, kind) != 0) return -1;
-        if (buf_append_u32(out, (uint32_t)op->klen) != 0) return -1;
-        if (buf_append_u32(out, (uint32_t)op->vlen) != 0) return -1;
-        if (op->klen > 0 && buf_append(out, op->key, (size_t)op->klen) != 0) return -1;
-        if (op->vlen > 0 && buf_append(out, op->val, (size_t)op->vlen) != 0) return -1;
+        if (out->append_byte(kind) != 0) return -1;
+        if (out->append_u32((uint32_t)op->klen) != 0) return -1;
+        if (out->append_u32((uint32_t)op->vlen) != 0) return -1;
+        if (op->klen > 0 && out->append(op->key, (size_t)op->klen) != 0) return -1;
+        if (op->vlen > 0 && out->append(op->val, (size_t)op->vlen) != 0) return -1;
     }
     return 0;
 }
@@ -506,21 +549,21 @@ static int cldb_escape_append(Buf *b, const char *s, int n) {
     for (int i = 0; i < n; i++) {
         unsigned char c = cldb_byte_at(s, (size_t)i);
         if (c == '\\') {
-            if (buf_append(b, "\\\\", 2) != 0) return -1;
+            if (b->append("\\\\", 2) != 0) return -1;
         } else if (c == ' ') {
-            if (buf_append(b, "\\x20", 4) != 0) return -1;
+            if (b->append("\\x20", 4) != 0) return -1;
         } else if (c == '\n') {
-            if (buf_append(b, "\\n", 2) != 0) return -1;
+            if (b->append("\\n", 2) != 0) return -1;
         } else if (c == '\r') {
-            if (buf_append(b, "\\r", 2) != 0) return -1;
+            if (b->append("\\r", 2) != 0) return -1;
         } else if (c == '\t') {
-            if (buf_append(b, "\\t", 2) != 0) return -1;
+            if (b->append("\\t", 2) != 0) return -1;
         } else if (c < 0x20 || c == 0x7F) {
             char tmp[8];
             snprintf(tmp, sizeof(tmp), "\\x%02X", (unsigned int)c);
-            if (buf_append(b, tmp, 4) != 0) return -1;
+            if (b->append(tmp, 4) != 0) return -1;
         } else {
-            if (buf_append_byte(b, c) != 0) return -1;
+            if (b->append_byte(c) != 0) return -1;
         }
     }
     return 0;

@@ -5,7 +5,7 @@
 #include <zlib.h>
 
 /* Compresses `in` into `out` (appends) using a zlib stream. */
-static int cg_zdeflate(const unsigned char *in, size_t inlen, struct Buf *out) {
+static int cg_zdeflate(const unsigned char *in, size_t inlen, Buf *out) {
     z_stream zs = {0};
     int rc;
     unsigned char tmp[65536];
@@ -21,7 +21,7 @@ static int cg_zdeflate(const unsigned char *in, size_t inlen, struct Buf *out) {
             deflateEnd(&zs);
             return -1;
         }
-        if (buf_add(out, tmp, sizeof(tmp) - (size_t)zs.avail_out) != 0) {
+        if (out->add(tmp, sizeof(tmp) - (size_t)zs.avail_out) != 0) {
             deflateEnd(&zs);
             return -1;
         }
@@ -34,7 +34,7 @@ static int cg_zdeflate(const unsigned char *in, size_t inlen, struct Buf *out) {
 
 /* Inflates a zlib stream into `out` (appends). `consumed` (optional) receives
  * how many input bytes the stream occupied. */
-static int cg_zinflate_ex(const unsigned char *in, size_t inlen, struct Buf *out, size_t *consumed) {
+static int cg_zinflate_ex(const unsigned char *in, size_t inlen, Buf *out, size_t *consumed) {
     z_stream zs = {0};
     int rc;
     unsigned char tmp[65536];
@@ -50,7 +50,7 @@ static int cg_zinflate_ex(const unsigned char *in, size_t inlen, struct Buf *out
             inflateEnd(&zs);
             return -1;
         }
-        if (buf_add(out, tmp, sizeof(tmp) - (size_t)zs.avail_out) != 0) {
+        if (out->add(tmp, sizeof(tmp) - (size_t)zs.avail_out) != 0) {
             inflateEnd(&zs);
             return -1;
         }
@@ -67,7 +67,7 @@ static int cg_zinflate_ex(const unsigned char *in, size_t inlen, struct Buf *out
     return 0;
 }
 
-static int cg_zinflate(const unsigned char *in, size_t inlen, struct Buf *out) {
+static int cg_zinflate(const unsigned char *in, size_t inlen, Buf *out) {
     return cg_zinflate_ex(in, inlen, out, (size_t *)0);
 }
 

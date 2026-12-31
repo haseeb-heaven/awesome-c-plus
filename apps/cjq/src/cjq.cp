@@ -51,540 +51,112 @@ class BjBuf {
         this->len += n;
         this->data[this->len] = 0;
     }
-};
 
-class BjStrVec {
-    const char **items;
-    size_t count;
-    size_t cap;
-
-    BjStrVec() {
-        this->items = (const char **)0;
-        this->count = 0;
-        this->cap = 0;
-    }
-
-    void drop(void) {
-        free(this->items);
-        this->items = (const char **)0;
-        this->count = 0;
-        this->cap = 0;
-    }
-
-    void push(const char *s) {
-        if (this->count == this->cap) {
-            size_t ncap = this->cap == 0u ? 8u : this->cap * 2u;
-            const char **next = (const char **)realloc(this->items,
-                                                       ncap * sizeof(const char *));
-            if (next == (const char **)0) abort();
-            this->items = next;
-            this->cap = ncap;
+    int read_stream(FILE *fp) {
+        struct stat st;
+        if (this->len == 0u && fstat(fileno(fp), &st) == 0 &&
+            S_ISREG(st.st_mode) && st.st_size > 0) {
+            size_t want = (size_t)st.st_size;
+            this->reserve_total(want);
+            while (this->len < want) {
+                size_t got = fread(this->data + this->len, 1u,
+                                   want - this->len, fp);
+                if (got == 0u)
+                    break;
+                this->len += got;
+            }
+            this->data[this->len] = 0;
+            if (!feof(fp)) {
+                char *chunk = (char *)malloc(262144u);
+                size_t got;
+                if (chunk == (char *)0)
+                    return -1;
+                while ((got = fread(chunk, 1u, 262144u, fp)) > 0u)
+                    this->append(chunk, got);
+                free(chunk);
+            }
+            return ferror(fp) != 0 ? -1 : 0;
         }
-        this->items[this->count++] = s;
-    }
-};
-
-static int bj_read_stream(BjBuf *buf, FILE *fp) {
-    struct stat st;
-    if (buf->len == 0u && fstat(fileno(fp), &st) == 0 &&
-        S_ISREG(st.st_mode) && st.st_size > 0) {
-        size_t want = (size_t)st.st_size;
-        buf->reserve_total(want);
-        while (buf->len < want) {
-            size_t got = fread(buf->data + buf->len, 1u, want - buf->len, fp);
-            if (got == 0u)
-                break;
-            buf->len += got;
-        }
-        buf->data[buf->len] = 0;
-        if (!feof(fp)) {
+        {
             char *chunk = (char *)malloc(262144u);
             size_t got;
             if (chunk == (char *)0)
                 return -1;
             while ((got = fread(chunk, 1u, 262144u, fp)) > 0u)
-                buf->append(chunk, got);
+                this->append(chunk, got);
             free(chunk);
         }
         return ferror(fp) != 0 ? -1 : 0;
     }
-    {
-        char *chunk = (char *)malloc(262144u);
-        size_t got;
-        if (chunk == (char *)0)
+
+    int read_path(const char *path, char *err, size_t errcap) {
+        this->reset();
+        FILE *fp = strcmp(path, "-") == 0 ? stdin : fopen(path, "r");
+        if (fp == (FILE *)0) {
+            snprintf(err, errcap, "Could not open file %s: %s", path,
+                     strerror(errno));
             return -1;
-        while ((got = fread(chunk, 1u, 262144u, fp)) > 0u)
-            buf->append(chunk, got);
-        free(chunk);
-    }
-    return ferror(fp) != 0 ? -1 : 0;
-}
-
-static int bj_read_path(BjBuf *buf, const char *path, char *err,
-                        size_t errcap) {
-    buf->reset();
-    FILE *fp = strcmp(path, "-") == 0 ? stdin : fopen(path, "r");
-    if (fp == (FILE *)0) {
-        snprintf(err, errcap, "Could not open file %s: %s", path,
-                 strerror(errno));
-        return -1;
-    }
-    int rc = bj_read_stream(buf, fp);
-    int read_err = errno;
-    if (fp != stdin)
-        fclose(fp);
-    if (rc != 0) {
-        snprintf(err, errcap, "Could not open file %s: %s", path,
-                 strerror(read_err != 0 ? read_err : EIO));
-        return -1;
-    }
-    return 0;
-}
-
-static void bj_report_parse_error(const char *label, const char *src,
-                                  size_t pos, const char *err) {
-    size_t line = 1;
-    size_t col = 1;
-    size_t i;
-    for (i = 0; i < pos; i++) {
-        if (src[i] == '\n') {
-            line++;
-            col = 1;
-        } else {
-            col++;
         }
-    }
-    fprintf(stderr, "jq: parse error: %s at %s:%zu:%zu\n", err, label, line,
-            col);
-}
-
-static int bj_apply(BjRun *rt, BjWriter *w, BjQuery *query, BjValue *input,
-                    int raw_strings, int raw0, int join, int unbuffered,
-                    int *last_truthy, int *had_output, const char *label) {
-    rt->err = nullptr;
-    BjList results;
-    bj_list_init(&results);
-    bj_eval(rt, query, input, &results);
-    if (rt->err != nullptr) {
-        fprintf(stderr, "jq: error (at %s:1): %s\n", label, rt->err);
-        return 1;
-    }
-    size_t i;
-    for (i = 0; i < results.count; i++) {
-        if (raw0 && results.items[i]->type == BJ_STR &&
-            memchr(results.items[i]->str, 0, results.items[i]->len) !=
-                (void *)0) {
-            fprintf(stderr,
-                    "jq: error (at %s:0): Cannot dump a string containing NUL with --raw-output0 option\n",
-                    label);
-            return 1;
+        int rc = this->read_stream(fp);
+        int read_err = errno;
+        if (fp != stdin)
+            fclose(fp);
+        if (rc != 0) {
+            snprintf(err, errcap, "Could not open file %s: %s", path,
+                     strerror(read_err != 0 ? read_err : EIO));
+            return -1;
         }
-        bj_emit_value(rt, w, results.items[i], raw_strings, last_truthy,
-                      had_output);
-        if (raw0)
-            bj_w_putc(w, 0);
-        else if (!join)
-            bj_w_putc(w, '\n');
-        if (unbuffered) {
-            bj_w_flush(w);
-            fflush(w->fp);
-        }
+        return 0;
     }
-    return 0;
-}
+};
 
-typedef struct {
-    BjValue *value;
+class BjNext {
+    struct BjValue *value;
     int status;
     size_t next_pos;
     const char *err;
     size_t err_pos;
-} BjNext;
 
-static void bj_next_value(BjArena *arena, const char *src, size_t len,
-                          size_t pos, BjNext *out) {
-    while (pos < len) {
-        char c = src[pos];
-        if (c == ' ' || c == '\t' || c == '\n' || c == '\r')
-            pos++;
-        else
-            break;
+    BjNext() {
+        this->value = nullptr;
+        this->status = 0;
+        this->next_pos = 0;
+        this->err = nullptr;
+        this->err_pos = 0;
     }
-    out->value = nullptr;
-    out->status = 0;
-    out->next_pos = pos;
-    out->err = nullptr;
-    out->err_pos = 0;
-    if (pos >= len)
-        return;
-    size_t consumed = 0;
-    size_t rel_err = 0;
-    const char *e = nullptr;
-    BjValue *v = bj_parse_next(arena, src + pos, len - pos, &consumed, &e,
-                               &rel_err);
-    if (v == nullptr) {
-        out->status = -1;
-        out->err = e;
-        out->err_pos = pos + rel_err;
-        out->next_pos = pos;
-        return;
-    }
-    out->value = v;
-    out->status = 1;
-    out->next_pos = pos + consumed;
-}
 
-typedef struct {
-    int ok;
-    const char *cond_key;
-    size_t cond_len;
-    int cmp;
-    BjValue *lit;
-    BjValue *null_v;
-    size_t npairs;
-    const char *keys[16];
-    size_t key_lens[16];
-    const char *fields[16];
-    size_t field_lens[16];
-    size_t nneed;
-    const char *need_keys[17];
-    size_t need_lens[17];
-    size_t cond_need;
-    size_t field_need[16];
-} BjFastFilter;
-
-static int bj_fast_add_need(BjFastFilter *ff, const char *key, size_t klen) {
-    size_t i;
-    for (i = 0; i < ff->nneed; i++) {
-        if (bj_jp_key_eq(ff->need_keys[i], ff->need_lens[i], key, klen))
-            return (int)i;
-    }
-    if (ff->nneed >= 17u)
-        return -1;
-    ff->need_keys[ff->nneed] = key;
-    ff->need_lens[ff->nneed] = klen;
-    ff->nneed++;
-    return (int)(ff->nneed - 1u);
-}
-
-static int bj_fast_filter_prepare(BjRun *rt, BjQuery *rest,
-                                  BjFastFilter *ff) {
-    BjQuery *pair;
-    size_t np = 0u;
-    size_t i;
-    memset(ff, 0, sizeof(BjFastFilter));
-    if (rest == (BjQuery *)0)
-        return 0;
-    if (rest->kind != BQ_PIPE)
-        return 0;
-    {
-        BjQuery *sel = rest->a;
-        BjQuery *obj = rest->b;
-        BjQuery *cmp;
-        BjQuery *l;
-        BjQuery *r;
-        if (sel == (BjQuery *)0 || sel->kind != BQ_SELECT)
-            return 0;
-        if (obj == (BjQuery *)0 || obj->kind != BQ_OBJECT)
-            return 0;
-        cmp = sel->a;
-        if (cmp == (BjQuery *)0 || cmp->kind != BQ_CMP)
-            return 0;
-        l = cmp->a;
-        r = cmp->b;
-        if (l == (BjQuery *)0 || l->kind != BQ_FIELD ||
-            l->a == (BjQuery *)0 || l->a->kind != BQ_IDENTITY)
-            return 0;
-        if (r == (BjQuery *)0 || r->kind != BQ_LITERAL)
-            return 0;
-        ff->cond_key = l->name;
-        ff->cond_len = l->name_len;
-        ff->cmp = cmp->cmp;
-        ff->lit = bj_lit_value(rt, r);
-        if (ff->lit == (BjValue *)0)
-            return 0;
-        ff->null_v = bj_make_null(rt->lit_arena != (BjArena *)0
-                                      ? rt->lit_arena
-                                      : rt->arena);
-        pair = obj->a;
-    }
-    while (pair != (BjQuery *)0) {
-        BjQuery *fld;
-        if (np >= 16u)
-            return 0;
-        if (pair->kind != BQ_PAIR)
-            return 0;
-        fld = pair->a;
-        if (fld == (BjQuery *)0 || fld->kind != BQ_FIELD ||
-            fld->a == (BjQuery *)0 || fld->a->kind != BQ_IDENTITY)
-            return 0;
-        for (i = 0; i < np; i++) {
-            if (ff->key_lens[i] == pair->name_len &&
-                memcmp(ff->keys[i], pair->name, pair->name_len) == 0)
-                return 0;
+    void scan(struct BjArena *arena, const char *src, size_t len, size_t pos) {
+        while (pos < len) {
+            char c = src[pos];
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r')
+                pos++;
+            else
+                break;
         }
-        ff->keys[np] = pair->name;
-        ff->key_lens[np] = pair->name_len;
-        ff->fields[np] = fld->name;
-        ff->field_lens[np] = fld->name_len;
-        np++;
-        pair = pair->next;
-    }
-    if (np == 0u)
-        return 0;
-    ff->npairs = np;
-    {
-        int ci = bj_fast_add_need(ff, ff->cond_key, ff->cond_len);
-        if (ci < 0)
-            return 0;
-        ff->cond_need = (size_t)ci;
-        for (i = 0; i < np; i++) {
-            int ni = bj_fast_add_need(ff, ff->fields[i], ff->field_lens[i]);
-            if (ni < 0)
-                return 0;
-            ff->field_need[i] = (size_t)ni;
+        this->value = nullptr;
+        this->status = 0;
+        this->next_pos = pos;
+        this->err = nullptr;
+        this->err_pos = 0;
+        if (pos >= len)
+            return;
+        size_t consumed = 0;
+        size_t rel_err = 0;
+        const char *e = nullptr;
+        struct BjValue *v = arena->parse_next(src + pos, len - pos,
+                                              &consumed, &e, &rel_err);
+        if (v == nullptr) {
+            this->status = -1;
+            this->err = e;
+            this->err_pos = pos + rel_err;
+            this->next_pos = pos;
+            return;
         }
+        this->value = v;
+        this->status = 1;
+        this->next_pos = pos + consumed;
     }
-    ff->ok = 1;
-    return 1;
-}
-
-static int bj_fast_key_less(BjFastFilter *ff, size_t a, size_t b) {
-    size_t la = ff->key_lens[a];
-    size_t lb = ff->key_lens[b];
-    size_t n = la < lb ? la : lb;
-    int cmp = memcmp(ff->keys[a], ff->keys[b], n);
-    if (cmp != 0)
-        return cmp < 0;
-    return la < lb;
-}
-
-static int bj_key_match(const char *k, size_t klen, const char *want,
-                        size_t wlen) {
-    size_t i;
-    if (klen != wlen)
-        return 0;
-    if (klen == 0u)
-        return 1;
-    if (k[0] != want[0])
-        return 0;
-    for (i = 1; i < klen; i++) {
-        if (k[i] != want[i])
-            return 0;
-    }
-    return 1;
-}
-
-static int bj_fast_elem(BjRun *rt, BjWriter *w, BjFastFilter *ff,
-                        BjArena *elem_arena, const char *src, size_t len,
-                        size_t pos, size_t *next_pos, int raw0, int join,
-                        int unbuffered, int *last_truthy, int *had_output) {
-    BjJsonParser p;
-    BjValue *outv[17];
-    BjValue *vals[16];
-    BjValue *cond = (BjValue *)0;
-    size_t order[16];
-    size_t i;
-    int passed = 0;
-    p.src = src;
-    p.len = len;
-    p.pos = pos;
-    p.arena = elem_arena;
-    p.err = (const char *)0;
-    p.err_pos = 0;
-    p.depth = 0;
-    for (i = 0; i < ff->nneed; i++)
-        outv[i] = (BjValue *)0;
-    if (!bj_jp_filter_object(&p, ff->need_keys, ff->need_lens, ff->nneed,
-                             outv))
-        return 0;
-    cond = outv[ff->cond_need];
-    for (i = 0; i < ff->npairs; i++)
-        vals[i] = outv[ff->field_need[i]];
-    {
-        BjValue *cv = cond == (BjValue *)0 ? ff->null_v : cond;
-        int c = bj_compare_values(cv, ff->lit);
-        if (ff->cmp == BQ_CMP_EQ) passed = c == 0;
-        else if (ff->cmp == BQ_CMP_NE) passed = c != 0;
-        else if (ff->cmp == BQ_CMP_LT) passed = c < 0;
-        else if (ff->cmp == BQ_CMP_LE) passed = c <= 0;
-        else if (ff->cmp == BQ_CMP_GT) passed = c > 0;
-        else passed = c >= 0;
-    }
-    *next_pos = p.pos;
-    if (!passed)
-        return 1;
-    for (i = 0; i < ff->npairs; i++)
-        order[i] = i;
-    if (w->sort_keys) {
-        size_t a;
-        for (a = 1; a < ff->npairs; a++) {
-            size_t cur = order[a];
-            size_t j = a;
-            while (j > 0u && bj_fast_key_less(ff, cur, order[j - 1u])) {
-                order[j] = order[j - 1u];
-                j--;
-            }
-            order[j] = cur;
-        }
-    }
-    bj_w_putc(w, '{');
-    for (i = 0; i < ff->npairs; i++) {
-        size_t k = order[i];
-        if (i > 0u)
-            bj_w_putc(w, ',');
-        if (!w->compact) {
-            bj_w_putc(w, '\n');
-            bj_indent(w, 1);
-        }
-        bj_write_json_str(w, ff->keys[k], ff->key_lens[k]);
-        bj_w_putc(w, ':');
-        if (!w->compact)
-            bj_w_putc(w, ' ');
-        if (vals[k] != (BjValue *)0)
-            bj_write_value(w, vals[k], 1);
-        else
-            bj_w_cstr(w, "null");
-    }
-    if (!w->compact) {
-        bj_w_putc(w, '\n');
-        bj_indent(w, 0);
-    }
-    bj_w_putc(w, '}');
-    if (raw0)
-        bj_w_putc(w, 0);
-    else if (!join)
-        bj_w_putc(w, '\n');
-    if (unbuffered) {
-        bj_w_flush(w);
-        fflush(w->fp);
-    }
-    *last_truthy = 1;
-    *had_output = 1;
-    return 1;
-}
-
-static int bj_stream_array(BjRun *rt, BjWriter *w, BjQuery *rest,
-                           BjFastFilter *ff, BjArena *elem_arena,
-                           const char *src, size_t len, size_t *pos_io,
-                           const char *label, int raw_strings, int raw0,
-                           int join, int unbuffered, int *last_truthy,
-                           int *had_output, int *stop_out) {
-    BjArena *saved = rt->arena;
-    size_t pos = *pos_io + 1u;
-    rt->arena = elem_arena;
-    while (pos < len && (src[pos] == ' ' || src[pos] == '\t' ||
-                         src[pos] == '\n' || src[pos] == '\r'))
-        pos++;
-    if (pos < len && src[pos] == ']') {
-        pos++;
-        rt->arena = saved;
-        *pos_io = pos;
-        return 0;
-    }
-    for (;;) {
-        size_t next_pos = 0u;
-        int handled = 0;
-        if (pos >= len) {
-            bj_report_parse_error(label, src, pos, "unexpected end of input");
-            rt->arena = saved;
-            *stop_out = 1;
-            return 5;
-        }
-        elem_arena->reset();
-        if (ff != (BjFastFilter *)0 && ff->ok) {
-            if (bj_fast_elem(rt, w, ff, elem_arena, src, len, pos,
-                             &next_pos, raw0, join, unbuffered, last_truthy,
-                             had_output) == 1)
-                handled = 1;
-        }
-        if (!handled) {
-            size_t rel_err = 0u;
-            const char *e = nullptr;
-            BjValue *elem;
-            elem_arena->reset();
-            elem = bj_parse_next_at(elem_arena, src, len, pos, &next_pos,
-                                    &e, &rel_err);
-            if (elem == nullptr) {
-                bj_report_parse_error(label, src, rel_err, e);
-                rt->arena = saved;
-                *stop_out = 1;
-                return 5;
-            }
-            {
-                int done_one = 0;
-                if (bj_query_single(rest)) {
-                    BjValue *val = nullptr;
-                    int one_rc;
-                    rt->err = nullptr;
-                    one_rc = bj_eval_one(rt, rest, elem, &val);
-                    if (rt->err != nullptr) {
-                        fprintf(stderr, "jq: error (at %s:1): %s\n", label,
-                                rt->err);
-                        rt->arena = saved;
-                        *stop_out = 1;
-                        return 5;
-                    }
-                    if (one_rc == 2)
-                        done_one = 1;
-                    else if (one_rc == 1) {
-                        if (raw0 && val->type == BJ_STR &&
-                            memchr(val->str, 0, val->len) != (void *)0) {
-                            fprintf(stderr,
-                                    "jq: error (at %s:0): Cannot dump a string containing NUL with --raw-output0 option\n",
-                                    label);
-                            rt->arena = saved;
-                            *stop_out = 1;
-                            return 5;
-                        }
-                        bj_emit_value(rt, w, val, raw_strings, last_truthy,
-                                      had_output);
-                        if (raw0)
-                            bj_w_putc(w, 0);
-                        else if (!join)
-                            bj_w_putc(w, '\n');
-                        if (unbuffered) {
-                            bj_w_flush(w);
-                            fflush(w->fp);
-                        }
-                        done_one = 1;
-                    }
-                }
-                if (!done_one) {
-                    if (bj_apply(rt, w, rest, elem, raw_strings, raw0, join,
-                                 unbuffered, last_truthy, had_output,
-                                 label) != 0) {
-                        rt->arena = saved;
-                        *stop_out = 1;
-                        return 5;
-                    }
-                }
-            }
-        }
-        pos = next_pos;
-        if (pos >= len) {
-            bj_report_parse_error(label, src, len, "unterminated array");
-            rt->arena = saved;
-            *stop_out = 1;
-            return 5;
-        }
-        if (src[pos] == ',') {
-            pos++;
-            continue;
-        }
-        if (src[pos] == ']') {
-            pos++;
-            break;
-        }
-        bj_report_parse_error(label, src, pos, "expected ',' or ']' in array");
-        rt->arena = saved;
-        *stop_out = 1;
-        return 5;
-    }
-    rt->arena = saved;
-    *pos_io = pos;
-    return 0;
-}
+};
 
 int main(int argc, char **argv) {
     static char stdout_buf[1048576];
@@ -593,9 +165,9 @@ int main(int argc, char **argv) {
     BjVars vars = BjVars();
     BjBuf filter_buf = BjBuf();
     BjBuf input_buf = BjBuf();
-    BjStrVec files = BjStrVec();
-    BjStrVec pos_args = BjStrVec();
-    BjValue *args_named = bj_new(&arena, BJ_OBJ);
+    vector<const char *, arena> files;
+    vector<const char *, arena> pos_args;
+    struct BjValue *args_named = arena.new_value(BJ_OBJ);
 
     int compact = 0;
     int raw_output = 0;
@@ -724,15 +296,14 @@ int main(int argc, char **argv) {
                 const char *name = argv[++i];
                 const char *val = argv[++i];
                 size_t nlen = strlen(name);
-                BjValue *bound = nullptr;
+                struct BjValue *bound = nullptr;
                 if (strcmp(arg, "--arg") == 0) {
                     char *copy = (char *)arena.copy(val, strlen(val));
-                    bound = bj_make_str(&arena, copy, strlen(val));
+                    bound = arena.make_str(copy, strlen(val));
                 } else if (strcmp(arg, "--argjson") == 0) {
                     const char *jerr = nullptr;
                     size_t jpos = 0;
-                    bound = bj_parse_json(&arena, val, strlen(val), &jerr,
-                                          &jpos);
+                    bound = arena.parse_json(val, strlen(val), &jerr, &jpos);
                     if (bound == nullptr) {
                         fprintf(stderr,
                                 "jq: invalid JSON text passed to --argjson\n");
@@ -741,30 +312,28 @@ int main(int argc, char **argv) {
                     }
                 } else if (strcmp(arg, "--rawfile") == 0) {
                     char rerr[256];
-                    if (bj_read_path(&input_buf, val, rerr,
-                                     sizeof(rerr)) != 0) {
+                    if (input_buf.read_path(val, rerr, sizeof(rerr)) != 0) {
                         fprintf(stderr, "jq: error: %s\n", rerr);
                         option_error = 1;
                         break;
                     }
                     char *copy = (char *)arena.copy(input_buf.data,
                                                     input_buf.len);
-                    bound = bj_make_str(&arena, copy, input_buf.len);
+                    bound = arena.make_str(copy, input_buf.len);
                 } else {
                     char rerr[256];
-                    if (bj_read_path(&input_buf, val, rerr,
-                                     sizeof(rerr)) != 0) {
+                    if (input_buf.read_path(val, rerr, sizeof(rerr)) != 0) {
                         fprintf(stderr, "jq: error: %s\n", rerr);
                         option_error = 1;
                         break;
                     }
                     char *copy = (char *)arena.copy(input_buf.data,
                                                     input_buf.len);
-                    BjValue *arr = bj_make_arr(&arena);
+                    struct BjValue *arr = arena.make_arr();
                     size_t pos = 0;
                     for (;;) {
-                        BjNext nx;
-                        bj_next_value(&arena, copy, input_buf.len, pos, &nx);
+                        BjNext nx = BjNext();
+                        nx.scan(&arena, copy, input_buf.len, pos);
                         if (nx.status == 0)
                             break;
                         if (nx.status < 0) {
@@ -775,14 +344,14 @@ int main(int argc, char **argv) {
                             break;
                         }
                         pos = nx.next_pos;
-                        bj_arr_push(&arena, arr, nx.value);
+                        arr->push_item(nx.value);
                     }
                     if (option_error)
                         break;
                     bound = arr;
                 }
                 vars.set(&arena, name, nlen, bound);
-                bj_obj_add(&arena, args_named, (char *)name, nlen, bound);
+                args_named->add_member(name, nlen, bound);
             } else if (strcmp(arg, "--args") == 0) {
                 args_mode = 1;
             } else if (strcmp(arg, "--jsonargs") == 0) {
@@ -806,32 +375,31 @@ int main(int argc, char **argv) {
         }
     }
 
-    BjValue *pos_arr = bj_make_arr(&arena);
+    struct BjValue *pos_arr = arena.make_arr();
     if (!option_error && args_mode != 0) {
-        for (i = 0; i < (int)pos_args.count; i++) {
+        for (i = 0; i < (int)pos_args.length(); i++) {
             if (args_mode == 1) {
-                const char *a = pos_args.items[i];
+                const char *a = pos_args.at((size_t)i);
                 char *copy = (char *)arena.copy(a, strlen(a));
-                bj_arr_push(&arena, pos_arr,
-                            bj_make_str(&arena, copy, strlen(a)));
+                pos_arr->push_item(arena.make_str(copy, strlen(a)));
             } else {
                 const char *jerr = nullptr;
                 size_t jpos = 0;
-                BjValue *jv = bj_parse_json(&arena, pos_args.items[i],
-                                            strlen(pos_args.items[i]), &jerr,
-                                            &jpos);
+                const char *argj = pos_args.at((size_t)i);
+                struct BjValue *jv = arena.parse_json(argj, strlen(argj),
+                                                      &jerr, &jpos);
                 if (jv == nullptr) {
                     fprintf(stderr, "jq: invalid JSON text passed to --jsonargs\n");
                     option_error = 1;
                     break;
                 }
-                bj_arr_push(&arena, pos_arr, jv);
+                pos_arr->push_item(jv);
             }
         }
     }
-    BjValue *args_obj = bj_new(&arena, BJ_OBJ);
-    bj_obj_add(&arena, args_obj, (char *)"positional", 10u, pos_arr);
-    bj_obj_add(&arena, args_obj, (char *)"named", 5u, args_named);
+    struct BjValue *args_obj = arena.new_value(BJ_OBJ);
+    args_obj->add_member("positional", 10u, pos_arr);
+    args_obj->add_member("named", 5u, args_named);
     vars.set(&arena, "ARGS", 4u, args_obj);
 
     const char *ftext = filter_text;
@@ -839,7 +407,7 @@ int main(int argc, char **argv) {
     if (!option_error && !show_help && !show_version &&
         filter_file != nullptr) {
         char ferr[256];
-        if (bj_read_path(&filter_buf, filter_file, ferr, sizeof(ferr)) != 0) {
+        if (filter_buf.read_path(filter_file, ferr, sizeof(ferr)) != 0) {
             fprintf(stderr, "jq: error: %s\n", ferr);
             option_error = 1;
         } else {
@@ -848,11 +416,12 @@ int main(int argc, char **argv) {
         }
     }
 
-    BjQuery *query = nullptr;
+    struct BjQuery *query = nullptr;
     if (!option_error && !show_help && !show_version) {
         const char *qerr = nullptr;
         size_t qerr_pos = 0;
-        query = bj_parse_query(&arena, ftext, ftext_len, &qerr, &qerr_pos);
+        BjQParser qp = BjQParser();
+        query = qp.parse_document(&arena, ftext, ftext_len, &qerr, &qerr_pos);
         if (query == nullptr) {
             fprintf(stderr, "jq: error: %s (at offset %zu) in filter\n",
                     qerr, qerr_pos);
@@ -860,35 +429,21 @@ int main(int argc, char **argv) {
         }
     }
 
-    BjQuery *stream_rest = nullptr;
-    if (!option_error && !show_help && !show_version && !raw_input && !slurp)
-        stream_rest = bj_stream_rest(&arena, query);
+    struct BjQuery *stream_rest = nullptr;
+    if (!option_error && !show_help && !show_version && !raw_input && !slurp &&
+        query != nullptr)
+        stream_rest = query->stream_rest(&arena);
 
-    BjWriter writer;
-    memset(&writer, 0, sizeof(writer));
-    writer.fp = stdout;
-    writer.arena = &arena;
-    writer.compact = compact;
-    writer.sort_keys = sort_keys;
-    if (use_tab) {
-        writer.unit[0] = '\t';
-        writer.unit_len = 1u;
-    } else {
-        int k;
-        for (k = 0; k < indent; k++)
-            writer.unit[k] = ' ';
-        writer.unit_len = (size_t)indent;
-    }
+    BjWriter writer = BjWriter();
+    writer.init(stdout, &arena, compact, sort_keys, use_tab, indent);
 
-    BjRun rt;
-    memset(&rt, 0, sizeof(rt));
+    BjRun rt = BjRun();
     rt.arena = &arena;
     rt.lit_arena = &arena;
     rt.vars = &vars;
-    BjFastFilter ff;
-    memset(&ff, 0, sizeof(ff));
+    BjFastFilter ff = BjFastFilter();
     if (stream_rest != nullptr)
-        bj_fast_filter_prepare(&rt, stream_rest, &ff);
+        ff.prepare(&rt, stream_rest);
 
     int last_truthy = 0;
     int had_output = 0;
@@ -902,19 +457,19 @@ int main(int argc, char **argv) {
     } else if (option_error != 0) {
         rc = option_error == 1 ? 2 : 3;
     } else if (null_input) {
-        if (bj_apply(&rt, &writer, query, bj_make_null(&arena), raw_strings,
+        if (rt.apply(&writer, query, arena.make_null(), raw_strings,
                      raw0, join, unbuffered, &last_truthy, &had_output,
                      "<stdin>") != 0)
             rc = 5;
     } else {
-        size_t nsrc = files.count == 0u ? 1u : files.count;
+        size_t nsrc = files.length() == 0u ? 1u : files.length();
         if (slurp && !raw_input) {
-            BjValue *arr = bj_make_arr(&arena);
+            struct BjValue *arr = arena.make_arr();
             int input_error = 0;
             for (size_t si = 0; si < nsrc && !input_error; si++) {
-                const char *path = files.count == 0u ? "-" : files.items[si];
+                const char *path = files.length() == 0u ? "-" : files.at(si);
                 char rerr[256];
-                if (bj_read_path(&input_buf, path, rerr, sizeof(rerr)) != 0) {
+                if (input_buf.read_path(path, rerr, sizeof(rerr)) != 0) {
                     fprintf(stderr, "jq: error: %s\n", rerr);
                     rc = 2;
                     input_error = 1;
@@ -923,8 +478,8 @@ int main(int argc, char **argv) {
                 const char *src = input_buf.data;
                 size_t pos = 0;
                 for (;;) {
-                    BjNext nx;
-                    bj_next_value(&arena, src, input_buf.len, pos, &nx);
+                    BjNext nx = BjNext();
+                    nx.scan(&arena, src, input_buf.len, pos);
                     if (nx.status == 0)
                         break;
                     if (nx.status < 0) {
@@ -934,11 +489,11 @@ int main(int argc, char **argv) {
                         break;
                     }
                     pos = nx.next_pos;
-                    bj_arr_push(&arena, arr, nx.value);
+                    arr->push_item(nx.value);
                 }
             }
             if (!input_error) {
-                if (bj_apply(&rt, &writer, query, arr, raw_strings, raw0,
+                if (rt.apply(&writer, query, arr, raw_strings, raw0,
                              join, unbuffered, &last_truthy, &had_output,
                              "<stdin>") != 0)
                     rc = 5;
@@ -946,9 +501,9 @@ int main(int argc, char **argv) {
         } else if (raw_input && slurp) {
             string all = string("");
             for (size_t si = 0; si < nsrc; si++) {
-                const char *path = files.count == 0u ? "-" : files.items[si];
+                const char *path = files.length() == 0u ? "-" : files.at(si);
                 char rerr[256];
-                if (bj_read_path(&input_buf, path, rerr, sizeof(rerr)) != 0) {
+                if (input_buf.read_path(path, rerr, sizeof(rerr)) != 0) {
                     fprintf(stderr, "jq: error: %s\n", rerr);
                     rc = 2;
                     break;
@@ -958,8 +513,8 @@ int main(int argc, char **argv) {
             }
             if (rc == 0) {
                 const char *dup = (const char *)arena.copy(all.c_str(), all.len());
-                BjValue *sv = bj_make_str(&arena, dup, all.len());
-                if (bj_apply(&rt, &writer, query, sv, raw_strings, raw0, join,
+                struct BjValue *sv = arena.make_str(dup, all.len());
+                if (rt.apply(&writer, query, sv, raw_strings, raw0, join,
                              unbuffered, &last_truthy, &had_output,
                              "<stdin>") != 0)
                     rc = 5;
@@ -967,9 +522,9 @@ int main(int argc, char **argv) {
         } else {
             int stop = 0;
             for (size_t si = 0; si < nsrc && !stop; si++) {
-                const char *path = files.count == 0u ? "-" : files.items[si];
+                const char *path = files.length() == 0u ? "-" : files.at(si);
                 char rerr[256];
-                if (bj_read_path(&input_buf, path, rerr, sizeof(rerr)) != 0) {
+                if (input_buf.read_path(path, rerr, sizeof(rerr)) != 0) {
                     fprintf(stderr, "jq: error: %s\n", rerr);
                     rc = 2;
                     break;
@@ -984,9 +539,9 @@ int main(int argc, char **argv) {
                         size_t end = pos;
                         if (pos < input_buf.len && src[pos] == '\n')
                             pos++;
-                        BjValue *sv = bj_make_str(&arena, src + start,
-                                                  end - start);
-                        if (bj_apply(&rt, &writer, query, sv, raw_strings,
+                        struct BjValue *sv = arena.make_str(src + start,
+                                                            end - start);
+                        if (rt.apply(&writer, query, sv, raw_strings,
                                      raw0, join, unbuffered, &last_truthy,
                                      &had_output, path) != 0) {
                             rc = 5;
@@ -1005,8 +560,8 @@ int main(int argc, char **argv) {
                             break;
                         if (stream_rest != nullptr && src[pos] == '[') {
                             int stop_inner = 0;
-                            int src_rc = bj_stream_array(
-                                &rt, &writer, stream_rest, &ff, &elem_arena,
+                            int src_rc = ff.stream_array(
+                                &rt, &writer, stream_rest, &elem_arena,
                                 src, input_buf.len, &pos, path, raw_strings,
                                 raw0, join, unbuffered, &last_truthy,
                                 &had_output, &stop_inner);
@@ -1018,8 +573,8 @@ int main(int argc, char **argv) {
                                 break;
                             continue;
                         }
-                        BjNext nx;
-                        bj_next_value(&arena, src, input_buf.len, pos, &nx);
+                        BjNext nx = BjNext();
+                        nx.scan(&arena, src, input_buf.len, pos);
                         if (nx.status == 0)
                             break;
                         if (nx.status < 0) {
@@ -1029,7 +584,7 @@ int main(int argc, char **argv) {
                             break;
                         }
                         pos = nx.next_pos;
-                        if (bj_apply(&rt, &writer, query, nx.value, raw_strings,
+                        if (rt.apply(&writer, query, nx.value, raw_strings,
                                      raw0, join, unbuffered, &last_truthy,
                                      &had_output, path) != 0) {
                             rc = 5;
@@ -1048,7 +603,7 @@ int main(int argc, char **argv) {
         else if (!last_truthy)
             rc = 1;
     }
-    bj_w_flush(&writer);
+    writer.flush();
     errno = 0;
     int flush_rc = fflush(stdout);
     int write_err = errno;

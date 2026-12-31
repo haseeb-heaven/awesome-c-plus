@@ -4,508 +4,575 @@
 #ifndef CINK_EDIT_HP
 #define CINK_EDIT_HP
 
-#include "geometry.hp"
+#include "common.hp"
+#include "svg.hp"
+
 
 #define CINK_HIST_DEPTH 48
 
-typedef struct Editor {
-    Doc *doc;
-    int sel;
-    int node_sel;
-    int snap;
-    double grid;
-    int snap_guides;
-    CPLUS_NULLABLE char **undo;
-    int undo_n, undo_cap;
-    CPLUS_NULLABLE char **redo;
-    int redo_n, redo_cap;
-    char msg[160];
-} Editor;
+/* Fixed-depth undo stack of SVG snapshots, newest at the top. */
+class History {
 
-static inline void editor_set_msg(Editor *e, const char *m) {
-    snprintf(e->msg, sizeof e->msg, "%s", m);
-}
+string slots[CINK_HIST_DEPTH];
+int head;
+int count;
 
-static inline void editor_init(Editor *e, Doc *d) {
-    memset(e, 0, sizeof(*e));
-    e->doc = d;
-    e->sel = -1;
-    e->node_sel = -1;
-    e->snap = 1;
-    e->grid = 8.0;
-    e->snap_guides = 1;
-    e->msg[0] = '\0';
-}
-
-static inline void hist_stack_free(char **stack, int *n) {
-    for (int i = 0; i < *n; i++) free(stack[i]);
-    *n = 0;
-}
-
-static inline void editor_free(Editor *e) {
-    hist_stack_free(e->undo, &e->undo_n);
-    hist_stack_free(e->redo, &e->redo_n);
-    free(e->undo);
-    free(e->redo);
-    e->undo = NULL;
-    e->redo = NULL;
-    e->undo_cap = 0;
-    e->redo_cap = 0;
-}
-
-static inline int hist_push(CPLUS_NULLABLE char ***stack, int *n, int *cap, const char *data) {
-    if (*n >= CINK_HIST_DEPTH) {
-        free((*stack)[0]);
-        for (int i = 1; i < *n; i++) (*stack)[i - 1] = (*stack)[i];
-        (*n)--;
+History(void) {{
+        this->head = 0;
+        this->count = 0;
     }
-    if (*n >= *cap) {
-        int ncap = *cap ? *cap * 2 : 16;
-        if (ncap > CINK_HIST_DEPTH) ncap = CINK_HIST_DEPTH;
-        CPLUS_NULLABLE char **old_stack = *stack;
-        CPLUS_NULLABLE char **ns = (CPLUS_NULLABLE char **)malloc(sizeof(char *) * (size_t)ncap);
-        if (ns == NULL) return 0;
-        if (old_stack != NULL && *n > 0) memcpy(ns, old_stack, sizeof(char *) * (size_t)(*n));
-        *stack = ns;
-        *cap = ncap;
-        free(old_stack);
-    }
-    CPLUS_NULLABLE char *copy = (CPLUS_NULLABLE char *)malloc(strlen(data) + 1);
-    if (copy == NULL) return 0;
-    strcpy(copy, data);
-    (*stack)[(*n)++] = copy;
-    return 1;
 }
-
-/* Record the current document so the next mutation can be undone. */
-static int hist_snapshot(Editor *e) {
-    CPLUS_NULLABLE char *cur = svg_serialize(e->doc, NULL);
-    if (cur == NULL) return 0;
-    int ok = hist_push(&e->undo, &e->undo_n, &e->undo_cap, cur);
-    free(cur);
-    if (ok) {
-        hist_stack_free(e->redo, &e->redo_n);
+void clear() {
+        for (int i = 0; i < this->count; i++) string_clear(&this->slots[(this->head + i) % CINK_HIST_DEPTH]);
+        this->head = 0;
+        this->count = 0;
     }
-    return ok;
-}
-
-static int editor_undo(Editor *e) {
-    if (e->undo_n == 0) {
-        editor_set_msg(e, "nothing to undo");
-        return 0;
+void drop() {
+        for (int i = 0; i < this->count; i++) string_drop(&this->slots[(this->head + i) % CINK_HIST_DEPTH]);
+        this->head = 0;
+        this->count = 0;
     }
-    CPLUS_NULLABLE char *cur = svg_serialize(e->doc, NULL);
-    if (cur == NULL) return 0;
-    hist_push(&e->redo, &e->redo_n, &e->redo_cap, cur);
-    free(cur);
-    char *snap = e->undo[--e->undo_n];
-    char err[128];
-    CPLUS_NULLABLE Doc *tmp = doc_new();
-    if (tmp == NULL) return 0;
-    int ok = svg_parse(snap, strlen(snap), tmp, err, sizeof err);
-    if (ok) {
-        memcpy(e->doc, tmp, sizeof(Doc));
-    }
-    free(tmp);
-    free(snap);
-    if (e->sel >= e->doc->n) e->sel = e->doc->n - 1;
-    if (e->node_sel >= 0 && e->sel >= 0 && e->node_sel >= e->doc->shapes[e->sel].n_nodes) e->node_sel = -1;
-    editor_set_msg(e, ok ? "undo" : "undo failed");
-    return ok;
-}
-
-static int editor_redo(Editor *e) {
-    if (e->redo_n == 0) {
-        editor_set_msg(e, "nothing to redo");
-        return 0;
-    }
-    CPLUS_NULLABLE char *cur = svg_serialize(e->doc, NULL);
-    if (cur == NULL) return 0;
-    hist_push(&e->undo, &e->undo_n, &e->undo_cap, cur);
-    free(cur);
-    char *snap = e->redo[--e->redo_n];
-    char err[128];
-    CPLUS_NULLABLE Doc *tmp = doc_new();
-    if (tmp == NULL) return 0;
-    int ok = svg_parse(snap, strlen(snap), tmp, err, sizeof err);
-    if (ok) memcpy(e->doc, tmp, sizeof(Doc));
-    free(tmp);
-    free(snap);
-    if (e->sel >= e->doc->n) e->sel = e->doc->n - 1;
-    if (e->node_sel >= 0 && e->sel >= 0 && e->node_sel >= e->doc->shapes[e->sel].n_nodes) e->node_sel = -1;
-    editor_set_msg(e, ok ? "redo" : "redo failed");
-    return ok;
-}
-
-/* ---- shape transforms -------------------------------------------------- */
-static void shape_bake(Shape *s) {
-    Mat m = shape_mat(s);
-    if (mat_is_identity(&m)) return;
-    if (s->kind == SK_TEXT) return;
-    if (!mat_is_axis_aligned(&m)) {
-        shape_to_path(s);
-        for (int i = 0; i < s->n_nodes; i++) {
-            double x, y;
-            mat_apply(&m, s->nx[i], s->ny[i], &x, &y);
-            s->nx[i] = x; s->ny[i] = y;
-            mat_apply(&m, s->ix[i], s->iy[i], &x, &y);
-            s->ix[i] = x; s->iy[i] = y;
-            mat_apply(&m, s->ox[i], s->oy[i], &x, &y);
-            s->ox[i] = x; s->oy[i] = y;
+int push(const char * data) {
+        if (this->count >= CINK_HIST_DEPTH) {
+            string_clear(&this->slots[this->head]);
+            this->head = (this->head + 1) % CINK_HIST_DEPTH;
+            this->count--;
         }
-        shape_set_mat(s, mat_identity());
-        return;
+        int idx = (this->head + this->count) % CINK_HIST_DEPTH;
+        string_clear(&this->slots[idx]);
+        string_append(&this->slots[idx], data);
+        this->count++;
+        return 1;
     }
-    if (s->kind == SK_RECT) {
-        double nx = m.a * s->x + m.e, ny = m.d * s->y + m.f;
-        double nw = m.a * s->w, nh = m.d * s->h;
-        if (nw < 0) { nx += nw; nw = -nw; }
-        if (nh < 0) { ny += nh; nh = -nh; }
-        s->x = nx; s->y = ny; s->w = nw; s->h = nh;
-        s->rx *= dabs(m.a); s->ry *= dabs(m.d);
-    } else if (s->kind == SK_CIRCLE || s->kind == SK_ELLIPSE) {
-        double rx = s->kind == SK_CIRCLE ? s->r : s->erx;
-        double ry = s->kind == SK_CIRCLE ? s->r : s->ery;
-        s->cx = m.a * s->cx + m.e;
-        s->cy = m.d * s->cy + m.f;
-        rx *= dabs(m.a);
-        ry *= dabs(m.d);
-        if (dabs(rx - ry) < 1e-9) { s->kind = SK_CIRCLE; s->r = rx; }
-        else { s->kind = SK_ELLIPSE; s->erx = rx; s->ery = ry; }
-    } else if (s->kind == SK_LINE) {
-        double x1, y1, x2, y2;
-        mat_apply(&m, s->x1, s->y1, &x1, &y1);
-        mat_apply(&m, s->x2, s->y2, &x2, &y2);
-        s->x1 = x1; s->y1 = y1; s->x2 = x2; s->y2 = y2;
-    } else if (s->kind == SK_PATH) {
-        for (int i = 0; i < s->n_nodes; i++) {
-            double x, y;
-            mat_apply(&m, s->nx[i], s->ny[i], &x, &y);
-            s->nx[i] = x; s->ny[i] = y;
-            mat_apply(&m, s->ix[i], s->iy[i], &x, &y);
-            s->ix[i] = x; s->iy[i] = y;
-            mat_apply(&m, s->ox[i], s->oy[i], &x, &y);
-            s->ox[i] = x; s->oy[i] = y;
+const char * top() {
+        if (this->count == 0) return "";
+        int idx = (this->head + this->count - 1) % CINK_HIST_DEPTH;
+        return string_c_str(&this->slots[idx]);
+    }
+void pop() {
+        if (this->count == 0) return;
+        int idx = (this->head + this->count - 1) % CINK_HIST_DEPTH;
+        string_clear(&this->slots[idx]);
+        this->count--;
+    }
+int length() { return this->count; }
+int is_empty() { return this->count == 0; }
+};
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+class Editor {
+
+Doc *doc;
+int sel;
+int node_sel;
+int snap;
+double grid;
+int snap_guides;
+History undo_hist;
+History redo_hist;
+char msg[160];
+
+Editor(void) {{
+        this->doc = NULL;
+        this->sel = -1;
+        this->node_sel = -1;
+        this->snap = 1;
+        this->grid = 8.0;
+        this->snap_guides = 1;
+        this->msg[0] = '\0';
+    }
+}
+void setDoc(Doc * d) { this->doc = d; }
+void drop() {
+        this->undo_hist.drop();
+        this->redo_hist.drop();
+    }
+void setMsg(const char * m) {
+        snprintf(this->msg, sizeof this->msg, "%s", m);
+    }
+int undoCount() { return this->undo_hist.length(); }
+int snapshot() {
+        Text cur = Text();
+        Doc_serialize(this->doc, &cur);
+        int ok = this->undo_hist.push(Text_data(&cur));
+        Text_drop(&cur);
+        if (ok) this->redo_hist.clear();
+        return ok;
+    }
+int undo() {
+        if (History_is_empty(&this->undo_hist)) {
+            this->setMsg("nothing to undo");
+            return 0;
         }
+        Text cur = Text();
+        Doc_serialize(this->doc, &cur);
+        this->redo_hist.push(Text_data(&cur));
+        Text_drop(&cur);
+        const char *snap = this->undo_hist.top();
+        char err[128];
+        CPLUS_NULLABLE Doc *tmp = doc_new();
+        if (tmp == NULL) return 0;
+        int ok = svg_parse_text(snap, strlen(snap), tmp, err, sizeof err);
+        if (ok) *this->doc = *tmp;
+        doc_free(tmp);
+        this->undo_hist.pop();
+        if (this->sel >= this->doc->n) this->sel = this->doc->n - 1;
+        if (this->node_sel >= 0 && this->sel >= 0 &&
+            this->node_sel >= this->doc->shapes[this->sel].n_nodes) this->node_sel = -1;
+        this->setMsg(ok ? "undo" : "undo failed");
+        return ok;
     }
-    shape_set_mat(s, mat_identity());
-}
-
-static void shape_translate(Shape *s, double dx, double dy) {
-    if (s->kind == SK_TEXT) {
-        Mat inv = mat_invert(shape_mat(s));
-        double lx, ly;
-        mat_apply(&inv, dx, dy, &lx, &ly);
-        s->x += lx;
-        s->y += ly;
-        return;
-    }
-    shape_bake(s);
-    if (s->kind == SK_RECT) { s->x += dx; s->y += dy; }
-    else if (s->kind == SK_CIRCLE || s->kind == SK_ELLIPSE) { s->cx += dx; s->cy += dy; }
-    else if (s->kind == SK_LINE) { s->x1 += dx; s->y1 += dy; s->x2 += dx; s->y2 += dy; }
-    else if (s->kind == SK_PATH) {
-        for (int i = 0; i < s->n_nodes; i++) {
-            s->nx[i] += dx; s->ny[i] += dy;
-            s->ix[i] += dx; s->iy[i] += dy;
-            s->ox[i] += dx; s->oy[i] += dy;
+int redo() {
+        if (History_is_empty(&this->redo_hist)) {
+            this->setMsg("nothing to redo");
+            return 0;
         }
+        Text cur = Text();
+        Doc_serialize(this->doc, &cur);
+        this->undo_hist.push(Text_data(&cur));
+        Text_drop(&cur);
+        const char *snap = this->redo_hist.top();
+        char err[128];
+        CPLUS_NULLABLE Doc *tmp = doc_new();
+        if (tmp == NULL) return 0;
+        int ok = svg_parse_text(snap, strlen(snap), tmp, err, sizeof err);
+        if (ok) *this->doc = *tmp;
+        doc_free(tmp);
+        this->redo_hist.pop();
+        if (this->sel >= this->doc->n) this->sel = this->doc->n - 1;
+        if (this->node_sel >= 0 && this->sel >= 0 &&
+            this->node_sel >= this->doc->shapes[this->sel].n_nodes) this->node_sel = -1;
+        this->setMsg(ok ? "redo" : "redo failed");
+        return ok;
     }
-}
-
-static void shape_scale_about(Shape *s, double sx, double sy, double cx0, double cy0) {
-    if (s->kind == SK_TEXT) {
-        s->x = cx0 + (s->x - cx0) * sx;
-        s->y = cy0 + (s->y - cy0) * sy;
-        double f = (dabs(sx) + dabs(sy)) / 2.0;
-        if (f > 1e-6) s->font_size *= f;
-        return;
-    }
-    shape_bake(s);
-    if (s->kind == SK_RECT) {
-        double x0 = cx0 + (s->x - cx0) * sx;
-        double y0 = cy0 + (s->y - cy0) * sy;
-        double w = s->w * sx, h = s->h * sy;
-        if (w < 0) { x0 += w; w = -w; }
-        if (h < 0) { y0 += h; h = -h; }
-        s->x = x0; s->y = y0; s->w = w; s->h = h;
-        s->rx *= dabs(sx); s->ry *= dabs(sy);
-    } else if (s->kind == SK_CIRCLE || s->kind == SK_ELLIPSE) {
-        double rx = s->kind == SK_CIRCLE ? s->r : s->erx;
-        double ry = s->kind == SK_CIRCLE ? s->r : s->ery;
-        s->cx = cx0 + (s->cx - cx0) * sx;
-        s->cy = cy0 + (s->cy - cy0) * sy;
-        rx *= dabs(sx); ry *= dabs(sy);
-        if (dabs(rx - ry) < 1e-9) { s->kind = SK_CIRCLE; s->r = rx; }
-        else { s->kind = SK_ELLIPSE; s->erx = rx; s->ery = ry; }
-    } else if (s->kind == SK_LINE) {
-        s->x1 = cx0 + (s->x1 - cx0) * sx; s->y1 = cy0 + (s->y1 - cy0) * sy;
-        s->x2 = cx0 + (s->x2 - cx0) * sx; s->y2 = cy0 + (s->y2 - cy0) * sy;
-    } else if (s->kind == SK_PATH) {
-        for (int i = 0; i < s->n_nodes; i++) {
-            s->nx[i] = cx0 + (s->nx[i] - cx0) * sx; s->ny[i] = cy0 + (s->ny[i] - cy0) * sy;
-            s->ix[i] = cx0 + (s->ix[i] - cx0) * sx; s->iy[i] = cy0 + (s->iy[i] - cy0) * sy;
-            s->ox[i] = cx0 + (s->ox[i] - cx0) * sx; s->oy[i] = cy0 + (s->oy[i] - cy0) * sy;
+double snapAxis(int exclude, double v, int is_y, CPLUS_NULLABLE int * snapped) {
+        if (snapped != NULL) *snapped = 0;
+        if (!this->snap) return v;
+        double tol = this->grid > 0 ? this->grid : 4.0;
+        double best = v, bestd = tol;
+        int got = 0;
+        if (this->snap_guides) {
+            for (int i = 0; i < this->doc->n; i++) {
+                if (i == exclude) continue;
+                const Shape *s = &this->doc->shapes[i];
+                Box b = Box();
+                if (!Shape_bbox(s, &b)) continue;
+                double cand[3];
+                if (is_y == 0) {
+                    cand[0] = b.x0; cand[1] = (b.x0 + b.x1) / 2.0; cand[2] = b.x1;
+                } else {
+                    cand[0] = b.y0; cand[1] = (b.y0 + b.y1) / 2.0; cand[2] = b.y1;
+                }
+                for (int k = 0; k < 3; k++) {
+                    double d = dabs(cand[k] - v);
+                    if (d < bestd) { bestd = d; best = cand[k]; got = 1; }
+                }
+            }
         }
-    }
-}
-
-/* ---- z-order / deletion ------------------------------------------------ */
-static void doc_delete_shape(Doc *d, int idx) {
-    if (idx < 0 || idx >= d->n) return;
-    for (int i = idx; i + 1 < d->n; i++) d->shapes[i] = d->shapes[i + 1];
-    d->n--;
-}
-
-static int doc_raise_shape(Doc *d, int idx) {
-    if (idx < 0 || idx + 1 >= d->n) return 0;
-    Shape tmp = d->shapes[idx];
-    d->shapes[idx] = d->shapes[idx + 1];
-    d->shapes[idx + 1] = tmp;
-    return 1;
-}
-
-static int doc_lower_shape(Doc *d, int idx) {
-    if (idx <= 0 || idx >= d->n) return 0;
-    Shape tmp = d->shapes[idx];
-    d->shapes[idx] = d->shapes[idx - 1];
-    d->shapes[idx - 1] = tmp;
-    return 1;
-}
-
-static int doc_hit_top(const Doc *d, double wx, double wy, double tol) {
-    for (int i = d->n - 1; i >= 0; i--) {
-        if (shape_hit(&d->shapes[i], wx, wy, tol)) return i;
-    }
-    return -1;
-}
-
-/* ---- node editing ------------------------------------------------------ */
-static int shape_insert_node_at(Shape *s, int pos, double x, double y,
-                                double ix, double iy, double ox, double oy) {
-    if (s->kind != SK_PATH) return -1;
-    if (s->n_nodes >= CINK_MAX_NODES || pos < 0 || pos > s->n_nodes) return -1;
-    for (int i = s->n_nodes; i > pos; i--) {
-        s->nx[i] = s->nx[i - 1]; s->ny[i] = s->ny[i - 1];
-        s->ix[i] = s->ix[i - 1]; s->iy[i] = s->iy[i - 1];
-        s->ox[i] = s->ox[i - 1]; s->oy[i] = s->oy[i - 1];
-    }
-    s->nx[pos] = x; s->ny[pos] = y;
-    s->ix[pos] = ix; s->iy[pos] = iy;
-    s->ox[pos] = ox; s->oy[pos] = oy;
-    s->n_nodes++;
-    for (int k = 0; k < s->n_sub; k++) {
-        if (s->sub_first[k] >= pos) {
-            s->sub_first[k]++;
-            s->sub_end[k]++;
-        } else if (s->sub_end[k] >= pos) {
-            s->sub_end[k]++;
+        if (!got && this->grid > 0) {
+            double g = floor(v / this->grid + 0.5) * this->grid;
+            best = g;
+            got = 1;
         }
+        if (snapped != NULL) *snapped = got;
+        return best;
     }
-    return pos;
-}
-
-static int shape_delete_node(Shape *s, int idx) {
-    if (s->kind != SK_PATH || idx < 0 || idx >= s->n_nodes) return 0;
-    int sub = -1;
-    for (int k = 0; k < s->n_sub; k++) {
-        if (idx >= s->sub_first[k] && idx < s->sub_end[k]) { sub = k; break; }
-    }
-    for (int i = idx; i + 1 < s->n_nodes; i++) {
-        s->nx[i] = s->nx[i + 1]; s->ny[i] = s->ny[i + 1];
-        s->ix[i] = s->ix[i + 1]; s->iy[i] = s->iy[i + 1];
-        s->ox[i] = s->ox[i + 1]; s->oy[i] = s->oy[i + 1];
-    }
-    s->n_nodes--;
-    for (int k = 0; k < s->n_sub; k++) {
-        if (s->sub_first[k] > idx) s->sub_first[k]--;
-        if (s->sub_end[k] > idx) s->sub_end[k]--;
-    }
-    if (sub >= 0 && s->sub_end[sub] <= s->sub_first[sub]) {
-        for (int k = sub; k + 1 < s->n_sub; k++) {
-            s->sub_first[k] = s->sub_first[k + 1];
-            s->sub_end[k] = s->sub_end[k + 1];
-            s->sub_closed[k] = s->sub_closed[k + 1];
+void moveSelected(double dx, double dy) {
+        if (this->sel < 0 || this->sel >= this->doc->n) return;
+        Shape *s = &this->doc->shapes[this->sel];
+        Box b = Box();
+        if (this->snap && Shape_bbox(s, &b)) {
+            double tx = b.x0 + dx, ty = b.y0 + dy;
+            double sx = tx, sy = ty;
+            for (int axis = 0; axis < 2; axis++) {
+                double v = axis == 0 ? tx : ty;
+                double tol = this->grid > 0 ? this->grid : 4.0;
+                double best = v, bestd = tol;
+                int got = 0;
+                if (this->snap_guides) {
+                    for (int i = 0; i < this->doc->n; i++) {
+                        if (i == this->sel) continue;
+                        Box ob = Box();
+                        if (!shape_bbox_g(&this->doc->shapes[i], &ob)) continue;
+                        double cand[3];
+                        if (axis == 0) { cand[0] = ob.x0; cand[1] = (ob.x0 + ob.x1) / 2.0; cand[2] = ob.x1; }
+                        else { cand[0] = ob.y0; cand[1] = (ob.y0 + ob.y1) / 2.0; cand[2] = ob.y1; }
+                        for (int k = 0; k < 3; k++) {
+                            double d = dabs(cand[k] - v);
+                            if (d < bestd) { bestd = d; best = cand[k]; got = 1; }
+                        }
+                    }
+                }
+                if (!got && this->grid > 0) best = floor(v / this->grid + 0.5) * this->grid;
+                if (axis == 0) sx = best; else sy = best;
+            }
+            dx += sx - tx;
+            dy += sy - ty;
         }
-        s->n_sub--;
+        Shape_translate(s, dx, dy);
     }
-    return 1;
-}
-
-/* Split the segment that starts at node `a` at parameter t, inserting a
- * curve-preserving node. The wrap segment of a closed subpath has
- * a == last node of the subpath. */
-static int shape_split_segment(Shape *s, int a, double t) {
-    if (s->kind != SK_PATH || a < 0 || a >= s->n_nodes) return -1;
-    int sub = -1;
-    for (int k = 0; k < s->n_sub; k++) {
-        if (a >= s->sub_first[k] && a < s->sub_end[k]) { sub = k; break; }
-    }
-    if (sub < 0) return -1;
-    int b;
-    int wrap = 0;
-    if (a + 1 < s->sub_end[sub]) {
-        b = a + 1;
-    } else if (s->sub_closed[sub] && s->sub_end[sub] - s->sub_first[sub] > 1) {
-        b = s->sub_first[sub];
-        wrap = 1;
-    } else {
-        return -1;
-    }
-    if (t < 0.001) t = 0.001;
-    if (t > 0.999) t = 0.999;
-    double p0x = s->nx[a], p0y = s->ny[a];
-    double p3x = s->nx[b], p3y = s->ny[b];
-    double p1x, p1y, p2x, p2y;
-    int linear = seg_is_line(s, a, b);
-    if (linear) {
-        p1x = p0x + (p3x - p0x) / 3.0; p1y = p0y + (p3y - p0y) / 3.0;
-        p2x = p0x + 2.0 * (p3x - p0x) / 3.0; p2y = p0y + 2.0 * (p3y - p0y) / 3.0;
-    } else {
-        p1x = s->ox[a]; p1y = s->oy[a];
-        p2x = s->ix[b]; p2y = s->iy[b];
-    }
-    double q0x = p0x + (p1x - p0x) * t, q0y = p0y + (p1y - p0y) * t;
-    double q1x = p1x + (p2x - p1x) * t, q1y = p1y + (p2y - p1y) * t;
-    double q2x = p2x + (p3x - p2x) * t, q2y = p2y + (p3y - p2y) * t;
-    double r0x = q0x + (q1x - q0x) * t, r0y = q0y + (q1y - q0y) * t;
-    double r1x = q1x + (q2x - q1x) * t, r1y = q1y + (q2y - q1y) * t;
-    double mx = r0x + (r1x - r0x) * t, my = r0y + (r1y - r0y) * t;
-    if (linear) {
-        s->ix[b] = p3x; s->iy[b] = p3y;
-        double ex = p0x + (p3x - p0x) * t, ey = p0y + (p3y - p0y) * t;
-        int pos = wrap ? a + 1 : a + 1;
-        return shape_insert_node_at(s, pos, ex, ey, ex, ey, ex, ey);
-    }
-    s->ox[a] = q0x; s->oy[a] = q0y;
-    s->ix[b] = q2x; s->iy[b] = q2y;
-    int pos = a + 1;
-    return shape_insert_node_at(s, pos, mx, my, r0x, r0y, r1x, r1y);
-}
-
-/* ---- snapping ---------------------------------------------------------- */
-static double snap_axis(const Editor *e, int exclude, double v, int is_y, CPLUS_NULLABLE int *snapped) {
-    if (snapped != NULL) *snapped = 0;
-    if (!e->snap) return v;
-    double tol = e->grid > 0 ? e->grid : 4.0;
-    double best = v, bestd = tol;
-    int got = 0;
-    if (e->snap_guides) {
-        for (int i = 0; i < e->doc->n; i++) {
-            if (i == exclude) continue;
-            const Shape *s = &e->doc->shapes[i];
-            Box b;
-            if (!shape_bbox(s, &b)) continue;
-            double cand[3];
-            if (is_y == 0) {
-                cand[0] = b.x0; cand[1] = (b.x0 + b.x1) / 2.0; cand[2] = b.x1;
+int splitArgs(char * buf, char * * argv, int max) {
+        int n = 0;
+        char *p = buf;
+        while (*p != '\0' && n < max) {
+            while (*p == ' ' || *p == '\t') p++;
+            if (*p == '\0') break;
+            if (*p == '"') {
+                p++;
+                argv[n++] = p;
+                while (*p != '\0' && *p != '"') p++;
+                if (*p == '"') { *p = '\0'; p++; }
             } else {
-                cand[0] = b.y0; cand[1] = (b.y0 + b.y1) / 2.0; cand[2] = b.y1;
-            }
-            for (int k = 0; k < 3; k++) {
-                double d = dabs(cand[k] - v);
-                if (d < bestd) { bestd = d; best = cand[k]; got = 1; }
+                argv[n++] = p;
+                while (*p != '\0' && *p != ' ' && *p != '\t') p++;
+                if (*p != '\0') { *p = '\0'; p++; }
             }
         }
+        return n;
     }
-    if (!got && e->grid > 0) {
-        double g = floor(v / e->grid + 0.5) * e->grid;
-        best = g;
-        got = 1;
+int applyOp(const char * op) {
+        char buf[2048];
+        snprintf(buf, sizeof buf, "%s", op);
+        char *tok[48];
+        int n = this->splitArgs(buf, tok, 48);
+        if (n == 0) return 1;
+        const char *cmd = tok[0];
+        Doc *d = this->doc;
+        CPLUS_NULLABLE Shape *sel =
+            (this->sel >= 0 && this->sel < d->n) ? &d->shapes[this->sel] : NULL;
+        char errmsg[128];
+        if (strcmp(cmd, "snap") == 0 || strcmp(cmd, "grid") == 0 || strcmp(cmd, "guides") == 0) {
+            if (n < 2) { snprintf(errmsg, sizeof errmsg, "%s needs a value", cmd); this->setMsg(errmsg); return 0; }
+            if (strcmp(cmd, "grid") == 0) {
+                double v;
+                if (!parse_dd_full(tok[1], &v) || v < 0) { this->setMsg("bad grid value"); return 0; }
+                this->grid = v;
+            } else if (strcmp(cmd, "snap") == 0) {
+                this->snap = strcmp(tok[1], "on") == 0 ? 1 : 0;
+            } else {
+                this->snap_guides = strcmp(tok[1], "on") == 0 ? 1 : 0;
+            }
+            return 1;
+        }
+        if (strcmp(cmd, "undo") == 0) {
+            if (!this->undo()) return 0;
+            return 1;
+        }
+        if (strcmp(cmd, "redo") == 0) {
+            if (!this->redo()) return 0;
+            return 1;
+        }
+        if (strcmp(cmd, "select") == 0 || strcmp(cmd, "select-none") == 0) {
+            if (strcmp(cmd, "select-none") == 0) { this->sel = -1; this->node_sel = -1; return 1; }
+            long idx = 0;
+            if (n < 2 || !parse_ll_full(tok[1], &idx) || idx < 0 || idx >= d->n) {
+                this->setMsg("select: index out of range"); return 0;
+            }
+            this->sel = (int)idx;
+            this->node_sel = -1;
+            return 1;
+        }
+        if (strcmp(cmd, "clear") == 0) {
+            this->snapshot();
+            d->n = 0;
+            this->sel = -1; this->node_sel = -1;
+            return 1;
+        }
+        if (strcmp(cmd, "add-rect") == 0) {
+            double x, y, w, h;
+            if (n < 5 || !parse_dd_full(tok[1], &x) || !parse_dd_full(tok[2], &y) ||
+                !parse_dd_full(tok[3], &w) || !parse_dd_full(tok[4], &h) || w <= 0 || h <= 0) {
+                this->setMsg("add-rect needs x y w h (positive size)");
+                return 0;
+            }
+            this->snapshot();
+            int idx = Doc_addRect(d, x, y, w, h);
+            if (idx < 0) { this->setMsg("shape limit reached"); return 0; }
+            if (!shape_applyKv(&d->shapes[idx], tok + 5, n - 5)) { this->setMsg("bad style token"); return 0; }
+            this->sel = idx;
+            return 1;
+        }
+        if (strcmp(cmd, "add-circle") == 0 || strcmp(cmd, "add-ellipse") == 0) {
+            double cx, cy, rx, ry;
+            int iscircle = strcmp(cmd, "add-circle") == 0;
+            int need = iscircle ? 4 : 5;
+            if (n < need || !parse_dd_full(tok[1], &cx) || !parse_dd_full(tok[2], &cy) || !parse_dd_full(tok[3], &rx)) {
+                this->setMsg("add-circle/ellipse needs coordinates");
+                return 0;
+            }
+            ry = rx;
+            if (!iscircle && !parse_dd_full(tok[4], &ry)) { this->setMsg("bad ry"); return 0; }
+            if (rx <= 0 || ry <= 0) { this->setMsg("radius must be positive"); return 0; }
+            this->snapshot();
+            int idx = Doc_addEllipse(d, cx, cy, rx, ry);
+            if (idx < 0) { this->setMsg("shape limit reached"); return 0; }
+            if (!shape_applyKv(&d->shapes[idx], tok + need, n - need)) { this->setMsg("bad style token"); return 0; }
+            this->sel = idx;
+            return 1;
+        }
+        if (strcmp(cmd, "add-line") == 0) {
+            double x1, y1, x2, y2;
+            if (n < 5 || !parse_dd_full(tok[1], &x1) || !parse_dd_full(tok[2], &y1) ||
+                !parse_dd_full(tok[3], &x2) || !parse_dd_full(tok[4], &y2)) {
+                this->setMsg("add-line needs x1 y1 x2 y2");
+                return 0;
+            }
+            this->snapshot();
+            int idx = Doc_addLine(d, x1, y1, x2, y2);
+            if (idx < 0) { this->setMsg("shape limit reached"); return 0; }
+            if (!shape_applyKv(&d->shapes[idx], tok + 5, n - 5)) { this->setMsg("bad style token"); return 0; }
+            this->sel = idx;
+            return 1;
+        }
+        if (strcmp(cmd, "add-text") == 0) {
+            double x, y;
+            if (n < 4 || !parse_dd_full(tok[1], &x) || !parse_dd_full(tok[2], &y)) {
+                this->setMsg("add-text needs x y text");
+                return 0;
+            }
+            this->snapshot();
+            int idx = Doc_addText(d, x, y, tok[3], 16.0);
+            if (idx < 0) { this->setMsg("shape limit reached"); return 0; }
+            if (!shape_applyKv(&d->shapes[idx], tok + 4, n - 4)) { this->setMsg("bad style token"); return 0; }
+            this->sel = idx;
+            return 1;
+        }
+        if (strcmp(cmd, "add-path") == 0) {
+            if (n < 2) { this->setMsg("add-path needs a d string"); return 0; }
+            this->snapshot();
+            int idx = Doc_addPath(d);
+            if (idx < 0) { this->setMsg("shape limit reached"); return 0; }
+            Shape *s = &d->shapes[idx];
+            const char *dstr = op;
+            /* locate the quoted d argument inside the original op string */
+            CPLUS_NULLABLE const char *q1 = strchr(dstr, '"');
+            if (q1 == NULL) { d->n--; this->setMsg("add-path needs \"d\""); return 0; }
+            q1++;
+            CPLUS_NULLABLE const char *q2 = strchr(q1, '"');
+            if (q2 == NULL) { d->n--; this->setMsg("unterminated d string"); return 0; }
+            if (!Shape_parsePathD(s, q1, (size_t)(q2 - q1))) { d->n--; this->setMsg("invalid path data"); return 0; }
+            /* optional style tokens follow the closing quote */
+            char rest[512];
+            snprintf(rest, sizeof rest, "%s", q2 + 1);
+            char *rt[24];
+            int rn = this->splitArgs(rest, rt, 24);
+            if (!Shape_applyKv(s, rt, rn)) { d->n--; this->setMsg("bad style token"); return 0; }
+            this->sel = idx;
+            this->node_sel = -1;
+            return 1;
+        }
+        if (sel == NULL) {
+            this->setMsg("no shape selected");
+            return 0;
+        }
+        if (strcmp(cmd, "delete") == 0) {
+            this->snapshot();
+            Doc_deleteShape(d, this->sel);
+            this->sel = -1;
+            this->node_sel = -1;
+            return 1;
+        }
+        if (strcmp(cmd, "z-raise") == 0) {
+            this->snapshot();
+            if (!Doc_raiseShape(d, this->sel)) { this->setMsg("already on top"); return 0; }
+            this->sel++;
+            return 1;
+        }
+        if (strcmp(cmd, "z-lower") == 0) {
+            this->snapshot();
+            if (!Doc_lowerShape(d, this->sel)) { this->setMsg("already at bottom"); return 0; }
+            this->sel--;
+            return 1;
+        }
+        if (strcmp(cmd, "name") == 0) {
+            if (n < 2) { this->setMsg("name needs a value"); return 0; }
+            this->snapshot();
+            snprintf(sel->name, sizeof sel->name, "%s", tok[1]);
+            return 1;
+        }
+        if (strcmp(cmd, "move") == 0 || strcmp(cmd, "move-raw") == 0) {
+            double dx, dy;
+            if (n < 3 || !parse_dd_full(tok[1], &dx) || !parse_dd_full(tok[2], &dy)) {
+                this->setMsg("move needs dx dy");
+                return 0;
+            }
+            this->snapshot();
+            if (strcmp(cmd, "move") == 0) this->moveSelected(dx, dy);
+            else Shape_translate(sel, dx, dy);
+            return 1;
+        }
+        if (strcmp(cmd, "scale") == 0) {
+            double sx, sy, ox = 0, oy = 0;
+            if (n < 3 || !parse_dd_full(tok[1], &sx) || !parse_dd_full(tok[2], &sy)) {
+                this->setMsg("scale needs sx sy [ox oy]");
+                return 0;
+            }
+            if (sx == 0 || sy == 0) { this->setMsg("scale factors must be non-zero"); return 0; }
+            Box b = Box();
+            int has = Shape_bbox(sel, &b);
+            ox = has ? (b.x0 + b.x1) / 2.0 : 0;
+            oy = has ? (b.y0 + b.y1) / 2.0 : 0;
+            if (n >= 5) {
+                if (!parse_dd_full(tok[3], &ox) || !parse_dd_full(tok[4], &oy)) { this->setMsg("bad scale origin"); return 0; }
+            }
+            this->snapshot();
+            Shape_scaleAbout(sel, sx, sy, ox, oy);
+            return 1;
+        }
+        if (strcmp(cmd, "set-fill") == 0 || strcmp(cmd, "set-stroke") == 0) {
+            if (n < 2) { this->setMsg("missing colour"); return 0; }
+            int none = strcmp(tok[1], "none") == 0;
+            Color col = Color();
+            if (!none && !Color_parse(&col, tok[1])) { this->setMsg("bad colour"); return 0; }
+            this->snapshot();
+            if (cmd[4] == 'f') {
+                sel->has_fill = none ? 0 : 1;
+                if (!none) { sel->fr = col.r; sel->fg = col.g; sel->fb = col.b; }
+            } else {
+                sel->has_stroke = none ? 0 : 1;
+                if (!none) { sel->sr = col.r; sel->sg = col.g; sel->sb = col.b; }
+            }
+            return 1;
+        }
+        if (strcmp(cmd, "set-width") == 0 || strcmp(cmd, "set-opacity") == 0 ||
+            strcmp(cmd, "set-fill-opacity") == 0 || strcmp(cmd, "set-stroke-opacity") == 0) {
+            double v;
+            if (n < 2 || !parse_dd_full(tok[1], &v) || v < 0) { this->setMsg("bad value"); return 0; }
+            if (strcmp(cmd, "set-opacity") == 0 && v > 1) { this->setMsg("opacity is 0..1"); return 0; }
+            if (strcmp(cmd, "set-fill-opacity") == 0 && v > 1) { this->setMsg("opacity is 0..1"); return 0; }
+            if (strcmp(cmd, "set-stroke-opacity") == 0 && v > 1) { this->setMsg("opacity is 0..1"); return 0; }
+            this->snapshot();
+            if (strcmp(cmd, "set-width") == 0) sel->stroke_width = v;
+            else if (strcmp(cmd, "set-opacity") == 0) sel->opacity = v;
+            else if (strcmp(cmd, "set-fill-opacity") == 0) sel->fill_op = v;
+            else sel->stroke_op = v;
+            return 1;
+        }
+        if (strcmp(cmd, "bake") == 0) {
+            this->snapshot();
+            Shape_bake(sel);
+            return 1;
+        }
+        if (strcmp(cmd, "node-move") == 0) {
+            long i = 0; double dx, dy;
+            if (sel->kind != SK_PATH) { this->setMsg("node-move needs a path shape"); return 0; }
+            if (n < 4 || !parse_ll_full(tok[1], &i) || !parse_dd_full(tok[2], &dx) || !parse_dd_full(tok[3], &dy) ||
+                i < 0 || i >= sel->n_nodes) {
+                this->setMsg("node-move needs i dx dy (in range)");
+                return 0;
+            }
+            this->snapshot();
+            sel->nx[i] += dx; sel->ny[i] += dy;
+            sel->ix[i] += dx; sel->iy[i] += dy;
+            sel->ox[i] += dx; sel->oy[i] += dy;
+            return 1;
+        }
+        if (strcmp(cmd, "handle-move") == 0) {
+            long i = 0; double x, y;
+            if (sel->kind != SK_PATH) { this->setMsg("handle-move needs a path shape"); return 0; }
+            if (n < 5 || !parse_ll_full(tok[1], &i) || !parse_dd_full(tok[3], &x) || !parse_dd_full(tok[4], &y) ||
+                (strcmp(tok[2], "in") != 0 && strcmp(tok[2], "out") != 0) || i < 0 || i >= sel->n_nodes) {
+                this->setMsg("handle-move needs i in|out x y");
+                return 0;
+            }
+            this->snapshot();
+            if (strcmp(tok[2], "in") == 0) { sel->ix[i] = x; sel->iy[i] = y; }
+            else { sel->ox[i] = x; sel->oy[i] = y; }
+            return 1;
+        }
+        if (strcmp(cmd, "node-add") == 0) {
+            long pos = 0; double x, y;
+            if (sel->kind != SK_PATH) { this->setMsg("node-add needs a path shape"); return 0; }
+            if (n < 4 || !parse_ll_full(tok[1], &pos) || !parse_dd_full(tok[2], &x) || !parse_dd_full(tok[3], &y)) {
+                this->setMsg("node-add needs pos x y");
+                return 0;
+            }
+            this->snapshot();
+            if (Shape_insertNodeAt(sel, (int)pos, x, y, x, y, x, y) < 0) {
+                this->setMsg("node-add out of range");
+                return 0;
+            }
+            return 1;
+        }
+        if (strcmp(cmd, "node-split") == 0) {
+            long i = 0; double t;
+            if (sel->kind != SK_PATH) { this->setMsg("node-split needs a path shape"); return 0; }
+            if (n < 3 || !parse_ll_full(tok[1], &i) || !parse_dd_full(tok[2], &t) || t < 0 || t > 1 ||
+                i < 0 || i >= sel->n_nodes) {
+                this->setMsg("node-split needs i t (0..1)");
+                return 0;
+            }
+            this->snapshot();
+            if (Shape_splitSegment(sel, (int)i, t) < 0) { this->setMsg("no segment to split"); return 0; }
+            return 1;
+        }
+        if (strcmp(cmd, "node-delete") == 0) {
+            long i = 0;
+            if (sel->kind != SK_PATH) { this->setMsg("node-delete needs a path shape"); return 0; }
+            if (n < 2 || !parse_ll_full(tok[1], &i)) { this->setMsg("node-delete needs i"); return 0; }
+            this->snapshot();
+            if (!Shape_deleteNode(sel, (int)i)) { this->setMsg("node-delete: index out of range"); return 0; }
+            return 1;
+        }
+        if (strcmp(cmd, "close-path") == 0 || strcmp(cmd, "open-path") == 0) {
+            if (sel->kind != SK_PATH || sel->n_sub <= 0) { this->setMsg("needs a path shape"); return 0; }
+            this->snapshot();
+            sel->sub_closed[sel->n_sub - 1] = strcmp(cmd, "close-path") == 0 ? 1 : 0;
+            return 1;
+        }
+        this->setMsg("unknown op");
+        return 0;
     }
-    if (snapped != NULL) *snapped = got;
-    return best;
-}
+};
 
-/* Move the selected shape with snapping applied to its bounding-box origin. */
-static void editor_move_selected(Editor *e, double dx, double dy) {
-    if (e->sel < 0 || e->sel >= e->doc->n) return;
-    Shape *s = &e->doc->shapes[e->sel];
-    Box b;
-    if (e->snap && shape_bbox(s, &b)) {
-        double tx = b.x0 + dx, ty = b.y0 + dy;
-        double sx = snap_axis(e, e->sel, tx, 0, NULL);
-        double sy = snap_axis(e, e->sel, ty, 1, NULL);
-        dx += sx - tx;
-        dy += sy - ty;
-    }
-    shape_translate(s, dx, dy);
-}
 
-/* ---- shape construction ------------------------------------------------ */
-static void style_fill_default(Shape *s) {
-    s->has_fill = 1;
-    s->fr = 0.40 * 255; s->fg = 0.50 * 255; s->fb = 0.95 * 255;
-}
 
-static int doc_add_rect(Doc *d, double x, double y, double w, double h) {
-    if (d->n >= CINK_MAX_SHAPES) return -1;
-    Shape *s = doc_add(d);
-    s->kind = SK_RECT;
-    s->x = x; s->y = y; s->w = w; s->h = h;
-    style_fill_default(s);
-    return d->n - 1;
-}
 
-static int doc_add_ellipse(Doc *d, double cx, double cy, double rx, double ry) {
-    if (d->n >= CINK_MAX_SHAPES) return -1;
-    Shape *s = doc_add(d);
-    if (dabs(rx - ry) < 1e-9) { s->kind = SK_CIRCLE; s->r = rx; }
-    else { s->kind = SK_ELLIPSE; s->erx = rx; s->ery = ry; }
-    s->cx = cx; s->cy = cy;
-    style_fill_default(s);
-    return d->n - 1;
-}
 
-static int doc_add_line(Doc *d, double x1, double y1, double x2, double y2) {
-    if (d->n >= CINK_MAX_SHAPES) return -1;
-    Shape *s = doc_add(d);
-    s->kind = SK_LINE;
-    s->x1 = x1; s->y1 = y1; s->x2 = x2; s->y2 = y2;
-    s->has_fill = 0;
-    s->has_stroke = 1;
-    s->sr = 40; s->sg = 40; s->sb = 40;
-    s->stroke_width = 2.0;
-    return d->n - 1;
-}
 
-static int doc_add_text(Doc *d, double x, double y, const char *text, double size) {
-    if (d->n >= CINK_MAX_SHAPES) return -1;
-    Shape *s = doc_add(d);
-    s->kind = SK_TEXT;
-    s->x = x; s->y = y;
-    s->font_size = size > 0 ? size : 16.0;
-    snprintf(s->text, sizeof s->text, "%s", text);
-    s->has_fill = 1;
-    s->fr = 20; s->fg = 20; s->fb = 25;
-    return d->n - 1;
-}
 
-static int doc_add_path(Doc *d) {
-    if (d->n >= CINK_MAX_SHAPES) return -1;
-    Shape *s = doc_add(d);
-    s->kind = SK_PATH;
-    s->has_fill = 0;
-    s->has_stroke = 1;
-    s->sr = 20; s->sg = 20; s->sb = 25;
-    s->stroke_width = 2.0;
-    return d->n - 1;
-}
 
-static void shape_add_line_node(Shape *s, double x, double y) {
-    int new_sub = s->n_nodes == 0 ? 1 : 0;
-    shape_add_node(s, x, y, new_sub);
-}
 
-/* Append a node with explicit handles (bezier pen drag). */
-static void shape_add_curve_node(Shape *s, double x, double y, double ix, double iy, double ox, double oy) {
-    int new_sub = s->n_nodes == 0 ? 1 : 0;
-    int i = shape_add_node(s, x, y, new_sub);
-    if (i >= 0) {
-        s->ix[i] = ix; s->iy[i] = iy;
-        s->ox[i] = ox; s->oy[i] = oy;
-    }
-}
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+static inline void editor_setDoc_g(Editor *e, Doc *d) { e->setDoc(d); }
+static inline int editor_applyOp_g(Editor *e, const char *op) { return e->applyOp(op); }
+static inline void editor_drop_g(Editor *e) { e->drop(); }
 
 #endif

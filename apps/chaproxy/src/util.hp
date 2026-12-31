@@ -1,9 +1,13 @@
-/* chaproxy shared utilities: growable byte buffers, monotonic clocks, logging
- * and small string helpers.  Everything here is header-only and heap-backed so
- * the proxy's memory use is bounded by the buffers a connection actually
- * needs. */
+/* chaproxy shared utilities: the Buf byte buffer class, the Log sink class,
+ * monotonic clocks and small string helpers.  Dynamic storage comes from the
+ * C+ stdlib checked heap (stdlib/error.hp) so every Buf is released through
+ * its drop() destructor. */
 #ifndef CHAPROXY_UTIL_HP
 #define CHAPROXY_UTIL_HP
+
+#include <cplus/cplus.h>
+#include "stdlib/error.hp"
+#include "stdlib/string.hp"
 
 #include <ctype.h>
 #include <errno.h>
@@ -38,106 +42,128 @@ static unsigned long long cp_now_us(void) {
 /* Growable byte buffer                                                */
 /* ------------------------------------------------------------------ */
 
-typedef struct Buf {
+/* A NUL-terminated growable byte buffer.  Storage comes from the C+ stdlib
+ * checked heap; drop() releases it deterministically. */
+class Buf {
     char *data;
     size_t len;
     size_t cap;
-} Buf;
 
-static void buf_init(Buf *b) {
-    b->data = nullptr;
-    b->len = 0;
-    b->cap = 0;
-}
+  public:
+    Buf() {
+        this->data = nullptr;
+        this->len = 0;
+        this->cap = 0;
+    }
 
-static void buf_free(Buf *b) {
-    if (b->data)
-        free(b->data);
-    b->data = nullptr;
-    b->len = 0;
-    b->cap = 0;
-}
+    void drop(void) {
+        if (this->data)
+            stdlib_release(this->data);
+        this->data = nullptr;
+        this->len = 0;
+        this->cap = 0;
+    }
 
-static void buf_reset(Buf *b) {
-    b->len = 0;
-    if (b->data)
-        b->data[0] = 0;
-}
+    void reset(void) {
+        this->len = 0;
+        if (this->data)
+            this->data[0] = 0;
+    }
 
-static int buf_reserve(Buf *b, size_t extra) {
-    size_t need;
-    size_t next;
-    char *grown;
-    if (extra > ((size_t)-1) - b->len - 1)
-        return -1;
-    need = b->len + extra + 1;
-    if (need <= b->cap)
-        return 0;
-    next = b->cap == 0 ? (size_t)256 : b->cap;
-    while (next < need) {
-        if (next > ((size_t)-1) / 2u)
+    int reserve(size_t extra) {
+        size_t need;
+        size_t next;
+        char *grown;
+        if (extra > ((size_t)-1) - this->len - 1)
             return -1;
-        next *= 2;
+        need = this->len + extra + 1;
+        if (need <= this->cap)
+            return 0;
+        next = this->cap == 0 ? (size_t)256 : this->cap;
+        while (next < need) {
+            if (next > ((size_t)-1) / 2u)
+                return -1;
+            next *= 2;
+        }
+        grown = (char *)stdlib_realloc(this->data, next);
+        if (!grown)
+            return -1;
+        this->data = grown;
+        this->cap = next;
+        return 0;
     }
-    grown = (char *)realloc(b->data, next);
-    if (!grown)
-        return -1;
-    b->data = grown;
-    b->cap = next;
-    return 0;
-}
 
-static int buf_append(Buf *b, const void *data, size_t n) {
-    if (buf_reserve(b, n) != 0)
-        return -1;
-    if (n > 0 && data)
-        memcpy(b->data + b->len, data, n);
-    b->len += n;
-    b->data[b->len] = 0;
-    return 0;
-}
-
-static int buf_append_str(Buf *b, const char *s) {
-    return buf_append(b, s, strlen(s));
-}
-
-static int buf_printf(Buf *b, const char *fmt, ...) {
-    char small[512];
-    va_list ap;
-    int n;
-    va_start(ap, fmt);
-    n = vsnprintf(small, sizeof(small), fmt, ap);
-    va_end(ap);
-    if (n < 0)
-        return -1;
-    if ((size_t)n < sizeof(small))
-        return buf_append(b, small, (size_t)n);
-    if (buf_reserve(b, (size_t)n) != 0)
-        return -1;
-    va_start(ap, fmt);
-    vsnprintf(b->data + b->len, (size_t)n + 1, fmt, ap);
-    va_end(ap);
-    b->len += (size_t)n;
-    return 0;
-}
-
-static int buf_set(Buf *b, const char *s) {
-    buf_reset(b);
-    return buf_append(b, s, strlen(s));
-}
-
-static void buf_consume(Buf *b, size_t n) {
-    if (n == 0 || b->len == 0)
-        return;
-    if (n >= b->len) {
-        b->len = 0;
-        if (b->data)
-            b->data[0] = 0;
-        return;
+    int append(const void *p, size_t n) {
+        if (this->reserve(n) != 0)
+            return -1;
+        if (n > 0 && p)
+            memcpy(this->data + this->len, p, n);
+        this->len += n;
+        this->data[this->len] = 0;
+        return 0;
     }
-    memmove(b->data, b->data + n, b->len - n);
-    b->len -= n;
-    b->data[b->len] = 0;
+
+    int append_str(const char *s) {
+        return this->append(s, strlen(s));
+    }
+
+    int printfmt(const char *fmt, ...) {
+        char small[512];
+        va_list ap;
+        int n;
+        va_start(ap, fmt);
+        n = vsnprintf(small, sizeof(small), fmt, ap);
+        va_end(ap);
+        if (n < 0)
+            return -1;
+        if ((size_t)n < sizeof(small))
+            return this->append(small, (size_t)n);
+        if (this->reserve((size_t)n) != 0)
+            return -1;
+        va_start(ap, fmt);
+        vsnprintf(this->data + this->len, (size_t)n + 1, fmt, ap);
+        va_end(ap);
+        this->len += (size_t)n;
+        return 0;
+    }
+
+    int set(const char *s) {
+        this->reset();
+        return this->append(s, strlen(s));
+    }
+
+    int set_n(const void *p, size_t n) {
+        this->reset();
+        return this->append(p, n);
+    }
+
+    void consume(size_t n) {
+        if (n == 0 || this->len == 0)
+            return;
+        if (n >= this->len) {
+            this->len = 0;
+            if (this->data)
+                this->data[0] = 0;
+            return;
+        }
+        memmove(this->data, this->data + n, this->len - n);
+        this->len -= n;
+        this->data[this->len] = 0;
+    }
+
+    const char *cstr(void) {
+        return this->data ? this->data : "";
+    }
+
+    size_t size(void) {
+        return this->len;
+    }
+};
+
+/* Copy `src` into a stdlib string, replacing its contents. */
+static void str_set(string *dst, const char *src) {
+    dst->clear();
+    dst->append(src ? src : "");
 }
 
 /* ------------------------------------------------------------------ */
@@ -145,38 +171,87 @@ static void buf_consume(Buf *b, size_t n) {
 /* ------------------------------------------------------------------ */
 
 /* 0 = errors only, 1 = info (default), 2 = debug (per-request lines). */
-static int g_log_level = 1;
-static int g_log_stderr_ready = 1;
+class Log {
+    int level;
+    int stderr_ready;
 
-static void cp_log_ts(char *out, size_t cap) {
-    struct timeval tv;
-    struct tm tm;
-    gettimeofday(&tv, nullptr);
-    localtime_r(&tv.tv_sec, &tm);
-    snprintf(out, cap, "%02d:%02d:%02d.%03d", tm.tm_hour, tm.tm_min, tm.tm_sec,
-             (int)(tv.tv_usec / 1000));
-}
+    void timestamp(char *out, size_t cap) {
+        struct timeval tv;
+        struct tm tm;
+        gettimeofday(&tv, nullptr);
+        localtime_r(&tv.tv_sec, &tm);
+        snprintf(out, cap, "%02d:%02d:%02d.%03d", tm.tm_hour, tm.tm_min, tm.tm_sec,
+                 (int)(tv.tv_usec / 1000));
+    }
 
-static void cp_log(int level, const char *tag, const char *fmt, ...) {
-    char ts[32];
-    va_list ap;
-    if (level > g_log_level)
-        return;
-    if (!g_log_stderr_ready)
-        return;
-    cp_log_ts(ts, sizeof(ts));
-    fprintf(stderr, "%s %-5s ", ts, tag);
-    va_start(ap, fmt);
-    vfprintf(stderr, fmt, ap);
-    va_end(ap);
-    fputc('\n', stderr);
-    fflush(stderr);
-}
+    void writev(int lv, const char *tag, const char *fmt, va_list ap) {
+        char ts[32];
+        if (lv > this->level)
+            return;
+        if (!this->stderr_ready)
+            return;
+        this->timestamp(ts, sizeof(ts));
+        fprintf(stderr, "%s %-5s ", ts, tag);
+        vfprintf(stderr, fmt, ap);
+        fputc('\n', stderr);
+        fflush(stderr);
+    }
 
-#define LOG_ERROR(...) cp_log(0, "error", __VA_ARGS__)
-#define LOG_WARN(...) cp_log(0, "warn", __VA_ARGS__)
-#define LOG_INFO(...) cp_log(1, "info", __VA_ARGS__)
-#define LOG_DEBUG(...) cp_log(2, "debug", __VA_ARGS__)
+  public:
+    Log() {
+        this->level = 1;
+        this->stderr_ready = 1;
+    }
+
+    void init(void) {
+        this->level = 1;
+        this->stderr_ready = 1;
+    }
+
+    void set_level(int lv) { this->level = lv; }
+    int get_level(void) { return this->level; }
+    void set_stderr_ready(int ready) { this->stderr_ready = ready; }
+
+    void error(const char *fmt, ...) {
+        va_list ap;
+        va_start(ap, fmt);
+        this->writev(0, "error", fmt, ap);
+        va_end(ap);
+    }
+
+    void warn(const char *fmt, ...) {
+        va_list ap;
+        va_start(ap, fmt);
+        this->writev(0, "warn", fmt, ap);
+        va_end(ap);
+    }
+
+    void info(const char *fmt, ...) {
+        va_list ap;
+        va_start(ap, fmt);
+        this->writev(1, "info", fmt, ap);
+        va_end(ap);
+    }
+
+    void debug(const char *fmt, ...) {
+        va_list ap;
+        va_start(ap, fmt);
+        this->writev(2, "debug", fmt, ap);
+        va_end(ap);
+    }
+};
+
+static Log g_log;
+
+static void cp_log_init(void) { g_log.init(); }
+static void cp_log_set_level(int lv) { g_log.set_level(lv); }
+static int cp_log_get_level(void) { return g_log.get_level(); }
+static void cp_log_set_stderr_ready(int ready) { g_log.set_stderr_ready(ready); }
+
+#define LOG_ERROR(...) g_log.error(__VA_ARGS__)
+#define LOG_WARN(...) g_log.warn(__VA_ARGS__)
+#define LOG_INFO(...) g_log.info(__VA_ARGS__)
+#define LOG_DEBUG(...) g_log.debug(__VA_ARGS__)
 
 /* ------------------------------------------------------------------ */
 /* String helpers                                                      */

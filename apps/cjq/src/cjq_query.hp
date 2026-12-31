@@ -41,9 +41,10 @@ enum BjQKind {
 enum { BQ_LIT_NULL = 0, BQ_LIT_BOOL, BQ_LIT_NUM, BQ_LIT_STR };
 enum { BQ_CMP_EQ = 0, BQ_CMP_NE, BQ_CMP_LT, BQ_CMP_LE, BQ_CMP_GT, BQ_CMP_GE };
 
-typedef struct BjQuery BjQuery;
+#define BQ_MAX_DEPTH 130
+#define BQ_MAX_SUFFIX_DEPTH 128
 
-struct BjQuery {
+class BjQuery {
     int kind;
     const char *name;
     size_t name_len;
@@ -55,48 +56,75 @@ struct BjQuery {
     int optional;
     const char *raw;
     size_t raw_len;
-    BjQuery *a;
-    BjQuery *b;
-    BjQuery *next;
-    BjValue *lit;
+    struct BjQuery *a;
+    struct BjQuery *b;
+    struct BjQuery *next;
+    struct BjValue *lit;
+
+    BjQuery() {
+        this->init(BQ_IDENTITY);
+    }
+
+    void init(int k) {
+        this->kind = k;
+        this->name = nullptr;
+        this->name_len = 0;
+        this->index = 0;
+        this->num = 0.0;
+        this->boolean = 0;
+        this->lit_type = 0;
+        this->cmp = 0;
+        this->optional = 0;
+        this->raw = nullptr;
+        this->raw_len = 0;
+        this->a = nullptr;
+        this->b = nullptr;
+        this->next = nullptr;
+        this->lit = nullptr;
+    }
+
+    int is_single(void);
+    struct BjQuery *stream_rest(struct BjArena *arena);
 };
 
-typedef struct {
+class BjQParser {
     const char *s;
     size_t len;
     size_t pos;
-    BjArena *arena;
+    struct BjArena *arena;
     const char *err;
     size_t err_pos;
     int depth;
-} BjQParser;
 
-#define BQ_MAX_DEPTH 130
-#define BQ_MAX_SUFFIX_DEPTH 128
-
-static void bq_ws(BjQParser *p) {
-    while (p->pos < p->len) {
-        char c = p->s[p->pos];
-        if (c == ' ' || c == '\t' || c == '\n' || c == '\r')
-            p->pos++;
-        else
-            break;
+    BjQParser() {
+        this->s = nullptr;
+        this->len = 0;
+        this->pos = 0;
+        this->arena = nullptr;
+        this->err = nullptr;
+        this->err_pos = 0;
+        this->depth = 0;
     }
-}
 
-static BjQuery *bq_fail(BjQParser *p, const char *msg) {
-    p->err = msg;
-    p->err_pos = p->pos;
-    return (BjQuery *)0;
-}
-
-static BjQuery *bq_new(BjQParser *p, int kind) {
-    BjArena *arena = p->arena;
-    BjQuery *q = (BjQuery *)arena->alloc(sizeof(BjQuery));
-    memset(q, 0, sizeof(BjQuery));
-    q->kind = kind;
-    return q;
-}
+    void ws(void);
+    struct BjQuery *fail(const char *msg);
+    struct BjQuery *new_node(int kind);
+    char peek(void);
+    int hex4(unsigned *out);
+    int read_string(const char **out, size_t *out_len);
+    struct BjQuery *suffixes(struct BjQuery *node);
+    struct BjQuery *number(void);
+    struct BjQuery *primary(void);
+    struct BjQuery *parse_pipe(void);
+    struct BjQuery *compare(void);
+    struct BjQuery *compare_inner(void);
+    struct BjQuery *alt(void);
+    struct BjQuery *comma(void);
+    struct BjQuery *parse_pipe_inner(void);
+    struct BjQuery *parse_document(struct BjArena *arena, const char *src,
+                                   size_t slen, const char **err,
+                                   size_t *err_pos);
+};
 
 static int bq_ident_start(char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
@@ -106,53 +134,76 @@ static int bq_ident_char(char c) {
     return bq_ident_start(c) || (c >= '0' && c <= '9');
 }
 
-static char bq_peek(BjQParser *p) {
-    if (p->pos >= p->len)
-        return 0;
-    return p->s[p->pos];
+void BjQParser::ws(void) {
+    while (this->pos < this->len) {
+        char c = this->s[this->pos];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r')
+            this->pos++;
+        else
+            break;
+    }
 }
 
-static int bq_hex4(BjQParser *p, unsigned *out) {
+struct BjQuery *BjQParser::fail(const char *msg) {
+    this->err = msg;
+    this->err_pos = this->pos;
+    return nullptr;
+}
+
+struct BjQuery *BjQParser::new_node(int kind) {
+    struct BjArena *arena = this->arena;
+    struct BjQuery *q = (struct BjQuery *)arena->alloc(sizeof(BjQuery));
+    q->init(kind);
+    return q;
+}
+
+char BjQParser::peek(void) {
+    if (this->pos >= this->len)
+        return 0;
+    return this->s[this->pos];
+}
+
+int BjQParser::hex4(unsigned *out) {
     unsigned cp = 0;
     int k;
-    if (p->pos + 4u > p->len) {
-        bq_fail(p, "incomplete unicode escape in string");
+    if (this->pos + 4u > this->len) {
+        this->fail("incomplete unicode escape in string");
         return 0;
     }
     for (k = 0; k < 4; k++) {
-        int h = bj_hex((unsigned char)p->s[p->pos + (size_t)k]);
+        int h = bj_hex((unsigned char)this->s[this->pos + (size_t)k]);
         if (h < 0) {
-            bq_fail(p, "invalid unicode escape in string");
+            this->fail("invalid unicode escape in string");
             return 0;
         }
         cp = (cp << 4) | (unsigned)h;
     }
-    p->pos += 4u;
+    this->pos += 4u;
     *out = cp;
     return 1;
 }
 
 /* Reads a double-quoted string into arena memory. */
-static int bq_string(BjQParser *p, const char **out, size_t *out_len) {
-    if (bq_peek(p) != '"') {
-        bq_fail(p, "expected string");
+int BjQParser::read_string(const char **out, size_t *out_len) {
+    if (this->peek() != '"') {
+        this->fail("expected string");
         return 0;
     }
-    p->pos++;
-    BjArena *arena = p->arena;
-    char *buf = (char *)arena->alloc(p->len - p->pos + 1u);
+    this->pos++;
+    struct BjArena *arena = this->arena;
+    char *buf = (char *)arena->alloc(this->len - this->pos + 1u);
     size_t n = 0;
-    while (p->pos < p->len && p->s[p->pos] != '"') {
-        unsigned char c = (unsigned char)p->s[p->pos++];
+    while (this->pos < this->len && this->s[this->pos] != '"') {
+        unsigned char c = (unsigned char)this->s[this->pos++];
         if (c != '\\') {
             buf[n++] = (char)c;
             continue;
         }
-        if (p->pos >= p->len) {
-            bq_fail(p, "unterminated escape in string");
+        if (this->pos >= this->len) {
+            this->fail("unterminated escape in string");
             return 0;
         }
-        char e = p->s[p->pos++];
+        char e = this->s[this->pos++];
         switch (e) {
             case '"': buf[n++] = '"'; break;
             case '\\': buf[n++] = '\\'; break;
@@ -164,123 +215,118 @@ static int bq_string(BjQParser *p, const char **out, size_t *out_len) {
             case 't': buf[n++] = '\t'; break;
             case 'u': {
                 unsigned cp = 0;
-                if (!bq_hex4(p, &cp))
+                if (!this->hex4(&cp))
                     return 0;
                 bj_utf8_put(buf, &n, cp);
                 break;
             }
             default:
-                bq_fail(p, "invalid escape in string");
+                this->fail("invalid escape in string");
                 return 0;
         }
     }
-    if (p->pos >= p->len) {
-        bq_fail(p, "unterminated string");
+    if (this->pos >= this->len) {
+        this->fail("unterminated string");
         return 0;
     }
-    p->pos++;
+    this->pos++;
     *out = buf;
     *out_len = n;
     return 1;
 }
 
-static BjQuery *bq_parse_pipe(BjQParser *p);
-static BjQuery *bq_compare(BjQParser *p);
-static BjQuery *bq_parse_pipe_inner(BjQParser *p);
-static BjQuery *bq_compare_inner(BjQParser *p);
-
-static BjQuery *bq_parse_pipe(BjQParser *p) {
-    if (p->depth >= BQ_MAX_DEPTH)
-        return bq_fail(p, "query nests more than 64 levels deep");
-    p->depth++;
-    BjQuery *q = bq_parse_pipe_inner(p);
-    p->depth--;
+struct BjQuery *BjQParser::parse_pipe(void) {
+    if (this->depth >= BQ_MAX_DEPTH)
+        return this->fail("query nests more than 64 levels deep");
+    this->depth++;
+    struct BjQuery *q = this->parse_pipe_inner();
+    this->depth--;
     return q;
 }
 
-static BjQuery *bq_compare(BjQParser *p) {
-    if (p->depth >= BQ_MAX_DEPTH)
-        return bq_fail(p, "query nests more than 64 levels deep");
-    p->depth++;
-    BjQuery *q = bq_compare_inner(p);
-    p->depth--;
+struct BjQuery *BjQParser::compare(void) {
+    if (this->depth >= BQ_MAX_DEPTH)
+        return this->fail("query nests more than 64 levels deep");
+    this->depth++;
+    struct BjQuery *q = this->compare_inner();
+    this->depth--;
     return q;
 }
 
-static BjQuery *bq_suffixes(BjQParser *p, BjQuery *node) {
+struct BjQuery *BjQParser::suffixes(struct BjQuery *node) {
     int suffix_depth = 0;
     for (;;) {
-        bq_ws(p);
-        char c = bq_peek(p);
+        this->ws();
+        char c = this->peek();
         if (c != '?' && c != '.' && c != '[')
             return node;
         if (++suffix_depth > BQ_MAX_SUFFIX_DEPTH)
-            return bq_fail(p, "query nests more than 64 levels deep");
+            return this->fail("query nests more than 64 levels deep");
         if (c == '?') {
-            p->pos++;
+            this->pos++;
             node->optional = 1;
             continue;
         }
         if (c == '.') {
-            p->pos++;
-            bq_ws(p);
-            BjQuery *field = bq_new(p, BQ_FIELD);
+            this->pos++;
+            this->ws();
+            struct BjQuery *field = this->new_node(BQ_FIELD);
             field->a = node;
-            if (bq_peek(p) == '"') {
-                if (!bq_string(p, &field->name, &field->name_len))
-                    return (BjQuery *)0;
-            } else if (bq_ident_start(bq_peek(p))) {
-                size_t start = p->pos;
-                while (p->pos < p->len && bq_ident_char(p->s[p->pos]))
-                    p->pos++;
-                field->name = p->s + start;
-                field->name_len = p->pos - start;
+            if (this->peek() == '"') {
+                if (!this->read_string(&field->name, &field->name_len))
+                    return nullptr;
+            } else if (bq_ident_start(this->peek())) {
+                size_t start = this->pos;
+                while (this->pos < this->len && bq_ident_char(this->s[this->pos]))
+                    this->pos++;
+                field->name = this->s + start;
+                field->name_len = this->pos - start;
             } else {
-                return bq_fail(p, "expected field name after '.'");
+                return this->fail("expected field name after '.'");
             }
             node = field;
             continue;
         }
         if (c == '[') {
-            p->pos++;
-            bq_ws(p);
-            if (bq_peek(p) == ']') {
-                p->pos++;
-                BjQuery *iter = bq_new(p, BQ_ITER);
+            this->pos++;
+            this->ws();
+            if (this->peek() == ']') {
+                this->pos++;
+                struct BjQuery *iter = this->new_node(BQ_ITER);
                 iter->a = node;
                 node = iter;
                 continue;
             }
-            if (bq_peek(p) == '"') {
-                BjQuery *field = bq_new(p, BQ_FIELD);
+            if (this->peek() == '"') {
+                struct BjQuery *field = this->new_node(BQ_FIELD);
                 field->a = node;
-                if (!bq_string(p, &field->name, &field->name_len))
-                    return (BjQuery *)0;
+                if (!this->read_string(&field->name, &field->name_len))
+                    return nullptr;
                 node = field;
             } else {
                 int neg = 0;
-                if (bq_peek(p) == '-') {
+                if (this->peek() == '-') {
                     neg = 1;
-                    p->pos++;
+                    this->pos++;
                 }
-                if (!(bq_peek(p) >= '0' && bq_peek(p) <= '9'))
-                    return bq_fail(p, "invalid array index");
+                if (!(this->peek() >= '0' && this->peek() <= '9'))
+                    return this->fail("invalid array index");
                 long idx = 0;
-                while (p->pos < p->len && p->s[p->pos] >= '0' &&
-                       p->s[p->pos] <= '9') {
+                while (this->pos < this->len && this->s[this->pos] >= '0' &&
+                       this->s[this->pos] <= '9') {
                     if (idx <= 1000000000L)
-                        idx = idx * 10 + (long)(p->s[p->pos] - '0');
-                    p->pos++;
+                        idx = idx * 10 + (long)(this->s[this->pos] - '0');
+                    this->pos++;
                 }
-                BjQuery *ix = bq_new(p, BQ_INDEX);
+                struct BjQuery *ix = this->new_node(BQ_INDEX);
                 ix->a = node;
                 ix->index = neg ? -idx : idx;
                 node = ix;
             }
-            bq_ws(p);
-            if (bq_peek(p) != ']')
-                return bq_fail(p, "expected ']'");
-            p->pos++;
+            this->ws();
+            if (this->peek() != ']')
+                return this->fail("expected ']'");
+            this->pos++;
             continue;
         }
         break;
@@ -288,338 +334,340 @@ static BjQuery *bq_suffixes(BjQParser *p, BjQuery *node) {
     return node;
 }
 
-static BjQuery *bq_number(BjQParser *p) {
-    size_t start = p->pos;
-    if (bq_peek(p) == '-')
-        p->pos++;
-    if (!(bq_peek(p) >= '0' && bq_peek(p) <= '9'))
-        return bq_fail(p, "invalid number in filter");
-    while (p->pos < p->len && p->s[p->pos] >= '0' && p->s[p->pos] <= '9')
-        p->pos++;
-    if (bq_peek(p) == '.') {
-        p->pos++;
-        if (!(bq_peek(p) >= '0' && bq_peek(p) <= '9'))
-            return bq_fail(p, "invalid number in filter");
-        while (p->pos < p->len && p->s[p->pos] >= '0' && p->s[p->pos] <= '9')
-            p->pos++;
+struct BjQuery *BjQParser::number(void) {
+    size_t start = this->pos;
+    if (this->peek() == '-')
+        this->pos++;
+    if (!(this->peek() >= '0' && this->peek() <= '9'))
+        return this->fail("invalid number in filter");
+    while (this->pos < this->len && this->s[this->pos] >= '0' &&
+           this->s[this->pos] <= '9')
+        this->pos++;
+    if (this->peek() == '.') {
+        this->pos++;
+        if (!(this->peek() >= '0' && this->peek() <= '9'))
+            return this->fail("invalid number in filter");
+        while (this->pos < this->len && this->s[this->pos] >= '0' &&
+               this->s[this->pos] <= '9')
+            this->pos++;
     }
-    size_t n = p->pos - start;
+    size_t n = this->pos - start;
     if (n >= 64u)
-        return bq_fail(p, "number too long in filter");
+        return this->fail("number too long in filter");
     char buf[64];
-    memcpy(buf, p->s + start, n);
+    memcpy(buf, this->s + start, n);
     buf[n] = 0;
     double d = strtod(buf, (char **)0);
-    BjQuery *q = bq_new(p, BQ_LITERAL);
+    struct BjQuery *q = this->new_node(BQ_LITERAL);
     q->lit_type = BQ_LIT_NUM;
     q->num = d;
-    q->raw = p->s + start;
+    q->raw = this->s + start;
     q->raw_len = n;
     return q;
 }
 
-static BjQuery *bq_primary(BjQParser *p) {
-    bq_ws(p);
-    char c = bq_peek(p);
+struct BjQuery *BjQParser::primary(void) {
+    this->ws();
+    char c = this->peek();
     if (c == 0)
-        return bq_fail(p, "unexpected end of filter");
+        return this->fail("unexpected end of filter");
     if (c == '$') {
-        p->pos++;
-        if (!bq_ident_start(bq_peek(p)))
-            return bq_fail(p, "expected variable name after '$'");
-        size_t start = p->pos;
-        while (p->pos < p->len && bq_ident_char(p->s[p->pos]))
-            p->pos++;
-        BjQuery *q = bq_new(p, BQ_VAR);
-        q->name = p->s + start;
-        q->name_len = p->pos - start;
+        this->pos++;
+        if (!bq_ident_start(this->peek()))
+            return this->fail("expected variable name after '$'");
+        size_t start = this->pos;
+        while (this->pos < this->len && bq_ident_char(this->s[this->pos]))
+            this->pos++;
+        struct BjQuery *q = this->new_node(BQ_VAR);
+        q->name = this->s + start;
+        q->name_len = this->pos - start;
         return q;
     }
     if (c == '{') {
-        p->pos++;
-        BjQuery *obj = bq_new(p, BQ_OBJECT);
-        BjQuery **tail = &obj->a;
-        bq_ws(p);
-        if (bq_peek(p) == '}') {
-            p->pos++;
+        this->pos++;
+        struct BjQuery *obj = this->new_node(BQ_OBJECT);
+        struct BjQuery **tail = &obj->a;
+        this->ws();
+        if (this->peek() == '}') {
+            this->pos++;
             return obj;
         }
         for (;;) {
-            bq_ws(p);
-            const char *key = (const char *)0;
+            this->ws();
+            const char *key = nullptr;
             size_t key_len = 0;
-            BjQuery *pair = bq_new(p, BQ_PAIR);
-            char kc = bq_peek(p);
+            struct BjQuery *pair = this->new_node(BQ_PAIR);
+            char kc = this->peek();
             if (kc == '$') {
-                p->pos++;
-                if (!bq_ident_start(bq_peek(p)))
-                    return bq_fail(p, "expected variable name in object");
-                size_t start = p->pos;
-                while (p->pos < p->len && bq_ident_char(p->s[p->pos]))
-                    p->pos++;
-                key = p->s + start;
-                key_len = p->pos - start;
-                BjQuery *var = bq_new(p, BQ_VAR);
+                this->pos++;
+                if (!bq_ident_start(this->peek()))
+                    return this->fail("expected variable name in object");
+                size_t start = this->pos;
+                while (this->pos < this->len && bq_ident_char(this->s[this->pos]))
+                    this->pos++;
+                key = this->s + start;
+                key_len = this->pos - start;
+                struct BjQuery *var = this->new_node(BQ_VAR);
                 var->name = key;
                 var->name_len = key_len;
                 pair->a = var;
             } else if (kc == '"') {
-                if (!bq_string(p, &key, &key_len))
-                    return (BjQuery *)0;
-                bq_ws(p);
-                if (bq_peek(p) != ':')
-                    return bq_fail(p, "expected ':' after object key");
-                p->pos++;
-                bq_ws(p);
-                pair->a = bq_compare(p);
-                if (pair->a == (BjQuery *)0)
-                    return (BjQuery *)0;
+                if (!this->read_string(&key, &key_len))
+                    return nullptr;
+                this->ws();
+                if (this->peek() != ':')
+                    return this->fail("expected ':' after object key");
+                this->pos++;
+                this->ws();
+                pair->a = this->compare();
+                if (pair->a == nullptr)
+                    return nullptr;
             } else if (bq_ident_start(kc)) {
-                size_t start = p->pos;
-                while (p->pos < p->len && bq_ident_char(p->s[p->pos]))
-                    p->pos++;
-                key = p->s + start;
-                key_len = p->pos - start;
-                bq_ws(p);
-                if (bq_peek(p) == ':') {
-                    p->pos++;
-                    bq_ws(p);
-                    pair->a = bq_compare(p);
-                    if (pair->a == (BjQuery *)0)
-                        return (BjQuery *)0;
+                size_t start = this->pos;
+                while (this->pos < this->len && bq_ident_char(this->s[this->pos]))
+                    this->pos++;
+                key = this->s + start;
+                key_len = this->pos - start;
+                this->ws();
+                if (this->peek() == ':') {
+                    this->pos++;
+                    this->ws();
+                    pair->a = this->compare();
+                    if (pair->a == nullptr)
+                        return nullptr;
                 } else {
-                    BjQuery *id = bq_new(p, BQ_IDENTITY);
-                    BjQuery *fld = bq_new(p, BQ_FIELD);
+                    struct BjQuery *id = this->new_node(BQ_IDENTITY);
+                    struct BjQuery *fld = this->new_node(BQ_FIELD);
                     fld->a = id;
                     fld->name = key;
                     fld->name_len = key_len;
                     pair->a = fld;
                 }
             } else {
-                return bq_fail(p, "expected key in object");
+                return this->fail("expected key in object");
             }
             pair->name = key;
             pair->name_len = key_len;
             *tail = pair;
             tail = &pair->next;
-            bq_ws(p);
-            if (bq_peek(p) == ',') {
-                p->pos++;
+            this->ws();
+            if (this->peek() == ',') {
+                this->pos++;
                 continue;
             }
-            if (bq_peek(p) == '}') {
-                p->pos++;
+            if (this->peek() == '}') {
+                this->pos++;
                 return obj;
             }
-            return bq_fail(p, "expected ',' or '}' in object");
+            return this->fail("expected ',' or '}' in object");
         }
     }
     if (c == '[') {
-        p->pos++;
-        BjQuery *arr = bq_new(p, BQ_ARRAY);
-        bq_ws(p);
-        if (bq_peek(p) == ']') {
-            p->pos++;
+        this->pos++;
+        struct BjQuery *arr = this->new_node(BQ_ARRAY);
+        this->ws();
+        if (this->peek() == ']') {
+            this->pos++;
             return arr;
         }
-        arr->a = bq_parse_pipe(p);
-        if (arr->a == (BjQuery *)0)
-            return (BjQuery *)0;
-        bq_ws(p);
-        if (bq_peek(p) != ']')
-            return bq_fail(p, "expected ']'");
-        p->pos++;
+        arr->a = this->parse_pipe();
+        if (arr->a == nullptr)
+            return nullptr;
+        this->ws();
+        if (this->peek() != ']')
+            return this->fail("expected ']'");
+        this->pos++;
         return arr;
     }
     if (c == '.') {
-        p->pos++;
-        BjQuery *node = bq_new(p, BQ_IDENTITY);
-        if (bq_ident_start(bq_peek(p))) {
-            size_t start = p->pos;
-            while (p->pos < p->len && bq_ident_char(p->s[p->pos]))
-                p->pos++;
-            BjQuery *field = bq_new(p, BQ_FIELD);
+        this->pos++;
+        struct BjQuery *node = this->new_node(BQ_IDENTITY);
+        if (bq_ident_start(this->peek())) {
+            size_t start = this->pos;
+            while (this->pos < this->len && bq_ident_char(this->s[this->pos]))
+                this->pos++;
+            struct BjQuery *field = this->new_node(BQ_FIELD);
             field->a = node;
-            field->name = p->s + start;
-            field->name_len = p->pos - start;
+            field->name = this->s + start;
+            field->name_len = this->pos - start;
             node = field;
-        } else if (bq_peek(p) == '"') {
-            BjQuery *field = bq_new(p, BQ_FIELD);
+        } else if (this->peek() == '"') {
+            struct BjQuery *field = this->new_node(BQ_FIELD);
             field->a = node;
-            if (!bq_string(p, &field->name, &field->name_len))
-                return (BjQuery *)0;
+            if (!this->read_string(&field->name, &field->name_len))
+                return nullptr;
             node = field;
         }
-        return bq_suffixes(p, node);
+        return this->suffixes(node);
     }
     if (c == '(') {
-        p->pos++;
-        BjQuery *inner = bq_parse_pipe(p);
-        if (inner == (BjQuery *)0)
-            return (BjQuery *)0;
-        bq_ws(p);
-        if (bq_peek(p) != ')')
-            return bq_fail(p, "expected ')'");
-        p->pos++;
-        return bq_suffixes(p, inner);
+        this->pos++;
+        struct BjQuery *inner = this->parse_pipe();
+        if (inner == nullptr)
+            return nullptr;
+        this->ws();
+        if (this->peek() != ')')
+            return this->fail("expected ')'");
+        this->pos++;
+        return this->suffixes(inner);
     }
     if (c == '"') {
-        const char *s = (const char *)0;
+        const char *s = nullptr;
         size_t slen = 0;
-        if (!bq_string(p, &s, &slen))
-            return (BjQuery *)0;
-        BjQuery *q = bq_new(p, BQ_LITERAL);
+        if (!this->read_string(&s, &slen))
+            return nullptr;
+        struct BjQuery *q = this->new_node(BQ_LITERAL);
         q->lit_type = BQ_LIT_STR;
         q->name = s;
         q->name_len = slen;
         return q;
     }
     if (c == '-' || (c >= '0' && c <= '9'))
-        return bq_number(p);
+        return this->number();
     if (bq_ident_start(c)) {
-        size_t start = p->pos;
-        while (p->pos < p->len && bq_ident_char(p->s[p->pos]))
-            p->pos++;
-        size_t n = p->pos - start;
-        const char *word = p->s + start;
+        size_t start = this->pos;
+        while (this->pos < this->len && bq_ident_char(this->s[this->pos]))
+            this->pos++;
+        size_t n = this->pos - start;
+        const char *word = this->s + start;
         if (n == 4u && memcmp(word, "true", 4u) == 0) {
-            BjQuery *q = bq_new(p, BQ_LITERAL);
+            struct BjQuery *q = this->new_node(BQ_LITERAL);
             q->lit_type = BQ_LIT_BOOL;
             q->boolean = 1;
             return q;
         }
         if (n == 5u && memcmp(word, "false", 5u) == 0) {
-            BjQuery *q = bq_new(p, BQ_LITERAL);
+            struct BjQuery *q = this->new_node(BQ_LITERAL);
             q->lit_type = BQ_LIT_BOOL;
             q->boolean = 0;
             return q;
         }
         if (n == 4u && memcmp(word, "null", 4u) == 0) {
-            BjQuery *q = bq_new(p, BQ_LITERAL);
+            struct BjQuery *q = this->new_node(BQ_LITERAL);
             q->lit_type = BQ_LIT_NULL;
             return q;
         }
         if (n == 6u && memcmp(word, "length", 6u) == 0)
-            return bq_new(p, BQ_LENGTH);
+            return this->new_node(BQ_LENGTH);
         if (n == 4u && memcmp(word, "keys", 4u) == 0)
-            return bq_new(p, BQ_KEYS);
+            return this->new_node(BQ_KEYS);
         if (n == 4u && memcmp(word, "type", 4u) == 0)
-            return bq_new(p, BQ_TYPE);
+            return this->new_node(BQ_TYPE);
         if (n == 5u && memcmp(word, "empty", 5u) == 0)
-            return bq_new(p, BQ_EMPTY);
+            return this->new_node(BQ_EMPTY);
         if (n == 3u && memcmp(word, "not", 3u) == 0)
-            return bq_new(p, BQ_NOT);
+            return this->new_node(BQ_NOT);
         if (n == 3u && memcmp(word, "add", 3u) == 0)
-            return bq_new(p, BQ_ADD);
+            return this->new_node(BQ_ADD);
         if (n == 6u && memcmp(word, "select", 6u) == 0) {
-            bq_ws(p);
-            if (bq_peek(p) != '(')
-                return bq_fail(p, "expected '(' after select");
-            p->pos++;
-            BjQuery *arg = bq_parse_pipe(p);
-            if (arg == (BjQuery *)0)
-                return (BjQuery *)0;
-            bq_ws(p);
-            if (bq_peek(p) != ')')
-                return bq_fail(p, "expected ')' after select argument");
-            p->pos++;
-            BjQuery *q = bq_new(p, BQ_SELECT);
+            this->ws();
+            if (this->peek() != '(')
+                return this->fail("expected '(' after select");
+            this->pos++;
+            struct BjQuery *arg = this->parse_pipe();
+            if (arg == nullptr)
+                return nullptr;
+            this->ws();
+            if (this->peek() != ')')
+                return this->fail("expected ')' after select argument");
+            this->pos++;
+            struct BjQuery *q = this->new_node(BQ_SELECT);
             q->a = arg;
             return q;
         }
         if (n == 3u && memcmp(word, "map", 3u) == 0) {
-            bq_ws(p);
-            if (bq_peek(p) != '(')
-                return bq_fail(p, "expected '(' after map");
-            p->pos++;
-            BjQuery *arg = bq_parse_pipe(p);
-            if (arg == (BjQuery *)0)
-                return (BjQuery *)0;
-            bq_ws(p);
-            if (bq_peek(p) != ')')
-                return bq_fail(p, "expected ')' after map argument");
-            p->pos++;
-            BjQuery *q = bq_new(p, BQ_MAP);
+            this->ws();
+            if (this->peek() != '(')
+                return this->fail("expected '(' after map");
+            this->pos++;
+            struct BjQuery *arg = this->parse_pipe();
+            if (arg == nullptr)
+                return nullptr;
+            this->ws();
+            if (this->peek() != ')')
+                return this->fail("expected ')' after map argument");
+            this->pos++;
+            struct BjQuery *q = this->new_node(BQ_MAP);
             q->a = arg;
             return q;
         }
         if (n == 4u && memcmp(word, "join", 4u) == 0) {
-            bq_ws(p);
-            if (bq_peek(p) != '(')
-                return bq_fail(p, "expected '(' after join");
-            p->pos++;
-            bq_ws(p);
-            const char *sep = (const char *)0;
+            this->ws();
+            if (this->peek() != '(')
+                return this->fail("expected '(' after join");
+            this->pos++;
+            this->ws();
+            const char *sep = nullptr;
             size_t sep_len = 0;
-            if (!bq_string(p, &sep, &sep_len))
-                return (BjQuery *)0;
-            bq_ws(p);
-            if (bq_peek(p) != ')')
-                return bq_fail(p, "expected ')' after join argument");
-            p->pos++;
-            BjQuery *q = bq_new(p, BQ_JOIN);
+            if (!this->read_string(&sep, &sep_len))
+                return nullptr;
+            this->ws();
+            if (this->peek() != ')')
+                return this->fail("expected ')' after join argument");
+            this->pos++;
+            struct BjQuery *q = this->new_node(BQ_JOIN);
             q->name = sep;
             q->name_len = sep_len;
             return q;
         }
         if (n == 3u && memcmp(word, "has", 3u) == 0) {
-            bq_ws(p);
-            if (bq_peek(p) != '(')
-                return bq_fail(p, "expected '(' after has");
-            p->pos++;
-            bq_ws(p);
-            const char *key = (const char *)0;
+            this->ws();
+            if (this->peek() != '(')
+                return this->fail("expected '(' after has");
+            this->pos++;
+            this->ws();
+            const char *key = nullptr;
             size_t key_len = 0;
-            if (!bq_string(p, &key, &key_len))
-                return (BjQuery *)0;
-            bq_ws(p);
-            if (bq_peek(p) != ')')
-                return bq_fail(p, "expected ')' after has argument");
-            p->pos++;
-            BjQuery *q = bq_new(p, BQ_HAS);
+            if (!this->read_string(&key, &key_len))
+                return nullptr;
+            this->ws();
+            if (this->peek() != ')')
+                return this->fail("expected ')' after has argument");
+            this->pos++;
+            struct BjQuery *q = this->new_node(BQ_HAS);
             q->name = key;
             q->name_len = key_len;
             return q;
         }
-        return bq_fail(p, "unknown identifier in filter");
+        return this->fail("unknown identifier in filter");
     }
-    return bq_fail(p, "unexpected character in filter");
+    return this->fail("unexpected character in filter");
 }
 
-static BjQuery *bq_compare_inner(BjQParser *p) {
-    BjQuery *left = bq_primary(p);
-    if (left == (BjQuery *)0)
-        return (BjQuery *)0;
-    left = bq_suffixes(p, left);
-    bq_ws(p);
+struct BjQuery *BjQParser::compare_inner(void) {
+    struct BjQuery *left = this->primary();
+    if (left == nullptr)
+        return nullptr;
+    left = this->suffixes(left);
+    this->ws();
     int cmp = -1;
-    if (p->pos + 1u < p->len) {
-        char a = p->s[p->pos];
-        char b = p->s[p->pos + 1u];
+    if (this->pos + 1u < this->len) {
+        char a = this->s[this->pos];
+        char b = this->s[this->pos + 1u];
         if (a == '=' && b == '=') cmp = BQ_CMP_EQ;
         else if (a == '!' && b == '=') cmp = BQ_CMP_NE;
         else if (a == '<' && b == '=') cmp = BQ_CMP_LE;
         else if (a == '>' && b == '=') cmp = BQ_CMP_GE;
     }
     if (cmp >= 0) {
-        p->pos += 2u;
-        BjQuery *right = bq_compare(p);
-        if (right == (BjQuery *)0)
-            return (BjQuery *)0;
-        BjQuery *q = bq_new(p, BQ_CMP);
+        this->pos += 2u;
+        struct BjQuery *right = this->compare();
+        if (right == nullptr)
+            return nullptr;
+        struct BjQuery *q = this->new_node(BQ_CMP);
         q->cmp = cmp;
         q->a = left;
         q->b = right;
         return q;
     }
-    if (bq_peek(p) == '<') cmp = BQ_CMP_LT;
-    else if (bq_peek(p) == '>') cmp = BQ_CMP_GT;
+    if (this->peek() == '<') cmp = BQ_CMP_LT;
+    else if (this->peek() == '>') cmp = BQ_CMP_GT;
     if (cmp >= 0) {
-        p->pos++;
-        BjQuery *right = bq_compare(p);
-        if (right == (BjQuery *)0)
-            return (BjQuery *)0;
-        BjQuery *q = bq_new(p, BQ_CMP);
+        this->pos++;
+        struct BjQuery *right = this->compare();
+        if (right == nullptr)
+            return nullptr;
+        struct BjQuery *q = this->new_node(BQ_CMP);
         q->cmp = cmp;
         q->a = left;
         q->b = right;
@@ -628,85 +676,85 @@ static BjQuery *bq_compare_inner(BjQParser *p) {
     return left;
 }
 
-static BjQuery *bq_alt(BjQParser *p) {
-    BjQuery *left = bq_compare(p);
-    if (left == (BjQuery *)0)
-        return (BjQuery *)0;
+struct BjQuery *BjQParser::alt(void) {
+    struct BjQuery *left = this->compare();
+    if (left == nullptr)
+        return nullptr;
     for (;;) {
-        bq_ws(p);
-        if (!(p->pos + 1u < p->len && p->s[p->pos] == '/' &&
-              p->s[p->pos + 1u] == '/'))
+        this->ws();
+        if (!(this->pos + 1u < this->len && this->s[this->pos] == '/' &&
+              this->s[this->pos + 1u] == '/'))
             return left;
-        p->pos += 2u;
-        BjQuery *right = bq_compare(p);
-        if (right == (BjQuery *)0)
-            return (BjQuery *)0;
-        BjQuery *q = bq_new(p, BQ_ALT);
+        this->pos += 2u;
+        struct BjQuery *right = this->compare();
+        if (right == nullptr)
+            return nullptr;
+        struct BjQuery *q = this->new_node(BQ_ALT);
         q->a = left;
         q->b = right;
         left = q;
     }
 }
 
-static BjQuery *bq_comma(BjQParser *p) {
-    BjQuery *left = bq_alt(p);
-    if (left == (BjQuery *)0)
-        return (BjQuery *)0;
+struct BjQuery *BjQParser::comma(void) {
+    struct BjQuery *left = this->alt();
+    if (left == nullptr)
+        return nullptr;
     for (;;) {
-        bq_ws(p);
-        if (bq_peek(p) != ',')
+        this->ws();
+        if (this->peek() != ',')
             return left;
-        p->pos++;
-        BjQuery *right = bq_alt(p);
-        if (right == (BjQuery *)0)
-            return (BjQuery *)0;
-        BjQuery *q = bq_new(p, BQ_COMMA);
+        this->pos++;
+        struct BjQuery *right = this->alt();
+        if (right == nullptr)
+            return nullptr;
+        struct BjQuery *q = this->new_node(BQ_COMMA);
         q->a = left;
         q->b = right;
         left = q;
     }
 }
 
-static BjQuery *bq_parse_pipe_inner(BjQParser *p) {
-    BjQuery *left = bq_comma(p);
-    if (left == (BjQuery *)0)
-        return (BjQuery *)0;
+struct BjQuery *BjQParser::parse_pipe_inner(void) {
+    struct BjQuery *left = this->comma();
+    if (left == nullptr)
+        return nullptr;
     for (;;) {
-        bq_ws(p);
-        if (bq_peek(p) != '|')
+        this->ws();
+        if (this->peek() != '|')
             return left;
-        p->pos++;
-        BjQuery *right = bq_comma(p);
-        if (right == (BjQuery *)0)
-            return (BjQuery *)0;
-        BjQuery *q = bq_new(p, BQ_PIPE);
+        this->pos++;
+        struct BjQuery *right = this->comma();
+        if (right == nullptr)
+            return nullptr;
+        struct BjQuery *q = this->new_node(BQ_PIPE);
         q->a = left;
         q->b = right;
         left = q;
     }
 }
 
-static int bj_query_single(BjQuery *q) {
-    if (q == (BjQuery *)0)
+int BjQuery::is_single(void) {
+    if (this == nullptr)
         return 0;
-    if (q->kind == BQ_IDENTITY || q->kind == BQ_LITERAL ||
-        q->kind == BQ_VAR || q->kind == BQ_LENGTH || q->kind == BQ_KEYS ||
-        q->kind == BQ_TYPE || q->kind == BQ_EMPTY || q->kind == BQ_NOT ||
-        q->kind == BQ_HAS || q->kind == BQ_JOIN || q->kind == BQ_ADD ||
-        q->kind == BQ_MAP || q->kind == BQ_ARRAY)
+    if (this->kind == BQ_IDENTITY || this->kind == BQ_LITERAL ||
+        this->kind == BQ_VAR || this->kind == BQ_LENGTH || this->kind == BQ_KEYS ||
+        this->kind == BQ_TYPE || this->kind == BQ_EMPTY || this->kind == BQ_NOT ||
+        this->kind == BQ_HAS || this->kind == BQ_JOIN || this->kind == BQ_ADD ||
+        this->kind == BQ_MAP || this->kind == BQ_ARRAY)
         return 1;
-    if (q->kind == BQ_FIELD || q->kind == BQ_INDEX)
-        return bj_query_single(q->a);
-    if (q->kind == BQ_SELECT)
-        return bj_query_single(q->a);
-    if (q->kind == BQ_CMP || q->kind == BQ_ALT)
-        return bj_query_single(q->a) && bj_query_single(q->b);
-    if (q->kind == BQ_PIPE)
-        return bj_query_single(q->a) && bj_query_single(q->b);
-    if (q->kind == BQ_OBJECT) {
-        BjQuery *pair = q->a;
-        while (pair != (BjQuery *)0) {
-            if (!bj_query_single(pair->a))
+    if (this->kind == BQ_FIELD || this->kind == BQ_INDEX)
+        return this->a->is_single();
+    if (this->kind == BQ_SELECT)
+        return this->a->is_single();
+    if (this->kind == BQ_CMP || this->kind == BQ_ALT)
+        return this->a->is_single() && this->b->is_single();
+    if (this->kind == BQ_PIPE)
+        return this->a->is_single() && this->b->is_single();
+    if (this->kind == BQ_OBJECT) {
+        struct BjQuery *pair = this->a;
+        while (pair != nullptr) {
+            if (!pair->a->is_single())
                 return 0;
             pair = pair->next;
         }
@@ -715,34 +763,34 @@ static int bj_query_single(BjQuery *q) {
     return 0;
 }
 
-static BjQuery *bj_stream_rest(BjArena *arena, BjQuery *query) {
-    BjQuery *rights[32];
-    BjQuery *q = query;
+struct BjQuery *BjQuery::stream_rest(struct BjArena *arena) {
+    struct BjQuery *rights[32];
+    struct BjQuery *q = this;
     size_t nr = 0u;
-    if (q == (BjQuery *)0)
-        return (BjQuery *)0;
+    if (q == nullptr)
+        return nullptr;
     while (q->kind == BQ_PIPE) {
         if (nr >= 32u)
-            return (BjQuery *)0;
+            return nullptr;
         rights[nr++] = q->b;
         q = q->a;
     }
     if (q->kind != BQ_ITER)
-        return (BjQuery *)0;
-    if (q->a == (BjQuery *)0)
-        return (BjQuery *)0;
+        return nullptr;
+    if (q->a == nullptr)
+        return nullptr;
     if (q->a->kind != BQ_IDENTITY)
-        return (BjQuery *)0;
+        return nullptr;
     if (nr == 0u)
-        return (BjQuery *)0;
+        return nullptr;
     {
-        BjQuery *rest = rights[nr - 1u];
+        struct BjQuery *rest = rights[nr - 1u];
         size_t i = nr - 1u;
         while (i > 0u) {
             i--;
-            BjQuery *node = (BjQuery *)arena->alloc(sizeof(BjQuery));
-            memset(node, 0, sizeof(BjQuery));
-            node->kind = BQ_PIPE;
+            struct BjQuery *node =
+                (struct BjQuery *)arena->alloc(sizeof(BjQuery));
+            node->init(BQ_PIPE);
             node->a = rest;
             node->b = rights[i];
             rest = node;
@@ -751,29 +799,29 @@ static BjQuery *bj_stream_rest(BjArena *arena, BjQuery *query) {
     }
 }
 
-static BjQuery *bj_parse_query(BjArena *arena, const char *src, size_t len,
-                               const char **err, size_t *err_pos) {
-    BjQParser p;
-    p.s = src;
-    p.len = len;
-    p.pos = 0;
-    p.arena = arena;
-    p.err = (const char *)0;
-    p.err_pos = 0;
-    p.depth = 0;
-    BjQuery *q = bq_parse_pipe(&p);
-    if (q == (BjQuery *)0) {
-        *err = p.err;
-        *err_pos = p.err_pos;
-        return (BjQuery *)0;
+struct BjQuery *BjQParser::parse_document(struct BjArena *arena,
+                                          const char *src, size_t slen,
+                                          const char **err, size_t *err_pos) {
+    this->s = src;
+    this->len = slen;
+    this->pos = 0;
+    this->arena = arena;
+    this->err = nullptr;
+    this->err_pos = 0;
+    this->depth = 0;
+    struct BjQuery *q = this->parse_pipe();
+    if (q == nullptr) {
+        *err = this->err;
+        *err_pos = this->err_pos;
+        return nullptr;
     }
-    bq_ws(&p);
-    if (p.pos != p.len) {
+    this->ws();
+    if (this->pos != this->len) {
         *err = "unexpected trailing characters in filter";
-        *err_pos = p.pos;
-        return (BjQuery *)0;
+        *err_pos = this->pos;
+        return nullptr;
     }
-    *err = (const char *)0;
+    *err = nullptr;
     *err_pos = 0;
     return q;
 }

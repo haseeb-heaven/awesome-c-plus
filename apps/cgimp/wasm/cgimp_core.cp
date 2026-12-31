@@ -24,17 +24,17 @@
 
 #define CG_LASSO_MAX 4096
 
-typedef struct {
+class CgCore {
     int ready;
     CPLUS_NULLABLE CgDoc *doc;
-    CgHist hist;
+    CgHistory hist;
     CgImage composite;
     int composite_dirty;
     /* paint settings */
     double paint_size;
     int paint_soft;
     int paint_erase;
-    CgRgba fg;
+    CgColor fg;
     /* live stroke */
     CgStroke stroke;
     int stroke_active;
@@ -44,50 +44,112 @@ typedef struct {
     double lasso_x[CG_LASSO_MAX];
     double lasso_y[CG_LASSO_MAX];
     int lasso_n;
-} CgCore;
+
+    CgCore(void);
+    void cg_core_reset_state(void);
+    void cg_core_sync(void);
+    void cg_core_put(CgImage *im, int x, int y, int r, int g, int b, int a);
+    void cg_core_draw_starter(CgDoc *d);
+    int cg_core_replace_doc(CPLUS_NULLABLE CgDoc *d);
+    int cg_core_init(void);
+    int cg_core_reset(void);
+    int cg_core_load_rgba(const unsigned char *px, int w, int h);
+    void cg_core_set_paint(double size, int soft, int erase, int r, int g, int b, int a);
+    void cg_core_set_color(int r, int g, int b, int a);
+    int cg_core_stroke_begin(double x, double y);
+    void cg_core_stroke_to(double x, double y);
+    int cg_core_stroke_end(void);
+    int cg_core_rect_select(int x0, int y0, int x1, int y1);
+    void cg_core_select_none(void);
+    void cg_core_select_all(void);
+    void cg_core_select_invert(void);
+    void cg_core_lasso_begin(void);
+    void cg_core_lasso_add(double x, double y);
+    int cg_core_lasso_commit(void);
+    int cg_core_selection_active(void);
+    CPLUS_NULLABLE const unsigned char *cg_core_sel_ptr(void);
+    CPLUS_NULLABLE const char *cg_core_layer_name(int i);
+    CPLUS_NULLABLE const char *cg_core_undo_label(void);
+    CPLUS_NULLABLE const char *cg_core_redo_label(void);
+    CPLUS_NULLABLE const unsigned char *cg_core_fb(void);
+    void *cg_core_alloc(unsigned int bytes);
+        int cg_core_fill_at(int x, int y);
+    int cg_core_fill_selection(void);
+    int cg_core_clear_selection(void);
+    int cg_core_apply_filter(int which, double a, double b, double c);
+    int cg_core_crop(int x, int y, int w, int h);
+    int cg_core_crop_to_selection(void);
+    int cg_core_resize(int nw, int nh);
+    int cg_core_rotate90(int turns);
+    int cg_core_rotate_deg(double degrees);
+    int cg_core_flip(int horizontal);
+    int cg_core_layer_count(void);
+    int cg_core_active_layer(void);
+    int cg_core_set_layer_active(int i);
+    int cg_core_layer_visible(int i);
+    int cg_core_toggle_layer(int i);
+    int cg_core_add_layer(void);
+    int cg_core_duplicate_layer(void);
+    int cg_core_delete_layer(void);
+    int cg_core_move_layer(int dir);
+    int cg_core_merge_down(void);
+    int cg_core_undo(void);
+    int cg_core_redo(void);
+    int cg_core_can_undo(void);
+    int cg_core_can_redo(void);
+    int cg_core_w(void);
+    int cg_core_h(void);
+    unsigned cg_core_hash(void);
+    void cg_core_free(void *p);
+
+};
+
+CgCore::CgCore(void) {
+    memset(&this, 0, sizeof(this));
+}
+
 
 static CgCore g_core;
 
-int cg_core_selection_count(void);
 
 /* ---------------- internal helpers ---------------- */
 
-static void cg_core_reset_state(void) {
-    if (g_core.stroke_active) {
-        cg_stroke_free(&g_core.stroke);
-        g_core.stroke_active = 0;
+void CgCore::cg_core_reset_state(void) {
+    if (self->stroke_active) {
+        self->stroke.drop();
+        self->stroke_active = 0;
     }
-    if (g_core.doc != nullptr) {
-        cg_doc_free(g_core.doc);
-        g_core.doc = nullptr;
+    if (self->doc != nullptr) {
+        cg_doc_free(self->doc);
+        self->doc = nullptr;
     }
-    cg_hist_free(&g_core.hist);
-    if (g_core.composite.px != nullptr)
-        cg_img_free(&g_core.composite);
-    g_core.composite = cg_img_empty();
-    g_core.composite_dirty = 1;
-    g_core.lasso_n = 0;
-    g_core.ready = 0;
+    self->hist.drop();
+    if (self->composite.px != nullptr)
+        self->composite.drop();
+    self->composite = CgImage();
+    self->composite_dirty = 1;
+    self->lasso_n = 0;
+    self->ready = 0;
 }
 
-static void cg_core_sync(void) {
-    if (!g_core.composite_dirty)
+void CgCore::cg_core_sync(void) {
+    if (!self->composite_dirty)
         return;
-    if (g_core.composite.px != nullptr)
-        cg_img_free(&g_core.composite);
-    g_core.composite = cg_img_empty();
-    if (g_core.doc != nullptr)
-        cg_doc_render(g_core.doc, &g_core.composite);
-    g_core.composite_dirty = 0;
+    if (self->composite.px != nullptr)
+        self->composite.drop();
+    self->composite = CgImage();
+    if (self->doc != nullptr)
+        self->doc->render(&self->composite);
+    self->composite_dirty = 0;
 }
 
-static void cg_core_put(CgImage *im, int x, int y, int r, int g, int b, int a) {
-    cg_set_px(im, x, y, cg_rgba((unsigned char)r, (unsigned char)g, (unsigned char)b, (unsigned char)a));
+void CgCore::cg_core_put(CgImage *im, int x, int y, int r, int g, int b, int a) {
+    im->set(x, y, cg_make_color((unsigned char)r, (unsigned char)g, (unsigned char)b, (unsigned char)a));
 }
 
 /* Starter canvas: a dusk landscape (sky gradient, sun, hills, sea) painted
  * procedurally so the editor is usable even without loading an image. */
-static void cg_core_draw_starter(CgDoc *d) {
+void CgCore::cg_core_draw_starter(CgDoc *d) {
     if (d == nullptr || d->n <= 0)
         return;
     CgImage *im = &d->layers[0].img;
@@ -102,13 +164,13 @@ static void cg_core_draw_starter(CgDoc *d) {
                 int r = (int)(36.0 + (238.0 - 36.0) * t + 18.0 * (u - 0.5));
                 int g = (int)(62.0 + (176.0 - 62.0) * t - 10.0 * u * (1.0 - t));
                 int b = (int)(122.0 + (140.0 - 122.0) * t + 60.0 * (1.0 - t) * (1.0 - u));
-                cg_core_put(im, x, y, r, g, b, 255);
+                self->cg_core_put(im, x, y, r, g, b, 255);
             } else {
                 double t = (double)(y - horizon) / (double)(h - horizon > 0 ? h - horizon : 1);
                 int r = (int)(22.0 + 26.0 * t);
                 int g = (int)(58.0 + 44.0 * t);
                 int b = (int)(106.0 - 34.0 * t);
-                cg_core_put(im, x, y, r, g, b, 255);
+                self->cg_core_put(im, x, y, r, g, b, 255);
             }
         }
     }
@@ -124,9 +186,9 @@ static void cg_core_draw_starter(CgDoc *d) {
             if (dist > (double)sr + 12.0)
                 continue;
             double a = cg_clamp_d(((double)sr + 12.0 - dist) / 12.0, 0.0, 1.0);
-            CgRgba base = cg_get_px(im, x, y);
-            CgRgba sun = cg_rgba(255, 236, 168, 255);
-            cg_set_px(im, x, y, cg_over_rgba(base, sun, a));
+            CgColor base = im->get(x, y);
+            CgColor sun = cg_make_color(255, 236, 168, 255);
+            im->set(x, y, cg_over(base, sun, a));
         }
     }
     /* distant hills */
@@ -135,9 +197,9 @@ static void cg_core_draw_starter(CgDoc *d) {
         int top1 = horizon - (int)(h * 0.13 * (0.55 + 0.45 * sin(u * 9.0 + 0.4)));
         int top2 = horizon - (int)(h * 0.07 * (0.50 + 0.50 * sin(u * 15.0 + 2.1)));
         for (int y = top1; y < horizon; y++)
-            cg_core_put(im, x, y, 38, 66, 96, 255);
+            self->cg_core_put(im, x, y, 38, 66, 96, 255);
         for (int y = top2; y < horizon; y++)
-            cg_core_put(im, x, y, 24, 48, 76, 255);
+            self->cg_core_put(im, x, y, 24, 48, 76, 255);
     }
     /* foreground shore */
     int shore = h - (int)((double)h * 0.10);
@@ -147,258 +209,258 @@ static void cg_core_draw_starter(CgDoc *d) {
             int r = (int)(18.0 + 14.0 * t);
             int g = (int)(34.0 + 22.0 * t);
             int b = (int)(50.0 + 20.0 * t);
-            cg_core_put(im, x, y, r, g, b, 255);
+            self->cg_core_put(im, x, y, r, g, b, 255);
         }
     }
 }
 
-static int cg_core_replace_doc(CPLUS_NULLABLE CgDoc *d) {
+int CgCore::cg_core_replace_doc(CPLUS_NULLABLE CgDoc *d) {
     if (d == nullptr)
         return 0;
-    if (g_core.stroke_active) {
-        cg_stroke_free(&g_core.stroke);
-        g_core.stroke_active = 0;
+    if (self->stroke_active) {
+        self->stroke.drop();
+        self->stroke_active = 0;
     }
-    if (g_core.doc != nullptr)
-        cg_doc_free(g_core.doc);
-    cg_hist_free(&g_core.hist);
-    g_core.doc = d;
-    g_core.lasso_n = 0;
-    if (cg_hist_init(&g_core.hist, d, CG_CORE_HISTORY_MAX) != 0) {
+    if (self->doc != nullptr)
+        cg_doc_free(self->doc);
+    self->hist.drop();
+    self->doc = d;
+    self->lasso_n = 0;
+    if (self->hist.init(d, CG_CORE_HISTORY_MAX) != 0) {
         cg_doc_free(d);
-        g_core.doc = nullptr;
-        g_core.ready = 0;
+        self->doc = nullptr;
+        self->ready = 0;
         return 0;
     }
-    g_core.ready = 1;
-    g_core.composite_dirty = 1;
+    self->ready = 1;
+    self->composite_dirty = 1;
     return 1;
 }
 
 /* ---------------- lifecycle ---------------- */
 
-int cg_core_init(void) {
-    cg_core_reset_state();
-    CgDoc *d = cg_doc_new(640, 420, cg_rgba(24, 28, 38, 255));
+int CgCore::cg_core_init(void) {
+    self->cg_core_reset_state();
+    CgDoc *d = cg_doc_new_rgba(640, 420, 24, 28, 38, 255);
     if (d == nullptr)
         return 0;
-    cg_core_draw_starter(d);
-    g_core.fg = cg_rgba(255, 92, 92, 255);
-    g_core.paint_size = 12.0;
-    g_core.paint_soft = 1;
-    g_core.paint_erase = 0;
-    if (cg_core_replace_doc(d) == 0)
+    self->cg_core_draw_starter(d);
+    self->fg = cg_make_color(255, 92, 92, 255);
+    self->paint_size = 12.0;
+    self->paint_soft = 1;
+    self->paint_erase = 0;
+    if (self->cg_core_replace_doc(d) == 0)
         return 0;
-    cg_core_sync();
+    self->cg_core_sync();
     return 1;
 }
 
-int cg_core_reset(void) {
-    return cg_core_init();
+int CgCore::cg_core_reset(void) {
+    return self->cg_core_init();
 }
 
-int cg_core_load_rgba(const unsigned char *px, int w, int h) {
+int CgCore::cg_core_load_rgba(const unsigned char *px, int w, int h) {
     if (px == nullptr || w <= 0 || h <= 0 || w > 4096 || h > 4096)
         return 0;
     if ((size_t)w * (size_t)h > 16000000u)
         return 0;
-    CgImage im = cg_img_new(w, h);
-    if (!cg_img_valid(&im))
+    CgImage im = cg_image_new(w, h);
+    if (!im.valid())
         return 0;
     memcpy(im.px, px, (size_t)w * (size_t)h * 4u);
     CgDoc *d = cg_doc_from_image(&im);
     if (d == nullptr) {
-        cg_img_free(&im);
+        im.drop();
         return 0;
     }
-    return cg_core_replace_doc(d);
+    return self->cg_core_replace_doc(d);
 }
 
 /* ---------------- paint ---------------- */
 
-void cg_core_set_paint(double size, int soft, int erase, int r, int g, int b, int a) {
+void CgCore::cg_core_set_paint(double size, int soft, int erase, int r, int g, int b, int a) {
     if (size < 1.0) size = 1.0;
     if (size > 200.0) size = 200.0;
-    g_core.paint_size = size;
-    g_core.paint_soft = soft != 0 ? 1 : 0;
-    g_core.paint_erase = erase != 0 ? 1 : 0;
-    g_core.fg = cg_rgba(cg_clamp_i(r), cg_clamp_i(g), cg_clamp_i(b), cg_clamp_i(a));
+    self->paint_size = size;
+    self->paint_soft = soft != 0 ? 1 : 0;
+    self->paint_erase = erase != 0 ? 1 : 0;
+    self->fg = cg_make_color(cg_clamp_i(r), cg_clamp_i(g), cg_clamp_i(b), cg_clamp_i(a));
 }
 
-void cg_core_set_color(int r, int g, int b, int a) {
-    g_core.fg = cg_rgba(cg_clamp_i(r), cg_clamp_i(g), cg_clamp_i(b), cg_clamp_i(a));
+void CgCore::cg_core_set_color(int r, int g, int b, int a) {
+    self->fg = cg_make_color(cg_clamp_i(r), cg_clamp_i(g), cg_clamp_i(b), cg_clamp_i(a));
 }
 
-int cg_core_stroke_begin(double x, double y) {
-    if (!g_core.ready || g_core.doc == nullptr)
+int CgCore::cg_core_stroke_begin(double x, double y) {
+    if (!self->ready || self->doc == nullptr)
         return 0;
-    CgLayer *l = cg_doc_active_layer(g_core.doc);
+    CgLayer *l = self->doc->active_layer();
     if (l == nullptr)
         return 0;
-    if (g_core.stroke_active != 0) {
-        cg_stroke_free(&g_core.stroke);
-        g_core.stroke_active = 0;
+    if (self->stroke_active != 0) {
+        self->stroke.drop();
+        self->stroke_active = 0;
     }
-    if (cg_stroke_begin(&g_core.stroke, &l->img) != 0)
+    if (self->stroke.begin(&l->img) != 0)
         return 0;
-    g_core.stroke_active = 1;
-    g_core.stroke_x = x;
-    g_core.stroke_y = y;
-    cg_stroke_segment(&g_core.stroke, &l->img, x, y, x, y, g_core.paint_size,
-                      g_core.paint_soft, g_core.fg, g_core.paint_erase, g_core.doc->sel);
-    g_core.composite_dirty = 1;
+    self->stroke_active = 1;
+    self->stroke_x = x;
+    self->stroke_y = y;
+    self->stroke.segment(&l->img, x, y, x, y, self->paint_size,
+                      self->paint_soft, self->fg, self->paint_erase, self->doc->sel_ptr());
+    self->composite_dirty = 1;
     return 1;
 }
 
-void cg_core_stroke_to(double x, double y) {
-    if (!g_core.stroke_active || g_core.doc == nullptr)
+void CgCore::cg_core_stroke_to(double x, double y) {
+    if (!self->stroke_active || self->doc == nullptr)
         return;
-    CgLayer *l = cg_doc_active_layer(g_core.doc);
+    CgLayer *l = self->doc->active_layer();
     if (l == nullptr)
         return;
-    cg_stroke_segment(&g_core.stroke, &l->img, g_core.stroke_x, g_core.stroke_y, x, y,
-                      g_core.paint_size, g_core.paint_soft, g_core.fg, g_core.paint_erase, g_core.doc->sel);
-    g_core.stroke_x = x;
-    g_core.stroke_y = y;
-    g_core.composite_dirty = 1;
+    self->stroke.segment(&l->img, self->stroke_x, self->stroke_y, x, y,
+                      self->paint_size, self->paint_soft, self->fg, self->paint_erase, self->doc->sel_ptr());
+    self->stroke_x = x;
+    self->stroke_y = y;
+    self->composite_dirty = 1;
 }
 
-int cg_core_stroke_end(void) {
-    if (!g_core.stroke_active || g_core.doc == nullptr)
+int CgCore::cg_core_stroke_end(void) {
+    if (!self->stroke_active || self->doc == nullptr)
         return 0;
-    cg_stroke_free(&g_core.stroke);
-    g_core.stroke_active = 0;
+    self->stroke.drop();
+    self->stroke_active = 0;
     const char *label = "Brush";
-    if (g_core.paint_erase != 0)
+    if (self->paint_erase != 0)
         label = "Eraser";
-    else if (g_core.paint_soft == 0)
+    else if (self->paint_soft == 0)
         label = "Pencil";
-    cg_hist_commit(&g_core.hist, g_core.doc, label);
-    g_core.composite_dirty = 1;
+    self->hist.commit(self->doc, label);
+    self->composite_dirty = 1;
     return 1;
 }
 
 /* ---------------- selection ---------------- */
 
-int cg_core_rect_select(int x0, int y0, int x1, int y1) {
-    if (!g_core.ready || g_core.doc == nullptr)
+int CgCore::cg_core_rect_select(int x0, int y0, int x1, int y1) {
+    if (!self->ready || self->doc == nullptr)
         return 0;
     int xa = x0 < x1 ? x0 : x1;
     int ya = y0 < y1 ? y0 : y1;
     int xb = x0 > x1 ? x0 : x1;
     int yb = y0 > y1 ? y0 : y1;
-    if (xb < 0 || yb < 0 || xa >= g_core.doc->w || ya >= g_core.doc->h)
+    if (xb < 0 || yb < 0 || xa >= self->doc->w || ya >= self->doc->h)
         return 0;
-    cg_doc_sel_rect(g_core.doc, xa, ya, xb - xa + 1, yb - ya + 1);
-    g_core.composite_dirty = 1;
-    return cg_core_selection_count();
+    self->doc->sel_rect( xa, ya, xb - xa + 1, yb - ya + 1);
+    self->composite_dirty = 1;
+    return self->cg_core_selection_count();
 }
 
-void cg_core_select_none(void) {
-    if (!g_core.ready || g_core.doc == nullptr)
+void CgCore::cg_core_select_none(void) {
+    if (!self->ready || self->doc == nullptr)
         return;
-    cg_doc_sel_none(g_core.doc);
-    g_core.composite_dirty = 1;
+    self->doc->sel_none();
+    self->composite_dirty = 1;
 }
 
-void cg_core_select_all(void) {
-    if (!g_core.ready || g_core.doc == nullptr)
+void CgCore::cg_core_select_all(void) {
+    if (!self->ready || self->doc == nullptr)
         return;
-    cg_doc_sel_all(g_core.doc);
-    g_core.composite_dirty = 1;
+    self->doc->sel_all();
+    self->composite_dirty = 1;
 }
 
-void cg_core_select_invert(void) {
-    if (!g_core.ready || g_core.doc == nullptr)
+void CgCore::cg_core_select_invert(void) {
+    if (!self->ready || self->doc == nullptr)
         return;
-    cg_doc_sel_invert(g_core.doc);
-    g_core.composite_dirty = 1;
+    self->doc->sel_invert();
+    self->composite_dirty = 1;
 }
 
-void cg_core_lasso_begin(void) {
-    g_core.lasso_n = 0;
+void CgCore::cg_core_lasso_begin(void) {
+    self->lasso_n = 0;
 }
 
-void cg_core_lasso_add(double x, double y) {
-    if (g_core.lasso_n >= CG_LASSO_MAX)
+void CgCore::cg_core_lasso_add(double x, double y) {
+    if (self->lasso_n >= CG_LASSO_MAX)
         return;
-    g_core.lasso_x[g_core.lasso_n] = x;
-    g_core.lasso_y[g_core.lasso_n] = y;
-    g_core.lasso_n++;
+    self->lasso_x[self->lasso_n] = x;
+    self->lasso_y[self->lasso_n] = y;
+    self->lasso_n++;
 }
 
-int cg_core_lasso_commit(void) {
-    if (!g_core.ready || g_core.doc == nullptr || g_core.lasso_n < 3)
+int CgCore::cg_core_lasso_commit(void) {
+    if (!self->ready || self->doc == nullptr || self->lasso_n < 3)
         return 0;
-    cg_doc_sel_lasso(g_core.doc, g_core.lasso_x, g_core.lasso_y, g_core.lasso_n);
-    g_core.lasso_n = 0;
-    g_core.composite_dirty = 1;
-    return cg_core_selection_count();
+    self->doc->sel_lasso( self->lasso_x, self->lasso_y, self->lasso_n);
+    self->lasso_n = 0;
+    self->composite_dirty = 1;
+    return self->cg_core_selection_count();
 }
 
-int cg_core_selection_active(void) {
-    return g_core.ready && g_core.doc != nullptr && g_core.doc->sel != nullptr ? 1 : 0;
+int CgCore::cg_core_selection_active(void) {
+    return self->ready && self->doc != nullptr && self->doc->sel_ptr() != nullptr ? 1 : 0;
 }
 
-int cg_core_selection_count(void) {
-    if (!g_core.ready || g_core.doc == nullptr || g_core.doc->sel == nullptr)
+int CgCore::cg_core_selection_count(void) {
+    if (!self->ready || self->doc == nullptr || self->doc->sel_ptr() == nullptr)
         return 0;
-    return (int)cg_mask_count(g_core.doc->sel, g_core.doc->w, g_core.doc->h);
+    return self->doc->sel_count();
 }
 
-const unsigned char *cg_core_sel_ptr(void) {
-    if (!g_core.ready || g_core.doc == nullptr || g_core.doc->sel == nullptr)
+CPLUS_NULLABLE const unsigned char *CgCore::cg_core_sel_ptr(void) {
+    if (!self->ready || self->doc == nullptr || self->doc->sel_ptr() == nullptr)
         return nullptr;
-    return g_core.doc->sel;
+    return self->doc->sel_ptr();
 }
 
 /* ---------------- filling / clearing ---------------- */
 
-int cg_core_fill_at(int x, int y) {
-    if (!g_core.ready || g_core.doc == nullptr)
+int CgCore::cg_core_fill_at(int x, int y) {
+    if (!self->ready || self->doc == nullptr)
         return 0;
-    CgLayer *l = cg_doc_active_layer(g_core.doc);
+    CgLayer *l = self->doc->active_layer();
     if (l == nullptr)
         return 0;
-    int n = cg_flood_fill(&l->img, x, y, g_core.fg, 16, g_core.doc->sel);
+    int n = l->img.flood_fill( x, y, self->fg, 16, self->doc->sel_ptr());
     if (n <= 0)
         return 0;
-    cg_hist_commit(&g_core.hist, g_core.doc, "Fill");
-    g_core.composite_dirty = 1;
+    self->hist.commit(self->doc, "Fill");
+    self->composite_dirty = 1;
     return n;
 }
 
-int cg_core_fill_selection(void) {
-    if (!g_core.ready || g_core.doc == nullptr)
+int CgCore::cg_core_fill_selection(void) {
+    if (!self->ready || self->doc == nullptr)
         return 0;
-    CgLayer *l = cg_doc_active_layer(g_core.doc);
+    CgLayer *l = self->doc->active_layer();
     if (l == nullptr)
         return 0;
-    int n = cg_fill_area(&l->img, g_core.fg, g_core.doc->sel);
+    int n = l->img.fill_area( self->fg, self->doc->sel_ptr());
     if (n <= 0)
         return 0;
-    cg_hist_commit(&g_core.hist, g_core.doc, "Fill");
-    g_core.composite_dirty = 1;
+    self->hist.commit(self->doc, "Fill");
+    self->composite_dirty = 1;
     return n;
 }
 
-int cg_core_clear_selection(void) {
-    if (!g_core.ready || g_core.doc == nullptr)
+int CgCore::cg_core_clear_selection(void) {
+    if (!self->ready || self->doc == nullptr)
         return 0;
-    CgLayer *l = cg_doc_active_layer(g_core.doc);
+    CgLayer *l = self->doc->active_layer();
     if (l == nullptr)
         return 0;
-    int n = cg_clear_area(&l->img, g_core.doc->sel);
+    int n = l->img.clear_area( self->doc->sel_ptr());
     if (n <= 0)
         return 0;
-    cg_hist_commit(&g_core.hist, g_core.doc, "Clear");
-    g_core.composite_dirty = 1;
+    self->hist.commit(self->doc, "Clear");
+    self->composite_dirty = 1;
     return n;
 }
 
 /* ---------------- filters ---------------- */
 
-static const char *cg_core_fx_label(int which) {
+static CPLUS_NULLABLE const char *cg_core_fx_label(int which) {
     switch (which) {
         case CG_FX_BLUR: return "Blur";
         case CG_FX_SHARPEN: return "Sharpen";
@@ -412,266 +474,319 @@ static const char *cg_core_fx_label(int which) {
     }
 }
 
-int cg_core_apply_filter(int which, double a, double b, double c) {
-    if (!g_core.ready || g_core.doc == nullptr)
+int CgCore::cg_core_apply_filter(int which, double a, double b, double c) {
+    if (!self->ready || self->doc == nullptr)
         return 0;
     if (which < CG_FX_BLUR || which > CG_FX_CONTRAST)
         return 0;
-    CgLayer *l = cg_doc_active_layer(g_core.doc);
+    CgLayer *l = self->doc->active_layer();
     if (l == nullptr)
         return 0;
-    cg_doc_fx_layer(&l->img, which, a, b, c, g_core.doc->sel);
-    cg_hist_commit(&g_core.hist, g_core.doc, cg_core_fx_label(which));
-    g_core.composite_dirty = 1;
+    self->doc->fx_layer(&l->img, which, a, b, c);
+    self->hist.commit(self->doc, cg_core_fx_label(which));
+    self->composite_dirty = 1;
     return 1;
 }
 
 /* ---------------- geometry ---------------- */
 
-int cg_core_crop(int x, int y, int w, int h) {
-    if (!g_core.ready || g_core.doc == nullptr)
+int CgCore::cg_core_crop(int x, int y, int w, int h) {
+    if (!self->ready || self->doc == nullptr)
         return 0;
-    if (cg_doc_crop(g_core.doc, x, y, w, h) != 0)
+    if (self->doc->crop(x, y, w, h) != 0)
         return 0;
-    cg_hist_commit(&g_core.hist, g_core.doc, "Crop");
-    g_core.composite_dirty = 1;
+    self->hist.commit(self->doc, "Crop");
+    self->composite_dirty = 1;
     return 1;
 }
 
-int cg_core_crop_to_selection(void) {
-    if (!g_core.ready || g_core.doc == nullptr || g_core.doc->sel == nullptr)
+int CgCore::cg_core_crop_to_selection(void) {
+    if (!self->ready || self->doc == nullptr || self->doc->sel_ptr() == nullptr)
         return 0;
     int bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;
-    if (cg_mask_bbox(g_core.doc->sel, g_core.doc->w, g_core.doc->h, &bx0, &by0, &bx1, &by1) == 0)
+    if (self->doc->sel_bbox(&bx0, &by0, &bx1, &by1) == 0)
         return 0;
-    if (cg_doc_crop(g_core.doc, bx0, by0, bx1 - bx0 + 1, by1 - by0 + 1) != 0)
+    if (self->doc->crop(bx0, by0, bx1 - bx0 + 1, by1 - by0 + 1) != 0)
         return 0;
-    cg_hist_commit(&g_core.hist, g_core.doc, "Crop to Selection");
-    g_core.composite_dirty = 1;
+    self->hist.commit(self->doc, "Crop to Selection");
+    self->composite_dirty = 1;
     return 1;
 }
 
-int cg_core_resize(int nw, int nh) {
-    if (!g_core.ready || g_core.doc == nullptr || nw <= 0 || nh <= 0 || nw > 4096 || nh > 4096)
+int CgCore::cg_core_resize(int nw, int nh) {
+    if (!self->ready || self->doc == nullptr || nw <= 0 || nh <= 0 || nw > 4096 || nh > 4096)
         return 0;
     if ((size_t)nw * (size_t)nh > 16000000u)
         return 0;
-    cg_doc_resize(g_core.doc, nw, nh, CG_FILTER_BILINEAR);
-    cg_hist_commit(&g_core.hist, g_core.doc, "Resize");
-    g_core.composite_dirty = 1;
+    self->doc->resize(nw, nh, CG_FILTER_BILINEAR);
+    self->hist.commit(self->doc, "Resize");
+    self->composite_dirty = 1;
     return 1;
 }
 
-int cg_core_rotate90(int turns) {
-    if (!g_core.ready || g_core.doc == nullptr)
+int CgCore::cg_core_rotate90(int turns) {
+    if (!self->ready || self->doc == nullptr)
         return 0;
-    cg_doc_rotate(g_core.doc, (double)turns * 90.0, cg_rgba(0, 0, 0, 0));
-    cg_hist_commit(&g_core.hist, g_core.doc, "Rotate");
-    g_core.composite_dirty = 1;
+    self->doc->rotate((double)turns * 90.0, cg_make_color(0, 0, 0, 0));
+    self->hist.commit(self->doc, "Rotate");
+    self->composite_dirty = 1;
     return 1;
 }
 
-int cg_core_rotate_deg(double degrees) {
-    if (!g_core.ready || g_core.doc == nullptr)
+int CgCore::cg_core_rotate_deg(double degrees) {
+    if (!self->ready || self->doc == nullptr)
         return 0;
-    cg_doc_rotate(g_core.doc, degrees, cg_rgba(0, 0, 0, 0));
-    cg_hist_commit(&g_core.hist, g_core.doc, "Rotate");
-    g_core.composite_dirty = 1;
+    self->doc->rotate(degrees, cg_make_color(0, 0, 0, 0));
+    self->hist.commit(self->doc, "Rotate");
+    self->composite_dirty = 1;
     return 1;
 }
 
-int cg_core_flip(int horizontal) {
-    if (!g_core.ready || g_core.doc == nullptr)
+int CgCore::cg_core_flip(int horizontal) {
+    if (!self->ready || self->doc == nullptr)
         return 0;
-    cg_doc_flip(g_core.doc, horizontal != 0 ? 1 : 0);
-    cg_hist_commit(&g_core.hist, g_core.doc, horizontal != 0 ? "Flip Horizontal" : "Flip Vertical");
-    g_core.composite_dirty = 1;
+    self->doc->flip(horizontal != 0 ? 1 : 0);
+    self->hist.commit(self->doc, horizontal != 0 ? "Flip Horizontal" : "Flip Vertical");
+    self->composite_dirty = 1;
     return 1;
 }
 
 /* ---------------- layers ---------------- */
 
-int cg_core_layer_count(void) {
-    return g_core.ready && g_core.doc != nullptr ? g_core.doc->n : 0;
+int CgCore::cg_core_layer_count(void) {
+    return self->ready && self->doc != nullptr ? self->doc->n : 0;
 }
 
-int cg_core_active_layer(void) {
-    return g_core.ready && g_core.doc != nullptr ? g_core.doc->active : -1;
+int CgCore::cg_core_active_layer(void) {
+    return self->ready && self->doc != nullptr ? self->doc->active : -1;
 }
 
-int cg_core_set_layer_active(int i) {
-    if (!g_core.ready || g_core.doc == nullptr || i < 0 || i >= g_core.doc->n)
+int CgCore::cg_core_set_layer_active(int i) {
+    if (!self->ready || self->doc == nullptr || i < 0 || i >= self->doc->n)
         return 0;
-    g_core.doc->active = i;
+    self->doc->active = i;
     return 1;
 }
 
-int cg_core_layer_visible(int i) {
-    if (!g_core.ready || g_core.doc == nullptr || i < 0 || i >= g_core.doc->n)
+int CgCore::cg_core_layer_visible(int i) {
+    if (!self->ready || self->doc == nullptr || i < 0 || i >= self->doc->n)
         return 0;
-    return g_core.doc->layers[i].visible != 0 ? 1 : 0;
+    return self->doc->layers[i].visible != 0 ? 1 : 0;
 }
 
-const char *cg_core_layer_name(int i) {
-    if (!g_core.ready || g_core.doc == nullptr || i < 0 || i >= g_core.doc->n)
+CPLUS_NULLABLE const char *CgCore::cg_core_layer_name(int i) {
+    if (!self->ready || self->doc == nullptr || i < 0 || i >= self->doc->n)
         return "";
-    return g_core.doc->layers[i].name;
+    return self->doc->layers[i].name;
 }
 
-int cg_core_toggle_layer(int i) {
-    if (!g_core.ready || g_core.doc == nullptr || i < 0 || i >= g_core.doc->n)
+int CgCore::cg_core_toggle_layer(int i) {
+    if (!self->ready || self->doc == nullptr || i < 0 || i >= self->doc->n)
         return 0;
-    g_core.doc->layers[i].visible = g_core.doc->layers[i].visible != 0 ? 0 : 1;
-    cg_hist_commit(&g_core.hist, g_core.doc, "Toggle Visibility");
-    g_core.composite_dirty = 1;
-    return g_core.doc->layers[i].visible;
+    self->doc->layers[i].visible = self->doc->layers[i].visible != 0 ? 0 : 1;
+    self->hist.commit(self->doc, "Toggle Visibility");
+    self->composite_dirty = 1;
+    return self->doc->layers[i].visible;
 }
 
-int cg_core_add_layer(void) {
-    if (!g_core.ready || g_core.doc == nullptr)
+int CgCore::cg_core_add_layer(void) {
+    if (!self->ready || self->doc == nullptr)
         return -1;
-    int at = cg_doc_add_layer(g_core.doc, nullptr);
+    int at = self->doc->add_layer(nullptr);
     if (at < 0)
         return -1;
-    cg_hist_commit(&g_core.hist, g_core.doc, "Add Layer");
-    g_core.composite_dirty = 1;
+    self->hist.commit(self->doc, "Add Layer");
+    self->composite_dirty = 1;
     return at;
 }
 
-int cg_core_duplicate_layer(void) {
-    if (!g_core.ready || g_core.doc == nullptr)
+int CgCore::cg_core_duplicate_layer(void) {
+    if (!self->ready || self->doc == nullptr)
         return -1;
-    int at = cg_doc_duplicate_layer(g_core.doc);
+    int at = self->doc->duplicate_layer();
     if (at < 0)
         return -1;
-    cg_hist_commit(&g_core.hist, g_core.doc, "Duplicate Layer");
-    g_core.composite_dirty = 1;
+    self->hist.commit(self->doc, "Duplicate Layer");
+    self->composite_dirty = 1;
     return at;
 }
 
-int cg_core_delete_layer(void) {
-    if (!g_core.ready || g_core.doc == nullptr)
+int CgCore::cg_core_delete_layer(void) {
+    if (!self->ready || self->doc == nullptr)
         return 0;
-    if (cg_doc_delete_layer(g_core.doc) != 0)
+    if (self->doc->delete_layer() != 0)
         return 0;
-    cg_hist_commit(&g_core.hist, g_core.doc, "Delete Layer");
-    g_core.composite_dirty = 1;
+    self->hist.commit(self->doc, "Delete Layer");
+    self->composite_dirty = 1;
     return 1;
 }
 
-int cg_core_move_layer(int dir) {
-    if (!g_core.ready || g_core.doc == nullptr)
+int CgCore::cg_core_move_layer(int dir) {
+    if (!self->ready || self->doc == nullptr)
         return 0;
-    if (cg_doc_move_layer(g_core.doc, dir >= 0 ? 1 : -1) == 0)
+    if (self->doc->move_layer(dir >= 0 ? 1 : -1) == 0)
         return 0;
-    cg_hist_commit(&g_core.hist, g_core.doc, dir >= 0 ? "Raise Layer" : "Lower Layer");
-    g_core.composite_dirty = 1;
+    self->hist.commit(self->doc, dir >= 0 ? "Raise Layer" : "Lower Layer");
+    self->composite_dirty = 1;
     return 1;
 }
 
-int cg_core_merge_down(void) {
-    if (!g_core.ready || g_core.doc == nullptr)
+int CgCore::cg_core_merge_down(void) {
+    if (!self->ready || self->doc == nullptr)
         return 0;
-    if (cg_doc_merge_down(g_core.doc) != 0)
+    if (self->doc->merge_down() != 0)
         return 0;
-    cg_hist_commit(&g_core.hist, g_core.doc, "Merge Down");
-    g_core.composite_dirty = 1;
+    self->hist.commit(self->doc, "Merge Down");
+    self->composite_dirty = 1;
     return 1;
 }
 
 /* ---------------- history ---------------- */
 
-int cg_core_undo(void) {
-    if (!g_core.ready || cg_hist_can_undo(&g_core.hist) == 0)
+int CgCore::cg_core_undo(void) {
+    if (!self->ready || self->hist.can_undo() == 0)
         return 0;
-    CgDoc *snap = cg_hist_undo(&g_core.hist);
+    CgDoc *snap = self->hist.undo();
     if (snap == nullptr)
         return 0;
-    if (g_core.stroke_active) {
-        cg_stroke_free(&g_core.stroke);
-        g_core.stroke_active = 0;
+    if (self->stroke_active) {
+        self->stroke.drop();
+        self->stroke_active = 0;
     }
-    if (g_core.doc != nullptr)
-        cg_doc_free(g_core.doc);
-    g_core.doc = snap;
-    g_core.composite_dirty = 1;
+    if (self->doc != nullptr)
+        cg_doc_free(self->doc);
+    self->doc = snap;
+    self->composite_dirty = 1;
     return 1;
 }
 
-int cg_core_redo(void) {
-    if (!g_core.ready || cg_hist_can_redo(&g_core.hist) == 0)
+int CgCore::cg_core_redo(void) {
+    if (!self->ready || self->hist.can_redo() == 0)
         return 0;
-    CgDoc *snap = cg_hist_redo(&g_core.hist);
+    CgDoc *snap = self->hist.redo();
     if (snap == nullptr)
         return 0;
-    if (g_core.doc != nullptr)
-        cg_doc_free(g_core.doc);
-    g_core.doc = snap;
-    g_core.composite_dirty = 1;
+    if (self->doc != nullptr)
+        cg_doc_free(self->doc);
+    self->doc = snap;
+    self->composite_dirty = 1;
     return 1;
 }
 
-int cg_core_can_undo(void) {
-    return g_core.ready && cg_hist_can_undo(&g_core.hist) ? 1 : 0;
+int CgCore::cg_core_can_undo(void) {
+    return self->ready && self->hist.can_undo() ? 1 : 0;
 }
 
-int cg_core_can_redo(void) {
-    return g_core.ready && cg_hist_can_redo(&g_core.hist) ? 1 : 0;
+int CgCore::cg_core_can_redo(void) {
+    return self->ready && self->hist.can_redo() ? 1 : 0;
 }
 
-const char *cg_core_undo_label(void) {
-    if (!g_core.ready)
+CPLUS_NULLABLE const char *CgCore::cg_core_undo_label(void) {
+    if (!self->ready)
         return "";
-    return cg_hist_undo_label(&g_core.hist);
+    return self->hist.undo_label();
 }
 
-const char *cg_core_redo_label(void) {
-    if (!g_core.ready)
+CPLUS_NULLABLE const char *CgCore::cg_core_redo_label(void) {
+    if (!self->ready)
         return "";
-    return cg_hist_redo_label(&g_core.hist);
+    return self->hist.redo_label();
 }
 
 /* ---------------- composite output ---------------- */
 
-const unsigned char *cg_core_fb(void) {
-    if (!g_core.ready)
+CPLUS_NULLABLE const unsigned char *CgCore::cg_core_fb(void) {
+    if (!self->ready)
         return nullptr;
-    cg_core_sync();
-    return g_core.composite.px;
+    self->cg_core_sync();
+    return self->composite.px;
 }
 
-int cg_core_w(void) {
-    if (!g_core.ready || g_core.doc == nullptr)
+int CgCore::cg_core_w(void) {
+    if (!self->ready || self->doc == nullptr)
         return 0;
-    return g_core.doc->w;
+    return self->doc->w;
 }
 
-int cg_core_h(void) {
-    if (!g_core.ready || g_core.doc == nullptr)
+int CgCore::cg_core_h(void) {
+    if (!self->ready || self->doc == nullptr)
         return 0;
-    return g_core.doc->h;
+    return self->doc->h;
 }
 
-unsigned cg_core_hash(void) {
-    if (!g_core.ready)
+unsigned CgCore::cg_core_hash(void) {
+    if (!self->ready)
         return 0u;
-    cg_core_sync();
-    if (!cg_img_valid(&g_core.composite))
+    self->cg_core_sync();
+    if (!self->composite.valid())
         return 0u;
     unsigned h = 2166136261u;
-    size_t n = (size_t)g_core.composite.w * (size_t)g_core.composite.h * 4u;
+    size_t n = (size_t)self->composite.w * (size_t)self->composite.h * 4u;
     for (size_t i = 0; i < n; i++) {
-        h ^= (unsigned)g_core.composite.px[i];
+        h ^= (unsigned)self->composite.px[i];
         h *= 16777619u;
     }
     return h;
 }
 
-void *cg_core_alloc(unsigned int bytes) {
+void *CgCore::cg_core_alloc(unsigned int bytes) {
     return malloc((size_t)bytes);
 }
 
-void cg_core_free(void *p) {
+void CgCore::cg_core_free(void *p) {
     if (p != nullptr)
         free(p);
 }
+
+/* exported C ABI facade for the WebAssembly wrapper */
+int cg_core_init(void) { return g_core.cg_core_init(); }
+int cg_core_reset(void) { return g_core.cg_core_reset(); }
+int cg_core_load_rgba(const unsigned char *px, int w, int h) { return g_core.cg_core_load_rgba(px, w, h); }
+void cg_core_set_paint(double size, int soft, int erase, int r, int g, int b, int a) { return g_core.cg_core_set_paint(size, soft, erase, r, g, b, a); }
+void cg_core_set_color(int r, int g, int b, int a) { return g_core.cg_core_set_color(r, g, b, a); }
+int cg_core_stroke_begin(double x, double y) { return g_core.cg_core_stroke_begin(x, y); }
+void cg_core_stroke_to(double x, double y) { return g_core.cg_core_stroke_to(x, y); }
+int cg_core_stroke_end(void) { return g_core.cg_core_stroke_end(); }
+int cg_core_rect_select(int x0, int y0, int x1, int y1) { return g_core.cg_core_rect_select(x0, y0, x1, y1); }
+void cg_core_select_none(void) { return g_core.cg_core_select_none(); }
+void cg_core_select_all(void) { return g_core.cg_core_select_all(); }
+void cg_core_select_invert(void) { return g_core.cg_core_select_invert(); }
+void cg_core_lasso_begin(void) { return g_core.cg_core_lasso_begin(); }
+void cg_core_lasso_add(double x, double y) { return g_core.cg_core_lasso_add(x, y); }
+int cg_core_lasso_commit(void) { return g_core.cg_core_lasso_commit(); }
+int cg_core_selection_active(void) { return g_core.cg_core_selection_active(); }
+int cg_core_selection_count(void) { return g_core.cg_core_selection_count(); }
+int cg_core_fill_at(int x, int y) { return g_core.cg_core_fill_at(x, y); }
+int cg_core_fill_selection(void) { return g_core.cg_core_fill_selection(); }
+int cg_core_clear_selection(void) { return g_core.cg_core_clear_selection(); }
+int cg_core_apply_filter(int which, double a, double b, double c) { return g_core.cg_core_apply_filter(which, a, b, c); }
+int cg_core_crop(int x, int y, int w, int h) { return g_core.cg_core_crop(x, y, w, h); }
+int cg_core_crop_to_selection(void) { return g_core.cg_core_crop_to_selection(); }
+int cg_core_resize(int nw, int nh) { return g_core.cg_core_resize(nw, nh); }
+int cg_core_rotate90(int turns) { return g_core.cg_core_rotate90(turns); }
+int cg_core_rotate_deg(double degrees) { return g_core.cg_core_rotate_deg(degrees); }
+int cg_core_flip(int horizontal) { return g_core.cg_core_flip(horizontal); }
+int cg_core_layer_count(void) { return g_core.cg_core_layer_count(); }
+int cg_core_active_layer(void) { return g_core.cg_core_active_layer(); }
+int cg_core_set_layer_active(int i) { return g_core.cg_core_set_layer_active(i); }
+int cg_core_layer_visible(int i) { return g_core.cg_core_layer_visible(i); }
+int cg_core_toggle_layer(int i) { return g_core.cg_core_toggle_layer(i); }
+int cg_core_add_layer(void) { return g_core.cg_core_add_layer(); }
+int cg_core_duplicate_layer(void) { return g_core.cg_core_duplicate_layer(); }
+int cg_core_delete_layer(void) { return g_core.cg_core_delete_layer(); }
+int cg_core_move_layer(int dir) { return g_core.cg_core_move_layer(dir); }
+int cg_core_merge_down(void) { return g_core.cg_core_merge_down(); }
+int cg_core_undo(void) { return g_core.cg_core_undo(); }
+int cg_core_redo(void) { return g_core.cg_core_redo(); }
+int cg_core_can_undo(void) { return g_core.cg_core_can_undo(); }
+int cg_core_can_redo(void) { return g_core.cg_core_can_redo(); }
+int cg_core_w(void) { return g_core.cg_core_w(); }
+int cg_core_h(void) { return g_core.cg_core_h(); }
+unsigned cg_core_hash(void) { return g_core.cg_core_hash(); }
+void cg_core_free(void *p) { return g_core.cg_core_free(p); }
+CPLUS_NULLABLE const unsigned char *cg_core_sel_ptr(void) { return g_core.cg_core_sel_ptr(); }
+CPLUS_NULLABLE const char *cg_core_layer_name(int i) { return g_core.cg_core_layer_name(i); }
+CPLUS_NULLABLE const char *cg_core_undo_label(void) { return g_core.cg_core_undo_label(); }
+CPLUS_NULLABLE const char *cg_core_redo_label(void) { return g_core.cg_core_redo_label(); }
+CPLUS_NULLABLE const unsigned char *cg_core_fb(void) { return g_core.cg_core_fb(); }
+void *cg_core_alloc(unsigned int bytes) { return g_core.cg_core_alloc(bytes); }
