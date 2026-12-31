@@ -33,10 +33,10 @@ int main(int argc, char **argv) {
             printf("pipeline stages: %d\n", first->nv);
         }
     }
-    TextBuf out;
-    ob_init(&out);
+    TextBuf out = TextBuf();
+    out.init();
     emit_pretty(script, &out);
-    tb_putc(&out, '\n');
+    out.putc('\n');
     if (fwrite(out.p, 1, (size_t)out.n, stdout) != (size_t)out.n) return 2;
     return 0;
 }
