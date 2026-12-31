@@ -6,12 +6,19 @@
 
 /* ============================== head ================================== */
 
-typedef struct HeadOpts {
+class HeadOpts {
     long long count;
     int bytes;
     int quiet;
     int verbose;
-} HeadOpts;
+
+    HeadOpts() {
+        this->count = 10;
+        this->bytes = 0;
+        this->quiet = 0;
+        this->verbose = 0;
+    }
+};
 
 static void head_stream_file(FILE *fp, const HeadOpts *opts) {
     if (opts->count <= 0)
@@ -39,14 +46,12 @@ static void head_stream_file(FILE *fp, const HeadOpts *opts) {
 }
 
 static int cc_head(int argc, char **argv) {
-    HeadOpts opts;
+    HeadOpts opts = HeadOpts();
     StrVec files = StrVec();
     int i;
     int rc = 0;
     int end_opts = 0;
     int show_header;
-    memset(&opts, 0, sizeof(opts));
-    opts.count = 10;
     files.init();
     for (i = 1; i < argc; i++) {
         const char *arg = cc_argv_get(argv, i);
@@ -126,13 +131,21 @@ static int cc_head(int argc, char **argv) {
 
 /* ============================== tail ================================== */
 
-typedef struct TailOpts {
+class TailOpts {
     long long count;
     int bytes;
     int from_start;
     int quiet;
     int verbose;
-} TailOpts;
+
+    TailOpts() {
+        this->count = 10;
+        this->bytes = 0;
+        this->from_start = 0;
+        this->quiet = 0;
+        this->verbose = 0;
+    }
+};
 
 static void tail_emit(const Buf *b, const TailOpts *opts) {
     const char *data = b->data();
@@ -185,14 +198,12 @@ static void tail_emit(const Buf *b, const TailOpts *opts) {
 }
 
 static int cc_tail(int argc, char **argv) {
-    TailOpts opts;
+    TailOpts opts = TailOpts();
     StrVec files = StrVec();
     int i;
     int rc = 0;
     int end_opts = 0;
     int show_header;
-    memset(&opts, 0, sizeof(opts));
-    opts.count = 10;
     files.init();
     for (i = 1; i < argc; i++) {
         const char *arg = cc_argv_get(argv, i);
@@ -266,60 +277,107 @@ static int cc_tail(int argc, char **argv) {
 
 /* ============================== wc ==================================== */
 
-typedef struct WcOpts {
+class WcOpts {
     int lines;
     int words;
     int chars;
     int bytes;
     int maxlen;
     int any;
-} WcOpts;
 
-typedef struct WcRow {
-    char *name;
+    WcOpts() {
+        this->lines = 0;
+        this->words = 0;
+        this->chars = 0;
+        this->bytes = 0;
+        this->maxlen = 0;
+        this->any = 0;
+    }
+};
+
+class WcRow {
+    const char *name;
     unsigned long long lines;
     unsigned long long words;
     unsigned long long chars;
     unsigned long long bytes;
     unsigned long long maxlen;
     int is_total;
-} WcRow;
+
+    WcRow() { this->clear(); }
+
+    void clear(void) {
+        this->name = (const char *)0;
+        this->lines = 0;
+        this->words = 0;
+        this->chars = 0;
+        this->bytes = 0;
+        this->maxlen = 0;
+        this->is_total = 0;
+    }
+};
 
 class WcList {
-    WcRow *items;
-    size_t count;
-    size_t cap;
+    StrVec names;
+    IntVec name_flags;
+    IntVec is_totals;
+    LongVec lines_v;
+    LongVec words_v;
+    LongVec chars_v;
+    LongVec bytes_v;
+    LongVec maxlen_v;
+    WcRow scratch;
 
-    void init(void) { this->items = (WcRow *)0; this->count = 0; this->cap = 0; }
-    size_t size(void) { return this->count; }
-    WcRow *at(size_t i) {
-        if (i >= this->count) return (WcRow *)0;
-        return &this->items[i];
+    WcList() {
+        this->names = StrVec();
+        this->name_flags = IntVec();
+        this->is_totals = IntVec();
+        this->lines_v = LongVec();
+        this->words_v = LongVec();
+        this->chars_v = LongVec();
+        this->bytes_v = LongVec();
+        this->maxlen_v = LongVec();
     }
+
+    void init(void) { }
+
+    size_t size(void) { return this->names.size(); }
+
+    WcRow *at(size_t i) {
+        if (i >= this->names.size())
+            return (WcRow *)0;
+        this->scratch.clear();
+        this->scratch.name = this->name_flags.at(i) != 0 ? this->names.at(i) : (const char *)0;
+        this->scratch.lines = (unsigned long long)this->lines_v.at(i);
+        this->scratch.words = (unsigned long long)this->words_v.at(i);
+        this->scratch.chars = (unsigned long long)this->chars_v.at(i);
+        this->scratch.bytes = (unsigned long long)this->bytes_v.at(i);
+        this->scratch.maxlen = (unsigned long long)this->maxlen_v.at(i);
+        this->scratch.is_total = this->is_totals.at(i);
+        return &this->scratch;
+    }
+
     int push(const char *name, const WcRow *row, int is_total) {
-        if (this->count >= this->cap) {
-            size_t next = this->cap == 0 ? (size_t)8 : this->cap * 2u;
-            void *g = stdlib_realloc(this->items, next * sizeof(WcRow));
-            if (g == (void *)0) return -1;
-            this->items = (WcRow *)g;
-            this->cap = next;
-        }
-        this->items[this->count] = *row;
-        this->items[this->count].name = is_total ? (char *)0 : cc_strdup(name);
-        this->items[this->count].is_total = is_total;
-        this->count += 1u;
+        this->names.push(name != (const char *)0 ? name : "");
+        this->name_flags.push(name != (const char *)0 ? 1 : 0);
+        this->is_totals.push(is_total);
+        this->lines_v.push((long long)row->lines);
+        this->words_v.push((long long)row->words);
+        this->chars_v.push((long long)row->chars);
+        this->bytes_v.push((long long)row->bytes);
+        this->maxlen_v.push((long long)row->maxlen);
         return 0;
     }
+
     void drop(void) {
-        size_t i;
-        for (i = 0; i < this->count; i++) {
-            if (this->items[i].name != (char *)0)
-                stdlib_release(this->items[i].name);
-        }
-        if (this->items != (WcRow *)0) stdlib_release(this->items);
-        this->items = (WcRow *)0;
-        this->count = 0;
-        this->cap = 0;
+        this->names.drop();
+        this->name_flags.drop();
+        this->is_totals.drop();
+        this->lines_v.drop();
+        this->words_v.drop();
+        this->chars_v.drop();
+        this->bytes_v.drop();
+        this->maxlen_v.drop();
     }
 };
 
@@ -328,7 +386,7 @@ static int wc_count_stream(FILE *fp, WcRow *row) {
     unsigned long long cur_len = 0;
     char inbuf[65536];
     size_t got;
-    memset(row, 0, sizeof(*row));
+    row->clear();
     while ((got = fread(inbuf, 1, sizeof(inbuf), fp)) > 0u) {
         size_t k;
         for (k = 0; k < got; k++) {
@@ -365,7 +423,7 @@ static int wc_count_stream(FILE *fp, WcRow *row) {
 }
 
 static int cc_wc(int argc, char **argv) {
-    WcOpts opts;
+    WcOpts opts = WcOpts();
     StrVec files = StrVec();
     WcList rows = WcList();
     int i;
@@ -373,7 +431,6 @@ static int cc_wc(int argc, char **argv) {
     int end_opts = 0;
     int ncols = 0;
     int w_lines = 0, w_words = 0, w_chars = 0, w_bytes = 0, w_maxlen = 0;
-    memset(&opts, 0, sizeof(opts));
     files.init();
     rows.init();
     for (i = 1; i < argc; i++) {
@@ -408,9 +465,8 @@ static int cc_wc(int argc, char **argv) {
         files.push("-");
     for (i = 0; i < (int)files.size(); i++) {
         const char *path = files.at((size_t)i);
-        WcRow row;
+        WcRow row = WcRow();
         FILE *fp;
-        memset(&row, 0, sizeof(row));
         if (strcmp(path, "-") == 0)
             fp = stdin;
         else
@@ -429,8 +485,7 @@ static int cc_wc(int argc, char **argv) {
         if (rows.push(path, &row, 0) != 0) rc = 1;
     }
     if (files.size() > 1u) {
-        WcRow total;
-        memset(&total, 0, sizeof(total));
+        WcRow total = WcRow();
         for (i = 0; i < (int)rows.size(); i++) {
             WcRow *r = rows.at((size_t)i);
             total.lines += r->lines;
@@ -507,12 +562,19 @@ static int cc_wc(int argc, char **argv) {
 
 /* ============================== cut =================================== */
 
-typedef struct CutOpts {
+class CutOpts {
     int mode; /* 0 bytes, 1 chars, 2 fields */
     int complement;
     char delim;
     int suppress;
-} CutOpts;
+
+    CutOpts() {
+        this->mode = -1;
+        this->complement = 0;
+        this->delim = '\t';
+        this->suppress = 0;
+    }
+};
 
 static int cut_parse_list(const char *spec, SizeVec *los, SizeVec *his) {
     const char *p = spec;
@@ -573,7 +635,7 @@ static int cut_in_ranges(size_t pos, const SizeVec *los, const SizeVec *his) {
 }
 
 static int cc_cut(int argc, char **argv) {
-    CutOpts opts;
+    CutOpts opts = CutOpts();
     StrVec files = StrVec();
     SizeVec los = SizeVec();
     SizeVec his = SizeVec();
@@ -581,9 +643,6 @@ static int cc_cut(int argc, char **argv) {
     int i;
     int rc = 0;
     int end_opts = 0;
-    memset(&opts, 0, sizeof(opts));
-    opts.mode = -1;
-    opts.delim = '\t';
     files.init();
     los.init();
     his.init();
@@ -720,14 +779,23 @@ static int cc_cut(int argc, char **argv) {
 
 /* ============================== uniq ================================== */
 
-typedef struct UniqOpts {
+class UniqOpts {
     int count;
     int duplicates;
     int unique;
     int ignore_case;
     int skip_fields;
     int skip_chars;
-} UniqOpts;
+
+    UniqOpts() {
+        this->count = 0;
+        this->duplicates = 0;
+        this->unique = 0;
+        this->ignore_case = 0;
+        this->skip_fields = 0;
+        this->skip_chars = 0;
+    }
+};
 
 static const char *uniq_key(const char *line, const UniqOpts *opts) {
     const char *p = line;
@@ -771,7 +839,7 @@ static int uniq_equal(const char *a, const char *b, const UniqOpts *opts) {
 }
 
 static int cc_uniq(int argc, char **argv) {
-    UniqOpts opts;
+    UniqOpts opts = UniqOpts();
     StrVec args = StrVec();
     int i;
     int rc = 0;
@@ -784,7 +852,6 @@ static int cc_uniq(int argc, char **argv) {
     Buf cur = Buf();
     long count = 0;
     int have_prev = 0;
-    memset(&opts, 0, sizeof(opts));
     args.init();
     prev.init();
     cur.init();
@@ -1036,8 +1103,8 @@ static int cc_tr(int argc, char **argv) {
     int i;
     int rc = 0;
     int end_opts = 0;
-    unsigned char *s1 = (unsigned char *)0;
-    unsigned char *s2 = (unsigned char *)0;
+    unsigned char *s1 = (unsigned char *)stdlib_alloc(512);
+    unsigned char *s2 = (unsigned char *)stdlib_alloc(512);
     int n1 = 0, n2 = 0;
     int saw_range = 0;
     int del_set[256];
@@ -1071,12 +1138,6 @@ static int cc_tr(int argc, char **argv) {
         fprintf(stderr, "usage: tr [-cds] set1 [set2]\n");
         sets.drop();
         return 2;
-    }
-    s1 = (unsigned char *)stdlib_alloc(512);
-    s2 = (unsigned char *)stdlib_alloc(512);
-    if (s1 == (unsigned char *)0 || s2 == (unsigned char *)0) {
-        sets.drop();
-        return 1;
     }
     if (tr_expand(sets.at(0), s1, &n1, 256, &saw_range) != 0) {
         cc_error1("invalid set: %s", sets.at(0));
@@ -1165,10 +1226,10 @@ static int cc_tee(int argc, char **argv) {
     int i;
     int rc = 0;
     int end_opts = 0;
-    FILE *outs[64];
-    int nouts = 0;
+    FileVec outs = FileVec();
     int nout_files = 0;
     files.init();
+    outs.init();
     for (i = 1; i < argc; i++) {
         const char *arg = cc_argv_get(argv, i);
         if (!end_opts && strcmp(arg, "--") == 0) { end_opts = 1; continue; }
@@ -1200,10 +1261,9 @@ static int cc_tee(int argc, char **argv) {
             rc = 1;
             continue;
         }
-        outs[nout_files] = fp;
+        outs.push(fp);
         nout_files += 1;
     }
-    (void)nouts;
     {
         int c;
         while ((c = fgetc(stdin)) != EOF) {
@@ -1211,7 +1271,7 @@ static int cc_tee(int argc, char **argv) {
             if (putchar(c) == EOF)
                 rc = 1;
             for (k = 0; k < nout_files; k++) {
-                if (fputc(c, outs[k]) == EOF)
+                if (fputc(c, outs.at((size_t)k)) == EOF)
                     rc = 1;
             }
         }
@@ -1219,9 +1279,10 @@ static int cc_tee(int argc, char **argv) {
             rc = 1;
     }
     for (i = 0; i < nout_files; i++) {
-        if (fclose(outs[i]) != 0)
+        if (fclose(outs.at((size_t)i)) != 0)
             rc = 1;
     }
+    outs.drop();
     files.drop();
     return rc;
 }
@@ -1242,7 +1303,7 @@ static int b64_value(int c) {
 static int b64_encode_buf(const char *data, size_t len, int wrap) {
     size_t i = 0;
     int col = 0;
-    Buf outb;
+    Buf outb = Buf();
     outb.init();
     while (i < len) {
         unsigned long v = 0;
@@ -1296,7 +1357,7 @@ static int b64_decode_buf(const char *data, size_t len, int ignore_garbage) {
     int done = 0;
     size_t i;
     int bad = 0;
-    Buf outb;
+    Buf outb = Buf();
     outb.init();
     for (i = 0; i < len && !done; i++) {
         int c = (unsigned char)data[i];

@@ -1,5 +1,5 @@
-/* cbison core: checked allocators, growable buffers/vectors and a small
- * 64-bit hash set used while building LR(0) item closures. */
+/* cbison core: stdlib-backed text buffer, name pool and bitset used while
+ * parsing grammars and building the LALR(1) automaton. */
 #ifndef CPLUS_CLI_CBISON_CORE_HP
 #define CPLUS_CLI_CBISON_CORE_HP
 
@@ -9,102 +9,291 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <cplus/cplus.h>
+
 static void *cb_xmalloc(size_t n) {
-    void *p = malloc(n == 0u ? 1u : n);
-    if (p == nullptr) {
-        fprintf(stderr, "cbison: out of memory\n");
-        exit(3);
-    }
+    size_t want = n == 0u ? 1u : n;
+    void *p = malloc(want);
+    if (p == (void *)0)
+        abort();
+    cplus_register_allocation(p, want, __FILE__, __LINE__);
     return p;
 }
 
-static void *cb_xrealloc(void *old, size_t n) {
-    void *p = realloc(old, n == 0u ? 1u : n);
-    if (p == nullptr) {
-        fprintf(stderr, "cbison: out of memory\n");
-        exit(3);
-    }
-    return p;
+static void *cb_xrealloc(void *p, size_t n) {
+    size_t want = n == 0u ? 1u : n;
+    uintptr_t old = (uintptr_t)p;
+    void *np = realloc(p, want);
+    if (np == (void *)0)
+        abort();
+    cplus_realloc_registered((void *)old, np, want, __FILE__, __LINE__);
+    return np;
 }
 
-static char *cb_xstrdup(const char *s) {
-    size_t n = strlen(s);
-    char *p = (char *)cb_xmalloc(n + 1u);
-    memcpy(p, s, n + 1u);
-    return p;
+static void cb_release_ptr(void *p) {
+    cplus_free_registered(p, __FILE__, __LINE__);
 }
 
-static char *cb_xstrndup(const char *s, size_t n) {
-    char *p = (char *)cb_xmalloc(n + 1u);
-    memcpy(p, s, n);
-    p[n] = '\0';
-    return p;
-}
+/* Heap-backed int vector, int64 vector and key set used by the parser and the
+ * table emitter.  The stdlib vector containers spend one scope slot per live
+ * instance plus one per growth (CPLUS_STL_MAX_SCOPES, 128 per policy), which a
+ * LALR table build with thousands of items exhausts, so the growth lists are
+ * owned C+ classes. */
+class CbIntVec {
+    int *items;
+    size_t used;
+    size_t space;
 
-static uint64_t cb_hash_bytes(const void *p, size_t n) {
-    const unsigned char *b = (const unsigned char *)p;
-    uint64_t h = (uint64_t)1469598103934665603ULL;
-    for (size_t i = 0u; i < n; i++) {
-        h ^= (uint64_t)b[i];
-        h *= (uint64_t)1099511628211ULL;
-    }
-    return h;
-}
-
-static uint64_t cb_hash_mix(uint64_t x) {
-    x ^= x >> 33;
-    x *= (uint64_t)0xff51afd7ed558ccdULL;
-    x ^= x >> 33;
-    x *= (uint64_t)0xc4ceb9fe1a85ec53ULL;
-    x ^= x >> 33;
-    return x;
-}
-
-class CbBuf {
-    char *data;
-    size_t len;
-    size_t cap;
-
-    CbBuf() {
-        this->data = nullptr;
-        this->len = 0u;
-        this->cap = 0u;
+    CbIntVec() {
+        this->items = (int *)0;
+        this->used = 0u;
+        this->space = 0u;
     }
 
     void drop(void) {
-        free(this->data);
-        this->data = nullptr;
-        this->len = 0u;
-        this->cap = 0u;
+        cb_release_ptr(this->items);
+        this->items = (int *)0;
+        this->used = 0u;
+        this->space = 0u;
     }
 
-    void ensure(size_t extra) {
-        if (this->len + extra + 1u <= this->cap)
+    void reserve_to(size_t want) {
+        size_t nc;
+        if (want <= this->space)
             return;
-        size_t nc = this->cap == 0u ? 256u : this->cap;
-        while (nc < this->len + extra + 1u)
+        nc = this->space == 0u ? 4u : this->space * 2u;
+        while (nc < want)
             nc *= 2u;
-        char *nd = (char *)cb_xrealloc(this->data, nc);
-        this->data = nd;
-        this->cap = nc;
+        this->items = (int *)cb_xrealloc((void *)this->items, nc * sizeof(int));
+        this->space = nc;
+    }
+
+    void push(int x) {
+        this->reserve_to(this->used + 1u);
+        this->items[this->used] = x;
+        this->used++;
+    }
+
+    int at(size_t i) {
+        if (i >= this->used)
+            return 0;
+        return this->items[i];
+    }
+
+    int get(size_t i) {
+        return this->at(i);
+    }
+
+    void set(size_t i, int x) {
+        while (this->used <= i)
+            this->push(0);
+        this->items[i] = x;
+    }
+
+    size_t len(void) {
+        return this->used;
+    }
+
+    size_t size(void) {
+        return this->used;
+    }
+
+    void clear(void) {
+        this->used = 0u;
+    }
+};
+
+class CbLongVec {
+    long long *items;
+    size_t used;
+    size_t space;
+
+    CbLongVec() {
+        this->items = (long long *)0;
+        this->used = 0u;
+        this->space = 0u;
+    }
+
+    void drop(void) {
+        cb_release_ptr(this->items);
+        this->items = (long long *)0;
+        this->used = 0u;
+        this->space = 0u;
+    }
+
+    void reserve_to(size_t want) {
+        size_t nc;
+        if (want <= this->space)
+            return;
+        nc = this->space == 0u ? 4u : this->space * 2u;
+        while (nc < want)
+            nc *= 2u;
+        this->items = (long long *)cb_xrealloc((void *)this->items, nc * sizeof(long long));
+        this->space = nc;
+    }
+
+    void push(long long x) {
+        this->reserve_to(this->used + 1u);
+        this->items[this->used] = x;
+        this->used++;
+    }
+
+    long long at(size_t i) {
+        if (i >= this->used)
+            return 0;
+        return this->items[i];
+    }
+
+    void set(size_t i, long long x) {
+        while (this->used <= i)
+            this->push(0);
+        this->items[i] = x;
+    }
+
+    size_t len(void) {
+        return this->used;
+    }
+
+    size_t size(void) {
+        return this->used;
+    }
+
+    void clear(void) {
+        this->used = 0u;
+    }
+};
+
+/* Small key set for closure de-duplication: sorted array with binary search. */
+class CbKeySet {
+    long long *keys;
+    size_t used;
+    size_t space;
+
+    CbKeySet() {
+        this->keys = (long long *)0;
+        this->used = 0u;
+        this->space = 0u;
+    }
+
+    void drop(void) {
+        cb_release_ptr(this->keys);
+        this->keys = (long long *)0;
+        this->used = 0u;
+        this->space = 0u;
+    }
+
+    void reserve_to(size_t want) {
+        size_t nc;
+        if (want <= this->space)
+            return;
+        nc = this->space == 0u ? 8u : this->space * 2u;
+        while (nc < want)
+            nc *= 2u;
+        this->keys = (long long *)cb_xrealloc((void *)this->keys, nc * sizeof(long long));
+        this->space = nc;
+    }
+
+    long find(long long key) {
+        size_t lo = 0u;
+        size_t hi = this->used;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2u;
+            if (this->keys[mid] < key)
+                lo = mid + 1u;
+            else
+                hi = mid;
+        }
+        if (lo < this->used && this->keys[lo] == key)
+            return (long)lo;
+        return -1;
+    }
+
+    int contains(long long key) {
+        return this->find(key) >= 0 ? 1 : 0;
+    }
+
+    void push(long long key) {
+        long pos;
+        size_t at;
+        pos = this->find(key);
+        if (pos >= 0)
+            return;
+        this->reserve_to(this->used + 1u);
+        at = 0u;
+        while (at < this->used && this->keys[at] < key)
+            at++;
+        for (size_t i = this->used; i > at; i--)
+            this->keys[i] = this->keys[i - 1u];
+        this->keys[at] = key;
+        this->used++;
+    }
+
+    size_t len(void) {
+        return this->used;
+    }
+};
+
+
+/* printf-style text buffer over a heap-backed byte list. */
+class CbBuf {
+    char *data;
+    size_t used;
+    size_t space;
+
+    CbBuf() {
+        this->data = (char *)0;
+        this->used = 0u;
+        this->space = 0u;
+    }
+
+    void drop(void) {
+        cb_release_ptr(this->data);
+        this->data = (char *)0;
+        this->used = 0u;
+        this->space = 0u;
+    }
+
+    void reserve_to(size_t want) {
+        size_t nc;
+        if (want + 1u <= this->space)
+            return;
+        nc = this->space == 0u ? 64u : this->space * 2u;
+        while (nc < want + 1u)
+            nc *= 2u;
+        this->data = (char *)cb_xrealloc((void *)this->data, nc);
+        this->space = nc;
+        this->data[this->used] = 0;
     }
 
     void addn(const char *s, size_t n) {
-        this->ensure(n);
-        if (n > 0u)
-            memcpy(this->data + this->len, s, n);
-        this->len += n;
-        this->data[this->len] = '\0';
+        if (s == (const char *)0 || n == 0u)
+            return;
+        this->reserve_to(this->used + n);
+        for (size_t i = 0; i < n; i++)
+            this->data[this->used + i] = s[i];
+        this->used += n;
+        this->data[this->used] = 0;
     }
 
     void add(const char *s) {
+        if (s == (const char *)0)
+            return;
         this->addn(s, strlen(s));
     }
 
+    void append(const char *s) {
+        this->add(s);
+    }
+
     void addc(char c) {
-        this->ensure(1u);
-        this->data[this->len++] = c;
-        this->data[this->len] = '\0';
+        this->reserve_to(this->used + 1u);
+        this->data[this->used] = c;
+        this->used++;
+        this->data[this->used] = 0;
+    }
+
+    void push(char c) {
+        this->addc(c);
     }
 
     void fmt(const char *format, ...) {
@@ -124,205 +313,2257 @@ class CbBuf {
         vsnprintf(big, (size_t)n + 1u, format, ap);
         va_end(ap);
         this->addn(big, (size_t)n);
-        free(big);
+        cb_release_ptr(big);
     }
 
     const char *str(void) {
-        return this->data == nullptr ? "" : this->data;
+        return this->data == (char *)0 ? "" : this->data;
+    }
+
+    const char *c_str(void) {
+        return this->str();
     }
 
     size_t size(void) {
-        return this->len;
+        return this->used;
+    }
+
+    size_t length(void) {
+        return this->used;
     }
 
     void clear(void) {
-        this->len = 0u;
-        if (this->data != nullptr)
-            this->data[0] = '\0';
+        this->used = 0u;
+        if (this->data != (char *)0)
+            this->data[0] = 0;
     }
 };
 
-class CbIntVec {
-    int *v;
-    int n;
-    int cap;
+/* NUL-separated pool of names; entries are addressed by index. */
+class CbNamePool {
+    CbBuf data;
+    CbIntVec offsets;
 
-    CbIntVec() {
-        this->v = nullptr;
-        this->n = 0;
-        this->cap = 0;
+    CbNamePool() {
     }
 
     void drop(void) {
-        free(this->v);
-        this->v = nullptr;
-        this->n = 0;
-        this->cap = 0;
+        this->data.drop();
+        this->offsets.drop();
     }
 
-    void push(int x) {
-        if (this->n == this->cap) {
-            int nc = this->cap == 0 ? 8 : this->cap * 2;
-            int *nv = (int *)cb_xrealloc(this->v, (size_t)nc * sizeof(int));
-            this->v = nv;
-            this->cap = nc;
-        }
-        this->v[this->n++] = x;
+    int add(const char *s) {
+        int id = (int)this->offsets.len();
+        this->offsets.push((int)this->data.length());
+        this->data.append(s);
+        this->data.push('\0');
+        return id;
     }
 
-    int size(void) {
-        return this->n;
+    const char *get(int id) {
+        const char *base = this->data.c_str();
+        if (base == nullptr)
+            return "";
+        return base + this->offsets.at((size_t)id);
     }
 
-    int at(int i) {
-        return this->v[i];
-    }
-
-    int *raw(void) {
-        return this->v;
-    }
-
-    int pop(void) {
-        if (this->n == 0)
-            return -1;
-        return this->v[--this->n];
+    int count(void) {
+        return (int)this->offsets.len();
     }
 
     void clear(void) {
-        this->n = 0;
-    }
-
-    void sort_ints(void) {
-        for (int i = 1; i < this->n; i++) {
-            int x = this->v[i];
-            int j = i - 1;
-            while (j >= 0 && this->v[j] > x) {
-                this->v[j + 1] = this->v[j];
-                j--;
-            }
-            this->v[j + 1] = x;
-        }
-    }
-};
-
-/* Open-addressing set of non-negative 64-bit keys. */
-class CbHashSet {
-    uint64_t *keys;
-    int cap;
-    int count;
-
-    CbHashSet() {
-        this->keys = nullptr;
-        this->cap = 0;
-        this->count = 0;
-    }
-
-    void drop(void) {
-        free(this->keys);
-        this->keys = nullptr;
-        this->cap = 0;
-        this->count = 0;
-    }
-
-    void rehash(int ncap) {
-        uint64_t *nk = (uint64_t *)cb_xmalloc((size_t)ncap * sizeof(uint64_t));
-        for (int i = 0; i < ncap; i++)
-            nk[i] = ~(uint64_t)0;
-        int mask = ncap - 1;
-        for (int i = 0; i < this->cap; i++) {
-            uint64_t k = this->keys[i];
-            if (k == ~(uint64_t)0)
-                continue;
-            uint64_t h = cb_hash_mix(k);
-            int slot = (int)(h & (uint64_t)mask);
-            while (nk[slot] != ~(uint64_t)0)
-                slot = (slot + 1) & mask;
-            nk[slot] = k;
-        }
-        free(this->keys);
-        this->keys = nk;
-        this->cap = ncap;
-    }
-
-    /* Returns 1 when the key was newly inserted, 0 when it was present. */
-    int insert(uint64_t key) {
-        if (this->cap == 0)
-            this->rehash(64);
-        if ((this->count + 1) * 2 >= this->cap)
-            this->rehash(this->cap * 2);
-        int mask = this->cap - 1;
-        int slot = (int)(cb_hash_mix(key) & (uint64_t)mask);
-        for (;;) {
-            if (this->keys[slot] == ~(uint64_t)0) {
-                this->keys[slot] = key;
-                this->count++;
-                return 1;
-            }
-            if (this->keys[slot] == key)
-                return 0;
-            slot = (slot + 1) & mask;
-        }
-    }
-
-    void clear(void) {
-        for (int i = 0; i < this->cap; i++)
-            this->keys[i] = ~(uint64_t)0;
-        this->count = 0;
+        this->data.clear();
+        this->offsets.clear();
     }
 };
 
 /* Bitset over terminals (or any small int universe), dynamic words. */
-typedef struct CbBitVec {
-    uint64_t *w;
-    int words;
-} CbBitVec;
+class CbBitVec {
+    CbLongVec w;
+    int nwords;
 
-static void cb_bv_init(CbBitVec *b, int n) {
-    b->words = (n + 63) / 64;
-    if (b->words < 1)
-        b->words = 1;
-    b->w = (uint64_t *)cb_xmalloc((size_t)b->words * sizeof(uint64_t));
-    for (int i = 0; i < b->words; i++)
-        b->w[i] = 0u;
+    CbBitVec() {
+        this->nwords = 0;
+    }
+
+    void drop(void) {
+        this->w.drop();
+        this->nwords = 0;
+    }
+
+    void init(int n) {
+        this->nwords = (n + 63) / 64;
+        if (this->nwords < 1)
+            this->nwords = 1;
+        this->w.clear();
+        for (int i = 0; i < this->nwords; i++)
+            this->w.push((long long)0);
+    }
+
+    void zero(void) {
+        for (int i = 0; i < this->nwords; i++)
+            this->w.set((size_t)i, (long long)0);
+    }
+
+    void set(int i) {
+        int idx = (int)((unsigned)i >> 6);
+        unsigned long long cur = (unsigned long long)this->w.at((size_t)idx);
+        cur |= (unsigned long long)1 << ((unsigned)i & 63u);
+        this->w.set((size_t)idx, (long long)cur);
+    }
+
+    int test(int i) {
+        unsigned long long cur = (unsigned long long)this->w.at((size_t)((unsigned)i >> 6));
+        return (int)((cur >> ((unsigned)i & 63u)) & 1u);
+    }
+
+    int or_with(CbBitVec *s) {
+        int changed = 0;
+        for (int i = 0; i < this->nwords; i++) {
+            long long cur = this->w.at((size_t)i);
+            long long nv = cur | s->word(i);
+            if (nv != cur) {
+                this->w.set((size_t)i, nv);
+                changed = 1;
+            }
+        }
+        return changed;
+    }
+
+    void or_word(int i, long long v) {
+        long long cur = this->w.at((size_t)i);
+        long long nv = cur | v;
+        if (nv != cur)
+            this->w.set((size_t)i, nv);
+    }
+
+    long long word(int i) {
+        return this->w.at((size_t)i);
+    }
+
+    int words(void) {
+        return this->nwords;
+    }
+};
+
+/* cbison grammar front-end: tokenizes a yacc/bison-style grammar and builds
+ * the resolved symbol and rule tables (terminals, nonterminals, augmented
+ * start rule, mid-rule actions, precedence, tokens). */
+
+enum CbAssoc {
+    CB_ASSOC_NONE = 0,
+    CB_ASSOC_LEFT = 1,
+    CB_ASSOC_RIGHT = 2,
+    CB_ASSOC_NONASSOC = 3
+};
+
+static int cb_hexval(int c) {
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
 }
 
-static void cb_bv_free(CbBitVec *b) {
-    free(b->w);
-    b->w = nullptr;
-    b->words = 0;
+static void cb_char_name(int code, CbBuf *out) {
+    char buf[32];
+    if (code == '\n')
+        snprintf(buf, sizeof(buf), "'\\n'");
+    else if (code == '\t')
+        snprintf(buf, sizeof(buf), "'\\t'");
+    else if (code == '\r')
+        snprintf(buf, sizeof(buf), "'\\r'");
+    else if (code == '\\')
+        snprintf(buf, sizeof(buf), "'\\\\'");
+    else if (code == '\'')
+        snprintf(buf, sizeof(buf), "'\\''");
+    else if (code >= 32 && code < 127)
+        snprintf(buf, sizeof(buf), "'%c'", (char)code);
+    else
+        snprintf(buf, sizeof(buf), "'\\x%02x'", (unsigned)code);
+    out->clear();
+    out->append(buf);
 }
 
-static void cb_bv_zero(CbBitVec *b) {
-    for (int i = 0; i < b->words; i++)
-        b->w[i] = 0u;
+/* ------------------------------------------------------------------ */
+/* raw rules collected while parsing                                    */
+/* ------------------------------------------------------------------ */
+
+class CbRawList {
+    CbNamePool lhs_names;
+    CbNamePool rhs_names;
+    CbNamePool actions;
+    CbNamePool prec_names;
+
+    CbIntVec rule_lhs;
+    CbIntVec rule_action_idx;
+    CbIntVec rule_prec_idx;
+    CbIntVec rule_rhs_head;
+    CbIntVec rule_rhs_tail;
+    CbIntVec rule_rhs_count;
+    CbIntVec rule_mid_offset;
+    CbIntVec rule_lineno;
+
+    CbIntVec rhs_next;
+
+    CbRawList() {
+        this->lhs_names = CbNamePool();
+        this->rhs_names = CbNamePool();
+        this->actions = CbNamePool();
+        this->prec_names = CbNamePool();
+    }
+
+    void drop(void) {
+        this->lhs_names.drop();
+        this->rhs_names.drop();
+        this->actions.drop();
+        this->prec_names.drop();
+        this->rule_lhs.drop();
+        this->rule_action_idx.drop();
+        this->rule_prec_idx.drop();
+        this->rule_rhs_head.drop();
+        this->rule_rhs_tail.drop();
+        this->rule_rhs_count.drop();
+        this->rule_mid_offset.drop();
+        this->rule_lineno.drop();
+        this->rhs_next.drop();
+    }
+
+    int count(void) {
+        return (int)this->rule_lhs.len();
+    }
+
+    int add(const char *lhs, int lineno) {
+        int id = this->count();
+        this->rule_lhs.push(this->lhs_names.add(lhs));
+        this->rule_action_idx.push(-1);
+        this->rule_prec_idx.push(-1);
+        this->rule_rhs_head.push(-1);
+        this->rule_rhs_tail.push(-1);
+        this->rule_rhs_count.push(0);
+        this->rule_mid_offset.push(0);
+        this->rule_lineno.push(lineno);
+        return id;
+    }
+
+    void add_rhs(int rule, const char *name) {
+        int idx = (int)this->rhs_next.len();
+        this->rhs_names.add(name);
+        this->rhs_next.push(-1);
+        int tail = this->rule_rhs_tail.at((size_t)rule);
+        if (tail < 0)
+            this->rule_rhs_head.set((size_t)rule, idx);
+        else
+            this->rhs_next.set((size_t)tail, idx);
+        this->rule_rhs_tail.set((size_t)rule, idx);
+        this->rule_rhs_count.set((size_t)rule, this->rule_rhs_count.at((size_t)rule) + 1);
+    }
+
+    int rhs_len(int rule) {
+        return this->rule_rhs_count.at((size_t)rule);
+    }
+
+    int rhs_index(int rule, int k) {
+        int idx = this->rule_rhs_head.at((size_t)rule);
+        for (int i = 0; i < k; i++)
+            idx = this->rhs_next.at((size_t)idx);
+        return idx;
+    }
+
+    const char *rhs_at(int idx) {
+        return this->rhs_names.get(idx);
+    }
+
+    const char *lhs_at(int rule) {
+        return this->lhs_names.get(this->rule_lhs.at((size_t)rule));
+    }
+
+    void set_action(int rule, const char *text) {
+        this->rule_action_idx.set((size_t)rule, this->actions.add(text));
+    }
+
+    const char *action_at(int rule) {
+        int id = this->rule_action_idx.at((size_t)rule);
+        if (id < 0)
+            return nullptr;
+        return this->actions.get(id);
+    }
+
+    void set_prec(int rule, const char *name) {
+        this->rule_prec_idx.set((size_t)rule, this->prec_names.add(name));
+    }
+
+    const char *prec_at(int rule) {
+        int id = this->rule_prec_idx.at((size_t)rule);
+        if (id < 0)
+            return nullptr;
+        return this->prec_names.get(id);
+    }
+
+    int mid_offset_at(int rule) {
+        return this->rule_mid_offset.at((size_t)rule);
+    }
+
+    void set_mid_offset(int rule, int v) {
+        this->rule_mid_offset.set((size_t)rule, v);
+    }
+
+    int lineno_at(int rule) {
+        return this->rule_lineno.at((size_t)rule);
+    }
+};
+
+class CbGrammar {
+    CbNamePool term_names;
+    CbIntVec term_codes;
+    CbIntVec term_chars;
+    CbIntVec term_precs;
+    CbIntVec term_assocs;
+    CbIntVec term_declareds;
+
+    CbNamePool nt_names;
+
+    CbNamePool rule_actions;
+    CbIntVec rule_action_ids;
+    CbIntVec rule_lhs;
+    CbIntVec rule_rhs_start;
+    CbIntVec rule_rlen;
+    CbIntVec rule_mid_offsets;
+    CbIntVec rule_prec_syms;
+    CbIntVec rule_linenos;
+    CbIntVec rhs_flat;
+
+    int start_nt;
+    int expect;
+    int expect_rr;
+    CbBuf prologue;
+    CbBuf epilogue;
+    CbBuf err;
+    int err_line;
+    const char *fname;
+    int nsyms;
+    int nmid;
+    CbBuf warnings;
+    int nwarnings;
+
+    CbGrammar() {
+        this->term_names = CbNamePool();
+        this->nt_names = CbNamePool();
+        this->rule_actions = CbNamePool();
+        this->prologue = CbBuf();
+        this->epilogue = CbBuf();
+        this->warnings = CbBuf();
+        this->start_nt = -1;
+        this->expect = -1;
+        this->expect_rr = -1;
+        this->err_line = 0;
+        this->fname = "";
+        this->nsyms = 0;
+        this->nmid = 0;
+        this->nwarnings = 0;
+    }
+
+    void drop(void) {
+        this->term_names.drop();
+        this->term_codes.drop();
+        this->term_chars.drop();
+        this->term_precs.drop();
+        this->term_assocs.drop();
+        this->term_declareds.drop();
+        this->nt_names.drop();
+        this->rule_actions.drop();
+        this->rule_action_ids.drop();
+        this->rule_lhs.drop();
+        this->rule_rhs_start.drop();
+        this->rule_rlen.drop();
+        this->rule_mid_offsets.drop();
+        this->rule_prec_syms.drop();
+        this->rule_linenos.drop();
+        this->rhs_flat.drop();
+        this->prologue.drop();
+        this->epilogue.drop();
+        this->err.drop();
+        this->warnings.drop();
+    }
+
+    int term_count(void) {
+        return this->term_names.count();
+    }
+
+    int nt_count(void) {
+        return this->nt_names.count();
+    }
+
+    int rule_count(void) {
+        return (int)this->rule_lhs.len();
+    }
+
+    const char *term_name(int i) {
+        return this->term_names.get(i);
+    }
+
+    int term_code(int i) {
+        return this->term_codes.at((size_t)i);
+    }
+
+    int term_is_char(int i) {
+        return this->term_chars.at((size_t)i);
+    }
+
+    int term_prec_of(int i) {
+        return this->term_precs.at((size_t)i);
+    }
+
+    int term_assoc_of(int i) {
+        return this->term_assocs.at((size_t)i);
+    }
+
+    int term_declared_at(int i) {
+        return this->term_declareds.at((size_t)i);
+    }
+
+    void term_set_prec(int i, int assoc, int level) {
+        this->term_assocs.set((size_t)i, assoc);
+        this->term_precs.set((size_t)i, level);
+    }
+
+    void term_set_declared(int i, int v) {
+        this->term_declareds.set((size_t)i, v);
+    }
+
+    int term_find(const char *name) {
+        for (int i = 0; i < this->term_count(); i++)
+            if (strcmp(this->term_names.get(i), name) == 0)
+                return i;
+        return -1;
+    }
+
+    int term_add(const char *name, int code, int is_char) {
+        int id = this->term_find(name);
+        if (id >= 0)
+            return id;
+        this->term_names.add(name);
+        this->term_codes.push(code);
+        this->term_chars.push(is_char);
+        this->term_precs.push(0);
+        this->term_assocs.push(CB_ASSOC_NONE);
+        this->term_declareds.push(0);
+        return this->term_count() - 1;
+    }
+
+    const char *nt_name(int i) {
+        return this->nt_names.get(i);
+    }
+
+    int nt_find(const char *name) {
+        for (int i = 0; i < this->nt_count(); i++)
+            if (strcmp(this->nt_names.get(i), name) == 0)
+                return i;
+        return -1;
+    }
+
+    int nt_add(const char *name) {
+        int id = this->nt_find(name);
+        if (id >= 0)
+            return id;
+        this->nt_names.add(name);
+        return this->nt_count() - 1;
+    }
+
+    int init(const char *fname) {
+        this->term_names.clear();
+        this->term_codes.clear();
+        this->term_chars.clear();
+        this->term_precs.clear();
+        this->term_assocs.clear();
+        this->term_declareds.clear();
+        this->nt_names.clear();
+        this->rule_actions.clear();
+        this->rule_action_ids.clear();
+        this->rule_lhs.clear();
+        this->rule_rhs_start.clear();
+        this->rule_rlen.clear();
+        this->rule_mid_offsets.clear();
+        this->rule_prec_syms.clear();
+        this->rule_linenos.clear();
+        this->rhs_flat.clear();
+        this->prologue.clear();
+        this->epilogue.clear();
+        this->err.clear();
+        this->warnings.clear();
+        this->nwarnings = 0;
+        this->nmid = 0;
+        this->nsyms = 0;
+        this->fname = fname;
+        this->start_nt = -1;
+        this->expect = -1;
+        this->expect_rr = -1;
+        this->err_line = 0;
+        this->term_add("$end", 0, 0);
+        this->term_set_declared(0, 1);
+        this->nt_add("$accept");
+        return 0;
+    }
+
+    int rule_lhs_at(int r) {
+        return this->rule_lhs.at((size_t)r);
+    }
+
+    int rule_len(int r) {
+        return this->rule_rlen.at((size_t)r);
+    }
+
+    int rule_rhs_at(int r, int k) {
+        int start = this->rule_rhs_start.at((size_t)r);
+        return this->rhs_flat.at((size_t)(start + k));
+    }
+
+    int rule_mid_offset_at(int r) {
+        return this->rule_mid_offsets.at((size_t)r);
+    }
+
+    int rule_prec_sym_at(int r) {
+        return this->rule_prec_syms.at((size_t)r);
+    }
+
+    int rule_lineno_at(int r) {
+        return this->rule_linenos.at((size_t)r);
+    }
+
+    int rule_has_action(int r) {
+        return this->rule_action_ids.at((size_t)r) >= 0;
+    }
+
+    const char *rule_action(int r) {
+        int id = this->rule_action_ids.at((size_t)r);
+        if (id < 0)
+            return nullptr;
+        return this->rule_actions.get(id);
+    }
+
+    int rule_begin(int lhs, int mid_offset, int lineno, const char *action) {
+        int r = this->rule_count();
+        this->rule_lhs.push(lhs);
+        this->rule_rhs_start.push((int)this->rhs_flat.len());
+        this->rule_rlen.push(0);
+        this->rule_mid_offsets.push(mid_offset);
+        this->rule_prec_syms.push(-1);
+        this->rule_linenos.push(lineno);
+        if (action != nullptr)
+            this->rule_action_ids.push(this->rule_actions.add(action));
+        else
+            this->rule_action_ids.push(-1);
+        return r;
+    }
+
+    void rule_push_rhs(int r, int sym) {
+        this->rhs_flat.push(sym);
+        this->rule_rlen.set((size_t)r, this->rule_rlen.at((size_t)r) + 1);
+    }
+
+    void rule_set_prec_sym(int r, int sym) {
+        this->rule_prec_syms.set((size_t)r, sym);
+    }
+
+    void prologue_append(const char *text) {
+        this->prologue.add(text);
+        this->prologue.addc('\n');
+    }
+
+    void epilogue_append(const char *text) {
+        this->epilogue.add(text);
+    }
+
+    size_t prologue_len(void) {
+        return this->prologue.size();
+    }
+
+    const char *prologue_cstr(void) {
+        return this->prologue.str();
+    }
+
+    size_t epilogue_len(void) {
+        return this->epilogue.size();
+    }
+
+    const char *epilogue_cstr(void) {
+        return this->epilogue.str();
+    }
+
+    const char *warnings_cstr(void) {
+        return this->warnings.str();
+    }
+
+    const char *err_cstr(void) {
+        const char *s = this->err.c_str();
+        return s == nullptr ? "" : s;
+    }
+
+    int error(int lineno, const char *fmt, ...) {
+        char tmp[384];
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(tmp, sizeof(tmp), fmt, ap);
+        va_end(ap);
+        if (this->err.length() == 0u) {
+            this->err_line = lineno;
+            this->err.clear();
+            this->err.append(tmp);
+        }
+        return -1;
+    }
+
+    void warn(int lineno, const char *fmt, ...) {
+        char tmp[384];
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(tmp, sizeof(tmp), fmt, ap);
+        va_end(ap);
+        this->warnings.fmt("%s:%d: warning: %s\n", this->fname, lineno, tmp);
+        this->nwarnings++;
+    }
+
+    int validate_action(const char *act, int nlimit, int lineno) {
+        size_t n = strlen(act);
+        size_t i = 0u;
+        while (i < n) {
+            char c = act[i];
+            if (c == '"' || c == '\'') {
+                char q = c;
+                i++;
+                while (i < n) {
+                    if (act[i] == '\\' && i + 1u < n) {
+                        i += 2u;
+                        continue;
+                    }
+                    if (act[i] == q) {
+                        i++;
+                        break;
+                    }
+                    i++;
+                }
+                continue;
+            }
+            if (c == '/' && i + 1u < n && act[i + 1u] == '/') {
+                while (i < n && act[i] != '\n')
+                    i++;
+                continue;
+            }
+            if (c == '/' && i + 1u < n && act[i + 1u] == '*') {
+                i += 2u;
+                while (i + 1u < n && !(act[i] == '*' && act[i + 1u] == '/'))
+                    i++;
+                i += 2u;
+                continue;
+            }
+            if (c == '$' && i + 1u < n) {
+                char d = act[i + 1u];
+                if (d >= '0' && d <= '9') {
+                    int v = 0;
+                    size_t j = i + 1u;
+                    while (j < n && act[j] >= '0' && act[j] <= '9') {
+                        v = v * 10 + (act[j] - '0');
+                        j++;
+                    }
+                    if (v < 1 || v > nlimit)
+                        return this->error(lineno, "semantic value $%d is out of range (rule has %d symbol%s)",
+                                           v, nlimit, nlimit == 1 ? "" : "s");
+                    i = j;
+                    continue;
+                }
+                if (d == '$' || d == '@') {
+                    i += 2u;
+                    continue;
+                }
+                if (d == '<')
+                    return this->error(lineno, "typed semantic references ($<type>n) are not supported");
+                return this->error(lineno, "'$' must be followed by '$' or a symbol position");
+            }
+            if (c == '@' && i + 1u < n && (act[i + 1u] == '$' || (act[i + 1u] >= '0' && act[i + 1u] <= '9')))
+                return this->error(lineno, "location references (@n, @$) are not supported");
+            i++;
+        }
+        return 0;
+    }
+
+    int resolve(CbRawList *raw) {
+        for (int i = 0; i < raw->count(); i++)
+            this->nt_add(raw->lhs_at(i));
+
+        for (int i = 0; i < raw->count(); i++) {
+            int rlen = raw->rhs_len(i);
+            for (int k = 0; k < rlen; k++) {
+                const char *nm = raw->rhs_at(raw->rhs_index(i, k));
+                if (nm[0] == '\'' && this->term_find(nm) < 0) {
+                    int code = (unsigned char)nm[1];
+                    if (nm[1] == '\\') {
+                        char e = nm[2];
+                        if (e == 'n') code = '\n';
+                        else if (e == 't') code = '\t';
+                        else if (e == 'r') code = '\r';
+                        else if (e == '\\') code = '\\';
+                        else if (e == '\'') code = '\'';
+                        else if (e == 'x') {
+                            char h1 = nm[3];
+                            int hi = cb_hexval((unsigned char)h1);
+                            int lo = nm[4] != '\'' ? cb_hexval((unsigned char)nm[4]) : -1;
+                            code = lo >= 0 ? hi * 16 + lo : hi;
+                        }
+                    }
+                    this->term_add(nm, code, 1);
+                }
+            }
+        }
+
+        int T = this->term_count();
+        int N = this->nt_count();
+        this->nsyms = T + N;
+
+        if (this->start_nt < 0) {
+            if (raw->count() == 0)
+                return this->error(1, "grammar has no rules");
+            this->start_nt = this->nt_find(raw->lhs_at(0));
+        }
+
+        int r0 = this->rule_begin(0, 0, 0, nullptr);
+        this->rule_push_rhs(r0, T + this->start_nt);
+
+        for (int i = 0; i < raw->count(); i++) {
+            int rlen = raw->rhs_len(i);
+            const char *act = raw->action_at(i);
+            int r = this->rule_begin(this->nt_find(raw->lhs_at(i)), raw->mid_offset_at(i),
+                                     raw->lineno_at(i), act);
+            for (int k = 0; k < rlen; k++) {
+                const char *nm = raw->rhs_at(raw->rhs_index(i, k));
+                int ti = this->term_find(nm);
+                if (ti >= 0) {
+                    this->rule_push_rhs(r, ti);
+                    continue;
+                }
+                int nti = this->nt_find(nm);
+                if (nti >= 0) {
+                    this->rule_push_rhs(r, T + nti);
+                    continue;
+                }
+                return this->error(raw->lineno_at(i),
+                                   "symbol '%s' is used in a rule but is neither a %%token nor defined by a rule",
+                                   nm);
+            }
+            const char *pn = raw->prec_at(i);
+            if (pn != nullptr) {
+                int pi = this->term_find(pn);
+                if (pi < 0)
+                    return this->error(raw->lineno_at(i), "%%prec symbol '%s' is not a token", pn);
+                this->rule_set_prec_sym(r, pi);
+            }
+            int access = raw->lhs_at(i)[0] == '$' ? raw->mid_offset_at(i) : rlen;
+            if (act != nullptr) {
+                if (this->validate_action(act, access, raw->lineno_at(i)) < 0)
+                    return -1;
+            }
+        }
+
+        for (int n = 1; n < this->nt_count(); n++) {
+            int has = 0;
+            for (int k = 1; k < this->rule_count(); k++)
+                if (this->rule_lhs_at(k) == n)
+                    has = 1;
+            if (!has)
+                return this->error(1, "nonterminal '%s' has no rules", this->nt_name(n));
+        }
+        return 0;
+    }
+};
+
+/* ------------------------------------------------------------------ */
+/* tokenizer                                                            */
+/* ------------------------------------------------------------------ */
+
+enum CbTokKind {
+    CB_TK_EOF = 0,
+    CB_TK_IDENT,
+    CB_TK_CHAR,
+    CB_TK_DIRECTIVE,
+    CB_TK_PCTPCT,
+    CB_TK_COLON,
+    CB_TK_SEMI,
+    CB_TK_PIPE,
+    CB_TK_ACTION,
+    CB_TK_PROLOGUE
+};
+
+class CbTok {
+    int kind;
+    CbBuf text;
+    int ival;
+    int line;
+
+    CbTok() {
+        this->kind = 0;
+        this->ival = 0;
+        this->line = 0;
+    }
+
+    void drop(void) {
+        this->text.drop();
+    }
+
+    void reset(void) {
+        this->kind = 0;
+        this->ival = 0;
+        this->text.clear();
+    }
+
+    void set_text_range(const char *s, size_t n) {
+        this->text.clear();
+        for (size_t i = 0; i < n; i++)
+            this->text.push(s[i]);
+    }
+
+    void set_text(const char *s) {
+        this->text.clear();
+        this->text.append(s);
+    }
+
+    void copy_from(CbTok *o) {
+        this->kind = o->kind;
+        this->ival = o->ival;
+        this->line = o->line;
+        const char *s = o->text.c_str();
+        this->text.clear();
+        if (s != nullptr)
+            this->text.append(s);
+    }
+
+    const char *cstr(void) {
+        const char *s = this->text.c_str();
+        return s == nullptr ? "" : s;
+    }
+
+    int get_kind(void) {
+        return this->kind;
+    }
+
+    int get_ival(void) {
+        return this->ival;
+    }
+
+    int get_line(void) {
+        return this->line;
+    }
+
+    void set_kind(int k) {
+        this->kind = k;
+    }
+
+    void set_ival(int v) {
+        this->ival = v;
+    }
+
+    void set_line(int l) {
+        this->line = l;
+    }
+};
+
+static int cb_is_alpha(int c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
 }
 
-static void cb_bv_set(CbBitVec *b, int i) {
-    b->w[(unsigned)i >> 6] |= (uint64_t)1 << ((unsigned)i & 63u);
+static int cb_is_alnum(int c) {
+    return cb_is_alpha(c) || (c >= '0' && c <= '9');
 }
 
-static int cb_bv_test(const CbBitVec *b, int i) {
-    return (int)((b->w[(unsigned)i >> 6] >> ((unsigned)i & 63u)) & 1u);
-}
+class CbLex {
+    const char *src;
+    size_t pos;
+    size_t len;
+    int line;
+    CbTok cur;
+    int has_cur;
+    CbTok peek;
+    int has_peek;
+    CbGrammar *g;
 
-static int cb_bv_or(CbBitVec *d, const CbBitVec *s) {
-    int changed = 0;
-    for (int i = 0; i < d->words; i++) {
-        uint64_t nv = d->w[i] | s->w[i];
-        if (nv != d->w[i]) {
-            d->w[i] = nv;
-            changed = 1;
+    CbLex() {
+        this->cur = CbTok();
+        this->peek = CbTok();
+        this->src = "";
+        this->pos = 0u;
+        this->len = 0u;
+        this->line = 1;
+        this->has_cur = 0;
+        this->has_peek = 0;
+        this->g = nullptr;
+    }
+
+    void drop(void) {
+        this->cur.drop();
+        this->peek.drop();
+    }
+
+    void begin(CbGrammar *grammar, const char *text) {
+        this->src = text;
+        this->pos = 0u;
+        this->len = strlen(text);
+        this->line = 1;
+        this->has_cur = 0;
+        this->has_peek = 0;
+        this->g = grammar;
+        this->cur.reset();
+        this->peek.reset();
+        this->cur.set_line(0);
+        this->peek.set_line(0);
+    }
+
+    void skip_ws(void) {
+        for (;;) {
+            if (this->pos >= this->len)
+                break;
+            char c = this->src[this->pos];
+            if (c == ' ' || c == '\t' || c == '\r') {
+                this->pos++;
+                continue;
+            }
+            if (c == '\n') {
+                this->pos++;
+                this->line++;
+                continue;
+            }
+            if (c == '/' && this->pos + 1u < this->len && this->src[this->pos + 1u] == '/') {
+                while (this->pos < this->len && this->src[this->pos] != '\n')
+                    this->pos++;
+                continue;
+            }
+            if (c == '/' && this->pos + 1u < this->len && this->src[this->pos + 1u] == '*') {
+                this->pos += 2u;
+                while (this->pos + 1u < this->len &&
+                       !(this->src[this->pos] == '*' && this->src[this->pos + 1u] == '/')) {
+                    if (this->src[this->pos] == '\n')
+                        this->line++;
+                    this->pos++;
+                }
+                if (this->pos + 1u < this->len)
+                    this->pos += 2u;
+                continue;
+            }
+            break;
         }
     }
-    return changed;
+
+    /* Reads a balanced brace block starting at the '{' at this->pos. Returns 0
+     * and fills out with the text between the outer braces, or -1 on error. */
+    int read_braced(CbBuf *dst, int open_line, int *out_line) {
+        size_t start = this->pos;
+        int depth = 0;
+        int inq = 0;
+        int insq = 0;
+        int blockcom = 0;
+        size_t i = start;
+        while (i < this->len) {
+            char c = this->src[i];
+            if (blockcom) {
+                if (c == '*' && i + 1u < this->len && this->src[i + 1u] == '/') {
+                    blockcom = 0;
+                    i += 2u;
+                    continue;
+                }
+                i++;
+                continue;
+            }
+            if (inq) {
+                if (c == '\\' && i + 1u < this->len) {
+                    i += 2u;
+                    continue;
+                }
+                if (c == '"')
+                    inq = 0;
+                i++;
+                continue;
+            }
+            if (insq) {
+                if (c == '\\' && i + 1u < this->len) {
+                    i += 2u;
+                    continue;
+                }
+                if (c == '\'')
+                    insq = 0;
+                i++;
+                continue;
+            }
+            if (c == '"') {
+                inq = 1;
+                i++;
+                continue;
+            }
+            if (c == '\'') {
+                insq = 1;
+                i++;
+                continue;
+            }
+            if (c == '/' && i + 1u < this->len && this->src[i + 1u] == '*') {
+                blockcom = 1;
+                i += 2u;
+                continue;
+            }
+            if (c == '/' && i + 1u < this->len && this->src[i + 1u] == '/') {
+                while (i < this->len && this->src[i] != '\n')
+                    i++;
+                continue;
+            }
+            if (c == '{')
+                depth++;
+            else if (c == '}') {
+                depth--;
+                if (depth == 0) {
+                    dst->clear();
+                    for (size_t k = start + 1u; k < i; k++)
+                        dst->push(this->src[k]);
+                    this->pos = i + 1u;
+                    if (out_line != nullptr)
+                        *out_line = this->line;
+                    return 0;
+                }
+            }
+            if (c == '\n')
+                this->line++;
+            i++;
+        }
+        (void)open_line;
+        this->pos = i;
+        return -1;
+    }
+
+    int lex_token(CbTok *tok) {
+        this->skip_ws();
+        tok->reset();
+        tok->set_kind(CB_TK_EOF);
+        tok->set_line(this->line);
+        if (this->pos >= this->len)
+            return 0;
+        const char *s = this->src;
+        char c = s[this->pos];
+        if (c == '%') {
+            if (this->pos + 1u < this->len && s[this->pos + 1u] == '%') {
+                this->pos += 2u;
+                tok->set_kind(CB_TK_PCTPCT);
+                return 0;
+            }
+            if (this->pos + 1u < this->len && s[this->pos + 1u] == '{') {
+                size_t start = this->pos + 2u;
+                size_t i = start;
+                int closed = 0;
+                while (i + 1u < this->len) {
+                    if (s[i] == '%' && s[i + 1u] == '}') {
+                        closed = 1;
+                        break;
+                    }
+                    if (s[i] == '\n')
+                        this->line++;
+                    i++;
+                }
+                if (!closed) {
+                    this->g->error(tok->get_line(), "unterminated %%{ block (missing %%})");
+                    tok->set_kind(CB_TK_EOF);
+                    return -1;
+                }
+                tok->set_text_range(s + start, i - start);
+                tok->set_kind(CB_TK_PROLOGUE);
+                this->pos = i + 2u;
+                return 0;
+            }
+            size_t start = this->pos + 1u;
+            size_t i = start;
+            while (i < this->len && (cb_is_alnum((unsigned char)s[i]) || s[i] == '-'))
+                i++;
+            tok->set_text_range(s + this->pos, i - this->pos);
+            tok->set_kind(CB_TK_DIRECTIVE);
+            this->pos = i;
+            return 0;
+        }
+        if (c == '{') {
+            CbBuf body = CbBuf();
+            int body_line = this->line;
+            if (this->read_braced(&body, tok->get_line(), &body_line) < 0) {
+                this->g->error(tok->get_line(), "unterminated action block (missing '}')");
+                tok->set_kind(CB_TK_EOF);
+                return -1;
+            }
+            this->line = body_line;
+            tok->set_text_range(body.c_str(), body.length());
+            tok->set_kind(CB_TK_ACTION);
+            return 0;
+        }
+        if (c == '\'') {
+            size_t i = this->pos + 1u;
+            int code = -1;
+            if (i < this->len && s[i] == '\\') {
+                i++;
+                if (i >= this->len) {
+                    this->g->error(tok->get_line(), "unterminated character literal");
+                    tok->set_kind(CB_TK_EOF);
+                    return -1;
+                }
+                char e = s[i++];
+                if (e == 'n') code = '\n';
+                else if (e == 't') code = '\t';
+                else if (e == 'r') code = '\r';
+                else if (e == 'f') code = '\f';
+                else if (e == 'v') code = '\v';
+                else if (e == 'a') code = '\a';
+                else if (e == 'b') code = '\b';
+                else if (e == '0') code = 0;
+                else if (e == 'x') {
+                    int v = 0;
+                    int digits = 0;
+                    while (i < this->len && digits < 2 && cb_hexval((unsigned char)s[i]) >= 0) {
+                        v = v * 16 + cb_hexval((unsigned char)s[i]);
+                        i++;
+                        digits++;
+                    }
+                    if (digits == 0) {
+                        this->g->error(tok->get_line(), "bad \\x escape in character literal");
+                        tok->set_kind(CB_TK_EOF);
+                        return -1;
+                    }
+                    code = v;
+                } else {
+                    code = (unsigned char)e;
+                }
+            } else if (i < this->len) {
+                code = (unsigned char)s[i++];
+            }
+            if (i >= this->len || s[i] != '\'') {
+                this->g->error(tok->get_line(), "unterminated character literal");
+                tok->set_kind(CB_TK_EOF);
+                return -1;
+            }
+            i++;
+            this->pos = i;
+            tok->set_kind(CB_TK_CHAR);
+            tok->set_ival(code);
+            return 0;
+        }
+        if (c == ':') {
+            this->pos++;
+            tok->set_kind(CB_TK_COLON);
+            return 0;
+        }
+        if (c == ';') {
+            this->pos++;
+            tok->set_kind(CB_TK_SEMI);
+            return 0;
+        }
+        if (c == '|') {
+            this->pos++;
+            tok->set_kind(CB_TK_PIPE);
+            return 0;
+        }
+        if (cb_is_alpha((unsigned char)c) || (c >= '0' && c <= '9')) {
+            size_t i = this->pos;
+            while (i < this->len && cb_is_alnum((unsigned char)s[i]))
+                i++;
+            tok->set_text_range(s + this->pos, i - this->pos);
+            tok->set_kind(CB_TK_IDENT);
+            this->pos = i;
+            return 0;
+        }
+        this->g->error(tok->get_line(), "unexpected character '%c'", c);
+        tok->set_kind(CB_TK_EOF);
+        return -1;
+    }
+
+    CbTok *cur_tok(void) {
+        if (!this->has_cur) {
+            this->lex_token(&this->cur);
+            this->has_cur = 1;
+        }
+        return &this->cur;
+    }
+
+    CbTok *peek_tok(void) {
+        if (!this->has_peek) {
+            if (!this->has_cur) {
+                this->lex_token(&this->cur);
+                this->has_cur = 1;
+            }
+            this->lex_token(&this->peek);
+            this->has_peek = 1;
+        }
+        return &this->peek;
+    }
+
+    void next(void) {
+        if (this->has_peek) {
+            this->cur.copy_from(&this->peek);
+            this->has_cur = 1;
+            this->has_peek = 0;
+            return;
+        }
+        this->has_cur = 0;
+    }
+
+    const char *raw_rest(void) {
+        return this->src + this->pos;
+    }
+
+    void consume_rest(void) {
+        this->pos = this->len;
+    }
+};
+
+static const char *cb_tok_display(CbTok *t, char *buf, size_t cap) {
+    int kind = t->get_kind();
+    if (kind == CB_TK_IDENT || kind == CB_TK_DIRECTIVE)
+        return t->cstr();
+    if (kind == CB_TK_CHAR) {
+        snprintf(buf, cap, "char(%d)", t->get_ival());
+        return buf;
+    }
+    if (kind == CB_TK_ACTION)
+        return "{...}";
+    if (kind == CB_TK_COLON)
+        return ":";
+    if (kind == CB_TK_SEMI)
+        return ";";
+    if (kind == CB_TK_PIPE)
+        return "|";
+    if (kind == CB_TK_PCTPCT)
+        return "%%";
+    if (kind == CB_TK_PROLOGUE)
+        return "%{...%}";
+    return "end of file";
 }
 
-static int cb_bv_count(const CbBitVec *b, int n) {
-    int c = 0;
-    for (int i = 0; i < n; i++)
-        if (cb_bv_test(b, i))
-            c++;
-    return c;
+/* ------------------------------------------------------------------ */
+/* grammar parser                                                       */
+/* ------------------------------------------------------------------ */
+
+class CbParseState {
+    CbGrammar *g;
+    CbLex lx;
+    CbRawList raw;
+    int prec_level;
+
+    CbParseState() {
+        this->lx = CbLex();
+        this->raw = CbRawList();
+        this->g = nullptr;
+        this->prec_level = 0;
+    }
+
+    void drop(void) {
+        this->lx.drop();
+        this->raw.drop();
+    }
+
+    int add_prec(int assoc, int level, int *out_count) {
+        int count = 0;
+        for (;;) {
+            CbTok *t = this->lx.cur_tok();
+            int kind = t->get_kind();
+            if (kind == CB_TK_IDENT) {
+                int id = this->g->term_find(t->cstr());
+                if (id < 0) {
+                    int code = 258;
+                    for (int i = 1; i < this->g->term_count(); i++)
+                        if (!this->g->term_is_char(i) && this->g->term_code(i) >= code)
+                            code = this->g->term_code(i) + 1;
+                    id = this->g->term_add(t->cstr(), code, 0);
+                }
+                if (this->g->term_prec_of(id) != 0)
+                    return this->g->error(t->get_line(), "symbol '%s' already has a precedence declaration",
+                                          t->cstr());
+                this->g->term_set_prec(id, assoc, level);
+                this->lx.next();
+                count++;
+                continue;
+            }
+            if (kind == CB_TK_CHAR) {
+                CbBuf nm = CbBuf();
+                cb_char_name(t->get_ival(), &nm);
+                int id = this->g->term_find(nm.c_str());
+                if (id < 0)
+                    id = this->g->term_add(nm.c_str(), t->get_ival(), 1);
+                if (this->g->term_prec_of(id) != 0)
+                    return this->g->error(t->get_line(), "character literal already has a precedence declaration");
+                this->g->term_set_prec(id, assoc, level);
+                this->lx.next();
+                count++;
+                continue;
+            }
+            break;
+        }
+        *out_count = count;
+        return 0;
+    }
+
+    int parse_declarations(int *seen_sep) {
+        CbGrammar *g = this->g;
+        *seen_sep = 0;
+        for (;;) {
+            CbTok *t = this->lx.cur_tok();
+            int kind = t->get_kind();
+            if (kind == CB_TK_EOF) {
+                g->error(t->get_line(), "missing first '%%%%' separator between declarations and rules");
+                return -1;
+            }
+            if (kind == CB_TK_PCTPCT) {
+                this->lx.next();
+                *seen_sep = 1;
+                return 0;
+            }
+            if (kind == CB_TK_PROLOGUE) {
+                g->prologue_append(t->cstr());
+                this->lx.next();
+                continue;
+            }
+            if (kind != CB_TK_DIRECTIVE) {
+                return g->error(t->get_line(),
+                                "expected a %% directive in the declarations section (missing first %%%% separator?)");
+            }
+            CbBuf dir = CbBuf();
+            dir.append(t->cstr());
+            int dline = t->get_line();
+            this->lx.next();
+            if (strcmp(dir.c_str(), "%token") == 0) {
+                for (;;) {
+                    CbTok *a = this->lx.cur_tok();
+                    int ak = a->get_kind();
+                    if (ak == CB_TK_IDENT) {
+                        int id = g->term_find(a->cstr());
+                        if (id < 0) {
+                            int code = 258;
+                            for (int i = 1; i < g->term_count(); i++)
+                                if (!g->term_is_char(i) && g->term_code(i) >= code)
+                                    code = g->term_code(i) + 1;
+                            id = g->term_add(a->cstr(), code, 0);
+                        }
+                        if (g->term_declared_at(id))
+                            return g->error(a->get_line(), "token '%s' is declared twice", a->cstr());
+                        g->term_set_declared(id, 1);
+                        this->lx.next();
+                        continue;
+                    }
+                    if (ak == CB_TK_CHAR) {
+                        CbBuf nm = CbBuf();
+                        cb_char_name(a->get_ival(), &nm);
+                        int id = g->term_find(nm.c_str());
+                        if (id < 0)
+                            id = g->term_add(nm.c_str(), a->get_ival(), 1);
+                        g->term_set_declared(id, 1);
+                        this->lx.next();
+                        continue;
+                    }
+                    break;
+                }
+            } else if (strcmp(dir.c_str(), "%left") == 0 || strcmp(dir.c_str(), "%right") == 0 ||
+                       strcmp(dir.c_str(), "%nonassoc") == 0) {
+                int assoc = CB_ASSOC_LEFT;
+                if (strcmp(dir.c_str(), "%right") == 0)
+                    assoc = CB_ASSOC_RIGHT;
+                else if (strcmp(dir.c_str(), "%nonassoc") == 0)
+                    assoc = CB_ASSOC_NONASSOC;
+                this->prec_level++;
+                int touched = 0;
+                if (this->add_prec(assoc, this->prec_level, &touched) < 0)
+                    return -1;
+                if (touched == 0)
+                    return g->error(dline, "%s needs at least one token", dir.c_str());
+            } else if (strcmp(dir.c_str(), "%start") == 0) {
+                CbTok *a = this->lx.cur_tok();
+                if (a->get_kind() != CB_TK_IDENT)
+                    return g->error(dline, "%%start needs a nonterminal name");
+                if (g->start_nt >= 0)
+                    return g->error(dline, "%%start given more than once");
+                g->start_nt = g->nt_add(a->cstr());
+                this->lx.next();
+            } else if (strcmp(dir.c_str(), "%expect") == 0 || strcmp(dir.c_str(), "%expect-rr") == 0) {
+                CbTok *a = this->lx.cur_tok();
+                int val = 0;
+                if (a->get_kind() != CB_TK_IDENT)
+                    return g->error(dline, "%s needs a non-negative number", dir.c_str());
+                const char *num = a->cstr();
+                for (const char *p = num; *p != '\0'; p++) {
+                    if (*p < '0' || *p > '9')
+                        return g->error(dline, "%s needs a non-negative number", dir.c_str());
+                    val = val * 10 + (*p - '0');
+                }
+                if (strcmp(dir.c_str(), "%expect") == 0)
+                    g->expect = val;
+                else
+                    g->expect_rr = val;
+                this->lx.next();
+            } else if (strcmp(dir.c_str(), "%type") == 0 || strcmp(dir.c_str(), "%nterm") == 0) {
+                for (;;) {
+                    CbTok *a = this->lx.cur_tok();
+                    int ak = a->get_kind();
+                    if (ak == CB_TK_IDENT || ak == CB_TK_CHAR) {
+                        this->lx.next();
+                        continue;
+                    }
+                    break;
+                }
+            } else {
+                return g->error(dline, "unsupported directive '%s'", dir.c_str());
+            }
+        }
+    }
+
+    int parse_rules(void) {
+        CbGrammar *g = this->g;
+        for (;;) {
+            CbTok *t = this->lx.cur_tok();
+            int kind = t->get_kind();
+            if (kind == CB_TK_EOF)
+                return 0;
+            if (kind == CB_TK_PCTPCT) {
+                g->epilogue_append(this->lx.raw_rest());
+                this->lx.consume_rest();
+                return 0;
+            }
+            if (kind == CB_TK_PROLOGUE) {
+                g->prologue_append(t->cstr());
+                this->lx.next();
+                continue;
+            }
+            if (kind != CB_TK_IDENT) {
+                char buf[32];
+                return g->error(t->get_line(), "expected a rule (nonterminal name), got '%s'",
+                                cb_tok_display(t, buf, sizeof(buf)));
+            }
+            CbBuf lhs = CbBuf();
+            lhs.append(t->cstr());
+            int rule_line = t->get_line();
+            this->lx.next();
+            t = this->lx.cur_tok();
+            if (t->get_kind() != CB_TK_COLON) {
+                char buf[32];
+                g->error(t->get_line(), "expected ':' after '%s', got '%s'", lhs.c_str(),
+                         cb_tok_display(t, buf, sizeof(buf)));
+                return -1;
+            }
+            this->lx.next();
+            int done_rule = 0;
+            while (!done_rule) {
+                int ri = this->raw.add(lhs.c_str(), rule_line);
+                int alt_done = 0;
+                while (!alt_done) {
+                    t = this->lx.cur_tok();
+                    int tk = t->get_kind();
+                    if (tk == CB_TK_IDENT) {
+                        this->raw.add_rhs(ri, t->cstr());
+                        this->lx.next();
+                        continue;
+                    }
+                    if (tk == CB_TK_CHAR) {
+                        CbBuf nm = CbBuf();
+                        cb_char_name(t->get_ival(), &nm);
+                        this->raw.add_rhs(ri, nm.c_str());
+                        this->lx.next();
+                        continue;
+                    }
+                    if (tk == CB_TK_ACTION) {
+                        CbBuf body = CbBuf();
+                        body.append(t->cstr());
+                        int act_line = t->get_line();
+                        this->lx.next();
+                        CbTok *nx = this->lx.cur_tok();
+                        int nk = nx->get_kind();
+                        if (nk == CB_TK_PIPE || nk == CB_TK_SEMI || nk == CB_TK_EOF) {
+                            if (this->raw.action_at(ri) != nullptr)
+                                return g->error(act_line, "alternative has more than one final action");
+                            this->raw.set_action(ri, body.c_str());
+                        } else {
+                            g->nmid++;
+                            char syn[48];
+                            snprintf(syn, sizeof(syn), "$@%d", g->nmid);
+                            int mid = this->raw.add(syn, act_line);
+                            this->raw.set_action(mid, body.c_str());
+                            this->raw.set_mid_offset(mid, this->raw.rhs_len(ri));
+                            this->raw.add_rhs(ri, syn);
+                        }
+                        continue;
+                    }
+                    if (tk == CB_TK_DIRECTIVE) {
+                        if (strcmp(t->cstr(), "%prec") == 0) {
+                            this->lx.next();
+                            CbTok *a = this->lx.cur_tok();
+                            int ak = a->get_kind();
+                            if (ak == CB_TK_IDENT) {
+                                this->raw.set_prec(ri, a->cstr());
+                                this->lx.next();
+                                continue;
+                            }
+                            if (ak == CB_TK_CHAR) {
+                                CbBuf nm = CbBuf();
+                                cb_char_name(a->get_ival(), &nm);
+                                this->raw.set_prec(ri, nm.c_str());
+                                this->lx.next();
+                                continue;
+                            }
+                            return g->error(a->get_line(), "%%prec needs a token");
+                        }
+                        if (strcmp(t->cstr(), "%empty") == 0) {
+                            this->lx.next();
+                            continue;
+                        }
+                        return g->error(t->get_line(), "unexpected directive '%s' in a rule", t->cstr());
+                    }
+                    if (tk == CB_TK_PIPE) {
+                        this->lx.next();
+                        alt_done = 1;
+                    } else if (tk == CB_TK_SEMI) {
+                        this->lx.next();
+                        alt_done = 1;
+                        done_rule = 1;
+                    } else if (tk == CB_TK_EOF) {
+                        return g->error(t->get_line(), "unexpected end of file inside a rule (missing ';')");
+                    } else {
+                        char buf[32];
+                        return g->error(t->get_line(), "unexpected '%s' in a rule",
+                                        cb_tok_display(t, buf, sizeof(buf)));
+                    }
+                }
+            }
+        }
+    }
+};
+
+static int cb_grammar_init(CbGrammar *g, const char *fname) {
+    return g->init(fname);
+}
+
+static void cb_grammar_free(CbGrammar *g) {
+    g->drop();
+}
+
+static int cb_parse_grammar(CbGrammar *g, const char *text, const char *fname) {
+    (void)fname;
+    CbParseState ps = CbParseState();
+    ps.g = g;
+    ps.lx.begin(g, text);
+    ps.prec_level = 0;
+    int seen = 0;
+    int rc = ps.parse_declarations(&seen);
+    if (rc == 0)
+        rc = ps.parse_rules();
+    if (rc == 0 && g->err.length() != 0u)
+        rc = -1;
+    if (rc == 0)
+        rc = g->resolve(&ps.raw);
+    if (rc == 0 && g->err.length() != 0u)
+        rc = -1;
+    ps.drop();
+    return rc;
+}
+
+/* cbison LALR(1) engine: FIRST/nullable computation, LR(0) automaton with
+ * closures, lookahead propagation (LALR by fixed-point merging), the action
+ * and goto tables with precedence/associativity conflict resolution. */
+
+#define CB_ACCEPT 2147483647
+
+class CbConflict {
+    int state;
+    int term;
+    int kind; /* 0 shift/reduce, 1 reduce/reduce */
+    int rule_a;
+    int rule_b; /* -1 for a shift */
+    int resolved; /* 1 when precedence resolved it */
+    int resolution; /* 0 default, 1 shift, 2 reduce, 3 error (nonassoc) */
+};
+
+class CbKern {
+    CbIntVec rules;
+    CbIntVec dots;
+
+    CbKern() {
+    }
+
+    void drop(void) {
+        this->rules.drop();
+        this->dots.drop();
+    }
+
+    int len(void) {
+        return (int)this->rules.len();
+    }
+
+    void push(int rule, int dot) {
+        this->rules.push(rule);
+        this->dots.push(dot);
+    }
+
+    int rule_at(int i) {
+        return this->rules.at((size_t)i);
+    }
+
+    int dot_at(int i) {
+        return this->dots.at((size_t)i);
+    }
+
+    void set_at(int i, int rule, int dot) {
+        this->rules.set((size_t)i, rule);
+        this->dots.set((size_t)i, dot);
+    }
+
+    void sort(void) {
+        int n = (int)this->rules.len();
+        for (int i = 1; i < n; i++) {
+            int xr = this->rules.at((size_t)i);
+            int xd = this->dots.at((size_t)i);
+            int j = i - 1;
+            while (j >= 0) {
+                int yr = this->rules.at((size_t)j);
+                int yd = this->dots.at((size_t)j);
+                if (yr < xr || (yr == xr && yd <= xd))
+                    break;
+                this->rules.set((size_t)(j + 1), yr);
+                this->dots.set((size_t)(j + 1), yd);
+                j--;
+            }
+            this->rules.set((size_t)(j + 1), xr);
+            this->dots.set((size_t)(j + 1), xd);
+        }
+    }
+};
+
+class CbTables {
+    CbGrammar *g;
+
+    CbIntVec item_rule;
+    CbIntVec item_dot;
+    CbIntVec state_start;
+    CbIntVec state_count;
+    CbIntVec kern_start;
+    CbIntVec kern_count;
+    CbIntVec kern_pos;
+
+    int nstates;
+    CbIntVec trans;
+    CbIntVec action;
+    CbIntVec goto_tbl;
+
+    CbLongVec first;
+    CbIntVec nullable;
+    int twords;
+
+    CbIntVec conf_state;
+    CbIntVec conf_term;
+    CbIntVec conf_kind;
+    CbIntVec conf_rule_a;
+    CbIntVec conf_rule_b;
+    CbIntVec conf_resolved;
+    CbIntVec conf_resolution;
+    int nconf;
+    int unresolved_sr;
+    int unresolved_rr;
+    int resolved_sr;
+    int resolved_rr;
+
+    CbLongVec la;
+    int la_words;
+
+    CbTables() {
+        this->g = nullptr;
+        this->nstates = 0;
+        this->twords = 0;
+        this->nconf = 0;
+        this->unresolved_sr = 0;
+        this->unresolved_rr = 0;
+        this->resolved_sr = 0;
+        this->resolved_rr = 0;
+        this->la_words = 0;
+    }
+
+    void set_grammar(CbGrammar *grammar) {
+        this->g = grammar;
+    }
+
+    CbGrammar *grammar(void) {
+        return this->g;
+    }
+
+    void reset(void) {
+        this->item_rule.clear();
+        this->item_dot.clear();
+        this->state_start.clear();
+        this->state_count.clear();
+        this->kern_start.clear();
+        this->kern_count.clear();
+        this->kern_pos.clear();
+        this->trans.clear();
+        this->action.clear();
+        this->goto_tbl.clear();
+        this->first.clear();
+        this->nullable.clear();
+        this->conf_state.clear();
+        this->conf_term.clear();
+        this->conf_kind.clear();
+        this->conf_rule_a.clear();
+        this->conf_rule_b.clear();
+        this->conf_resolved.clear();
+        this->conf_resolution.clear();
+        this->la.clear();
+        this->nstates = 0;
+        this->twords = 0;
+        this->nconf = 0;
+        this->unresolved_sr = 0;
+        this->unresolved_rr = 0;
+        this->resolved_sr = 0;
+        this->resolved_rr = 0;
+        this->la_words = 0;
+    }
+
+    void drop(void) {
+        this->item_rule.drop();
+        this->item_dot.drop();
+        this->state_start.drop();
+        this->state_count.drop();
+        this->kern_start.drop();
+        this->kern_count.drop();
+        this->kern_pos.drop();
+        this->trans.drop();
+        this->action.drop();
+        this->goto_tbl.drop();
+        this->first.drop();
+        this->nullable.drop();
+        this->conf_state.drop();
+        this->conf_term.drop();
+        this->conf_kind.drop();
+        this->conf_rule_a.drop();
+        this->conf_rule_b.drop();
+        this->conf_resolved.drop();
+        this->conf_resolution.drop();
+        this->la.drop();
+        this->nstates = 0;
+        this->twords = 0;
+        this->nconf = 0;
+        this->la_words = 0;
+    }
+
+    int item_count(void) {
+        return (int)this->item_rule.len();
+    }
+
+    int item_rule_at(int i) {
+        return this->item_rule.at((size_t)i);
+    }
+
+    int item_dot_at(int i) {
+        return this->item_dot.at((size_t)i);
+    }
+
+    int state_start_at(int s) {
+        return this->state_start.at((size_t)s);
+    }
+
+    int state_count_at(int s) {
+        return this->state_count.at((size_t)s);
+    }
+
+    int trans_at(int i) {
+        return this->trans.at((size_t)i);
+    }
+
+    int action_at(int i) {
+        return this->action.at((size_t)i);
+    }
+
+    int goto_at(int i) {
+        return this->goto_tbl.at((size_t)i);
+    }
+
+    CbConflict conflict_at(int i) {
+        CbConflict c;
+        c.state = this->conf_state.at((size_t)i);
+        c.term = this->conf_term.at((size_t)i);
+        c.kind = this->conf_kind.at((size_t)i);
+        c.rule_a = this->conf_rule_a.at((size_t)i);
+        c.rule_b = this->conf_rule_b.at((size_t)i);
+        c.resolved = this->conf_resolved.at((size_t)i);
+        c.resolution = this->conf_resolution.at((size_t)i);
+        return c;
+    }
+
+    /* ---- lookahead bitsets per item ---- */
+
+    void la_set(int item, int term) {
+        int idx = item * this->la_words + (int)((unsigned)term >> 6);
+        unsigned long long cur = (unsigned long long)this->la.at((size_t)idx);
+        cur |= (unsigned long long)1 << ((unsigned)term & 63u);
+        this->la.set((size_t)idx, (long long)cur);
+    }
+
+    int la_test(int item, int term) {
+        int idx = item * this->la_words + (int)((unsigned)term >> 6);
+        unsigned long long cur = (unsigned long long)this->la.at((size_t)idx);
+        return (int)((cur >> ((unsigned)term & 63u)) & 1u);
+    }
+
+    int la_or_bv(int dst_item, CbBitVec *src) {
+        int changed = 0;
+        int base = dst_item * this->la_words;
+        for (int w = 0; w < this->la_words; w++) {
+            long long cur = this->la.at((size_t)(base + w));
+            long long nv = cur | src->word(w);
+            if (nv != cur) {
+                this->la.set((size_t)(base + w), nv);
+                changed = 1;
+            }
+        }
+        return changed;
+    }
+
+    int la_or_item(int dst_item, int src_item) {
+        int changed = 0;
+        int db = dst_item * this->la_words;
+        int sb = src_item * this->la_words;
+        for (int w = 0; w < this->la_words; w++) {
+            long long cur = this->la.at((size_t)(db + w));
+            long long nv = cur | this->la.at((size_t)(sb + w));
+            if (nv != cur) {
+                this->la.set((size_t)(db + w), nv);
+                changed = 1;
+            }
+        }
+        return changed;
+    }
+
+    /* ---- FIRST sets per nonterminal ---- */
+
+    long long first_word(int nt, int w) {
+        return this->first.at((size_t)(nt * this->twords + w));
+    }
+
+    int first_test(int nt, int term) {
+        unsigned long long cur = (unsigned long long)this->first_word(nt, (int)((unsigned)term >> 6));
+        return (int)((cur >> ((unsigned)term & 63u)) & 1u);
+    }
+
+    void first_set_bit(int nt, int term) {
+        int w = (int)((unsigned)term >> 6);
+        unsigned long long cur = (unsigned long long)this->first_word(nt, w);
+        cur |= (unsigned long long)1 << ((unsigned)term & 63u);
+        this->first.set((size_t)(nt * this->twords + w), (long long)cur);
+    }
+
+    int first_or(int dst_nt, int src_nt) {
+        int changed = 0;
+        for (int w = 0; w < this->twords; w++) {
+            long long cur = this->first_word(dst_nt, w);
+            long long nv = cur | this->first_word(src_nt, w);
+            if (nv != cur) {
+                this->first.set((size_t)(dst_nt * this->twords + w), nv);
+                changed = 1;
+            }
+        }
+        return changed;
+    }
+
+    void compute_first(void) {
+        CbGrammar *g = this->g;
+        int nnt = g->nt_count();
+        this->twords = (g->term_count() + 63) / 64;
+        if (this->twords < 1)
+            this->twords = 1;
+        for (int i = 0; i < nnt * this->twords; i++)
+            this->first.push((long long)0);
+        for (int i = 0; i < nnt; i++)
+            this->nullable.push(0);
+        int changed = 1;
+        while (changed) {
+            changed = 0;
+            for (int r = 0; r < g->rule_count(); r++) {
+                int A = g->rule_lhs_at(r);
+                int rlen = g->rule_len(r);
+                int all_null = 1;
+                for (int k = 0; k < rlen; k++) {
+                    int sym = g->rule_rhs_at(r, k);
+                    if (sym < g->term_count()) {
+                        if (!this->first_test(A, sym)) {
+                            this->first_set_bit(A, sym);
+                            changed = 1;
+                        }
+                        all_null = 0;
+                        break;
+                    }
+                    int B = sym - g->term_count();
+                    if (this->first_or(A, B))
+                        changed = 1;
+                    if (!this->nullable.at((size_t)B)) {
+                        all_null = 0;
+                        break;
+                    }
+                }
+                if (all_null && !this->nullable.at((size_t)A)) {
+                    this->nullable.set((size_t)A, 1);
+                    changed = 1;
+                }
+                if (rlen == 0 && !this->nullable.at((size_t)A)) {
+                    this->nullable.set((size_t)A, 1);
+                    changed = 1;
+                }
+            }
+        }
+    }
+
+    /* FIRST(rhs[from..]) written into out; returns 1 when the sequence can
+     * derive the empty string. */
+    int first_of_seq(int rule, int from, CbBitVec *bits) {
+        CbGrammar *g = this->g;
+        bits->zero();
+        int rlen = g->rule_len(rule);
+        for (int k = from; k < rlen; k++) {
+            int sym = g->rule_rhs_at(rule, k);
+            if (sym < g->term_count()) {
+                bits->set(sym);
+                return 0;
+            }
+            int B = sym - g->term_count();
+            for (int w = 0; w < this->twords; w++)
+                bits->or_word(w, this->first_word(B, w));
+            if (!this->nullable.at((size_t)B))
+                return 0;
+        }
+        return 1;
+    }
+
+    /* ---- LR(0) states ---- */
+
+    int state_push_item(int state, int rule, int dot, CbKeySet *seen) {
+        long long key = ((long long)(unsigned)rule << 32) | (long long)(unsigned)dot;
+        if (seen->contains(key))
+            return 0;
+        seen->push(key);
+        this->item_rule.push(rule);
+        this->item_dot.push(dot);
+        this->state_count.set((size_t)state, this->state_count.at((size_t)state) + 1);
+        return 1;
+    }
+
+    int state_new(void) {
+        int id = this->nstates++;
+        this->state_start.push((int)this->item_rule.len());
+        this->state_count.push(0);
+        this->kern_start.push((int)this->kern_pos.len());
+        this->kern_count.push(0);
+        int S = this->g->nsyms;
+        for (int i = 0; i < S; i++)
+            this->trans.push(-1);
+        return id;
+    }
+
+    void state_closure(CbKern *kern, int nkern, int state) {
+        CbGrammar *g = this->g;
+        CbKeySet seen;
+        for (int i = 0; i < nkern; i++) {
+            int before = this->state_count.at((size_t)state);
+            int added = this->state_push_item(state, kern->rule_at(i), kern->dot_at(i), &seen);
+            if (added) {
+                int at = this->state_start.at((size_t)state) + before;
+                this->kern_pos.push(at);
+                int kc = this->kern_count.at((size_t)state);
+                this->kern_count.set((size_t)state, kc + 1);
+            }
+        }
+        int scan = 0;
+        while (scan < this->state_count.at((size_t)state)) {
+            int idx = this->state_start.at((size_t)state) + scan;
+            int rule = this->item_rule.at((size_t)idx);
+            int dot = this->item_dot.at((size_t)idx);
+            scan++;
+            if (dot >= g->rule_len(rule))
+                continue;
+            int sym = g->rule_rhs_at(rule, dot);
+            if (sym < g->term_count())
+                continue;
+            int B = sym - g->term_count();
+            for (int r = 0; r < g->rule_count(); r++) {
+                if (g->rule_lhs_at(r) != B)
+                    continue;
+                this->state_push_item(state, r, 0, &seen);
+            }
+        }
+        seen.drop();
+    }
+
+    int same_kernel(CbKern *kern, int nkern, int s) {
+        if (this->kern_count.at((size_t)s) != nkern)
+            return 0;
+        int kb = this->kern_start.at((size_t)s);
+        for (int i = 0; i < nkern; i++) {
+            int at = this->kern_pos.at((size_t)(kb + i));
+            if (this->item_rule.at((size_t)at) != kern->rule_at(i) ||
+                this->item_dot.at((size_t)at) != kern->dot_at(i))
+                return 0;
+        }
+        return 1;
+    }
+
+    int state_intern(CbKern *kern, int nkern) {
+        for (int s = 0; s < this->nstates; s++) {
+            if (this->same_kernel(kern, nkern, s))
+                return s;
+        }
+        int id = this->state_new();
+        this->state_closure(kern, nkern, id);
+        return id;
+    }
+
+    int rule_prec(int rule) {
+        CbGrammar *g = this->g;
+        int ps = g->rule_prec_sym_at(rule);
+        if (ps >= 0)
+            return g->term_prec_of(ps);
+        for (int k = g->rule_len(rule) - 1; k >= 0; k--) {
+            int sym = g->rule_rhs_at(rule, k);
+            if (sym < g->term_count())
+                return g->term_prec_of(sym);
+        }
+        return 0;
+    }
+
+    void conflict_add(int state, int term, int kind, int rule_a, int rule_b,
+                      int resolved, int resolution) {
+        this->conf_state.push(state);
+        this->conf_term.push(term);
+        this->conf_kind.push(kind);
+        this->conf_rule_a.push(rule_a);
+        this->conf_rule_b.push(rule_b);
+        this->conf_resolved.push(resolved);
+        this->conf_resolution.push(resolution);
+        this->nconf++;
+    }
+
+    /* Builds the LR(0) automaton, then LALR lookaheads, then the parse tables. */
+    void build(void) {
+        CbGrammar *g = this->g;
+        int T = g->term_count();
+        int N = g->nt_count();
+        int S = g->nsyms;
+
+        this->compute_first();
+
+        /* ---- LR(0) states ---- */
+        CbKern kern = CbKern();
+        kern.push(0, 0);
+        this->state_intern(&kern, 1);
+        kern.drop();
+
+        for (int sid = 0; sid < this->nstates; sid++) {
+            int ss = this->state_start.at((size_t)sid);
+            int sc = this->state_count.at((size_t)sid);
+            for (int sym = 0; sym < S; sym++) {
+                CbKern nk = CbKern();
+                for (int i = 0; i < sc; i++) {
+                    int idx = ss + i;
+                    int rule = this->item_rule.at((size_t)idx);
+                    int dot = this->item_dot.at((size_t)idx);
+                    if (dot >= g->rule_len(rule))
+                        continue;
+                    if (g->rule_rhs_at(rule, dot) != sym)
+                        continue;
+                    nk.push(rule, dot + 1);
+                }
+                int total = nk.len();
+                if (total == 0) {
+                    nk.drop();
+                    continue;
+                }
+                nk.sort();
+                int uniq = 0;
+                for (int i = 0; i < total; i++) {
+                    int cr = nk.rule_at(i);
+                    int cd = nk.dot_at(i);
+                    if (uniq > 0) {
+                        if (nk.rule_at(uniq - 1) == cr && nk.dot_at(uniq - 1) == cd)
+                            continue;
+                    }
+                    nk.set_at(uniq, cr, cd);
+                    uniq++;
+                }
+                int nid = this->state_intern(&nk, uniq);
+                nk.drop();
+                this->trans.set((size_t)(sid * S + sym), nid);
+            }
+        }
+
+        int ns = this->nstates;
+
+        /* ---- lookahead bitsets per item ---- */
+        this->la_words = (T + 63) / 64;
+        if (this->la_words < 1)
+            this->la_words = 1;
+        int total_items = this->item_count();
+        for (int i = 0; i < total_items * this->la_words; i++)
+            this->la.push((long long)0);
+        this->la_set(0, 0); /* $end follows the start symbol */
+
+        /* ---- LALR lookahead propagation ---- */
+        CbBitVec f = CbBitVec();
+        f.init(T);
+        int changed = 1;
+        while (changed) {
+            changed = 0;
+            for (int s = 0; s < ns; s++) {
+                int ss = this->state_start.at((size_t)s);
+                int sc = this->state_count.at((size_t)s);
+                for (int i = 0; i < sc; i++) {
+                    int itemidx = ss + i;
+                    int rule = this->item_rule.at((size_t)itemidx);
+                    int dot = this->item_dot.at((size_t)itemidx);
+                    int rlen = g->rule_len(rule);
+                    if (dot >= rlen)
+                        continue;
+                    int sym = g->rule_rhs_at(rule, dot);
+                    int target = this->trans.at((size_t)(s * S + sym));
+                    if (target < 0)
+                        continue;
+                    if (sym >= T) {
+                        int B = sym - T;
+                        int fnull = this->first_of_seq(rule, dot + 1, &f);
+                        for (int j = 0; j < sc; j++) {
+                            int jidx = ss + j;
+                            if (this->item_dot.at((size_t)jidx) != 0)
+                                continue;
+                            int jrule = this->item_rule.at((size_t)jidx);
+                            if (g->rule_lhs_at(jrule) != B)
+                                continue;
+                            if (this->la_or_bv(jidx, &f))
+                                changed = 1;
+                            if (fnull && this->la_or_item(jidx, itemidx))
+                                changed = 1;
+                        }
+                    }
+                    int tkb = this->kern_start.at((size_t)target);
+                    int tkc = this->kern_count.at((size_t)target);
+                    for (int j = 0; j < tkc; j++) {
+                        int at = this->kern_pos.at((size_t)(tkb + j));
+                        if (this->item_rule.at((size_t)at) == rule &&
+                            this->item_dot.at((size_t)at) == dot + 1) {
+                            if (this->la_or_item(at, itemidx))
+                                changed = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        f.drop();
+
+        /* ---- tables with conflict resolution ---- */
+        for (int i = 0; i < ns * T; i++)
+            this->action.push(0);
+        for (int i = 0; i < ns * N; i++)
+            this->goto_tbl.push(-1);
+
+        CbIntVec reds;
+        for (int s = 0; s < ns; s++) {
+            int ss = this->state_start.at((size_t)s);
+            int sc = this->state_count.at((size_t)s);
+            for (int n = 0; n < N; n++)
+                this->goto_tbl.set((size_t)(s * N + n), this->trans.at((size_t)(s * S + (T + n))));
+            for (int term = 0; term < T; term++) {
+                int shift = -1;
+                for (int i = 0; i < sc; i++) {
+                    int idx = ss + i;
+                    int rule = this->item_rule.at((size_t)idx);
+                    int dot = this->item_dot.at((size_t)idx);
+                    if (dot < g->rule_len(rule) && g->rule_rhs_at(rule, dot) == term) {
+                        shift = this->trans.at((size_t)(s * S + term));
+                        break;
+                    }
+                }
+                reds.clear();
+                int accept = 0;
+                for (int i = 0; i < sc; i++) {
+                    int idx = ss + i;
+                    int rule = this->item_rule.at((size_t)idx);
+                    int dot = this->item_dot.at((size_t)idx);
+                    if (dot != g->rule_len(rule))
+                        continue;
+                    if (!this->la_test(idx, term))
+                        continue;
+                    if (rule == 0) {
+                        accept = 1;
+                        continue;
+                    }
+                    reds.push(rule);
+                }
+                int nreds = (int)reds.len();
+                for (int i = 1; i < nreds; i++) {
+                    int v = reds.at((size_t)i);
+                    int j = i - 1;
+                    while (j >= 0 && reds.at((size_t)j) > v) {
+                        reds.set((size_t)(j + 1), reds.at((size_t)j));
+                        j--;
+                    }
+                    reds.set((size_t)(j + 1), v);
+                }
+                if (accept) {
+                    this->action.set((size_t)(s * T + term), CB_ACCEPT);
+                    continue;
+                }
+                if (nreds == 0) {
+                    this->action.set((size_t)(s * T + term), shift >= 0 ? shift + 1 : 0);
+                    continue;
+                }
+                int chosen = reds.at(0u);
+                for (int k = 1; k < nreds; k++) {
+                    this->conflict_add(s, term, 1, chosen, reds.at((size_t)k), 0, 2);
+                    this->unresolved_rr++;
+                }
+                if (shift >= 0) {
+                    int rp = this->rule_prec(chosen);
+                    int tp = g->term_prec_of(term);
+                    if (rp > 0 && tp > 0) {
+                        int resolution = 1;
+                        int act;
+                        if (rp > tp) {
+                            act = -chosen;
+                            resolution = 2;
+                        } else if (rp < tp) {
+                            act = shift + 1;
+                            resolution = 1;
+                        } else {
+                            int assoc = g->term_assoc_of(term);
+                            if (assoc == CB_ASSOC_LEFT) {
+                                act = -chosen;
+                                resolution = 2;
+                            } else if (assoc == CB_ASSOC_RIGHT) {
+                                act = shift + 1;
+                                resolution = 1;
+                            } else {
+                                act = 0;
+                                resolution = 3;
+                            }
+                        }
+                        this->conflict_add(s, term, 0, chosen, -1, 1, resolution);
+                        this->resolved_sr++;
+                        this->action.set((size_t)(s * T + term), act);
+                    } else {
+                        this->conflict_add(s, term, 0, chosen, -1, 0, 1);
+                        this->unresolved_sr++;
+                        this->action.set((size_t)(s * T + term), shift + 1); /* default: shift */
+                    }
+                } else {
+                    this->action.set((size_t)(s * T + term), -chosen);
+                }
+            }
+        }
+        reds.drop();
+    }
+};
+
+static void cb_build_tables(CbTables *t) {
+    t->build();
+}
+
+static void cb_tables_free(CbTables *t) {
+    t->drop();
 }
 
 #endif

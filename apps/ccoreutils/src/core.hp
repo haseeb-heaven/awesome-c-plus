@@ -29,6 +29,12 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <stdbool.h>
+#include <cplus/cplus.h>
+#include <cplus/vector.h>
+#include <cplus/string.h>
+#include <cplus/set.h>
+#include "stdlib/ctl/ctl.hp"
 #include "stdlib/error.hp"
 
 #define CC_NAME "ccoreutils"
@@ -110,63 +116,187 @@ static inline void cc_warnx(const char *fmt, const char *a) {
     fputc('\n', stderr);
 }
 
-/* Owned list of NUL-terminated strings. */
-class StrVec {
-    char **items;
-    size_t count;
-    size_t cap;
+/* Owned growable text string backed by the C+ string<arena> container. */
+class Text {
+    string<arena> s;
 
-    void init(void) {
-        this->items = (char **)0;
-        this->count = 0;
-        this->cap = 0;
-    }
+    void init(void) { }
+    void clear(void) { this->s.clear(); }
+    void drop(void) { this->s.drop(); }
+    void append(const char *t) { this->s.append(t); }
+    void push(char c) { this->s.push(c); }
+    const char *c_str(void) { return this->s.c_str(); }
+    size_t length(void) { return this->s.length(); }
+    size_t size(void) { return this->s.length(); }
+    char at(size_t i) { return this->s.at(i); }
+};
 
-    size_t size(void) { return this->count; }
+/* Owned growable array of indices (line numbers, entry indices). */
+class SizeVec {
+    vector<size_t> items;
 
-    const char *at(size_t index) {
-        if (index >= this->count)
-            return "";
-        return this->items[index];
-    }
+    void init(void) { }
+    size_t size(void) { return this->items.size(); }
 
-    char *mutable_at(size_t index) {
-        if (index >= this->count)
-            return (char *)0;
-        return this->items[index];
-    }
-
-    int reserve(size_t want) {
-        size_t next;
-        void *grown;
-        if (want <= this->cap)
+    size_t at(size_t index) {
+        if (index >= this->items.size())
             return 0;
-        next = this->cap == 0 ? (size_t)16 : this->cap;
-        while (next < want) {
-            if (next > ((size_t)-1) / 2u)
-                return -1;
-            next *= 2u;
-        }
-        grown = stdlib_realloc(this->items, next * sizeof(char *));
-        if (grown == (void *)0)
+        return this->items.at(index);
+    }
+
+    int set(size_t index, size_t value) {
+        if (index >= this->items.size())
             return -1;
-        this->items = (char **)grown;
-        this->cap = next;
+        this->items.set(index, value);
         return 0;
     }
 
+    int push(size_t value) {
+        this->items.push(value);
+        return 0;
+    }
+
+    void clear(void) { this->items.clear(); }
+    void drop(void) { this->items.drop(); }
+};
+
+/* Owned growable list of signed longs. */
+class LongVec {
+    vector<long long> items;
+
+    void init(void) { }
+    size_t size(void) { return this->items.size(); }
+
+    long long at(size_t index) {
+        if (index >= this->items.size())
+            return 0;
+        return this->items.at(index);
+    }
+
+    int set(size_t index, long long value) {
+        if (index >= this->items.size())
+            return -1;
+        this->items.set(index, value);
+        return 0;
+    }
+
+    int push(long long value) {
+        this->items.push(value);
+        return 0;
+    }
+
+    void clear(void) { this->items.clear(); }
+    void drop(void) { this->items.drop(); }
+};
+
+/* Owned growable list of ints. */
+class IntVec {
+    vector<int> items;
+
+    void init(void) { }
+    size_t size(void) { return this->items.size(); }
+
+    int at(size_t index) {
+        if (index >= this->items.size())
+            return 0;
+        return this->items.at(index);
+    }
+
+    int set(size_t index, int value) {
+        if (index >= this->items.size())
+            return -1;
+        this->items.set(index, value);
+        return 0;
+    }
+
+    int push(int value) {
+        this->items.push(value);
+        return 0;
+    }
+
+    void clear(void) { this->items.clear(); }
+    void drop(void) { this->items.drop(); }
+};
+
+/* Owned growable list of chars. */
+class CharVec {
+    vector<char> items;
+
+    void init(void) { }
+    size_t size(void) { return this->items.size(); }
+
+    char at(size_t index) {
+        if (index >= this->items.size())
+            return '\0';
+        return this->items.at(index);
+    }
+
+    int set(size_t index, char value) {
+        if (index >= this->items.size())
+            return -1;
+        this->items.set(index, value);
+        return 0;
+    }
+
+    int push(char value) {
+        this->items.push(value);
+        return 0;
+    }
+
+    void clear(void) { this->items.clear(); }
+    void drop(void) { this->items.drop(); }
+};
+
+/* Owned growable list of FILE handles (tee). */
+class FileVec {
+    vector<FILE *> items;
+
+    void init(void) { }
+    size_t size(void) { return this->items.size(); }
+
+    FILE *at(size_t index) {
+        if (index >= this->items.size())
+            return (FILE *)0;
+        return this->items.at(index);
+    }
+
+    int push(FILE *fp) {
+        this->items.push(fp);
+        return 0;
+    }
+
+    void clear(void) { this->items.clear(); }
+    void drop(void) { this->items.drop(); }
+};
+
+/* Owned list of NUL-terminated strings held in one pooled byte arena. */
+class StrVec {
+    Text pool;
+    SizeVec offs;
+
+    StrVec() {
+        this->pool = Text();
+        this->offs = SizeVec();
+    }
+
+    void init(void) { }
+
+    size_t size(void) { return this->offs.size(); }
+
+    const char *at(size_t index) {
+        if (index >= this->offs.size())
+            return "";
+        return this->pool.c_str() + this->offs.at(index);
+    }
+
     int push_n(const char *text, size_t len) {
-        char *copy;
-        if (this->reserve(this->count + 1u) != 0)
+        size_t i;
+        if (text == (const char *)0)
             return -1;
-        copy = (char *)stdlib_alloc(len + 1u);
-        if (copy == (char *)0)
-            return -1;
-        if (len > 0u)
-            memcpy(copy, text, len);
-        copy[len] = '\0';
-        this->items[this->count] = copy;
-        this->count += 1u;
+        this->offs.push(this->pool.length());
+        for (i = 0; i < len; i++)
+            this->pool.push(text[i]);
+        this->pool.push('\0');
         return 0;
     }
 
@@ -176,104 +306,81 @@ class StrVec {
         return this->push_n(text, strlen(text));
     }
 
-    int set_owned(size_t index, char *text) {
-        if (index >= this->count || text == (char *)0)
+    int set(size_t index, const char *text) {
+        StrVec next = StrVec();
+        size_t count = this->offs.size();
+        size_t i;
+        if (index >= count || text == (const char *)0)
             return -1;
-        stdlib_release(this->items[index]);
-        this->items[index] = text;
-        return 0;
-    }
-
-    /* Takes ownership of an stdlib-allocated string. */
-    int push_owned(char *text) {
-        if (text == (char *)0)
-            return -1;
-        if (this->reserve(this->count + 1u) != 0) {
-            stdlib_release(text);
-            return -1;
+        for (i = 0; i < count; i++) {
+            if (i == index)
+                next.push(text);
+            else
+                next.push(this->at(i));
         }
-        this->items[this->count] = text;
-        this->count += 1u;
+        this->pool.clear();
+        for (i = 0; i < next.pool.length(); i++)
+            this->pool.push(next.pool.at(i));
+        this->offs.clear();
+        for (i = 0; i < count; i++)
+            this->offs.push(next.offs.at(i));
+        next.drop();
         return 0;
     }
 
     void clear(void) {
-        size_t i;
-        for (i = 0; i < this->count; i++)
-            stdlib_release(this->items[i]);
-        this->count = 0;
+        this->pool.clear();
+        this->offs.clear();
     }
 
     void drop(void) {
-        this->clear();
-        if (this->items != (char **)0)
-            stdlib_release(this->items);
-        this->items = (char **)0;
-        this->cap = 0;
+        this->pool.drop();
+        this->offs.drop();
     }
 };
 
-/* Owned growable byte buffer; data() is NUL-terminated once non-empty. */
+/* Owned set of names backed by the C+ set<string<arena>> container. */
+class NameSet {
+    set<string<arena>> names;
+
+    void init(void) { }
+    void push(const char *name) { this->names.push(name); }
+    int contains(const char *name) { return this->names.contains(name) ? 1 : 0; }
+    void clear(void) { this->names.clear(); }
+    void drop(void) { this->names.drop(); }
+};
+
+/* Owned growable byte buffer backed by string<arena>. */
 class Buf {
-    char *bytes;
-    size_t len;
-    size_t cap;
+    string<arena> bytes;
 
-    void init(void) {
-        this->bytes = (char *)0;
-        this->len = 0;
-        this->cap = 0;
-    }
+    void init(void) { }
+    size_t size(void) { return this->bytes.length(); }
+    const char *data(void) { return this->bytes.c_str(); }
 
-    size_t size(void) { return this->len; }
-    char *data(void) { return this->bytes; }
-
-    void clear(void) {
-        this->len = 0;
-        if (this->bytes != (char *)0)
-            this->bytes[0] = '\0';
-    }
-
-    int reserve(size_t want) {
-        size_t next;
-        void *grown;
-        if (want <= this->cap)
-            return 0;
-        next = this->cap == 0 ? (size_t)1024 : this->cap;
-        while (next < want) {
-            if (next > ((size_t)-1) / 2u)
-                return -1;
-            next *= 2u;
-        }
-        grown = stdlib_realloc(this->bytes, next);
-        if (grown == (void *)0)
-            return -1;
-        this->bytes = (char *)grown;
-        this->cap = next;
-        return 0;
-    }
+    void clear(void) { this->bytes.clear(); }
 
     int append(const char *data, size_t n) {
+        size_t i;
         if (n == 0u)
             return 0;
         if (data == (const char *)0)
             return -1;
-        if (this->len > ((size_t)-1) - n - 1u)
-            return -1;
-        if (this->reserve(this->len + n + 1u) != 0)
-            return -1;
-        memcpy(this->bytes + this->len, data, n);
-        this->len += n;
-        this->bytes[this->len] = '\0';
+        for (i = 0; i < n; i++)
+            this->bytes.push(data[i]);
         return 0;
     }
 
-    int append_c(char c) { return this->append(&c, 1u); }
+    int append_c(char c) {
+        this->bytes.push(c);
+        return 0;
+    }
 
     int append_str(const char *s) {
         if (s == (const char *)0)
             return 0;
-        return this->append(s, strlen(s));
+        this->bytes.append(s);
+        return 0;
     }
 
     int append_format(const char *fmt, const char *a, long long n) {
@@ -324,66 +431,43 @@ class Buf {
         return 0;
     }
 
-    void drop(void) {
-        if (this->bytes != (char *)0)
-            stdlib_release(this->bytes);
-        this->bytes = (char *)0;
-        this->len = 0;
-        this->cap = 0;
-    }
+    void drop(void) { this->bytes.drop(); }
 };
 
-/* Owned growable array of indices (line numbers, entry indices). */
-class SizeVec {
-    size_t *items;
-    size_t count;
-    size_t cap;
+/* Build a NUL-terminated argv array for execv; free with cc_argv_free. */
+static inline char **cc_argv_build(const char *argv0, StrVec *args) {
+    size_t n = args->size();
+    size_t i;
+    char **out = (char **)stdlib_alloc((n + 2u) * sizeof(char *));
+    if (out == (char **)0)
+        return (char **)0;
+    out[0] = cc_strdup(argv0);
+    for (i = 0; i < n; i++)
+        out[i + 1u] = cc_strdup(args->at(i));
+    out[n + 1u] = (char *)0;
+    return out;
+}
 
-    void init(void) {
-        this->items = (size_t *)0;
-        this->count = 0;
-        this->cap = 0;
-    }
+static inline char **cc_argv_from(StrVec *args) {
+    size_t n = args->size();
+    size_t i;
+    char **out = (char **)stdlib_alloc((n + 1u) * sizeof(char *));
+    if (out == (char **)0)
+        return (char **)0;
+    for (i = 0; i < n; i++)
+        out[i] = cc_strdup(args->at(i));
+    out[n] = (char *)0;
+    return out;
+}
 
-    size_t size(void) { return this->count; }
-
-    size_t at(size_t index) {
-        if (index >= this->count)
-            return 0;
-        return this->items[index];
-    }
-
-    int set(size_t index, size_t value) {
-        if (index >= this->count)
-            return -1;
-        this->items[index] = value;
-        return 0;
-    }
-
-    int push(size_t value) {
-        if (this->count >= this->cap) {
-            size_t next = this->cap == 0 ? (size_t)32 : this->cap * 2u;
-            void *grown = stdlib_realloc(this->items, next * sizeof(size_t));
-            if (grown == (void *)0)
-                return -1;
-            this->items = (size_t *)grown;
-            this->cap = next;
-        }
-        this->items[this->count] = value;
-        this->count += 1u;
-        return 0;
-    }
-
-    void clear(void) { this->count = 0; }
-
-    void drop(void) {
-        if (this->items != (size_t *)0)
-            stdlib_release(this->items);
-        this->items = (size_t *)0;
-        this->count = 0;
-        this->cap = 0;
-    }
-};
+static inline void cc_argv_free(char **argv) {
+    size_t i;
+    if (argv == (char **)0)
+        return;
+    for (i = 0; argv[i] != (char *)0; i++)
+        stdlib_release(argv[i]);
+    stdlib_release(argv);
+}
 
 /* ---- small parsing helpers ------------------------------------------- */
 

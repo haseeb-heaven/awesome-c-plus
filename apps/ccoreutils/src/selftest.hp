@@ -13,17 +13,9 @@ static int st_run_io(const char *out_path, const char *in_path, StrVec *args) {
     pid_t pid;
     int st = 0;
     char **cargv;
-    size_t n = args->size();
-    cargv = (char **)stdlib_alloc((n + 2u) * sizeof(char *));
+    cargv = cc_argv_build(selftest_self, args);
     if (cargv == (char **)0)
         return 127;
-    {
-        size_t i;
-        cargv[0] = (char *)selftest_self;
-        for (i = 0; i < n; i++)
-            cargv[i + 1u] = (char *)args->at(i);
-        cargv[n + 1u] = (char *)0;
-    }
     pid = fork();
     if (pid == 0) {
         if (in_path != (const char *)0) {
@@ -37,7 +29,7 @@ static int st_run_io(const char *out_path, const char *in_path, StrVec *args) {
         execv(selftest_self, cargv);
         _exit(127);
     }
-    stdlib_release(cargv);
+    cc_argv_free(cargv);
     if (pid < 0)
         return 127;
     if (waitpid(pid, &st, 0) < 0)

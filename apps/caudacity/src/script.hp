@@ -14,23 +14,74 @@
 #include <string.h>
 #include <math.h>
 #include "caudacity.h"
+#include "dsp.hp"
+#include "formats.hp"
 
-static const char *CAU_OPS[] = {
-    "select", "trim", "cut", "copy", "paste", "silence", "fade", "normalize",
-    "amplify", "gain", "reverse", "eq", "lowpass", "highpass", "channels",
-    "format", "export", "save", "open", "load", "undo", "redo", "cursor", "info",
-    NULL
+/* ArgList: owning list of borrowed command-line words. */
+class ArgList {
+    vector<const char *> items;
+
+    ArgList() {
+    }
+
+    void drop(void) {
+        this->items.drop();
+    }
+
+    void clear(void) {
+        this->items.clear();
+    }
+
+    size_t len(void) {
+        return this->items.len();
+    }
+
+    const char *get(size_t i) {
+        return this->items.get(i);
+    }
+
+    void push(const char *p) {
+        this->items.push(p);
+    }
 };
 
 int script_is_op(const char *name) {
-    int i;
+    ArgList ops = ArgList();
+    int found = 0;
     if (name == NULL)
         return 0;
-    for (i = 0; CAU_OPS[i] != NULL; i++) {
-        if (strcmp(CAU_OPS[i], name) == 0)
-            return 1;
+    ops.push("select");
+    ops.push("trim");
+    ops.push("cut");
+    ops.push("copy");
+    ops.push("paste");
+    ops.push("silence");
+    ops.push("fade");
+    ops.push("normalize");
+    ops.push("amplify");
+    ops.push("gain");
+    ops.push("reverse");
+    ops.push("eq");
+    ops.push("lowpass");
+    ops.push("highpass");
+    ops.push("channels");
+    ops.push("format");
+    ops.push("export");
+    ops.push("save");
+    ops.push("open");
+    ops.push("load");
+    ops.push("undo");
+    ops.push("redo");
+    ops.push("cursor");
+    ops.push("info");
+    for (size_t i = 0; i < ops.len(); i++) {
+        if (strcmp(ops.get(i), name) == 0) {
+            found = 1;
+            break;
+        }
     }
-    return 0;
+    ops.drop();
+    return found;
 }
 
 static void script_err(char *err, size_t err_len, const char *msg) {
@@ -136,7 +187,7 @@ static int script_range(Session *s, int have_range, size_t a, size_t b, int requ
         script_err(err, err_len, "no selection: select a range first (select START END)");
         return 0;
     }
-    session_selection_or_all(s, start, end);
+    s->selection_or_all(start, end);
     if (*start >= *end) {
         script_err(err, err_len, "the buffer is empty");
         return 0;
@@ -167,19 +218,25 @@ static int script_export(Session *s, const char *path, char *err, size_t err_len
     return 1;
 }
 
-int script_exec_argv(Session *s, int argc, char **argv, char *err, size_t err_len) {
+int script_exec_argv(Session *s, ArgList *args, char *err, size_t err_len) {
     const char *op;
     char errbuf[256];
+    int argc;
     if (err == NULL) {
         err = errbuf;
         err_len = sizeof(errbuf);
     }
     err[0] = '\0';
-    if (argc < 1 || argv == NULL || argv[0] == NULL) {
+    if (args == NULL || args->len() < 1) {
         script_err(err, err_len, "empty command");
         return 0;
     }
-    op = argv[0];
+    argc = (int)args->len();
+    op = args->get(0);
+    if (op == NULL) {
+        script_err(err, err_len, "empty command");
+        return 0;
+    }
     while (op[0] == '-' && op[1] == '-')
         op += 2;
     if (!script_is_op(op)) {
@@ -188,12 +245,12 @@ int script_exec_argv(Session *s, int argc, char **argv, char *err, size_t err_le
         return 0;
     }
     if (strcmp(op, "select") == 0) {
-        if (argc == 2 && strcmp(argv[1], "all") == 0) {
-            session_selection_clear(s);
+        if (argc == 2 && strcmp(args->get(1), "all") == 0) {
+            s->selection_clear();
             return 1;
         }
         if (argc == 1) {
-            session_selection_clear(s);
+            s->selection_clear();
             return 1;
         }
         if (argc != 3) {
@@ -202,9 +259,9 @@ int script_exec_argv(Session *s, int argc, char **argv, char *err, size_t err_le
         }
         {
             size_t a = 0, b = 0;
-            if (!script_parse_time(argv[1], s->a.rate, &a, err, err_len))
+            if (!script_parse_time(args->get(1), s->a.rate, &a, err, err_len))
                 return 0;
-            if (!script_parse_time(argv[2], s->a.rate, &b, err, err_len))
+            if (!script_parse_time(args->get(2), s->a.rate, &b, err, err_len))
                 return 0;
             if (b > s->a.frames || a > s->a.frames) {
                 if (err != NULL)
@@ -215,7 +272,7 @@ int script_exec_argv(Session *s, int argc, char **argv, char *err, size_t err_le
                 script_err(err, err_len, "selection start must be before selection end");
                 return 0;
             }
-            session_selection_set(s, a, b);
+            s->selection_set(a, b);
             s->cursor = a;
             return 1;
         }
@@ -226,17 +283,17 @@ int script_exec_argv(Session *s, int argc, char **argv, char *err, size_t err_le
             script_err(err, err_len, "usage: trim START END");
             return 0;
         }
-        if (!script_parse_time(argv[1], s->a.rate, &a, err, err_len) || !script_parse_time(argv[2], s->a.rate, &b, err, err_len))
+        if (!script_parse_time(args->get(1), s->a.rate, &a, err, err_len) || !script_parse_time(args->get(2), s->a.rate, &b, err, err_len))
             return 0;
         if (a >= b || b > s->a.frames) {
             script_err(err, err_len, "trim range is empty or outside the buffer");
             return 0;
         }
-        if (!session_trim(s, a, b)) {
+        if (!s->trim(a, b)) {
             script_err(err, err_len, "trim failed");
             return 0;
         }
-        session_status(s, "Trimmed to %zu frames (%.3f s)", s->a.frames, (double)s->a.frames / s->a.rate);
+        s->set_status("Trimmed to %zu frames (%.3f s)", s->a.frames, (double)s->a.frames / s->a.rate);
         return 1;
     }
     if (strcmp(op, "cut") == 0) {
@@ -247,16 +304,16 @@ int script_exec_argv(Session *s, int argc, char **argv, char *err, size_t err_le
             return 0;
         }
         if (have) {
-            if (!script_parse_time(argv[1], s->a.rate, &a, err, err_len) || !script_parse_time(argv[2], s->a.rate, &b, err, err_len))
+            if (!script_parse_time(args->get(1), s->a.rate, &a, err, err_len) || !script_parse_time(args->get(2), s->a.rate, &b, err, err_len))
                 return 0;
         }
         if (!script_range(s, have, have ? a : 0, have ? b : 0, 0, &start, &end, err, err_len))
             return 0;
-        if (!session_cut(s, start, end)) {
+        if (!s->cut(start, end)) {
             script_err(err, err_len, "cut failed");
             return 0;
         }
-        session_status(s, "Cut %zu frames to clipboard", end - start);
+        s->set_status("Cut %zu frames to clipboard", end - start);
         return 1;
     }
     if (strcmp(op, "copy") == 0) {
@@ -271,16 +328,16 @@ int script_exec_argv(Session *s, int argc, char **argv, char *err, size_t err_le
             return 0;
         }
         if (have) {
-            if (!script_parse_time(argv[1], s->a.rate, &a, err, err_len) || !script_parse_time(argv[2], s->a.rate, &b, err, err_len))
+            if (!script_parse_time(args->get(1), s->a.rate, &a, err, err_len) || !script_parse_time(args->get(2), s->a.rate, &b, err, err_len))
                 return 0;
         }
         if (!script_range(s, have, have ? a : 0, have ? b : 0, 1, &start, &end, err, err_len))
             return 0;
-        if (!session_copy(s, start, end)) {
+        if (!s->copy(start, end)) {
             script_err(err, err_len, "copy failed");
             return 0;
         }
-        session_status(s, "Copied %zu frames", end - start);
+        s->set_status("Copied %zu frames", end - start);
         return 1;
     }
     if (strcmp(op, "paste") == 0) {
@@ -290,7 +347,7 @@ int script_exec_argv(Session *s, int argc, char **argv, char *err, size_t err_le
             return 0;
         }
         if (argc == 2) {
-            if (!script_parse_time(argv[1], s->a.rate, &at, err, err_len))
+            if (!script_parse_time(args->get(1), s->a.rate, &at, err, err_len))
                 return 0;
             if (at > s->a.frames) {
                 script_err(err, err_len, "paste position is outside the buffer");
@@ -302,11 +359,11 @@ int script_exec_argv(Session *s, int argc, char **argv, char *err, size_t err_le
             script_err(err, err_len, "usage: paste [AT]");
             return 0;
         }
-        if (!session_paste(s, at)) {
+        if (!s->paste(at)) {
             script_err(err, err_len, "paste failed");
             return 0;
         }
-        session_status(s, "Pasted %zu frames at %.3f s", s->clip.frames, (double)at / s->a.rate);
+        s->set_status("Pasted %zu frames at %.3f s", s->clip.frames, (double)at / s->a.rate);
         return 1;
     }
     if (strcmp(op, "silence") == 0) {
@@ -317,16 +374,16 @@ int script_exec_argv(Session *s, int argc, char **argv, char *err, size_t err_le
             return 0;
         }
         if (have) {
-            if (!script_parse_time(argv[1], s->a.rate, &a, err, err_len) || !script_parse_time(argv[2], s->a.rate, &b, err, err_len))
+            if (!script_parse_time(args->get(1), s->a.rate, &a, err, err_len) || !script_parse_time(args->get(2), s->a.rate, &b, err, err_len))
                 return 0;
         }
         if (!script_range(s, have, a, b, 0, &start, &end, err, err_len))
             return 0;
-        if (!session_silence(s, start, end)) {
+        if (!s->silence(start, end)) {
             script_err(err, err_len, "silence failed");
             return 0;
         }
-        session_status(s, "Silenced %zu frames", end - start);
+        s->set_status("Silenced %zu frames", end - start);
         return 1;
     }
     if (strcmp(op, "fade") == 0) {
@@ -336,19 +393,19 @@ int script_exec_argv(Session *s, int argc, char **argv, char *err, size_t err_le
             script_err(err, err_len, "usage: fade in|out DURATION [START END]");
             return 0;
         }
-        if (strcmp(argv[1], "in") == 0)
+        if (strcmp(args->get(1), "in") == 0)
             fade_in = 1;
-        else if (strcmp(argv[1], "out") == 0)
+        else if (strcmp(args->get(1), "out") == 0)
             fade_in = 0;
         else {
             script_err(err, err_len, "fade direction must be 'in' or 'out'");
             return 0;
         }
-        if (!script_parse_time(argv[2], s->a.rate, &dur, err, err_len))
+        if (!script_parse_time(args->get(2), s->a.rate, &dur, err, err_len))
             return 0;
         have = (argc == 5);
         if (have) {
-            if (!script_parse_time(argv[3], s->a.rate, &a, err, err_len) || !script_parse_time(argv[4], s->a.rate, &b, err, err_len))
+            if (!script_parse_time(args->get(3), s->a.rate, &a, err, err_len) || !script_parse_time(args->get(4), s->a.rate, &b, err, err_len))
                 return 0;
         }
         if (!script_range(s, have, a, b, 0, &start, &end, err, err_len))
@@ -357,11 +414,11 @@ int script_exec_argv(Session *s, int argc, char **argv, char *err, size_t err_le
             script_err(err, err_len, "fade duration must be greater than zero");
             return 0;
         }
-        if (!session_fade(s, start, end, fade_in, dur)) {
+        if (!s->fade(start, end, fade_in, dur)) {
             script_err(err, err_len, "fade failed");
             return 0;
         }
-        session_status(s, "Fade %s over %.3f s", fade_in ? "in" : "out", (double)dur / s->a.rate);
+        s->set_status("Fade %s over %.3f s", fade_in ? "in" : "out", (double)dur / s->a.rate);
         return 1;
     }
     if (strcmp(op, "normalize") == 0) {
@@ -371,7 +428,7 @@ int script_exec_argv(Session *s, int argc, char **argv, char *err, size_t err_le
             script_err(err, err_len, "usage: normalize [PEAK_DB]");
             return 0;
         }
-        if (argc == 2 && !script_parse_double(argv[1], &peak, err, err_len))
+        if (argc == 2 && !script_parse_double(args->get(1), &peak, err, err_len))
             return 0;
         if (peak > 0.0 || peak < -120.0) {
             script_err(err, err_len, "normalize peak must be between -120 and 0 dBFS");
@@ -379,15 +436,15 @@ int script_exec_argv(Session *s, int argc, char **argv, char *err, size_t err_le
         }
         if (!script_range(s, 0, 0, 0, 0, &start, &end, err, err_len))
             return 0;
-        if (dsp_peak(&s->a, start, end) <= 1e-12) {
-            session_status(s, "Normalize: range is silent, nothing to do");
+        if (s->a_peak(start, end) <= 1e-12) {
+            s->set_status("Normalize: range is silent, nothing to do");
             return 1;
         }
-        if (!session_normalize(s, start, end, peak)) {
+        if (!s->normalize(start, end, peak)) {
             script_err(err, err_len, "normalize failed");
             return 0;
         }
-        session_status(s, "Normalized to %.2f dBFS", peak);
+        s->set_status("Normalized to %.2f dBFS", peak);
         return 1;
     }
     if (strcmp(op, "amplify") == 0 || strcmp(op, "gain") == 0) {
@@ -397,7 +454,7 @@ int script_exec_argv(Session *s, int argc, char **argv, char *err, size_t err_le
             script_err(err, err_len, "usage: amplify DB");
             return 0;
         }
-        if (!script_parse_double(argv[1], &db, err, err_len))
+        if (!script_parse_double(args->get(1), &db, err, err_len))
             return 0;
         if (db < -200.0 || db > 200.0) {
             script_err(err, err_len, "gain must be between -200 and +200 dB");
@@ -405,11 +462,11 @@ int script_exec_argv(Session *s, int argc, char **argv, char *err, size_t err_le
         }
         if (!script_range(s, 0, 0, 0, 0, &start, &end, err, err_len))
             return 0;
-        if (!session_amplify(s, start, end, db)) {
+        if (!s->amplify(start, end, db)) {
             script_err(err, err_len, "amplify failed");
             return 0;
         }
-        session_status(s, "Gain %+.2f dB", db);
+        s->set_status("Gain %+.2f dB", db);
         return 1;
     }
     if (strcmp(op, "reverse") == 0) {
@@ -420,16 +477,16 @@ int script_exec_argv(Session *s, int argc, char **argv, char *err, size_t err_le
             return 0;
         }
         if (have) {
-            if (!script_parse_time(argv[1], s->a.rate, &a, err, err_len) || !script_parse_time(argv[2], s->a.rate, &b, err, err_len))
+            if (!script_parse_time(args->get(1), s->a.rate, &a, err, err_len) || !script_parse_time(args->get(2), s->a.rate, &b, err, err_len))
                 return 0;
         }
         if (!script_range(s, have, a, b, 0, &start, &end, err, err_len))
             return 0;
-        if (!session_reverse(s, start, end)) {
+        if (!s->reverse(start, end)) {
             script_err(err, err_len, "reverse failed");
             return 0;
         }
-        session_status(s, "Reversed %zu frames", end - start);
+        s->set_status("Reversed %zu frames", end - start);
         return 1;
     }
     if (strcmp(op, "eq") == 0) {
@@ -440,16 +497,16 @@ int script_exec_argv(Session *s, int argc, char **argv, char *err, size_t err_le
             script_err(err, err_len, "usage: eq low|mid|high FREQ GAIN_DB [Q]");
             return 0;
         }
-        if (strcmp(argv[1], "low") == 0) band = 0;
-        else if (strcmp(argv[1], "mid") == 0) band = 1;
-        else if (strcmp(argv[1], "high") == 0) band = 2;
+        if (strcmp(args->get(1), "low") == 0) band = 0;
+        else if (strcmp(args->get(1), "mid") == 0) band = 1;
+        else if (strcmp(args->get(1), "high") == 0) band = 2;
         else {
             script_err(err, err_len, "eq band must be low, mid or high");
             return 0;
         }
-        if (!script_parse_double(argv[2], &freq, err, err_len) || !script_parse_double(argv[3], &gain, err, err_len))
+        if (!script_parse_double(args->get(2), &freq, err, err_len) || !script_parse_double(args->get(3), &gain, err, err_len))
             return 0;
-        if (argc == 5 && !script_parse_double(argv[4], &qval, err, err_len))
+        if (argc == 5 && !script_parse_double(args->get(4), &qval, err, err_len))
             return 0;
         if (freq <= 0.0 || freq >= s->a.rate * 0.5) {
             script_err(err, err_len, "eq frequency must be below the Nyquist frequency");
@@ -465,11 +522,11 @@ int script_exec_argv(Session *s, int argc, char **argv, char *err, size_t err_le
         }
         if (!script_range(s, 0, 0, 0, 0, &start, &end, err, err_len))
             return 0;
-        if (!session_eq(s, start, end, band, freq, gain, qval)) {
+        if (!s->eq(start, end, band, freq, gain, qval)) {
             script_err(err, err_len, "eq failed (check frequency/Q)");
             return 0;
         }
-        session_status(s, "EQ %s %.0f Hz %+.1f dB", band == 0 ? "low" : (band == 1 ? "mid" : "high"), freq, gain);
+        s->set_status("EQ %s %.0f Hz %+.1f dB", band == 0 ? "low" : (band == 1 ? "mid" : "high"), freq, gain);
         return 1;
     }
     if (strcmp(op, "lowpass") == 0 || strcmp(op, "highpass") == 0) {
@@ -480,9 +537,9 @@ int script_exec_argv(Session *s, int argc, char **argv, char *err, size_t err_le
             script_err(err, err_len, "usage: lowpass|highpass FREQ [Q]");
             return 0;
         }
-        if (!script_parse_double(argv[1], &freq, err, err_len))
+        if (!script_parse_double(args->get(1), &freq, err, err_len))
             return 0;
-        if (argc == 3 && !script_parse_double(argv[2], &qval, err, err_len))
+        if (argc == 3 && !script_parse_double(args->get(2), &qval, err, err_len))
             return 0;
         if (qval <= 0.0) {
             script_err(err, err_len, "filter Q must be greater than zero");
@@ -490,11 +547,11 @@ int script_exec_argv(Session *s, int argc, char **argv, char *err, size_t err_le
         }
         if (!script_range(s, 0, 0, 0, 0, &start, &end, err, err_len))
             return 0;
-        if (!session_filter(s, start, end, hp, freq, qval)) {
+        if (!s->filter(start, end, hp, freq, qval)) {
             script_err(err, err_len, "filter design failed (frequency must be below Nyquist)");
             return 0;
         }
-        session_status(s, "%s %.0f Hz", hp ? "High-pass" : "Low-pass", freq);
+        s->set_status("%s %.0f Hz", hp ? "High-pass" : "Low-pass", freq);
         return 1;
     }
     if (strcmp(op, "channels") == 0) {
@@ -503,22 +560,22 @@ int script_exec_argv(Session *s, int argc, char **argv, char *err, size_t err_le
             script_err(err, err_len, "usage: channels N");
             return 0;
         }
-        if (!script_parse_int(argv[1], &ch, err, err_len))
+        if (!script_parse_int(args->get(1), &ch, err, err_len))
             return 0;
         if (ch < 1 || ch > CAU_MAX_CHANNELS) {
             script_err(err, err_len, "channels must be between 1 and 8");
             return 0;
         }
-        if (!session_convert_channels(s, ch)) {
+        if (!s->convert_channels(ch)) {
             script_err(err, err_len, "channel conversion failed");
             return 0;
         }
-        session_status(s, "Converted to %d channel%s", ch, ch == 1 ? "" : "s");
+        s->set_status("Converted to %d channel%s", ch, ch == 1 ? "" : "s");
         return 1;
     }
     if (strcmp(op, "format") == 0) {
         int fmt = 0;
-        if (argc != 2 || !format_parse(argv[1], &fmt)) {
+        if (argc != 2 || !format_parse(args->get(1), &fmt)) {
             script_err(err, err_len, "usage: format wav16|wav24|wav32|wav32f|aiff16|aiff24");
             return 0;
         }
@@ -530,47 +587,44 @@ int script_exec_argv(Session *s, int argc, char **argv, char *err, size_t err_le
             script_err(err, err_len, "usage: export PATH");
             return 0;
         }
-        if (!script_export(s, argv[1], err, err_len))
+        if (!script_export(s, args->get(1), err, err_len))
             return 0;
-        session_status(s, "Exported %s (%s)", argv[1], format_name(s->export_fmt));
+        s->set_status("Exported %s (%s)", args->get(1), format_name(s->export_fmt));
         return 1;
     }
     if (strcmp(op, "open") == 0 || strcmp(op, "load") == 0) {
-        Audio loaded;
+        Audio loaded = Audio();
         char info[96];
         if (argc != 2) {
             script_err(err, err_len, "usage: open PATH");
             return 0;
         }
-        audio_init(&loaded);
         info[0] = '\0';
-        if (!audio_load(argv[1], &loaded, info, sizeof(info), err, err_len)) {
-            audio_free(&loaded);
+        if (!audio_load(args->get(1), &loaded, info, sizeof(info), err, err_len))
             return 0;
-        }
-        session_set_audio(s, &loaded, argv[1]);
-        session_status(s, "Loaded %s (%s)", argv[1], info);
+        s->set_audio(&loaded, args->get(1));
+        s->set_status("Loaded %s (%s)", args->get(1), info);
         return 1;
     }
     if (strcmp(op, "undo") == 0) {
-        if (!session_undo(s)) {
+        if (!s->undo()) {
             script_err(err, err_len, "nothing to undo");
             return 0;
         }
-        session_status(s, "Undo");
+        s->set_status("Undo");
         return 1;
     }
     if (strcmp(op, "redo") == 0) {
-        if (!session_redo(s)) {
+        if (!s->redo()) {
             script_err(err, err_len, "nothing to redo");
             return 0;
         }
-        session_status(s, "Redo");
+        s->set_status("Redo");
         return 1;
     }
     if (strcmp(op, "cursor") == 0) {
         size_t at = 0;
-        if (argc != 2 || !script_parse_time(argv[1], s->a.rate, &at, err, err_len))
+        if (argc != 2 || !script_parse_time(args->get(1), s->a.rate, &at, err, err_len))
             return 0;
         if (at > s->a.frames) {
             script_err(err, err_len, "cursor is outside the buffer");
@@ -581,11 +635,11 @@ int script_exec_argv(Session *s, int argc, char **argv, char *err, size_t err_le
     }
     if (strcmp(op, "info") == 0) {
         size_t start = 0, end = 0;
-        session_selection_or_all(s, &start, &end);
+        s->selection_or_all(&start, &end);
         printf("channels=%d rate=%d frames=%zu duration=%.3f peak_db=%.2f rms_db=%.2f format=%s\n",
                s->a.channels, s->a.rate, s->a.frames,
                (double)s->a.frames / (double)s->a.rate,
-               dsp_peak_db(&s->a, start, end), dsp_rms_db(&s->a, start, end),
+               s->a_peak_db(start, end), s->a_rms_db(start, end),
                format_name(s->export_fmt));
         return 1;
     }
@@ -595,47 +649,47 @@ int script_exec_argv(Session *s, int argc, char **argv, char *err, size_t err_le
 }
 
 /* Tokenise a command line (whitespace separated, "double quotes" group words). */
-static int script_split(char *line, char **argv, int max_args) {
-    int argc = 0;
+static int script_split(char *line, ArgList *out) {
     char *p = line;
-    while (*p != '\0' && argc < max_args) {
+    while (*p != '\0') {
         while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
             p++;
         if (*p == '\0')
             break;
         if (*p == '"') {
             p++;
-            argv[argc++] = p;
+            out->push(p);
             while (*p != '\0' && *p != '"')
                 p++;
             if (*p == '"')
                 *p++ = '\0';
         } else {
-            argv[argc++] = p;
+            out->push(p);
             while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r')
                 p++;
             if (*p != '\0')
                 *p++ = '\0';
         }
     }
-    return argc;
+    return (int)out->len();
 }
 
 int script_exec(Session *s, const char *line, char *err, size_t err_len) {
     char buf[4096];
-    char *argv[24];
-    int argc;
+    ArgList args = ArgList();
+    int rc;
     if (line == NULL) {
         script_err(err, err_len, "empty command");
         return 0;
     }
     snprintf(buf, sizeof(buf), "%s", line);
-    argc = script_split(buf, argv, 24);
-    if (argc == 0) {
+    if (script_split(buf, &args) == 0) {
         script_err(err, err_len, "empty command");
         return 0;
     }
-    return script_exec_argv(s, argc, argv, err, err_len);
+    rc = script_exec_argv(s, &args, err, err_len);
+    args.drop();
+    return rc;
 }
 
 #endif

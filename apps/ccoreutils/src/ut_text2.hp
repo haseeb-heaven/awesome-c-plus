@@ -6,7 +6,7 @@
 
 /* ============================== sort ================================== */
 
-typedef struct SortKey {
+class SortKey {
     int start_field;
     int start_char;
     int has_end;
@@ -17,9 +17,67 @@ typedef struct SortKey {
     int fold;
     int blank;
     int human;
-} SortKey;
 
-typedef struct SortOpts {
+    SortKey() { this->clear(); }
+
+    void clear(void) {
+        this->start_field = 1;
+        this->start_char = 0;
+        this->has_end = 0;
+        this->end_field = 0;
+        this->end_char = 0;
+        this->numeric = 0;
+        this->reverse = 0;
+        this->fold = 0;
+        this->blank = 0;
+        this->human = 0;
+    }
+
+    int parse(const char *spec) {
+        const char *p = spec;
+        long long v = 0;
+        this->clear();
+        if (*p < '0' || *p > '9')
+            return -1;
+        v = 0;
+        while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p += 1; }
+        this->start_field = (int)v;
+        if (*p == '.') {
+            p += 1;
+            if (*p < '0' || *p > '9') return -1;
+            v = 0;
+            while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p += 1; }
+            this->start_char = (int)v;
+        }
+        if (*p == ',') {
+            p += 1;
+            if (*p < '0' || *p > '9') return -1;
+            this->has_end = 1;
+            v = 0;
+            while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p += 1; }
+            this->end_field = (int)v;
+            if (*p == '.') {
+                p += 1;
+                if (*p < '0' || *p > '9') return -1;
+                v = 0;
+                while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p += 1; }
+                this->end_char = (int)v;
+            }
+        }
+        while (*p != '\0') {
+            if (*p == 'n') this->numeric = 1;
+            else if (*p == 'r') this->reverse = 1;
+            else if (*p == 'f') this->fold = 1;
+            else if (*p == 'b') this->blank = 1;
+            else if (*p == 'h') this->human = 1;
+            else return -1;
+            p += 1;
+        }
+        return 0;
+    }
+};
+
+class SortOpts {
     int reverse;
     int numeric;
     int unique;
@@ -31,7 +89,23 @@ typedef struct SortOpts {
     char sep;
     SortKey keys[16];
     int nkeys;
-} SortOpts;
+
+    SortOpts() {
+        int i;
+        this->reverse = 0;
+        this->numeric = 0;
+        this->unique = 0;
+        this->fold = 0;
+        this->blank = 0;
+        this->human = 0;
+        this->check = 0;
+        this->sep_enabled = 0;
+        this->sep = '\0';
+        this->nkeys = 0;
+        for (i = 0; i < 16; i++)
+            this->keys[i].clear();
+    }
+};
 
 static int sort_field_bounds(const char *line, int field, const SortOpts *opts,
                              size_t *out_start, size_t *out_end) {
@@ -72,13 +146,18 @@ static int sort_field_bounds(const char *line, int field, const SortOpts *opts,
     return 0;
 }
 
-typedef struct SortSlice {
+class SortSlice {
     const char *ptr;
     size_t len;
-} SortSlice;
+
+    SortSlice() {
+        this->ptr = (const char *)0;
+        this->len = 0;
+    }
+};
 
 static SortSlice sort_extract(const char *line, const SortKey *key, const SortOpts *opts) {
-    SortSlice out;
+    SortSlice out = SortSlice();
     size_t len = strlen(line);
     size_t start = 0;
     size_t end = len;
@@ -217,7 +296,8 @@ static int sort_compare(const char *la, const char *lb, const SortOpts *opts, in
         if (for_unique)
             return 0;
     } else {
-        SortSlice sa, sb;
+        SortSlice sa = SortSlice();
+        SortSlice sb = SortSlice();
         const char *pa = la;
         const char *pb = lb;
         if (opts->blank) {
@@ -243,85 +323,41 @@ static int sort_compare(const char *la, const char *lb, const SortOpts *opts, in
     return 0;
 }
 
-static void sort_merge(char **arr, char **tmp, size_t lo, size_t hi, const SortOpts *opts) {
+static void sort_merge_indices(SizeVec *idx, SizeVec *tmp, size_t lo, size_t hi,
+                               const StrVec *lines, const SortOpts *opts) {
     size_t mid, i, j, k;
     if (hi - lo <= 1u)
         return;
     mid = lo + (hi - lo) / 2u;
-    sort_merge(arr, tmp, lo, mid, opts);
-    sort_merge(arr, tmp, mid, hi, opts);
+    sort_merge_indices(idx, tmp, lo, mid, lines, opts);
+    sort_merge_indices(idx, tmp, mid, hi, lines, opts);
     i = lo;
     j = mid;
     k = lo;
     while (i < mid && j < hi) {
-        if (sort_compare(arr[i], arr[j], opts, 0) <= 0) {
-            tmp[k] = arr[i];
+        if (sort_compare(lines->at(idx->at(i)), lines->at(idx->at(j)), opts, 0) <= 0) {
+            tmp->set(k, idx->at(i));
             i += 1u;
         } else {
-            tmp[k] = arr[j];
+            tmp->set(k, idx->at(j));
             j += 1u;
         }
         k += 1u;
     }
-    while (i < mid) { tmp[k] = arr[i]; i += 1u; k += 1u; }
-    while (j < hi) { tmp[k] = arr[j]; j += 1u; k += 1u; }
+    while (i < mid) { tmp->set(k, idx->at(i)); i += 1u; k += 1u; }
+    while (j < hi) { tmp->set(k, idx->at(j)); j += 1u; k += 1u; }
     for (k = lo; k < hi; k++)
-        arr[k] = tmp[k];
-}
-
-static int sort_parse_key(const char *spec, SortKey *key) {
-    const char *p = spec;
-    long long v = 0;
-    memset(key, 0, sizeof(*key));
-    key->start_field = 1;
-    if (*p < '0' || *p > '9')
-        return -1;
-    v = 0;
-    while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p += 1; }
-    key->start_field = (int)v;
-    if (*p == '.') {
-        p += 1;
-        if (*p < '0' || *p > '9') return -1;
-        v = 0;
-        while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p += 1; }
-        key->start_char = (int)v;
-    }
-    if (*p == ',') {
-        p += 1;
-        if (*p < '0' || *p > '9') return -1;
-        key->has_end = 1;
-        v = 0;
-        while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p += 1; }
-        key->end_field = (int)v;
-        if (*p == '.') {
-            p += 1;
-            if (*p < '0' || *p > '9') return -1;
-            v = 0;
-            while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p += 1; }
-            key->end_char = (int)v;
-        }
-    }
-    while (*p != '\0') {
-        if (*p == 'n') key->numeric = 1;
-        else if (*p == 'r') key->reverse = 1;
-        else if (*p == 'f') key->fold = 1;
-        else if (*p == 'b') key->blank = 1;
-        else if (*p == 'h') key->human = 1;
-        else return -1;
-        p += 1;
-    }
-    return 0;
+        idx->set(k, tmp->at(k));
 }
 
 static int cc_sort(int argc, char **argv) {
-    SortOpts opts;
+    SortOpts opts = SortOpts();
     StrVec files = StrVec();
     StrVec lines = StrVec();
     const char *out_path = (const char *)0;
     int i;
     int rc = 0;
     int end_opts = 0;
-    memset(&opts, 0, sizeof(opts));
     files.init();
     lines.init();
     for (i = 1; i < argc; i++) {
@@ -337,7 +373,7 @@ static int cc_sort(int argc, char **argv) {
             if (arg[2] != '\0') spec = arg + 2;
             else if (i + 1 < argc) spec = cc_argv_get(argv, ++i);
             else { cc_error1("option requires an argument -- %s", "k"); files.drop(); lines.drop(); return 2; }
-            if (opts.nkeys >= 16 || sort_parse_key(spec, &opts.keys[opts.nkeys]) != 0) {
+            if (opts.nkeys >= 16 || opts.keys[opts.nkeys].parse(spec) != 0) {
                 cc_error1("invalid key: %s", spec);
                 files.drop(); lines.drop();
                 return 2;
@@ -411,53 +447,52 @@ static int cc_sort(int argc, char **argv) {
     }
     {
         size_t n = lines.size();
-        char **arr = (char **)stdlib_alloc((n + 1u) * sizeof(char *));
-        char **tmp = (char **)stdlib_alloc((n + 1u) * sizeof(char *));
-        if (arr == (char **)0 || tmp == (char **)0) {
-            files.drop(); lines.drop();
-            return 2;
+        SizeVec idx = SizeVec();
+        SizeVec tmp = SizeVec();
+        size_t k;
+        for (k = 0; k < n; k++) {
+            idx.push(k);
+            tmp.push(k);
         }
-        for (i = 0; i < (int)n; i++)
-            arr[i] = (char *)lines.at((size_t)i);
         if (opts.check) {
             size_t j;
             for (j = 1; j < n; j++) {
-                if (sort_compare(arr[j - 1], arr[j], &opts, 0) > 0) {
+                if (sort_compare(lines.at(j - 1u), lines.at(j), &opts, 0) > 0) {
                     if (files.size() == 1u)
                         fprintf(stderr, "%s: %s:%lu: disorder: %s\n", cc_prog, files.at(0),
-                                (unsigned long)j + 1u, arr[j]);
+                                (unsigned long)j + 1u, lines.at(j));
                     else
-                        fprintf(stderr, "%s: disorder: %s\n", cc_prog, arr[j]);
+                        fprintf(stderr, "%s: disorder: %s\n", cc_prog, lines.at(j));
                     rc = 1;
                     break;
                 }
             }
         } else {
-            sort_merge(arr, tmp, 0, n, &opts);
+            sort_merge_indices(&idx, &tmp, 0, n, &lines, &opts);
             {
                 FILE *out = stdout;
                 if (out_path != (const char *)0) {
                     out = fopen(out_path, "wb");
                     if (out == (FILE *)0) {
                         cc_errno(out_path);
-                        stdlib_release(arr);
-                        stdlib_release(tmp);
+                        idx.drop(); tmp.drop();
                         files.drop(); lines.drop();
                         return 2;
                     }
                 }
                 for (i = 0; i < (int)n; i++) {
+                    const char *curline = lines.at(idx.at((size_t)i));
                     if (opts.unique && i > 0 &&
-                        sort_compare(arr[i - 1], arr[i], &opts, 1) == 0)
+                        sort_compare(lines.at(idx.at((size_t)(i - 1))), curline, &opts, 1) == 0)
                         continue;
-                    fprintf(out, "%s\n", arr[i]);
+                    fprintf(out, "%s\n", curline);
                 }
                 if (out != stdout)
                     fclose(out);
             }
         }
-        stdlib_release(arr);
-        stdlib_release(tmp);
+        idx.drop();
+        tmp.drop();
     }
     files.drop();
     lines.drop();
@@ -465,13 +500,6 @@ static int cc_sort(int argc, char **argv) {
 }
 
 /* ============================== sha256sum ============================= */
-
-typedef struct Sha256Ctx {
-    uint32_t state[8];
-    uint64_t bitlen;
-    unsigned char data[64];
-    size_t datalen;
-} Sha256Ctx;
 
 static const uint32_t sha256_k[64] = {
     0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
@@ -488,91 +516,100 @@ static inline uint32_t sha_rotr(uint32_t x, uint32_t n) {
     return (x >> n) | (x << (32u - n));
 }
 
-static void sha256_transform(Sha256Ctx *ctx, const unsigned char data[64]) {
-    uint32_t m[64];
-    uint32_t a, b, c, d, e, f, g, h, t1, t2;
-    int i, j;
-    for (i = 0, j = 0; i < 16; i++, j += 4) {
-        m[i] = ((uint32_t)data[j] << 24) | ((uint32_t)data[j + 1] << 16) |
-               ((uint32_t)data[j + 2] << 8) | (uint32_t)data[j + 3];
-    }
-    for (i = 16; i < 64; i++) {
-        uint32_t s0 = sha_rotr(m[i - 15], 7) ^ sha_rotr(m[i - 15], 18) ^ (m[i - 15] >> 3);
-        uint32_t s1 = sha_rotr(m[i - 2], 17) ^ sha_rotr(m[i - 2], 19) ^ (m[i - 2] >> 10);
-        m[i] = m[i - 16] + s0 + m[i - 7] + s1;
-    }
-    a = ctx->state[0]; b = ctx->state[1]; c = ctx->state[2]; d = ctx->state[3];
-    e = ctx->state[4]; f = ctx->state[5]; g = ctx->state[6]; h = ctx->state[7];
-    for (i = 0; i < 64; i++) {
-        uint32_t S1 = sha_rotr(e, 6) ^ sha_rotr(e, 11) ^ sha_rotr(e, 25);
-        uint32_t ch = (e & f) ^ ((~e) & g);
-        uint32_t S0 = sha_rotr(a, 2) ^ sha_rotr(a, 13) ^ sha_rotr(a, 22);
-        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-        t1 = h + S1 + ch + sha256_k[i] + m[i];
-        t2 = S0 + maj;
-        h = g; g = f; f = e; e = d + t1;
-        d = c; c = b; b = a; a = t1 + t2;
-    }
-    ctx->state[0] += a; ctx->state[1] += b; ctx->state[2] += c; ctx->state[3] += d;
-    ctx->state[4] += e; ctx->state[5] += f; ctx->state[6] += g; ctx->state[7] += h;
-}
+class Sha256Ctx {
+    uint32_t state[8];
+    uint64_t bitlen;
+    unsigned char data[64];
+    size_t datalen;
 
-static void sha256_init(Sha256Ctx *ctx) {
-    ctx->datalen = 0;
-    ctx->bitlen = 0;
-    ctx->state[0] = 0x6a09e667u; ctx->state[1] = 0xbb67ae85u;
-    ctx->state[2] = 0x3c6ef372u; ctx->state[3] = 0xa54ff53au;
-    ctx->state[4] = 0x510e527fu; ctx->state[5] = 0x9b05688cu;
-    ctx->state[6] = 0x1f83d9abu; ctx->state[7] = 0x5be0cd19u;
-}
+    Sha256Ctx() { this->init(); }
 
-static void sha256_update(Sha256Ctx *ctx, const unsigned char *data, size_t len) {
-    size_t i;
-    for (i = 0; i < len; i++) {
-        ctx->data[ctx->datalen] = data[i];
-        ctx->datalen += 1u;
-        if (ctx->datalen == 64u) {
-            sha256_transform(ctx, ctx->data);
-            ctx->bitlen += 512u;
-            ctx->datalen = 0;
+    void init(void) {
+        this->datalen = 0;
+        this->bitlen = 0;
+        this->state[0] = 0x6a09e667u; this->state[1] = 0xbb67ae85u;
+        this->state[2] = 0x3c6ef372u; this->state[3] = 0xa54ff53au;
+        this->state[4] = 0x510e527fu; this->state[5] = 0x9b05688cu;
+        this->state[6] = 0x1f83d9abu; this->state[7] = 0x5be0cd19u;
+    }
+
+    void transform(const unsigned char *block) {
+        uint32_t m[64];
+        uint32_t a, b, c, d, e, f, g, h, t1, t2;
+        int i, j;
+        for (i = 0, j = 0; i < 16; i++, j += 4) {
+            m[i] = ((uint32_t)block[j] << 24) | ((uint32_t)block[j + 1] << 16) |
+                   ((uint32_t)block[j + 2] << 8) | (uint32_t)block[j + 3];
+        }
+        for (i = 16; i < 64; i++) {
+            uint32_t s0 = sha_rotr(m[i - 15], 7) ^ sha_rotr(m[i - 15], 18) ^ (m[i - 15] >> 3);
+            uint32_t s1 = sha_rotr(m[i - 2], 17) ^ sha_rotr(m[i - 2], 19) ^ (m[i - 2] >> 10);
+            m[i] = m[i - 16] + s0 + m[i - 7] + s1;
+        }
+        a = this->state[0]; b = this->state[1]; c = this->state[2]; d = this->state[3];
+        e = this->state[4]; f = this->state[5]; g = this->state[6]; h = this->state[7];
+        for (i = 0; i < 64; i++) {
+            uint32_t S1 = sha_rotr(e, 6) ^ sha_rotr(e, 11) ^ sha_rotr(e, 25);
+            uint32_t ch = (e & f) ^ ((~e) & g);
+            uint32_t S0 = sha_rotr(a, 2) ^ sha_rotr(a, 13) ^ sha_rotr(a, 22);
+            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            t1 = h + S1 + ch + sha256_k[i] + m[i];
+            t2 = S0 + maj;
+            h = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        this->state[0] += a; this->state[1] += b; this->state[2] += c; this->state[3] += d;
+        this->state[4] += e; this->state[5] += f; this->state[6] += g; this->state[7] += h;
+    }
+
+    void update(const unsigned char *bytes, size_t len) {
+        size_t i;
+        for (i = 0; i < len; i++) {
+            this->data[this->datalen] = bytes[i];
+            this->datalen += 1u;
+            if (this->datalen == 64u) {
+                this->transform(this->data);
+                this->bitlen += 512u;
+                this->datalen = 0;
+            }
         }
     }
-}
 
-static void sha256_final(Sha256Ctx *ctx, unsigned char hash[32]) {
-    size_t i = ctx->datalen;
-    if (ctx->datalen < 56u) {
-        ctx->data[i++] = 0x80u;
-        while (i < 56u)
-            ctx->data[i++] = 0x00u;
-    } else {
-        ctx->data[i++] = 0x80u;
-        while (i < 64u)
-            ctx->data[i++] = 0x00u;
-        sha256_transform(ctx, ctx->data);
-        memset(ctx->data, 0, 56u);
+    void final(unsigned char *hash) {
+        size_t i = this->datalen;
+        if (this->datalen < 56u) {
+            this->data[i++] = 0x80u;
+            while (i < 56u)
+                this->data[i++] = 0x00u;
+        } else {
+            this->data[i++] = 0x80u;
+            while (i < 64u)
+                this->data[i++] = 0x00u;
+            this->transform(this->data);
+            memset(this->data, 0, 56u);
+        }
+        this->bitlen += (uint64_t)this->datalen * 8u;
+        this->data[63] = (unsigned char)(this->bitlen);
+        this->data[62] = (unsigned char)(this->bitlen >> 8);
+        this->data[61] = (unsigned char)(this->bitlen >> 16);
+        this->data[60] = (unsigned char)(this->bitlen >> 24);
+        this->data[59] = (unsigned char)(this->bitlen >> 32);
+        this->data[58] = (unsigned char)(this->bitlen >> 40);
+        this->data[57] = (unsigned char)(this->bitlen >> 48);
+        this->data[56] = (unsigned char)(this->bitlen >> 56);
+        this->transform(this->data);
+        for (i = 0; i < 4; i++) {
+            hash[i] = (unsigned char)(this->state[0] >> (24 - i * 8));
+            hash[i + 4] = (unsigned char)(this->state[1] >> (24 - i * 8));
+            hash[i + 8] = (unsigned char)(this->state[2] >> (24 - i * 8));
+            hash[i + 12] = (unsigned char)(this->state[3] >> (24 - i * 8));
+            hash[i + 16] = (unsigned char)(this->state[4] >> (24 - i * 8));
+            hash[i + 20] = (unsigned char)(this->state[5] >> (24 - i * 8));
+            hash[i + 24] = (unsigned char)(this->state[6] >> (24 - i * 8));
+            hash[i + 28] = (unsigned char)(this->state[7] >> (24 - i * 8));
+        }
     }
-    ctx->bitlen += (uint64_t)ctx->datalen * 8u;
-    ctx->data[63] = (unsigned char)(ctx->bitlen);
-    ctx->data[62] = (unsigned char)(ctx->bitlen >> 8);
-    ctx->data[61] = (unsigned char)(ctx->bitlen >> 16);
-    ctx->data[60] = (unsigned char)(ctx->bitlen >> 24);
-    ctx->data[59] = (unsigned char)(ctx->bitlen >> 32);
-    ctx->data[58] = (unsigned char)(ctx->bitlen >> 40);
-    ctx->data[57] = (unsigned char)(ctx->bitlen >> 48);
-    ctx->data[56] = (unsigned char)(ctx->bitlen >> 56);
-    sha256_transform(ctx, ctx->data);
-    for (i = 0; i < 4; i++) {
-        hash[i] = (unsigned char)(ctx->state[0] >> (24 - i * 8));
-        hash[i + 4] = (unsigned char)(ctx->state[1] >> (24 - i * 8));
-        hash[i + 8] = (unsigned char)(ctx->state[2] >> (24 - i * 8));
-        hash[i + 12] = (unsigned char)(ctx->state[3] >> (24 - i * 8));
-        hash[i + 16] = (unsigned char)(ctx->state[4] >> (24 - i * 8));
-        hash[i + 20] = (unsigned char)(ctx->state[5] >> (24 - i * 8));
-        hash[i + 24] = (unsigned char)(ctx->state[6] >> (24 - i * 8));
-        hash[i + 28] = (unsigned char)(ctx->state[7] >> (24 - i * 8));
-    }
-}
+};
 
 static void sha256_hex(const unsigned char hash[32], char *hexout) {
     static const char hex[] = "0123456789abcdef";
@@ -586,11 +623,10 @@ static void sha256_hex(const unsigned char hash[32], char *hexout) {
 
 static int sha256_file_hex(const char *path, char *out) {
     FILE *fp;
-    Sha256Ctx ctx;
+    Sha256Ctx ctx = Sha256Ctx();
     unsigned char hash[32];
     unsigned char chunk[65536];
     size_t got;
-    sha256_init(&ctx);
     if (strcmp(path, "-") == 0) {
         fp = stdin;
     } else {
@@ -599,14 +635,14 @@ static int sha256_file_hex(const char *path, char *out) {
             return -1;
     }
     while ((got = fread(chunk, 1, sizeof(chunk), fp)) > 0u)
-        sha256_update(&ctx, chunk, got);
+        ctx.update(chunk, got);
     if (ferror(fp) != 0) {
         if (fp != stdin) fclose(fp);
         return -1;
     }
     if (fp != stdin)
         fclose(fp);
-    sha256_final(&ctx, hash);
+    ctx.final(hash);
     sha256_hex(hash, out);
     return 0;
 }
@@ -808,7 +844,7 @@ static const char *printf_next_arg(StrVec *args, int *idx) {
 static int printf_one_conversion(const char *spec, const char *arg, int status) {
     char conv = spec[strlen(spec) - 1u];
     if (conv == 's' || conv == 'b') {
-        Buf tmp;
+        Buf tmp = Buf();
         const char *str = arg != (const char *)0 ? arg : "";
         char fmt2[64];
         if (conv == 'b') {
@@ -1382,30 +1418,21 @@ static int env_name_matches(const char *entry, const char *name) {
     return strncmp(entry, name, n) == 0 && entry[n] == '=';
 }
 
-static char *env_join(const char *name, const char *value) {
-    size_t a = strlen(name);
-    size_t b = strlen(value);
-    char *out = (char *)stdlib_alloc(a + b + 2u);
-    if (out == (char *)0)
-        return (char *)0;
-    memcpy(out, name, a);
-    out[a] = '=';
-    memcpy(out + a + 1u, value, b + 1u);
-    return out;
-}
-
 static void env_set(StrVec *list, const char *name, const char *value) {
     size_t i;
-    char *joined = env_join(name, value);
-    if (joined == (char *)0)
-        return;
+    Text joined = Text();
+    joined.append(name);
+    joined.push('=');
+    joined.append(value);
     for (i = 0; i < list->size(); i++) {
         if (env_name_matches(list->at(i), name)) {
-            list->set_owned(i, joined);
+            list->set(i, joined.c_str());
+            joined.drop();
             return;
         }
     }
-    list->push_owned(joined);
+    list->push(joined.c_str());
+    joined.drop();
 }
 
 static void env_unset(StrVec *list, const char *name) {
@@ -1503,26 +1530,19 @@ static int cc_env(int argc, char **argv) {
         return 0;
     }
     {
-        size_t n = list.size();
-        char **envp = (char **)stdlib_alloc((n + 1u) * sizeof(char *));
+        char **envp = cc_argv_from(&list);
         if (envp == (char **)0) {
             list.drop(); cmd.drop(); unsets.drop();
             return 1;
         }
-        for (i = 0; i < (int)n; i++)
-            envp[i] = (char *)list.at((size_t)i);
-        envp[n] = (char *)0;
         {
             const char *prog = cmd.at(0);
-            char **cargv = (char **)stdlib_alloc((cmd.size() + 1u) * sizeof(char *));
+            char **cargv = cc_argv_from(&cmd);
             if (cargv == (char **)0) {
-                stdlib_release(envp);
+                cc_argv_free(envp);
                 list.drop(); cmd.drop(); unsets.drop();
                 return 1;
             }
-            for (i = 0; i < (int)cmd.size(); i++)
-                cargv[i] = (char *)cmd.at((size_t)i);
-            cargv[cmd.size()] = (char *)0;
             if (strchr(prog, '/') != (char *)0) {
                 execve(prog, cargv, envp);
                 if (errno == EACCES) {

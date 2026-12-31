@@ -33,42 +33,43 @@ static void cb_base_name(const char *path, CbBuf *out) {
     out->add(base);
 }
 
-static int cb_tok_max_code(const CbGrammar *g) {
+static int cb_tok_max_code(CbGrammar *g) {
     int m = 127;
-    for (int i = 1; i < g->nterms; i++)
-        if (!g->terms[i].is_char && g->terms[i].code > m)
-            m = g->terms[i].code;
+    for (int i = 1; i < g->term_count(); i++)
+        if (!g->term_is_char(i) && g->term_code(i) > m)
+            m = g->term_code(i);
     return m;
 }
 
-static void cb_emit_token_defines(CbBuf *out, const CbGrammar *g) {
+static void cb_emit_token_defines(CbBuf *out, CbGrammar *g) {
     out->add("/* token codes */\n");
-    for (int i = 1; i < g->nterms; i++) {
-        if (g->terms[i].is_char)
+    for (int i = 1; i < g->term_count(); i++) {
+        if (g->term_is_char(i))
             continue;
-        out->fmt("#define %s %d\n", g->terms[i].name, g->terms[i].code);
+        out->fmt("#define %s %d\n", g->term_name(i), g->term_code(i));
     }
 }
 
-static void cb_emit_int_array(CbBuf *out, const char *type, const char *name, const int *v,
-                              int n) {
+static void cb_emit_int_array(CbBuf *out, const char *type, const char *name, CbIntVec *v) {
+    int n = v->len();
     out->fmt("static const %s %s[%d] = {", type, name, n);
     for (int i = 0; i < n; i++) {
         if (i % 16 == 0)
             out->add("\n    ");
-        out->fmt("%d%s", v[i], i + 1 < n ? "," : "");
+        out->fmt("%d%s", v->at(i), i + 1 < n ? "," : "");
         if (i % 16 != 15 && i + 1 < n)
             out->addc(' ');
     }
     out->add("\n};\n");
 }
 
-static void cb_emit_short_array(CbBuf *out, const char *name, const int *v, int n) {
+static void cb_emit_short_array(CbBuf *out, const char *name, CbIntVec *v) {
+    int n = v->len();
     out->fmt("static const short %s[%d] = {", name, n);
     for (int i = 0; i < n; i++) {
         if (i % 16 == 0)
             out->add("\n    ");
-        out->fmt("%d%s", v[i], i + 1 < n ? "," : "");
+        out->fmt("%d%s", v->at(i), i + 1 < n ? "," : "");
         if (i % 16 != 15 && i + 1 < n)
             out->addc(' ');
     }
@@ -76,40 +77,47 @@ static void cb_emit_short_array(CbBuf *out, const char *name, const int *v, int 
 }
 
 static void cb_emit_tables(CbBuf *out, CbTables *t) {
-    CbGrammar *g = t->g;
-    int T = g->nterms;
-    int N = g->nnts;
+    CbGrammar *g = t->grammar();
+    int T = g->term_count();
+    int N = g->nt_count();
     int ns = t->nstates;
     out->fmt("#define CFP_NSTATES %d\n", ns);
     out->fmt("#define CFP_NTOKENS %d\n", T);
     out->fmt("#define CFP_NNTS %d\n", N);
-    out->fmt("#define CFP_NRULES %d\n", g->nrules);
-    cb_emit_int_array(out, "int", "cfp_action", t->action, ns * T);
-    cb_emit_int_array(out, "int", "cfp_goto", t->goto_tbl, ns * N);
-    int *lhs = (int *)cb_xmalloc((size_t)(g->nrules > 0 ? g->nrules : 1) * sizeof(int));
-    int *rlen = (int *)cb_xmalloc((size_t)(g->nrules > 0 ? g->nrules : 1) * sizeof(int));
-    int *badj = (int *)cb_xmalloc((size_t)(g->nrules > 0 ? g->nrules : 1) * sizeof(int));
-    for (int r = 0; r < g->nrules; r++) {
-        lhs[r] = g->rules[r].lhs;
-        rlen[r] = g->rules[r].rlen;
-        badj[r] = g->rules[r].mid_offset > 0 ? -g->rules[r].mid_offset : 0;
-    }
-    cb_emit_short_array(out, "cfp_lhs", lhs, g->nrules);
-    cb_emit_short_array(out, "cfp_rlen", rlen, g->nrules);
-    cb_emit_short_array(out, "cfp_base_adj", badj, g->nrules);
+    out->fmt("#define CFP_NRULES %d\n", g->rule_count());
+    CbIntVec arr = CbIntVec();
+    for (int i = 0; i < ns * T; i++)
+        arr.push(t->action_at(i));
+    cb_emit_int_array(out, "int", "cfp_action", &arr);
+    arr.clear();
+    for (int i = 0; i < ns * N; i++)
+        arr.push(t->goto_at(i));
+    cb_emit_int_array(out, "int", "cfp_goto", &arr);
+    int nrules = g->rule_count();
+    arr.clear();
+    for (int r = 0; r < nrules; r++)
+        arr.push(g->rule_lhs_at(r));
+    cb_emit_short_array(out, "cfp_lhs", &arr);
+    arr.clear();
+    for (int r = 0; r < nrules; r++)
+        arr.push(g->rule_len(r));
+    cb_emit_short_array(out, "cfp_rlen", &arr);
+    arr.clear();
+    for (int r = 0; r < nrules; r++)
+        arr.push(g->rule_mid_offset_at(r) > 0 ? -g->rule_mid_offset_at(r) : 0);
+    cb_emit_short_array(out, "cfp_base_adj", &arr);
     int maxcode = cb_tok_max_code(g);
-    int *lookup = (int *)cb_xmalloc((size_t)(maxcode + 1) * sizeof(int));
+    arr.clear();
     for (int i = 0; i <= maxcode; i++)
-        lookup[i] = -1;
-    for (int i = 1; i < T; i++)
-        if (g->terms[i].code >= 0 && g->terms[i].code <= maxcode)
-            lookup[g->terms[i].code] = i;
-    cb_emit_int_array(out, "int", "cfp_tok_lookup", lookup, maxcode + 1);
+        arr.push(-1);
+    for (int i = 1; i < T; i++) {
+        int code = g->term_code(i);
+        if (code >= 0 && code <= maxcode)
+            arr.set(code, i);
+    }
+    cb_emit_int_array(out, "int", "cfp_tok_lookup", &arr);
     out->fmt("#define CFP_TOK_MAX %d\n", maxcode);
-    free(lookup);
-    free(lhs);
-    free(rlen);
-    free(badj);
+    arr.drop();
 }
 
 /* Emits an action body with $$ -> cfp_v and $n -> cfp_vals[cfp_base + n - 1]. */
@@ -182,9 +190,7 @@ static void cb_emit_action(CbBuf *out, const char *act) {
     }
 }
 
-static void cb_emit_lexer_helpers_placeholder(void) {}
-
-static void cb_emit_header(CbBuf *out, const CbGrammar *g, const CbTables *t,
+static void cb_emit_header(CbBuf *out, CbGrammar *g, CbTables *t,
                            const char *spec_name, const char *version,
                            const char *header_path) {
     CbBuf guard = CbBuf();
@@ -219,9 +225,10 @@ static void cb_emit_parser(CbBuf *out, CbGrammar *g, CbTables *t, const char *sp
         out->add("\n");
     }
     out->add("/* ==== user prologue ==== */\n");
-    if (cb_buf_len(&g->prologue) > 0u) {
-        out->add(cb_buf_cstr(&g->prologue));
-        if (cb_buf_cstr(&g->prologue)[cb_buf_len(&g->prologue) - 1u] != '\n')
+    if (g->prologue_len() > 0u) {
+        const char *prologue = g->prologue_cstr();
+        out->add(prologue);
+        if (prologue[g->prologue_len() - 1u] != '\n')
             out->addc('\n');
     }
     out->add("\n");
@@ -283,21 +290,22 @@ static void cb_emit_parser(CbBuf *out, CbGrammar *g, CbTables *t, const char *sp
     out->add("            int cfp_base = cfp_sp - cfp_rlen[cfp_r] + 1 + cfp_base_adj[cfp_r];\n");
     out->add("            cfp_v = cfp_rlen[cfp_r] > 0 ? cfp_vals[cfp_base] : 0;\n");
     out->add("            switch (cfp_r) {\n");
-    for (int r = 1; r < g->nrules; r++) {
-        CbRule *rule = &g->rules[r];
+    int T = g->term_count();
+    for (int r = 1; r < g->rule_count(); r++) {
         out->fmt("                case %d:\n", r);
-        out->fmt("                    /* rule %d: %s ->", r, g->nts[rule->lhs].name);
-        for (int k = 0; k < rule->rlen; k++) {
-            int sym = rule->rhs[k];
-            if (sym < g->nterms)
-                out->fmt(" %s", g->terms[sym].name);
+        out->fmt("                    /* rule %d: %s ->", r, g->nt_name(g->rule_lhs_at(r)));
+        int rlen = g->rule_len(r);
+        for (int k = 0; k < rlen; k++) {
+            int sym = g->rule_rhs_at(r, k);
+            if (sym < T)
+                out->fmt(" %s", g->term_name(sym));
             else
-                out->fmt(" %s", g->nts[sym - g->nterms].name);
+                out->fmt(" %s", g->nt_name(sym - T));
         }
         out->add(" */\n");
-        if (rule->action != nullptr) {
+        if (g->rule_has_action(r)) {
             out->add("                    {\n");
-            cb_emit_action(out, rule->action);
+            cb_emit_action(out, g->rule_action(r));
             out->add("\n                    }\n");
         }
         out->add("                    break;\n");
@@ -322,86 +330,89 @@ static void cb_emit_parser(CbBuf *out, CbGrammar *g, CbTables *t, const char *sp
     out->add("    }\n");
     out->add("}\n");
     out->add("\n/* ==== user epilogue ==== */\n");
-    if (cb_buf_len(&g->epilogue) > 0u)
-        out->add(cb_buf_cstr(&g->epilogue));
+    if (g->epilogue_len() > 0u)
+        out->add(g->epilogue_cstr());
 }
 
 /* ------------------------------------------------------------------ */
 /* dumps and reports                                                    */
 /* ------------------------------------------------------------------ */
 
-static void cb_emit_lookahead_names(CbBuf *out, const CbGrammar *g, const CbBitVec *la) {
+static void cb_emit_lookahead_names(CbBuf *out, CbGrammar *g, CbTables *t, int item) {
     out->addc('[');
     int first = 1;
-    for (int t = 0; t < g->nterms; t++) {
-        if (!cb_bv_test(la, t))
+    for (int term = 0; term < g->term_count(); term++) {
+        if (!t->la_test(item, term))
             continue;
         if (!first)
             out->add(", ");
         first = 0;
-        out->add(g->terms[t].name);
+        out->add(g->term_name(term));
     }
     out->addc(']');
 }
 
 static void cb_dump_states(CbBuf *out, CbTables *t) {
-    CbGrammar *g = t->g;
-    int T = g->nterms;
+    CbGrammar *g = t->grammar();
+    int T = g->term_count();
     for (int s = 0; s < t->nstates; s++) {
-        CbState *st = &t->states[s];
         out->fmt("state %d\n", s);
-        for (int i = 0; i < st->nitems; i++) {
-            int rule = st->items[i].rule;
-            int dot = st->items[i].dot;
-            const CbRule *r = &g->rules[rule];
-            out->fmt("    %s ->", g->nts[r->lhs].name);
-            for (int k = 0; k < r->rlen; k++) {
+        int ss = t->state_start_at(s);
+        int sc = t->state_count_at(s);
+        for (int i = 0; i < sc; i++) {
+            int idx = ss + i;
+            int rule = t->item_rule_at(idx);
+            int dot = t->item_dot_at(idx);
+            out->fmt("    %s ->", g->nt_name(g->rule_lhs_at(rule)));
+            int rlen = g->rule_len(rule);
+            for (int k = 0; k < rlen; k++) {
                 if (k == dot)
                     out->add(" .");
-                int sym = r->rhs[k];
+                int sym = g->rule_rhs_at(rule, k);
                 if (sym < T)
-                    out->fmt(" %s", g->terms[sym].name);
+                    out->fmt(" %s", g->term_name(sym));
                 else
-                    out->fmt(" %s", g->nts[sym - T].name);
+                    out->fmt(" %s", g->nt_name(sym - T));
             }
-            if (dot == r->rlen)
+            if (dot == rlen)
                 out->add(" .");
             out->add("  ");
-            cb_emit_lookahead_names(out, g, &st->la[i]);
+            cb_emit_lookahead_names(out, g, t, idx);
             out->addc('\n');
         }
         for (int term = 0; term < T; term++) {
-            int tr = t->trans[s * g->nsyms + term];
+            int tr = t->trans_at(s * g->nsyms + term);
             if (tr >= 0)
-                out->fmt("    %s    shift, and go to state %d\n", g->terms[term].name, tr);
+                out->fmt("    %s    shift, and go to state %d\n", g->term_name(term), tr);
         }
-        for (int n = 1; n < g->nnts; n++) {
-            int tr = t->trans[s * g->nsyms + (T + n)];
+        for (int n = 1; n < g->nt_count(); n++) {
+            int tr = t->trans_at(s * g->nsyms + (T + n));
             if (tr >= 0)
-                out->fmt("    %s    go to state %d\n", g->nts[n].name, tr);
+                out->fmt("    %s    go to state %d\n", g->nt_name(n), tr);
         }
         out->add("\n");
     }
 }
 
-static const char *cb_conflict_kind(const CbConflict *c) {
+static const char *cb_conflict_kind(CbConflict *c) {
     if (c->kind == 0)
         return "shift/reduce";
     return "reduce/reduce";
 }
 
 static void cb_dump_conflicts(CbBuf *out, CbTables *t) {
-    CbGrammar *g = t->g;
+    CbGrammar *g = t->grammar();
     for (int i = 0; i < t->nconf; i++) {
-        const CbConflict *c = &t->conflicts[i];
-        out->fmt("conflict: %s in state %d on token %s", cb_conflict_kind(c), c->state,
-                 g->terms[c->term].name);
-        if (c->kind == 0) {
-            out->fmt(", rule %d (%s) vs shift", c->rule_a, g->nts[g->rules[c->rule_a].lhs].name);
-            if (c->resolved) {
-                if (c->resolution == 1)
+        CbConflict c = t->conflict_at(i);
+        out->fmt("conflict: %s in state %d on token %s", cb_conflict_kind(&c), c.state,
+                 g->term_name(c.term));
+        if (c.kind == 0) {
+            out->fmt(", rule %d (%s) vs shift", c.rule_a,
+                     g->nt_name(g->rule_lhs_at(c.rule_a)));
+            if (c.resolved) {
+                if (c.resolution == 1)
                     out->add(" -> resolved: shift (precedence)");
-                else if (c->resolution == 2)
+                else if (c.resolution == 2)
                     out->add(" -> resolved: reduce (precedence)");
                 else
                     out->add(" -> resolved: error (nonassoc)");
@@ -410,7 +421,7 @@ static void cb_dump_conflicts(CbBuf *out, CbTables *t) {
             }
         } else {
             out->fmt(", rule %d vs rule %d -> unresolved: rule %d wins by default",
-                     c->rule_a, c->rule_b, c->rule_a);
+                     c.rule_a, c.rule_b, c.rule_a);
         }
         out->addc('\n');
     }
@@ -422,10 +433,10 @@ static void cb_dump_tables(CbBuf *out, CbTables *t) {
 
 static void cb_report_text(CbBuf *out, CbGrammar *g, CbTables *t) {
     out->fmt("Grammar: %s\n", g->fname);
-    out->fmt("  rules: %d (plus augmented start rule 0)\n", g->nrules - 1);
-    out->fmt("  terminals: %d (including $end)\n", g->nterms);
-    out->fmt("  nonterminals: %d (excluding $accept)\n", g->nnts - 1);
-    out->fmt("  start symbol: %s\n", g->nts[g->start_nt].name);
+    out->fmt("  rules: %d (plus augmented start rule 0)\n", g->rule_count() - 1);
+    out->fmt("  terminals: %d (including $end)\n", g->term_count());
+    out->fmt("  nonterminals: %d (excluding $accept)\n", g->nt_count() - 1);
+    out->fmt("  start symbol: %s\n", g->nt_name(g->start_nt));
     out->fmt("  states: %d\n", t->nstates);
     out->fmt("  conflicts: %d shift/reduce (%d unresolved), %d reduce/reduce (%d unresolved)\n\n",
              t->resolved_sr + t->unresolved_sr, t->unresolved_sr,
@@ -436,15 +447,15 @@ static void cb_report_text(CbBuf *out, CbGrammar *g, CbTables *t) {
         out->addc('\n');
     }
     out->add("Grammar rules\n-------------\n");
-    for (int r = 1; r < g->nrules; r++) {
-        const CbRule *rule = &g->rules[r];
-        out->fmt("  %d %s ->", r, g->nts[rule->lhs].name);
-        for (int k = 0; k < rule->rlen; k++) {
-            int sym = rule->rhs[k];
-            if (sym < g->nterms)
-                out->fmt(" %s", g->terms[sym].name);
+    for (int r = 1; r < g->rule_count(); r++) {
+        out->fmt("  %d %s ->", r, g->nt_name(g->rule_lhs_at(r)));
+        int rlen = g->rule_len(r);
+        for (int k = 0; k < rlen; k++) {
+            int sym = g->rule_rhs_at(r, k);
+            if (sym < g->term_count())
+                out->fmt(" %s", g->term_name(sym));
             else
-                out->fmt(" %s", g->nts[sym - g->nterms].name);
+                out->fmt(" %s", g->nt_name(sym - g->term_count()));
         }
         out->addc('\n');
     }

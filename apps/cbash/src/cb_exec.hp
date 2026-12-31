@@ -23,7 +23,7 @@ static CbRedir *cb_redir_clone(CbRedir *r) {
     CbRedir *tail = (CbRedir *)0;
     while (r != (CbRedir *)0) {
         CbRedir *c = (CbRedir *)cb_xmalloc(sizeof(CbRedir));
-        memset(c, 0, sizeof(CbRedir));
+        *c = CbRedir();
         c->fd = r->fd;
         c->kind = r->kind;
         c->target = r->target != (char *)0 ? cb_xstrdup(r->target) : (char *)0;
@@ -49,21 +49,20 @@ static CbNode *cb_node_clone(CbNode *n) {
     c->is_bg = n->is_bg;
     c->name = n->name != (char *)0 ? cb_xstrdup(n->name) : (char *)0;
     c->text = n->text != (char *)0 ? cb_xstrdup(n->text) : (char *)0;
-    for (size_t i = 0; i < n->words.n; i++)
-        CbStrs_push(&c->words, CbStrs_get(&n->words, i));
+    for (size_t i = 0; i < n->words_len(); i++)
+        c->words_push(n->words_get(i));
     c->redirs = cb_redir_clone(n->redirs);
     CbAssign *at = (CbAssign *)0;
     for (CbAssign *a = n->assigns; a != (CbAssign *)0; a = a->next) {
         CbAssign *na = (CbAssign *)cb_xmalloc(sizeof(CbAssign));
-        memset(na, 0, sizeof(CbAssign));
-        CbStrs_init(&na->words);
+        *na = CbAssign();
         na->name = a->name != (char *)0 ? cb_xstrdup(a->name) : (char *)0;
         na->append = a->append;
         na->index = a->index != (char *)0 ? cb_xstrdup(a->index) : (char *)0;
         na->value_raw = a->value_raw != (char *)0 ? cb_xstrdup(a->value_raw) : (char *)0;
         na->is_array = a->is_array;
-        for (size_t i = 0; i < a->words.n; i++)
-            CbStrs_push(&na->words, CbStrs_get(&a->words, i));
+        for (size_t i = 0; i < a->words_len(); i++)
+            na->words_push(a->words_get(i));
         if (at == (CbAssign *)0)
             c->assigns = na;
         else
@@ -126,7 +125,7 @@ static void cb_fire_trap(CbShell *sh, const char *cmd) {
     int pe = 0;
     sh->last_status = saved;
     cb_exec_string(sh, copy, &pe);
-    free(copy);
+    cb_release_ptr(copy);
     sh->last_status = saved;
     if (sh->flow != FLOW_EXIT)
         sh->flow = saved_flow;
@@ -242,7 +241,7 @@ static int cb_apply_one_redir(CbShell *sh, CbRedir *r, CbFdSave *saves,
         }
         if (expanded == (char *)0) expanded = cb_xstrdup("");
         int fd = cb_data_fd(expanded, strlen(expanded));
-        free(expanded);
+        cb_release_ptr(expanded);
         if (fd < 0) {
             fprintf(stderr, "%s: cannot create here-document\n", sh->progname);
             return -1;
@@ -262,24 +261,24 @@ static int cb_apply_one_redir(CbShell *sh, CbRedir *r, CbFdSave *saves,
             fprintf(stderr, "%s: %s\n", sh->progname, err);
             return -1;
         }
-        CbBuf b = {0};
-        CbBuf_apps(&b, target);
-        CbBuf_appc(&b, '\n');
+        CbBuf b = CbBuf();
+        b.apps(target);
+        b.appc('\n');
         cb_release_ptr(target);
-        int fd = cb_data_fd(CbBuf_cstr(&b), b.len);
+        int fd = cb_data_fd(b.cstr(), b.len());
         if (fd < 0) {
             fprintf(stderr, "%s: cannot create here-string\n", sh->progname);
-            { __typeof__(- 1) __cplus_ret = (- 1); CbBuf_drop(&b);  return __cplus_ret;; }
+            return - 1;
         }
         int tgt = r->fd >= 0 ? r->fd : 0;
         cb_save_fd(tgt, saves, nsaves, maxs);
         if (dup2(fd, tgt) < 0) {
             close(fd);
-            { __typeof__(- 1) __cplus_ret = (- 1); CbBuf_drop(&b);  return __cplus_ret;; }
+            return - 1;
         }
         close(fd);
-        { __typeof__(0) __cplus_ret = (0); CbBuf_drop(&b);  return __cplus_ret;; }
-    CbBuf_drop(&b); 
+        return 0;
+    b.drop(); 
 }
     char err[256];
     if (cb_expand_one(sh, r->target, 0, &target, err, sizeof(err)) != 0) {
@@ -418,12 +417,12 @@ static void cb_build_envp(CbShell *sh, CbStrs *envp) {
             continue;
         if (v->kind == CB_VAR_INDEXED || v->kind == CB_VAR_ASSOC)
             continue;
-        CbBuf b = {0};
-        CbBuf_apps(&b, v->name);
-        CbBuf_appc(&b, '=');
-        CbBuf_apps(&b, v->value != (char *)0 ? v->value : "");
-        CbStrs_push_own(envp, CbBuf_take(&b));
-    CbBuf_drop(&b); 
+        CbBuf b = CbBuf();
+        b.apps(v->name);
+        b.appc('=');
+        b.apps(v->value != (char *)0 ? v->value : "");
+        envp->push_own(b.take());
+    b.drop(); 
 }
 }
 
@@ -468,13 +467,13 @@ static void cb_undo_push(CbShell *sh, const char *name, int created, CbVar *old)
     u->name = cb_xstrdup(name);
     u->created = created;
     if (!created && old != (CbVar *)0)
-        cb_var_copy(&u->old, old);
+        u->old.copy_from(old);
     else {
         u->old.name = (char *)0;
         u->old.value = (char *)0;
-        CbStrs_init(&u->old.elems);
-        CbStrs_init(&u->old.keys);
-        CbStrs_init(&u->old.vals);
+        u->old.elems = cb_strs_new();
+        u->old.keys = cb_strs_new();
+        u->old.vals = cb_strs_new();
     }
 }
 
@@ -485,22 +484,22 @@ static void cb_frame_pop(CbShell *sh) {
     while (sh->nundos > mark) {
         CbUndo *u = &sh->undos[--sh->nundos];
         if (u->created) {
-            cb_unset_var(sh, u->name);
+            sh->unset_var(u->name);
         } else {
-            CbVar *cur = cb_find_var(sh, u->name);
+            CbVar *cur = sh->find_var(u->name);
             if (cur != (CbVar *)0) {
-                cb_var_free(cur);
-                cb_var_copy(cur, &u->old);
-                cb_var_free(&u->old);
+                cur->clear_fields();
+                cur->copy_from(&u->old);
+                u->old.clear_fields();
             } else {
                 /* variable was unset in the function: re-create it */
-                CbVar *nv = cb_get_var(sh, u->name);
-                cb_var_free(nv);
-                cb_var_copy(nv, &u->old);
-                cb_var_free(&u->old);
+                CbVar *nv = sh->get_var(u->name);
+                nv->clear_fields();
+                nv->copy_from(&u->old);
+                u->old.clear_fields();
             }
         }
-        free(u->name);
+        cb_release_ptr(u->name);
     }
 }
 
@@ -510,10 +509,10 @@ static int cb_call_function(CbShell *sh, CbFunc *fn, int argc, char **argv) {
                 sh->progname);
         return 1;
     }
-    CbStrs old_pos = sh->pos;
-    CbStrs_init(&sh->pos);
+    CbStrs old_pos = CbStrs();
+    old_pos.move_from(sh->pos);
     for (int i = 1; i < argc; i++)
-        CbStrs_push(&sh->pos, argv[i]);
+        sh->pos_push(argv[i]);
     sh->frame_marks[sh->nframes++] = sh->nundos;
     int saved_flow = sh->flow;
     sh->flow = FLOW_NONE;
@@ -525,8 +524,7 @@ static int cb_call_function(CbShell *sh, CbFunc *fn, int argc, char **argv) {
     int flow_after = sh->flow;
     sh->flow = flow_after == FLOW_NONE ? saved_flow : flow_after;
     cb_frame_pop(sh);
-    CbStrs_free_all(&sh->pos);
-    sh->pos = old_pos;
+    sh->pos_move_from(&old_pos);
     return st;
 }
 
@@ -594,23 +592,23 @@ static int cb_apply_assign(CbShell *sh, CbAssign *a, int temp,
                            size_t *capsaved) {
     (void)temp;
     char *value = (char *)0;
-    CbStrs arr;
-    CbStrs_init(&arr);
+    CbStrs arr = CbStrs();
+    arr.init();
     if (a->is_array) {
-        for (size_t i = 0; i < a->words.n; i++) {
+        for (size_t i = 0; i < a->words_len(); i++) {
             char err[256];
-            CbStrs tmp;
-            CbStrs_init(&tmp);
-            if (cb_expand_word(sh, CbStrs_get(&a->words, i), EXP_SPLIT | EXP_GLOB, &tmp,
+            CbStrs tmp = CbStrs();
+            tmp.init();
+            if (cb_expand_word(sh, a->words_get(i), EXP_SPLIT | EXP_GLOB, &tmp,
                                err, sizeof(err)) != 0) {
                 fprintf(stderr, "%s: %s\n", sh->progname, err);
-                CbStrs_free_all(&tmp);
-                CbStrs_free_all(&arr);
+                tmp.free_all();
+                arr.free_all();
                 return -1;
             }
-            for (size_t k = 0; k < tmp.n; k++)
-                CbStrs_push(&arr, CbStrs_get(&tmp, k));
-            CbStrs_free_all(&tmp);
+            for (size_t k = 0; k < tmp.len(); k++)
+                arr.push(tmp.get(k));
+            tmp.free_all();
         }
     } else {
         char err[256];
@@ -631,26 +629,26 @@ static int cb_apply_assign(CbShell *sh, CbAssign *a, int temp,
         }
         sv = &(*saved_list)[(*nsaved)++];
         sv->name = cb_xstrdup(a->name);
-        CbVar *oldv = cb_find_var(sh, a->name);
+        CbVar *oldv = sh->find_var(a->name);
         if (oldv != (CbVar *)0) {
             sv->existed = 1;
             sv->old_flags = oldv->flags;
-            cb_var_copy(&sv->old, oldv);
+            sv->old.copy_from(oldv);
         } else {
             sv->existed = 0;
             sv->old_flags = 0;
             sv->old.name = (char *)0;
             sv->old.value = (char *)0;
-            CbStrs_init(&sv->old.elems);
-            CbStrs_init(&sv->old.keys);
-            CbStrs_init(&sv->old.vals);
+            sv->old.elems = cb_strs_new();
+            sv->old.keys = cb_strs_new();
+            sv->old.vals = cb_strs_new();
         }
     }
     if (a->is_array) {
-        CbVar *v = cb_get_var(sh, a->name);
+        CbVar *v = sh->get_var(a->name);
         if (v->flags & CB_V_READONLY) {
             fprintf(stderr, "%s: %s: readonly variable\n", sh->progname, a->name);
-            CbStrs_free_all(&arr);
+            arr.free_all();
             return 1;
         }
         if (v != (CbVar *)0 && a->append) {
@@ -659,79 +657,79 @@ static int cb_apply_assign(CbShell *sh, CbAssign *a, int temp,
                 char *old = v->value;
                 v->value = (char *)0;
                 v->kind = CB_VAR_INDEXED;
-                CbStrs_init(&v->elems);
+                v->elems_init();
                 if (old != (char *)0) {
-                    CbStrs_push_own(&v->elems, old);
+                    v->elems_push_own(old);
                 }
             }
-            for (size_t i = 0; i < arr.n; i++)
-                CbStrs_push(&v->elems, CbStrs_get(&arr, i));
+            for (size_t i = 0; i < arr.len(); i++)
+                v->elems_push(arr.get(i));
         } else {
-            free(v->value);
+            cb_release_ptr(v->value);
             v->value = (char *)0;
-            CbStrs_free_all(&v->elems);
-            CbStrs_init(&v->elems);
-            CbStrs_free_all(&v->keys);
-            CbStrs_init(&v->keys);
-            CbStrs_free_all(&v->vals);
-            CbStrs_init(&v->vals);
+            v->elems_free_all();
+            v->elems_init();
+            v->keys_free_all();
+            v->keys_init();
+            v->vals_free_all();
+            v->vals_init();
             v->kind = CB_VAR_INDEXED;
-            for (size_t i = 0; i < arr.n; i++)
-                CbStrs_push_own(&v->elems, cb_xstrdup(CbStrs_get(&arr, i)));
-            v->value = cb_xstrdup(arr.n > 0u ? CbStrs_get(&arr, 0) : "");
+            for (size_t i = 0; i < arr.len(); i++)
+                v->elems_push_own(cb_xstrdup(arr.get(i)));
+            v->value = cb_xstrdup(arr.len() > 0u ? arr.get(0) : "");
         }
         v->is_set = 1;
         if (temp)
             v->flags |= CB_V_EXPORT;
-        CbStrs_free_all(&arr);
+        arr.free_all();
         return 0;
     }
     /* scalar or indexed element assignment */
     if (a->index != (char *)0) {
-        CbVar *v = cb_get_var(sh, a->name);
+        CbVar *v = sh->get_var(a->name);
         if (v->flags & CB_V_READONLY) {
             fprintf(stderr, "%s: %s: readonly variable\n", sh->progname, a->name);
-            free(value);
+            cb_release_ptr(value);
             return 1;
         }
         if (v->kind == CB_VAR_ASSOC) {
-            CbBuf key = {0};
+            CbBuf key = CbBuf();
             const char *raw = a->index;
             size_t rl = strlen(raw);
             if (rl >= 2u && (raw[0] == '"' || raw[0] == '\'') &&
                 raw[rl - 1u] == raw[0]) {
-                CbBuf_app(&key, raw + 1u, rl - 2u);
+                key.app(raw + 1u, rl - 2u);
             } else {
                 char *kexp = (char *)0;
                 cb_expand_plain(sh, raw, 0, &kexp);
-                CbBuf_apps(&key, kexp != (char *)0 ? kexp : raw);
-                free(kexp);
+                key.apps(kexp != (char *)0 ? kexp : raw);
+                cb_release_ptr(kexp);
             }
             int found = -1;
-            for (size_t i = 0; i < v->keys.n; i++) {
-                if (strcmp(CbStrs_get(&v->keys, i), CbBuf_cstr(&key)) == 0) {
+            for (size_t i = 0; i < v->keys_len(); i++) {
+                if (strcmp(v->keys_get(i), key.cstr()) == 0) {
                     found = (int)i;
                     break;
                 }
             }
             if (found >= 0) {
                 if (a->append) {
-                    CbBuf b = {0};
-                    CbBuf_apps(&b, CbStrs_get(&v->vals, (size_t)found));
-                    CbBuf_apps(&b, value != (char *)0 ? value : "");
-                    CbStrs_set_own(&v->vals, (size_t)found, CbBuf_take(&b));
-                CbBuf_drop(&b); 
+                    CbBuf b = CbBuf();
+                    b.apps(v->vals_get((size_t)found));
+                    b.apps(value != (char *)0 ? value : "");
+                    v->vals_set_own((size_t)found, b.take());
+                b.drop(); 
 } else {
-                    CbStrs_set_own(&v->vals, (size_t)found, cb_xstrdup(value != (char *)0 ? value : ""));
+                    v->vals_set_own((size_t)found, cb_xstrdup(value != (char *)0 ? value : ""));
                 }
             } else {
-                CbStrs_push(&v->keys, CbBuf_cstr(&key));
-                CbStrs_push(&v->vals, value != (char *)0 ? value : "");
+                v->keys_push(key.cstr());
+                v->vals_push(value != (char *)0 ? value : "");
             }
             v->is_set = 1;
-            free(value);
-            { __typeof__(0) __cplus_ret = (0); CbBuf_drop(&key);  return __cplus_ret;; }
-        CbBuf_drop(&key); 
+            cb_release_ptr(value);
+            return 0;
+        key.drop(); 
 }
         /* indexed */
         char *idx_exp = (char *)0;
@@ -741,104 +739,104 @@ static int cb_apply_assign(CbShell *sh, CbAssign *a, int temp,
         if (cb_arith_eval(sh, idx_exp != (char *)0 ? idx_exp : "0", &idx, err,
                           sizeof(err)) != 0) {
             fprintf(stderr, "%s: %s: %s\n", sh->progname, a->name, err);
-            free(idx_exp);
-            free(value);
+            cb_release_ptr(idx_exp);
+            cb_release_ptr(value);
             return 1;
         }
-        free(idx_exp);
+        cb_release_ptr(idx_exp);
         if (v->kind == CB_VAR_SCALAR && v->is_set) {
             char *old = v->value;
             v->value = (char *)0;
             v->kind = CB_VAR_INDEXED;
-            CbStrs_init(&v->elems);
-            CbStrs_push_own(&v->elems, old != (char *)0 ? old : cb_xstrdup(""));
+            v->elems_init();
+            v->elems_push_own(old != (char *)0 ? old : cb_xstrdup(""));
         }
         v->kind = CB_VAR_INDEXED;
         size_t ui = idx < 0 ? 0u : (size_t)idx;
-        if (a->append && ui < v->elems.n) {
-            CbBuf b = {0};
-            CbBuf_apps(&b, CbStrs_get(&v->elems, ui));
-            CbBuf_apps(&b, value != (char *)0 ? value : "");
-            CbStrs_set_own(&v->elems, ui, CbBuf_take(&b));
-        CbBuf_drop(&b); 
+        if (a->append && ui < v->elems_len()) {
+            CbBuf b = CbBuf();
+            b.apps(v->elems_get(ui));
+            b.apps(value != (char *)0 ? value : "");
+            v->elems_set_own(ui, b.take());
+        b.drop(); 
 } else {
-            CbStrs_set_own(&v->elems, ui, cb_xstrdup(value != (char *)0 ? value : ""));
+            v->elems_set_own(ui, cb_xstrdup(value != (char *)0 ? value : ""));
         }
         v->is_set = 1;
         if (v->value == (char *)0)
-            v->value = cb_xstrdup(CbStrs_get(&v->elems, 0));
-        free(value);
+            v->value = cb_xstrdup(v->elems_get(0));
+        cb_release_ptr(value);
         return 0;
     }
-    CbVar *v = cb_get_var(sh, a->name);
+    CbVar *v = sh->get_var(a->name);
     if (v->flags & CB_V_READONLY) {
         fprintf(stderr, "%s: %s: readonly variable\n", sh->progname, a->name);
-        free(value);
+        cb_release_ptr(value);
         return 1;
     }
     if (v->kind == CB_VAR_INDEXED) {
         if (a->append) {
-            CbBuf b = {0};
-            CbBuf_apps(&b, v->elems.n > 0u ? CbStrs_get(&v->elems, 0) : "");
-            CbBuf_apps(&b, value != (char *)0 ? value : "");
-            if (v->elems.n == 0u)
-                CbStrs_push(&v->elems, CbBuf_cstr(&b));
+            CbBuf b = CbBuf();
+            b.apps(v->elems_len() > 0u ? v->elems_get(0) : "");
+            b.apps(value != (char *)0 ? value : "");
+            if (v->elems_len() == 0u)
+                v->elems_push(b.cstr());
             else
-                CbStrs_set_own(&v->elems, 0u, cb_xstrdup(CbBuf_cstr(&b)));
-            free(v->value);
-            v->value = cb_xstrdup(CbStrs_get(&v->elems, 0));
-        CbBuf_drop(&b); 
+                v->elems_set_own(0u, cb_xstrdup(b.cstr()));
+            cb_release_ptr(v->value);
+            v->value = cb_xstrdup(v->elems_get(0));
+        b.drop(); 
 } else {
-            CbStrs_set_own(&v->elems, 0u, cb_xstrdup(value != (char *)0 ? value : ""));
-            free(v->value);
-            v->value = cb_xstrdup(CbStrs_get(&v->elems, 0));
+            v->elems_set_own(0u, cb_xstrdup(value != (char *)0 ? value : ""));
+            cb_release_ptr(v->value);
+            v->value = cb_xstrdup(v->elems_get(0));
         }
         v->is_set = 1;
-        free(value);
+        cb_release_ptr(value);
         return 0;
     }
     if (v->kind == CB_VAR_ASSOC) {
         /* scalar assignment to an assoc variable targets key "" */
         int found = -1;
-        for (size_t i = 0; i < v->keys.n; i++) {
-            if (strcmp(CbStrs_get(&v->keys, i), "") == 0) {
+        for (size_t i = 0; i < v->keys_len(); i++) {
+            if (strcmp(v->keys_get(i), "") == 0) {
                 found = (int)i;
                 break;
             }
         }
         if (found >= 0) {
             if (a->append) {
-                CbBuf b = {0};
-                CbBuf_apps(&b, CbStrs_get(&v->vals, (size_t)found));
-                CbBuf_apps(&b, value != (char *)0 ? value : "");
-                CbStrs_set_own(&v->vals, (size_t)found, CbBuf_take(&b));
-            CbBuf_drop(&b); 
+                CbBuf b = CbBuf();
+                b.apps(v->vals_get((size_t)found));
+                b.apps(value != (char *)0 ? value : "");
+                v->vals_set_own((size_t)found, b.take());
+            b.drop(); 
 } else {
-                CbStrs_set_own(&v->vals, (size_t)found, cb_xstrdup(value != (char *)0 ? value : ""));
+                v->vals_set_own((size_t)found, cb_xstrdup(value != (char *)0 ? value : ""));
             }
         } else {
-            CbStrs_push(&v->keys, "");
-            CbStrs_push(&v->vals, value != (char *)0 ? value : "");
+            v->keys_push("");
+            v->vals_push(value != (char *)0 ? value : "");
         }
         v->is_set = 1;
-        free(value);
+        cb_release_ptr(value);
         return 0;
     }
     if (a->append && v->value != (char *)0) {
-        CbBuf b = {0};
-        CbBuf_apps(&b, v->value);
-        CbBuf_apps(&b, value != (char *)0 ? value : "");
-        free(v->value);
-        v->value = CbBuf_take(&b);
-    CbBuf_drop(&b); 
+        CbBuf b = CbBuf();
+        b.apps(v->value);
+        b.apps(value != (char *)0 ? value : "");
+        cb_release_ptr(v->value);
+        v->value = b.take();
+    b.drop(); 
 } else {
-        free(v->value);
+        cb_release_ptr(v->value);
         v->value = cb_xstrdup(value != (char *)0 ? value : "");
     }
     v->is_set = 1;
     if (temp)
         v->flags |= CB_V_EXPORT;
-    free(value);
+    cb_release_ptr(value);
     return 0;
 }
 
@@ -847,20 +845,20 @@ static void cb_restore_temp_assigns(CbShell *sh, CbSavedAssign *saved,
     for (size_t i = nsaved; i > 0u; i--) {
         CbSavedAssign *sv = &saved[i - 1u];
         if (sv->existed) {
-            CbVar *v = cb_find_var(sh, sv->name);
+            CbVar *v = sh->find_var(sv->name);
             if (v != (CbVar *)0) {
-                cb_var_free(v);
-                cb_var_copy(v, &sv->old);
+                v->clear_fields();
+                v->copy_from(&sv->old);
             } else {
-                CbVar *nv = cb_get_var(sh, sv->name);
-                cb_var_free(nv);
-                cb_var_copy(nv, &sv->old);
+                CbVar *nv = sh->get_var(sv->name);
+                nv->clear_fields();
+                nv->copy_from(&sv->old);
             }
-            cb_var_free(&sv->old);
+            sv->old.clear_fields();
         } else {
-            cb_unset_var(sh, sv->name);
+            sh->unset_var(sv->name);
         }
-        free(sv->name);
+        cb_release_ptr(sv->name);
     }
 }
 
@@ -944,12 +942,12 @@ static int cb_cond_file_test(CbShell *sh, const char *op, const char *path) {
             size_t sl = strlen(sub);
             if (sl > 0u && sub[sl - 1u] == ']')
                 sub[sl - 1u] = 0;
-            CbVar *v = cb_find_var(sh, nm);
+            CbVar *v = sh->find_var(nm);
             res = 0;
             if (v != (CbVar *)0 && v->is_set) {
                 if (v->kind == CB_VAR_ASSOC) {
-                    for (size_t i = 0; i < v->keys.n; i++) {
-                        if (strcmp(CbStrs_get(&v->keys, i), sub) == 0) {
+                    for (size_t i = 0; i < v->keys_len(); i++) {
+                        if (strcmp(v->keys_get(i), sub) == 0) {
                             res = 1;
                             break;
                         }
@@ -957,20 +955,20 @@ static int cb_cond_file_test(CbShell *sh, const char *op, const char *path) {
                 } else {
                     long long idx = atoll(sub);
                     if (v->kind == CB_VAR_INDEXED) {
-                        if (idx >= 0 && (size_t)idx < v->elems.n)
+                        if (idx >= 0 && (size_t)idx < v->elems_len())
                             res = 1;
                     } else if (idx == 0) {
                         res = 1;
                     }
                 }
             }
-            free(sub);
+            cb_release_ptr(sub);
         } else {
             char *vv = (char *)0;
             res = cb_lookup_var(sh, nm, &vv);
-            free(vv);
+            cb_release_ptr(vv);
         }
-        free(nm);
+        cb_release_ptr(nm);
         return res;
     }
     return 0;
@@ -1001,9 +999,9 @@ static long long cb_cond_num(CbCond *c, const char *s) {
 
 static int cb_cond_primary(CbCond *c) {
     CbNode *n = c->node;
-    if (c->pos >= n->words.n)
+    if (c->pos >= n->words_len())
         return 0;
-    const char *t = CbStrs_get(&n->words, c->pos);
+    const char *t = n->words_get(c->pos);
     if (strcmp(t, "!") == 0) {
         c->pos++;
         return !cb_cond_primary(c);
@@ -1011,11 +1009,11 @@ static int cb_cond_primary(CbCond *c) {
     if (strcmp(t, "(") == 0) {
         c->pos++;
         int v = cb_cond_expr(c);
-        if (c->pos < n->words.n && strcmp(CbStrs_get(&n->words, c->pos), ")") == 0)
+        if (c->pos < n->words_len() && strcmp(n->words_get(c->pos), ")") == 0)
             c->pos++;
         return v;
     }
-    const char *t1 = c->pos + 1u < n->words.n ? CbStrs_get(&n->words, c->pos + 1u) : (const char *)0;
+    const char *t1 = c->pos + 1u < n->words_len() ? n->words_get(c->pos + 1u) : (const char *)0;
     /* unary file test */
     if (t1 != (const char *)0 &&
         (strcmp(t, "-e") == 0 || strcmp(t, "-f") == 0 || strcmp(t, "-d") == 0 ||
@@ -1054,8 +1052,8 @@ static int cb_cond_primary(CbCond *c) {
         return res;
     }
     /* binary test */
-    if (c->pos + 2u < n->words.n) {
-        const char *op = CbStrs_get(&n->words, c->pos + 1u);
+    if (c->pos + 2u < n->words_len()) {
+        const char *op = n->words_get(c->pos + 1u);
         int is_binary = strcmp(op, "==") == 0 || strcmp(op, "=") == 0 ||
                         strcmp(op, "!=") == 0 || strcmp(op, "<") == 0 ||
                         strcmp(op, ">") == 0 || strcmp(op, "-eq") == 0 ||
@@ -1069,7 +1067,7 @@ static int cb_cond_primary(CbCond *c) {
             int res = 0;
             if (strcmp(op, "==") == 0 || strcmp(op, "=") == 0 ||
                 strcmp(op, "!=") == 0) {
-                char *pat = cb_cond_expand(c, CbStrs_get(&n->words, c->pos + 2u), 1);
+                char *pat = cb_cond_expand(c, n->words_get(c->pos + 2u), 1);
                 int m;
                 if (c->sh->shopt_nocasematch) {
                     char *lo = cb_xstrdup(lhs);
@@ -1079,20 +1077,20 @@ static int cb_cond_primary(CbCond *c) {
                     for (size_t i = 0; lp[i] != 0; i++)
                         lp[i] = (char)tolower((unsigned char)lp[i]);
                     m = cb_pat_match(lp, lo);
-                    free(lo);
-                    free(lp);
+                    cb_release_ptr(lo);
+                    cb_release_ptr(lp);
                 } else {
                     m = cb_pat_match(pat, lhs);
                 }
                 res = strcmp(op, "!=") == 0 ? !m : m;
-                free(pat);
+                cb_release_ptr(pat);
             } else if (strcmp(op, "<") == 0 || strcmp(op, ">") == 0) {
-                char *rhs = cb_cond_expand(c, CbStrs_get(&n->words, c->pos + 2u), 0);
+                char *rhs = cb_cond_expand(c, n->words_get(c->pos + 2u), 0);
                 int cmp = strcmp(lhs, rhs);
                 res = strcmp(op, "<") == 0 ? (cmp < 0) : (cmp > 0);
-                free(rhs);
+                cb_release_ptr(rhs);
             } else if (strcmp(op, "=~") == 0) {
-                char *pat = cb_cond_expand(c, CbStrs_get(&n->words, c->pos + 2u), 0);
+                char *pat = cb_cond_expand(c, n->words_get(c->pos + 2u), 0);
                 /* strip surrounding quotes if literal */
                 regex_t re;
                 int compiled = 0;
@@ -1102,7 +1100,7 @@ static int cb_cond_primary(CbCond *c) {
                     char *p2 = cb_xstrdup(pat + 1u);
                     if (regcomp(&re, p2, REG_EXTENDED) == 0)
                         compiled = 1;
-                    free(p2);
+                    cb_release_ptr(p2);
                 } else if (regcomp(&re, pat, REG_EXTENDED) == 0) {
                     compiled = 1;
                 }
@@ -1111,29 +1109,29 @@ static int cb_cond_primary(CbCond *c) {
                     if (regexec(&re, lhs, 10, pm, 0) == 0) {
                         res = 1;
                         /* store matches in BASH_REMATCH */
-                        CbVar *rv = cb_get_var(c->sh, "BASH_REMATCH");
+                        CbVar *rv = c->sh->get_var("BASH_REMATCH");
                         rv->kind = CB_VAR_INDEXED;
-                        CbStrs_free_all(&rv->elems);
-                        CbStrs_init(&rv->elems);
-                        for (size_t k = 0; k < rv->keys.n; k++)
+                        rv->elems_free_all();
+                        rv->elems_init();
+                        for (size_t k = 0; k < rv->keys_len(); k++)
                             ;
                         for (int g = 0; g < 10; g++) {
                             if (pm[g].rm_so < 0)
                                 break;
-                            CbStrs_push(&rv->elems, cb_xstrndup(
+                            rv->elems_push(cb_xstrndup(
                                 lhs + pm[g].rm_so,
                                 (size_t)(pm[g].rm_eo - pm[g].rm_so)));
                         }
                         rv->is_set = 1;
-                        free(rv->value);
-                        rv->value = cb_xstrdup(rv->elems.n > 0u ? CbStrs_get(&rv->elems, 0) : "");
+                        cb_release_ptr(rv->value);
+                        rv->value = cb_xstrdup(rv->elems_len() > 0u ? rv->elems_get(0) : "");
                     }
                     regfree(&re);
                 }
-                free(pat);
+                cb_release_ptr(pat);
             } else if (strcmp(op, "-nt") == 0 || strcmp(op, "-ot") == 0 ||
                        strcmp(op, "-ef") == 0) {
-                char *rhs = cb_cond_expand(c, CbStrs_get(&n->words, c->pos + 2u), 0);
+                char *rhs = cb_cond_expand(c, n->words_get(c->pos + 2u), 0);
                 struct stat s1;
                 struct stat s2;
                 int ok1 = stat(lhs, &s1) == 0;
@@ -1146,9 +1144,9 @@ static int cb_cond_primary(CbCond *c) {
                     else
                         res = (s1.st_dev == s2.st_dev && s1.st_ino == s2.st_ino);
                 }
-                free(rhs);
+                cb_release_ptr(rhs);
             } else {
-                char *rhs = cb_cond_expand(c, CbStrs_get(&n->words, c->pos + 2u), 0);
+                char *rhs = cb_cond_expand(c, n->words_get(c->pos + 2u), 0);
                 long long a = cb_cond_num(c, lhs);
                 long long b = cb_cond_num(c, rhs);
                 if (strcmp(op, "-eq") == 0)
@@ -1163,9 +1161,9 @@ static int cb_cond_primary(CbCond *c) {
                     res = a > b;
                 else if (strcmp(op, "-ge") == 0)
                     res = a >= b;
-                free(rhs);
+                cb_release_ptr(rhs);
             }
-            free(lhs);
+            cb_release_ptr(lhs);
             c->pos += 3u;
             return res;
         }
@@ -1180,8 +1178,8 @@ static int cb_cond_primary(CbCond *c) {
 
 static int cb_cond_and(CbCond *c) {
     int v = cb_cond_primary(c);
-    while (c->pos < c->node->words.n &&
-           strcmp(CbStrs_get(&c->node->words, c->pos), "&&") == 0) {
+    while (c->pos < c->node->words_len() &&
+           strcmp(c->node->words_get(c->pos), "&&") == 0) {
         c->pos++;
         int r = cb_cond_primary(c);
         v = (v && r);
@@ -1191,8 +1189,8 @@ static int cb_cond_and(CbCond *c) {
 
 static int cb_cond_expr(CbCond *c) {
     int v = cb_cond_and(c);
-    while (c->pos < c->node->words.n &&
-           strcmp(CbStrs_get(&c->node->words, c->pos), "||") == 0) {
+    while (c->pos < c->node->words_len() &&
+           strcmp(c->node->words_get(c->pos), "||") == 0) {
         c->pos++;
         int r = cb_cond_and(c);
         v = (v || r);
@@ -1205,12 +1203,12 @@ static int cb_eval_cond(CbShell *sh, CbNode *n) {
     c.sh = sh;
     c.node = n;
     c.pos = 0;
-    if (n->words.n == 0u)
+    if (n->words_len() == 0u)
         return 0;
     int v = cb_cond_expr(&c);
-    if (c.pos < n->words.n) {
+    if (c.pos < n->words_len()) {
         fprintf(stderr, "%s: [[: unexpected token `%s'\n", sh->progname,
-                CbStrs_get(&n->words, c.pos));
+                n->words_get(c.pos));
         return 2;
     }
     return v ? 0 : 1;
@@ -1257,18 +1255,18 @@ static int cb_cmdsubst(CbShell *sh, const char *cmd, char **out) {
         _exit(st & 0xff);
     }
     close(fds[1]);
-    CbBuf buf = {0};
+    CbBuf buf = CbBuf();
     char chunk[4096];
     ssize_t got;
     while ((got = read(fds[0], chunk, sizeof(chunk))) > 0)
-        CbBuf_app(&buf, chunk, (size_t)got);
+        buf.app(chunk, (size_t)got);
     close(fds[0]);
     int wst = 0;
     waitpid(pid, &wst, 0);
     cb_node_free(ast);
-    *out = CbBuf_take(&buf);
-    { __typeof__(cb_decode_status ( wst )) __cplus_ret = (cb_decode_status ( wst )); CbBuf_drop(&buf);  return __cplus_ret;; }
-CbBuf_drop(&buf); 
+    *out = buf.take();
+    return cb_decode_status ( wst );
+buf.drop(); 
 }
 
 static int cb_procsubst(CbShell *sh, const char *cmd, int for_write, char **out) {
@@ -1349,15 +1347,15 @@ static CbAlias *cb_find_alias(CbShell *sh, const char *name) {
 static void cb_xtrace(CbShell *sh, int argc, char **argv) {
     if (!sh->opt_x)
         return;
-    CbBuf b = {0};
-    CbBuf_apps(&b, "+");
+    CbBuf b = CbBuf();
+    b.apps("+");
     for (int i = 0; i < argc; i++) {
-        CbBuf_appc(&b, ' ');
-        cb_shell_quote(&b, argv[i]);
+        b.appc(' ');
+        b.shell_quote(argv[i]);
     }
-    CbBuf_appc(&b, '\n');
-    fputs(CbBuf_cstr(&b), stderr);
-CbBuf_drop(&b); 
+    b.appc('\n');
+    fputs(b.cstr(), stderr);
+b.drop(); 
 }
 
 static int cb_exec_simple(CbShell *sh, CbNode *n) {
@@ -1367,14 +1365,14 @@ static int cb_exec_simple(CbShell *sh, CbNode *n) {
         cb_fire_trap(sh, sh->trap_debug);
 
     /* Expand command words */
-    CbStrs argv;
-    CbStrs_init(&argv);
+    CbStrs argv = CbStrs();
+    argv.init();
     char err[256];
     err[0] = 0;
     int rc = 0;
 
     /* no command words: assignment-only (persists in the shell) */
-    if (n->words.n == 0u) {
+    if (n->words_len() == 0u) {
         sh->subst_status = 0;
         for (CbAssign *a = n->assigns; a != (CbAssign *)0; a = a->next) {
             int r = cb_apply_assign(sh, a, 0, (CbSavedAssign **)0, (size_t *)0,
@@ -1390,27 +1388,27 @@ static int cb_exec_simple(CbShell *sh, CbNode *n) {
             int nsaves = 0;
             if (cb_apply_redirs(sh, n->redirs, saves, &nsaves, 16) != 0) {
                 cb_restore_fds(saves, nsaves);
-                CbStrs_free_all(&argv);
+                argv.free_all();
                 return 1;
             }
             cb_restore_fds(saves, nsaves);
         }
-        CbStrs_free_all(&argv);
+        argv.free_all();
         sh->last_status = rc;
         return rc;
     }
 
     /* Expand the first word to learn the command name. */
-    CbStrs first;
-    CbStrs_init(&first);
-    if (cb_expand_word(sh, CbStrs_get(&n->words, 0), EXP_SPLIT | EXP_GLOB, &first, err,
+    CbStrs first = CbStrs();
+    first.init();
+    if (cb_expand_word(sh, n->words_get(0), EXP_SPLIT | EXP_GLOB, &first, err,
                        sizeof(err)) != 0) {
         fprintf(stderr, "%s: %s\n", sh->progname, err);
-        CbStrs_free_all(&first);
-        CbStrs_free_all(&argv);
+        first.free_all();
+        argv.free_all();
         return 1;
     }
-    if (first.n == 0u) {
+    if (first.len() == 0u) {
         /* e.g. "$unset": no command left */
         for (CbAssign *a = n->assigns; a != (CbAssign *)0; a = a->next) {
             int r = cb_apply_assign(sh, a, 0, (CbSavedAssign **)0, (size_t *)0,
@@ -1418,18 +1416,18 @@ static int cb_exec_simple(CbShell *sh, CbNode *n) {
             if (r != 0)
                 rc = r;
         }
-        CbStrs_free_all(&first);
-        CbStrs_free_all(&argv);
+        first.free_all();
+        argv.free_all();
         return rc == 0 ? 0 : 1;
     }
-    for (size_t i = 0; i < first.n; i++)
-        CbStrs_push(&argv, CbStrs_get(&first, i));
-    CbStrs_free_all(&first);
+    for (size_t i = 0; i < first.len(); i++)
+        argv.push(first.get(i));
+    first.free_all();
 
-    int decl = cb_is_decl_builtin(CbStrs_get(&argv, 0));
-    for (size_t i = 1u; i < n->words.n; i++) {
-        const char *raw = CbStrs_get(&n->words, i);
-        if (decl && cb_is_decl_builtin(CbStrs_get(&argv, 0))) {
+    int decl = cb_is_decl_builtin(argv.get(0));
+    for (size_t i = 1u; i < n->words_len(); i++) {
+        const char *raw = n->words_get(i);
+        if (decl && cb_is_decl_builtin(argv.get(0))) {
             /* declaration builtins do not split or glob assignment operands */
             if (strchr(raw, '=') != (const char *)0 ||
                 (raw[0] == '-' && raw[1] != 0)) {
@@ -1439,37 +1437,37 @@ static int cb_exec_simple(CbShell *sh, CbNode *n) {
                     rc = 1;
                     break;
                 }
-                CbStrs_push_own(&argv, one);
+                argv.push_own(one);
                 continue;
             }
         }
-        CbStrs more;
-        CbStrs_init(&more);
+        CbStrs more = CbStrs();
+        more.init();
         if (cb_expand_word(sh, raw, EXP_SPLIT | EXP_GLOB, &more, err,
                            sizeof(err)) != 0) {
             fprintf(stderr, "%s: %s\n", sh->progname, err);
-            CbStrs_free_all(&more);
+            more.free_all();
             rc = 1;
             break;
         }
-        for (size_t k = 0; k < more.n; k++)
-            CbStrs_push(&argv, CbStrs_get(&more, k));
-        CbStrs_free_all(&more);
+        for (size_t k = 0; k < more.len(); k++)
+            argv.push(more.get(k));
+        more.free_all();
     }
     if (rc != 0) {
-        CbStrs_free_all(&argv);
+        argv.free_all();
         return 1;
     }
-    if (argv.n == 0u) {
-        CbStrs_free_all(&argv);
+    if (argv.len() == 0u) {
+        argv.free_all();
         return 0;
     }
 
     /* Build char** for the command */
-    int argc = (int)argv.n;
+    int argc = (int)argv.len();
     char **args = (char **)cb_xmalloc(sizeof(char *) * (size_t)(argc + 1));
     for (int i = 0; i < argc; i++)
-        args[i] = argv.items[i];
+        args[i] = (char *)argv.get(i);
     args[argc] = (char *)0;
 
     cb_xtrace(sh, argc, args);
@@ -1500,13 +1498,13 @@ static int cb_exec_simple(CbShell *sh, CbNode *n) {
     if (assign_status != 0) {
         status = 1;
     } else if (al != (CbAlias *)0) {
-        CbBuf src = {0};
-        CbBuf_apps(&src, al->value);
+        CbBuf src = CbBuf();
+        src.apps(al->value);
         for (int i = 1; i < argc; i++) {
-            CbBuf_appc(&src, ' ');
-            cb_shell_quote(&src, args[i]);
+            src.appc(' ');
+            src.shell_quote(args[i]);
         }
-        char *alias_src = CbBuf_take(&src);
+        char *alias_src = src.take();
         cb_alias_depth++;
         int pe = 0;
         CbNode *ast = (CbNode *)0;
@@ -1522,9 +1520,9 @@ static int cb_exec_simple(CbShell *sh, CbNode *n) {
                 status = 1;
         }
         cb_node_free(ast);
-        free(alias_src);
+        cb_release_ptr(alias_src);
         cb_alias_depth--;
-    CbBuf_drop(&src); 
+    src.drop(); 
 } else if (cb_find_func(sh, cmd) != (CbFunc *)0) {
         CbFunc *fn = cb_find_func(sh, cmd);
         if (cb_apply_redirs(sh, n->redirs, saves, &nsaves, 16) == 0)
@@ -1550,13 +1548,13 @@ static int cb_exec_simple(CbShell *sh, CbNode *n) {
             sh->subshell = 1;
             if (cb_apply_redirs(sh, n->redirs, saves, &nsaves, 16) != 0)
                 _exit(1);
-            CbStrs envp;
-            CbStrs_init(&envp);
+            CbStrs envp = CbStrs();
+            envp.init();
             cb_build_envp(sh, &envp);
-            char **envv = (char **)cb_xmalloc(sizeof(char *) * (envp.n + 1u));
-            for (size_t i = 0; i < envp.n; i++)
-                envv[i] = envp.items[i];
-            envv[envp.n] = (char *)0;
+            char **envv = (char **)cb_xmalloc(sizeof(char *) * (envp.len() + 1u));
+            for (size_t i = 0; i < envp.len(); i++)
+                envv[i] = (char *)envp.get(i);
+            envv[envp.len()] = (char *)0;
             environ = envv;
             if (strchr(args[0], '/') != (char *)0) {
                 execv(args[0], args);
@@ -1592,9 +1590,9 @@ static int cb_exec_simple(CbShell *sh, CbNode *n) {
     cb_close_ps_fds(sh);
     if (nsaved > 0)
         cb_restore_temp_assigns(sh, saved, nsaved);
-    free(saved);
-    free(args);
-    CbStrs_free_all(&argv);
+    cb_release_ptr(saved);
+    cb_release_ptr(args);
+    argv.free_all();
 
     /* ERR trap */
     if (status != 0 && !sh->in_cond && sh->trap_err != (char *)0 &&
@@ -1628,7 +1626,7 @@ static int cb_exec_pipeline(CbShell *sh, CbNode *n) {
                 close(pipes[k * 2]);
                 close(pipes[k * 2 + 1]);
             }
-            free(pipes);
+            cb_release_ptr(pipes);
             return 1;
         }
     }
@@ -1675,8 +1673,8 @@ static int cb_exec_pipeline(CbShell *sh, CbNode *n) {
         if (sh->opt_pipefail && st != 0)
             pipefail_status = st;
     }
-    free(pipes);
-    free(pids);
+    cb_release_ptr(pipes);
+    cb_release_ptr(pids);
     int st = (sh->opt_pipefail && pipefail_status != 0) ? pipefail_status
                                                         : last_status;
     if (n->flags)
@@ -1770,33 +1768,33 @@ static int cb_exec_for(CbShell *sh, CbNode *n) {
         cb_restore_fds(saves, nsaves);
         return 1;
     }
-    CbStrs items;
-    CbStrs_init(&items);
+    CbStrs items = CbStrs();
+    items.init();
     if (n->flags) {
         char err[256];
-        for (size_t i = 0; i < n->words.n; i++) {
-            if (cb_expand_word(sh, CbStrs_get(&n->words, i), EXP_SPLIT | EXP_GLOB,
+        for (size_t i = 0; i < n->words_len(); i++) {
+            if (cb_expand_word(sh, n->words_get(i), EXP_SPLIT | EXP_GLOB,
                                &items, err, sizeof(err)) != 0) {
                 fprintf(stderr, "%s: %s\n", sh->progname, err);
-                CbStrs_free_all(&items);
+                items.free_all();
                 cb_restore_fds(saves, nsaves);
                 return 1;
             }
         }
     } else {
-        for (size_t i = 0; i < sh->pos.n; i++)
-            CbStrs_push(&items, CbStrs_get(&sh->pos, i));
+        for (size_t i = 0; i < sh->pos_len(); i++)
+            items.push(sh->pos_get(i));
     }
     int st = 0;
-    for (size_t i = 0; i < items.n; i++) {
-        CbVar *v = cb_get_var(sh, n->name);
+    for (size_t i = 0; i < items.len(); i++) {
+        CbVar *v = sh->get_var(n->name);
         if (v->flags & CB_V_READONLY) {
             fprintf(stderr, "%s: %s: readonly variable\n", sh->progname, n->name);
             st = 1;
             break;
         }
-        free(v->value);
-        v->value = cb_xstrdup(CbStrs_get(&items, i));
+        cb_release_ptr(v->value);
+        v->value = cb_xstrdup(items.get(i));
         v->is_set = 1;
         st = cb_run_body(sh, n->a);
         if (sh->flow != FLOW_NONE) {
@@ -1804,7 +1802,7 @@ static int cb_exec_for(CbShell *sh, CbNode *n) {
                 break;
         }
     }
-    CbStrs_free_all(&items);
+    items.free_all();
     cb_restore_fds(saves, nsaves);
     return st;
 }
@@ -1816,9 +1814,9 @@ static int cb_exec_forarith(CbShell *sh, CbNode *n) {
         cb_restore_fds(saves, nsaves);
         return 1;
     }
-    const char *init = n->words.n > 0u ? CbStrs_get(&n->words, 0) : "";
-    const char *cond = n->words.n > 1u ? CbStrs_get(&n->words, 1) : "";
-    const char *step = n->words.n > 2u ? CbStrs_get(&n->words, 2) : "";
+    const char *init = n->words_len() > 0u ? n->words_get(0) : "";
+    const char *cond = n->words_len() > 1u ? n->words_get(1) : "";
+    const char *step = n->words_len() > 2u ? n->words_get(2) : "";
     long long v = 0;
     char err[128];
     if (init[0] != 0 && cb_arith_eval(sh, init, &v, err, sizeof(err)) != 0) {
@@ -1881,9 +1879,9 @@ static int cb_exec_case(CbShell *sh, CbNode *n) {
     for (CbNode *item = n->a; item != (CbNode *)0; item = item->next) {
         int this_match = fallthrough;
         if (!this_match) {
-            for (size_t k = 0; k < item->words.n; k++) {
+            for (size_t k = 0; k < item->words_len(); k++) {
                 char *pat = (char *)0;
-                if (cb_expand_pattern(sh, CbStrs_get(&item->words, k), &pat, err,
+                if (cb_expand_pattern(sh, item->words_get(k), &pat, err,
                                       sizeof(err)) != 0)
                     continue;
                 int m;
@@ -1895,12 +1893,12 @@ static int cb_exec_case(CbShell *sh, CbNode *n) {
                     for (size_t z = 0; lp[z] != 0; z++)
                         lp[z] = (char)tolower((unsigned char)lp[z]);
                     m = cb_pat_match(lp, lo);
-                    free(lo);
-                    free(lp);
+                    cb_release_ptr(lo);
+                    cb_release_ptr(lp);
                 } else {
                     m = cb_pat_match(pat, word);
                 }
-                free(pat);
+                cb_release_ptr(pat);
                 if (m) {
                     this_match = 1;
                     break;
@@ -1926,7 +1924,7 @@ static int cb_exec_case(CbShell *sh, CbNode *n) {
             break;
         }
     }
-    free(word);
+    cb_release_ptr(word);
     cb_restore_fds(saves, nsaves);
     (void)matched;
     return st;
@@ -2081,7 +2079,7 @@ static int cb_exec_node_inner(CbShell *sh, CbNode *n) {
             } else {
                 st = v != 0 ? 0 : 1;
             }
-            free(expanded);
+            cb_release_ptr(expanded);
             break;
         }
         case NODE_COND:
@@ -2138,16 +2136,16 @@ static int cb_exec_file(CbShell *sh, const char *path) {
             return 1;
         }
     }
-    CbBuf src = {0};
+    CbBuf src = CbBuf();
     char chunk[8192];
     size_t got;
     while ((got = fread(chunk, 1u, sizeof(chunk), f)) > 0u)
-        CbBuf_app(&src, chunk, got);
+        src.app(chunk, got);
     if (f != stdin)
         fclose(f);
-    int st = cb_exec_string(sh, CbBuf_cstr(&src), (int *)0);
-    { __typeof__(st) __cplus_ret = (st); CbBuf_drop(&src);  return __cplus_ret;; }
-CbBuf_drop(&src); 
+    int st = cb_exec_string(sh, src.cstr(), (int *)0);
+    return st;
+src.drop(); 
 }
 
 static int cb_exec_string_capture(CbShell *sh, const char *src, char **out) {

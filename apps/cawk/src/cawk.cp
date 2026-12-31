@@ -4,36 +4,12 @@
  * print/printf, arithmetic and comparisons, control flow, and the documented
  * builtin function set. See cawk/README.md for the exact surface and the
  * C+ features this implementation exercises. */
+#include <cplus/cplus.h>
+#include <cplus/vector.h>
+#include <cplus/string.h>
+#include <cplus/map.h>
+#include <cplus/set.h>
 #include "cawk_exec.hp"
-
-class BwStrList {
-    char **items;
-    size_t count;
-    size_t cap;
-
-    BwStrList() {
-        this->items = (char **)0;
-        this->count = 0;
-        this->cap = 0;
-    }
-
-    void drop(void) {
-        free(this->items);
-        this->items = (char **)0;
-        this->count = 0;
-        this->cap = 0;
-    }
-
-    void push(char *s) {
-        if (this->count == this->cap) {
-            size_t ncap = this->cap == 0u ? 8u : this->cap * 2u;
-            this->items = (char **)bw_heap_resize((char *)this->items,
-                                                  ncap * sizeof(char *));
-            this->cap = ncap;
-        }
-        this->items[this->count++] = s;
-    }
-};
 
 static const char *BW_USAGE =
     "bawk [-F fs] [-v var=value] [-f progfile | 'prog'] [file ...]";
@@ -49,33 +25,39 @@ static const char *BW_HELP =
     "  -h, --help     show this help\n"
     "  -V, --version  show the version\n";
 
-static void bw_decode_escapes(const char *s, size_t n, BwBuf *out) {
+static void bw_append_bytes(string *out, const char *p, size_t n) {
+    size_t i;
+    for (i = 0; i < n; i++)
+        out->push_back(p[i]);
+}
+
+static void bw_decode_escapes(const char *s, size_t n, string *out) {
     size_t i = 0;
     while (i < n) {
         char c = s[i++];
         if (c != '\\' || i >= n) {
-            out->append_c(c);
+            out->push_back(c);
             continue;
         }
         char e = s[i++];
-        if (e == 't') out->append_c('\t');
-        else if (e == 'n') out->append_c('\n');
-        else if (e == 'r') out->append_c('\r');
-        else if (e == 'b') out->append_c('\b');
-        else if (e == 'f') out->append_c('\f');
-        else if (e == 'v') out->append_c('\v');
-        else if (e == 'a') out->append_c('\a');
-        else if (e == '\\') out->append_c('\\');
-        else if (e == '"') out->append_c('"');
+        if (e == 't') out->push_back('\t');
+        else if (e == 'n') out->push_back('\n');
+        else if (e == 'r') out->push_back('\r');
+        else if (e == 'b') out->push_back('\b');
+        else if (e == 'f') out->push_back('\f');
+        else if (e == 'v') out->push_back('\v');
+        else if (e == 'a') out->push_back('\a');
+        else if (e == '\\') out->push_back('\\');
+        else if (e == '"') out->push_back('"');
         else {
-            out->append_c('\\');
-            out->append_c(e);
+            out->push_back('\\');
+            out->push_back(e);
         }
     }
 }
 
-static int bw_read_progfile(const char *path, BwBuf *buf, char *errbuf,
-                            size_t errcap) {
+static int bw_read_progfile(const char *path, string *buf,
+                            char *errbuf, size_t errcap) {
     FILE *fp = stdin;
     if (strcmp(path, "-") != 0) {
         fp = fopen(path, "r");
@@ -88,7 +70,7 @@ static int bw_read_progfile(const char *path, BwBuf *buf, char *errbuf,
     char chunk[8192];
     size_t got;
     while ((got = fread(chunk, 1u, sizeof(chunk), fp)) > 0u)
-        buf->append(chunk, got);
+        bw_append_bytes(buf, chunk, got);
     if (ferror(fp)) {
         if (fp != stdin)
             fclose(fp);
@@ -103,16 +85,15 @@ static int bw_read_progfile(const char *path, BwBuf *buf, char *errbuf,
 int main(int argc, char **argv) {
     BwArena arena = BwArena();
     BwRegexPool pool = BwRegexPool();
-    BwProgram prog;
-    memset(&prog, 0, sizeof(prog));
+    BwProgram prog = BwProgram();
     BwOut out = BwOut(stdout);
     BwVars vars = BwVars(&arena);
     BwRecord rec = BwRecord();
-    BwBuf prog_buf = BwBuf();
-    BwBuf fs_buf = BwBuf();
+    string prog_buf = string("");
+    string fs_buf = string("");
 
-    BwStrList files = BwStrList();
-    BwStrList vassigns = BwStrList();
+    BwArgList files = BwArgList();
+    BwArgList vassigns = BwArgList();
     int posix_mode = 0;
     int have_prog = 0;
     int have_fs = 0;
@@ -126,10 +107,10 @@ int main(int argc, char **argv) {
         if (strcmp(arg, "--") == 0) {
             for (i++; i < argc; i++) {
                 if (!have_prog) {
-                    prog_buf.append_cstr(argv[i]);
+                    prog_buf.append(argv[i]);
                     have_prog = 1;
                 } else {
-                    files.push((char *)argv[i]);
+                    files.push(argv[i]);
                 }
             }
             break;
@@ -161,7 +142,7 @@ int main(int argc, char **argv) {
             }
             char errbuf[256];
             if (have_prog)
-                prog_buf.append_c('\n');
+                prog_buf.push_back('\n');
             if (bw_read_progfile(path, &prog_buf, errbuf, sizeof(errbuf)) != 0) {
                 fprintf(stderr, "bawk: %s\n", errbuf);
                 fail = 1;
@@ -178,7 +159,7 @@ int main(int argc, char **argv) {
                 fail = 1;
                 break;
             }
-            vassigns.push((char *)assign);
+            vassigns.push(assign);
             continue;
         }
         if (strncmp(arg, "-F", 2) == 0) {
@@ -189,12 +170,12 @@ int main(int argc, char **argv) {
                 fail = 1;
                 break;
             }
-            fs_buf.reset();
+            fs_buf.clear();
             bw_decode_escapes(fsval, strlen(fsval), &fs_buf);
             if (strlen(fs_buf.c_str()) == 1u && fs_buf.c_str()[0] == 't' &&
                 !posix_mode) {
-                fs_buf.reset();
-                fs_buf.append_c('\t');
+                fs_buf.clear();
+                fs_buf.push_back('\t');
             }
             have_fs = 1;
             continue;
@@ -205,10 +186,10 @@ int main(int argc, char **argv) {
             break;
         }
         if (!have_prog) {
-            prog_buf.append_cstr(arg);
+            prog_buf.append(arg);
             have_prog = 1;
         } else {
-            files.push((char *)arg);
+            files.push(arg);
         }
     }
 
@@ -223,8 +204,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "bawk: Usage: %s\n", BW_USAGE);
         rc = 2;
     } else {
-        BwRun rt;
-        memset(&rt, 0, sizeof(rt));
+        BwRun rt = BwRun();
         rt.arena = &arena;
         rt.pool = &pool;
         rt.prog = &prog;
@@ -232,25 +212,27 @@ int main(int argc, char **argv) {
         rt.vars = &vars;
         rt.out = &out;
 
-        bw_set_var_str(&rt, "FS", 2u, have_fs ? fs_buf.c_str() : " ",
+        rt.set_var_str("FS", 2u, have_fs ? fs_buf.c_str() : " ",
                        have_fs ? strlen(fs_buf.c_str()) : 1u, 0);
-        bw_set_var_str(&rt, "OFS", 3u, " ", 1u, 0);
-        bw_set_var_str(&rt, "ORS", 3u, "\n", 1u, 0);
-        bw_set_var_num(&rt, "NR", 2u, 0.0);
-        bw_set_var_num(&rt, "FNR", 3u, 0.0);
-        bw_set_var_str(&rt, "FILENAME", 8u, "", 0u, 0);
+        rt.set_var_str("OFS", 3u, " ", 1u, 0);
+        rt.set_var_str("ORS", 3u, "\n", 1u, 0);
+        rt.set_var_num("NR", 2u, 0.0);
+        rt.set_var_num("FNR", 3u, 0.0);
+        rt.set_var_str("FILENAME", 8u, "", 0u, 0);
 
         int bad = 0;
-        for (i = 0; i < (int)vassigns.count; i++) {
-            char *eq = strchr(vassigns.items[i], '=');
-            if (eq == (char *)0) {
-                fprintf(stderr, "bawk: invalid -v option argument: %s\n", vassigns.items[i]);
+        int vi;
+        for (vi = 0; vi < (int)vassigns.count(); vi++) {
+            const char *vas = vassigns.get((size_t)vi);
+            const char *eq = strchr(vas, '=');
+            if (eq == (const char *)0) {
+                fprintf(stderr, "bawk: invalid -v option argument: %s\n", vas);
                 bad = 1;
                 break;
             }
-            BwBuf decoded = BwBuf();
+            string decoded = string("");
             bw_decode_escapes(eq + 1, strlen(eq + 1), &decoded);
-            bw_set_var_str(&rt, vassigns.items[i], (size_t)(eq - vassigns.items[i]),
+            rt.set_var_str(vas, (size_t)(eq - vas),
                            decoded.c_str(), strlen(decoded.c_str()), 1);
         }
         const char *perr = "";
@@ -262,9 +244,9 @@ int main(int argc, char **argv) {
             bad = 1;
         }
         if (!bad) {
-            bw_run_rules(&rt, BR_BEGIN);
+            rt.run_rules(BR_BEGIN);
             if (rt.err == (const char *)0 && rt.flow != 2)
-                bw_run_inputs(&rt, files.items, (int)files.count);
+                rt.run_inputs(&files);
             if (rt.err != (const char *)0) {
                 out.flush();
                 fprintf(stderr, "bawk: %s\n", rt.err);
@@ -273,7 +255,7 @@ int main(int argc, char **argv) {
         }
         if (!bad) {
             rt.flow = 0;
-            bw_run_rules(&rt, BR_END);
+            rt.run_rules(BR_END);
             if (rt.err != (const char *)0) {
                 out.flush();
                 fprintf(stderr, "bawk: %s\n", rt.err);
