@@ -369,12 +369,7 @@ build_app() { # build_app <name> <src.cp> [include-dir]
 # wasm wrapper (it keeps the CLI shim and adds extra exports on top).
 build_app_hp() {
   local name="$1" src="$2" inc="$3" wrapper="$4"
-  local flat="$BUILD/$name.flat.cp"
-  python3 "$SHIM/flatten_hp.py" "$src" "$flat" -I "$SDKDIR" -I "$SDKDIR/stdlib"
-  rm -f "$BUILD/$name.c"
-  CPLUS_KEEP_TEMP=1 "$CPLUS" "$flat" --release --no-werror --emit-c "$BUILD/$name.c" \
-    -o "$BUILD/_link_probe" >"$BUILD/lower.log" 2>&1 || true
-  if [ ! -s "$BUILD/$name.c" ]; then echo "error: c+ could not lower $src (see $BUILD/lower.log)" >&2; exit 1; fi
+  lower "$src" "$BUILD/$name.c"
   local obj="$BUILD/${name}_wrap.o"
   clang --target=wasm32 "${CFLAGS[@]}" -x c -DCP_LOWERED_SOURCE="\"$BUILD/$name.c\"" \
         -I "$inc" -c "$wrapper" -o "$obj"

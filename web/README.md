@@ -97,10 +97,10 @@ sizes, `--test` for the self-checks).
 
 `sysmon` (`web/wasm/sysmon.wasm`, `?app=sysmon`) is the system monitor TUI.
 The wasm sandbox has no kernel, `/proc` or `sysctl`, so
-`apps/sysmon/src/sysmon_probe.hp` has a `__wasm32__` probe backend that reports
+`apps/sysmon/src/sysmon.cp` (`SystemProbe`) has a `__wasm32__` probe backend that reports
 a simulated 4-core `wasm-sandbox` machine whose load, memory, disk and process
 numbers evolve every sample (labelled as simulated on the page); the same
-`draw_sysmon()` / `handle_key()` TUI code renders it. `apps/sysmon/wasm/sysmon_wasm.c`
+`SysmonView::draw()` / `MonState::handle_key()` TUI code renders it. `apps/sysmon/wasm/sysmon_wasm.c`
 keeps the CLI shim and adds `cp_tui_open(w, h)`, `cp_tui_frame(dt_ms)`,
 `cp_tui_key(key)` and `cp_tui_close()`, which `web/sysmon.js` drives at 1 Hz
 for the Live TUI tab (theme `t`, sort `m`/`c`/`i`, arrows, pause `p`, rate
