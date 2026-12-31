@@ -305,14 +305,14 @@ static void unescape_text(const char *in, Str *out) {
     for (size_t i = 0; in[i]; i++) {
         if (in[i] == '\\' && in[i + 1]) {
             char e = in[i + 1];
-            if (e == 'n') { str_addc(out, '\n'); i++; continue; }
-            if (e == 't') { str_addc(out, '\t'); i++; continue; }
-            if (e == 'r') { str_addc(out, '\r'); i++; continue; }
-            if (e == 'e') { str_addc(out, 27); i++; continue; }
-            if (e == 's') { str_addc(out, ' '); i++; continue; }
-            if (e == '\\') { str_addc(out, '\\'); i++; continue; }
+            if (e == 'n') { out->addc('\n'); i++; continue; }
+            if (e == 't') { out->addc('\t'); i++; continue; }
+            if (e == 'r') { out->addc('\r'); i++; continue; }
+            if (e == 'e') { out->addc(27); i++; continue; }
+            if (e == 's') { out->addc(' '); i++; continue; }
+            if (e == '\\') { out->addc('\\'); i++; continue; }
         }
-        str_addc(out, in[i]);
+        out->addc(in[i]);
     }
 }
 
@@ -338,15 +338,15 @@ static bool screen_contains(Editor *ed, const char *needle) {
     draw_frame(ed);
     Screen *s = ed->screen;
     Str all;
-    str_init(&all);
+    all.init();
     char enc[8];
     for (int y = 0; y < s->h; y++) {
         for (int x = 0; x < s->w; x++) {
             Cell *c = &s->cells[y * s->w + x];
             int n = utf8_encode(c->cp ? c->cp : ' ', enc);
-            str_addn(&all, enc, (size_t)n);
+            all.addn(enc, (size_t)n);
         }
-        str_addc(&all, '\n');
+        all.addc('\n');
     }
     size_t nl = strlen(needle);
     bool found = false;
@@ -358,7 +358,7 @@ static bool screen_contains(Editor *ed, const char *needle) {
             }
         }
     }
-    str_free(&all);
+    all.drop();
     return found;
 }
 
@@ -422,10 +422,10 @@ static int script_run_text_q(Editor *ed, const char *text, const char *label, bo
             if (err[0]) snprintf(msg, sizeof msg, "eval error: %s", err);
             else {
                 Str out;
-                str_init(&out);
+                out.init();
                 lisp_print_val(&out, v);
                 printf("eval => %s\n", out.data ? out.data : "nil");
-                str_free(&out);
+                out.drop();
             }
             asserts++;
         } else if (strcmp(name, "resize") == 0) {
@@ -437,7 +437,7 @@ static int script_run_text_q(Editor *ed, const char *text, const char *label, bo
             }
         } else if (strcmp(name, "assert-buffer") == 0) {
             Str want;
-            str_init(&want);
+            want.init();
             unescape_text(arg, &want);
             Buffer *b = cur_buf(ed);
             asserts++;
@@ -445,36 +445,36 @@ static int script_run_text_q(Editor *ed, const char *text, const char *label, bo
             else if (b->len != want.len || memcmp(b->text ? b->text : "", want.data ? want.data : "", want.len) != 0) {
                 snprintf(msg, sizeof msg, "buffer mismatch: want %d bytes, got %d bytes", (int)want.len, (int)b->len);
             }
-            str_free(&want);
+            want.drop();
         } else if (strcmp(name, "assert-contains") == 0) {
             Str want;
-            str_init(&want);
+            want.init();
             unescape_text(arg, &want);
             asserts++;
             Buffer *b = cur_buf(ed);
             if (!b || !buffer_contains(b, want.data ? want.data : "")) {
                 snprintf(msg, sizeof msg, "buffer does not contain '%s'", want.data ? want.data : "");
             }
-            str_free(&want);
+            want.drop();
         } else if (strcmp(name, "assert-not-contains") == 0) {
             Str want;
-            str_init(&want);
+            want.init();
             unescape_text(arg, &want);
             asserts++;
             Buffer *b = cur_buf(ed);
             if (b && buffer_contains(b, want.data ? want.data : "")) {
                 snprintf(msg, sizeof msg, "buffer unexpectedly contains '%s'", want.data ? want.data : "");
             }
-            str_free(&want);
+            want.drop();
         } else if (strcmp(name, "assert-echo") == 0) {
             Str want;
-            str_init(&want);
+            want.init();
             unescape_text(arg, &want);
             asserts++;
             if (!strstr(ed->echo, want.data ? want.data : "")) {
                 snprintf(msg, sizeof msg, "echo '%s' does not contain '%s'", ed->echo, want.data ? want.data : "");
             }
-            str_free(&want);
+            want.drop();
         } else if (strcmp(name, "assert-point") == 0) {
             asserts++;
             Window *w = cur_win(ed);
@@ -517,7 +517,7 @@ static int script_run_text_q(Editor *ed, const char *text, const char *label, bo
             path[0] = 0;
             const char *sp = strchr(arg, ' ');
             Str want;
-            str_init(&want);
+            want.init();
             if (sp) {
                 size_t pl = (size_t)(sp - arg);
                 if (pl >= sizeof path) pl = sizeof path - 1;
@@ -537,7 +537,7 @@ static int script_run_text_q(Editor *ed, const char *text, const char *label, bo
                     snprintf(msg, sizeof msg, "file %s does not contain '%s'", path, want.data ? want.data : "");
                 free(data);
             }
-            str_free(&want);
+            want.drop();
         } else if (strcmp(name, "assert-file-exists") == 0) {
             asserts++;
             char expanded[2048];
@@ -550,22 +550,22 @@ static int script_run_text_q(Editor *ed, const char *text, const char *label, bo
             if (file_exists(expanded)) snprintf(msg, sizeof msg, "file %s unexpectedly exists", arg);
         } else if (strcmp(name, "assert-screen-contains") == 0) {
             Str want;
-            str_init(&want);
+            want.init();
             unescape_text(arg, &want);
             asserts++;
             if (!screen_contains(ed, want.data ? want.data : "")) {
                 snprintf(msg, sizeof msg, "screen does not contain '%s'", want.data ? want.data : "");
             }
-            str_free(&want);
+            want.drop();
         } else if (strcmp(name, "assert-screen-not-contains") == 0) {
             Str want;
-            str_init(&want);
+            want.init();
             unescape_text(arg, &want);
             asserts++;
             if (screen_contains(ed, want.data ? want.data : "")) {
                 snprintf(msg, sizeof msg, "screen unexpectedly contains '%s'", want.data ? want.data : "");
             }
-            str_free(&want);
+            want.drop();
         } else if (strcmp(name, "dump-buffer") == 0) {
             Buffer *b = cur_buf(ed);
             if (b) {

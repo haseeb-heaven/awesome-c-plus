@@ -15,19 +15,6 @@ static const char *lang_name(int lang) {
     return "auto";
 }
 
-typedef struct ClspDoc {
-    char *uri;
-    int lang;
-    char *text;
-    size_t len;
-    int version;
-    size_t *line_starts;
-    size_t line_count;
-    size_t line_cap;
-} ClspDoc;
-
-static void (*clsp_mem_release)(void *) = free;
-
 /* Decodes one UTF-8 sequence at s[pos] (pos < len). Returns bytes consumed. */
 static size_t utf8_step(const char *s, size_t len, size_t pos, unsigned *cp) {
     unsigned char c = (unsigned char)s[pos];
@@ -53,120 +40,8 @@ static size_t utf8_step(const char *s, size_t len, size_t pos, unsigned *cp) {
     return 1u;
 }
 
-static void doc_lines_rebuild(ClspDoc *d) {
-    size_t count = 1u;
-    for (size_t i = 0; i < d->len; i++) {
-        if (d->text[i] == '\n') count++;
-    }
-    if (count > d->line_cap) {
-        size_t ncap = d->line_cap == 0 ? 64u : d->line_cap;
-        while (ncap < count) ncap *= 2u;
-        size_t *ns = (size_t *)realloc(d->line_starts, ncap * sizeof(size_t));
-        if (ns == (size_t *)0) abort();
-        d->line_starts = ns;
-        d->line_cap = ncap;
-    }
-    size_t li = 0;
-    d->line_starts[li++] = 0;
-    for (size_t i = 0; i < d->len; i++) {
-        if (d->text[i] == '\n') d->line_starts[li++] = i + 1u;
-    }
-    d->line_count = count;
-}
-
-static void doc_set_text(ClspDoc *d, const char *text, size_t len) {
-    char *nt = (char *)malloc(len + 1u);
-    if (nt == (char *)0) abort();
-    if (len > 0u) memcpy(nt, text, len);
-    nt[len] = 0;
-    char *old = d->text;
-    d->text = nt;
-    d->len = len;
-    clsp_mem_release(old);
-    doc_lines_rebuild(d);
-}
-
-static ClspDoc *doc_new(const char *uri, int lang, const char *text, size_t len, int version) {
-    ClspDoc *d = (ClspDoc *)calloc(1u, sizeof(ClspDoc));
-    if (d == (ClspDoc *)0) abort();
-    d->uri = strdup(uri);
-    d->lang = lang;
-    d->version = version;
-    d->text = (char *)0;
-    d->line_starts = (size_t *)0;
-    d->line_cap = 0;
-    d->line_count = 0;
-    doc_set_text(d, text, len);
-    return d;
-}
-
-static void doc_free(ClspDoc *victim) {
-    if (victim == (ClspDoc *)0) return;
-    clsp_mem_release(victim->uri);
-    clsp_mem_release(victim->text);
-    clsp_mem_release(victim->line_starts);
-    clsp_mem_release(victim);
-}
-
-/* Byte range of a line's content without its terminator (\n or \r\n). */
-static void doc_line_bounds(const ClspDoc *d, int line, size_t *o_start, size_t *o_end) {
-    if (line < 0) line = 0;
-    if ((size_t)line >= d->line_count) {
-        *o_start = d->len;
-        *o_end = d->len;
-        return;
-    }
-    size_t start = d->line_starts[line];
-    size_t end = start;
-    while (end < d->len && d->text[end] != '\n') end++;
-    if (end > start && d->text[end - 1u] == '\r') end--;
-    *o_start = start;
-    *o_end = end;
-}
-
-static size_t doc_offset_at(const ClspDoc *d, int line, int character) {
-    if (line < 0) return 0;
-    if ((size_t)line >= d->line_count) return d->len;
-    size_t start = 0;
-    size_t end = 0;
-    doc_line_bounds(d, line, &start, &end);
-    if (character <= 0) return start;
-    size_t pos = start;
-    int units = 0;
-    while (pos < end) {
-        unsigned cp = 0;
-        size_t step = utf8_step(d->text, d->len, pos, &cp);
-        int w = cp >= 0x10000u ? 2 : 1;
-        if (units + w > character) break;
-        units += w;
-        pos += step;
-    }
-    return pos;
-}
-
-static void doc_pos_at(const ClspDoc *d, size_t off, int *o_line, int *o_ch) {
-    if (off > d->len) off = d->len;
-    size_t lo = 0;
-    size_t hi = d->line_count;
-    while (lo + 1u < hi) {
-        size_t mid = (lo + hi) / 2u;
-        if (d->line_starts[mid] <= off) lo = mid;
-        else hi = mid;
-    }
-    int ch = 0;
-    size_t pos = d->line_starts[lo];
-    while (pos < off) {
-        unsigned cp = 0;
-        size_t step = utf8_step(d->text, d->len, pos, &cp);
-        if (pos + step > off) break;
-        ch += cp >= 0x10000u ? 2 : 1;
-        pos += step;
-    }
-    *o_line = (int)lo;
-    *o_ch = ch;
-}
-
-static int doc_utf16_len(const char *s, size_t len) {
+/* UTF-16 code-unit length of a raw UTF-8 window. */
+static int clsp_utf16_len(const char *s, size_t len) {
     int units = 0;
     size_t pos = 0;
     while (pos < len) {
@@ -178,25 +53,160 @@ static int doc_utf16_len(const char *s, size_t len) {
     return units;
 }
 
-/* Applies one LSP content change. With has_range == 0 the whole text is
- * replaced. Returns 1 on success, 0 when a range is out of bounds. */
-static int doc_apply_change(ClspDoc *d, int has_range, int sl, int sc, int el, int ec, const char *newtext, size_t nlen) {
-    if (!has_range) {
-        doc_set_text(d, newtext, nlen);
+/* One open document: owned text (C+ stdlib string), language, version and a
+ * rebuilt line-start index for UTF-16 position mapping. */
+class Document {
+    string uri;
+    int lang;
+    string text;
+    size_t len;
+    int version;
+    size_t *line_starts;
+    size_t line_count;
+    size_t line_cap;
+
+    Document(const char *uri, int lang, const char *text, size_t len, int version) {
+        this->uri = string(uri);
+        this->lang = lang;
+        this->version = version;
+        this->text = string("");
+        this->len = 0;
+        this->line_starts = (size_t *)0;
+        this->line_cap = 0;
+        this->line_count = 0;
+        this->set_text(text, len);
+    }
+
+    void drop(void) {
+        this->uri.drop();
+        this->text.drop();
+        free(this->line_starts);
+        this->line_starts = (size_t *)0;
+        this->len = 0;
+        this->line_count = 0;
+        this->line_cap = 0;
+    }
+
+    void lines_rebuild(void) {
+        const char *txt = this->text.c_str();
+        size_t count = 1u;
+        for (size_t i = 0; i < this->len; i++) {
+            if (txt[i] == '\n') count++;
+        }
+        if (count > this->line_cap) {
+            size_t ncap = this->line_cap == 0 ? 64u : this->line_cap;
+            while (ncap < count) ncap *= 2u;
+            size_t *ns = (size_t *)realloc(this->line_starts, ncap * sizeof(size_t));
+            if (ns == (size_t *)0) abort();
+            this->line_starts = ns;
+            this->line_cap = ncap;
+        }
+        size_t li = 0;
+        this->line_starts[li++] = 0;
+        for (size_t i = 0; i < this->len; i++) {
+            if (txt[i] == '\n') this->line_starts[li++] = i + 1u;
+        }
+        this->line_count = count;
+    }
+
+    void set_text(const char *text, size_t len) {
+        this->text.clear();
+        this->text.reserve(len + 1u);
+        for (size_t i = 0; i < len; i++) this->text.push_back(text[i]);
+        this->len = len;
+        this->lines_rebuild();
+    }
+
+    /* Byte range of a line's content without its terminator (\n or \r\n). */
+    void line_bounds(int line, size_t *o_start, size_t *o_end) {
+        const char *txt = this->text.c_str();
+        if (line < 0) line = 0;
+        if ((size_t)line >= this->line_count) {
+            *o_start = this->len;
+            *o_end = this->len;
+            return;
+        }
+        size_t start = this->line_starts[line];
+        size_t end = start;
+        while (end < this->len && txt[end] != '\n') end++;
+        if (end > start && txt[end - 1u] == '\r') end--;
+        *o_start = start;
+        *o_end = end;
+    }
+
+    size_t offset_at(int line, int character) {
+        const char *txt = this->text.c_str();
+        if (line < 0) return 0;
+        if ((size_t)line >= this->line_count) return this->len;
+        size_t start = 0;
+        size_t end = 0;
+        this->line_bounds(line, &start, &end);
+        if (character <= 0) return start;
+        size_t pos = start;
+        int units = 0;
+        while (pos < end) {
+            unsigned cp = 0;
+            size_t step = utf8_step(txt, this->len, pos, &cp);
+            int w = cp >= 0x10000u ? 2 : 1;
+            if (units + w > character) break;
+            units += w;
+            pos += step;
+        }
+        return pos;
+    }
+
+    void pos_at(size_t off, int *o_line, int *o_ch) {
+        const char *txt = this->text.c_str();
+        if (off > this->len) off = this->len;
+        size_t lo = 0;
+        size_t hi = this->line_count;
+        while (lo + 1u < hi) {
+            size_t mid = (lo + hi) / 2u;
+            if (this->line_starts[mid] <= off) lo = mid;
+            else hi = mid;
+        }
+        int ch = 0;
+        size_t pos = this->line_starts[lo];
+        while (pos < off) {
+            unsigned cp = 0;
+            size_t step = utf8_step(txt, this->len, pos, &cp);
+            if (pos + step > off) break;
+            ch += cp >= 0x10000u ? 2 : 1;
+            pos += step;
+        }
+        *o_line = (int)lo;
+        *o_ch = ch;
+    }
+
+    int utf16_len(void) {
+        return clsp_utf16_len(this->text.c_str(), this->len);
+    }
+
+    const char *text_str(void) { return this->text.c_str(); }
+
+    const char *uri_str(void) { return this->uri.c_str(); }
+
+    /* Applies one LSP content change. With has_range == 0 the whole text is
+     * replaced. Returns 1 on success, 0 when a range is out of bounds. */
+    int apply_change(int has_range, int sl, int sc, int el, int ec, const char *newtext, size_t nlen) {
+        if (!has_range) {
+            this->set_text(newtext, nlen);
+            return 1;
+        }
+        if (sl < 0 || el < 0 || (size_t)sl >= this->line_count) return 0;
+        size_t so = this->offset_at(sl, sc);
+        size_t eo = this->offset_at(el, ec);
+        if (eo < so) return 0;
+        const char *txt = this->text.c_str();
+        Buf nb = Buf();
+        nb.append_n(txt, so);
+        nb.append_n(newtext, nlen);
+        nb.append_n(txt + eo, this->len - eo);
+        this->set_text(nb.cstr(), nb.len);
+        nb.drop();
         return 1;
     }
-    if (sl < 0 || el < 0 || (size_t)sl >= d->line_count) return 0;
-    size_t so = doc_offset_at(d, sl, sc);
-    size_t eo = doc_offset_at(d, el, ec);
-    if (eo < so) return 0;
-    Buf nb = Buf();
-    nb.append_n(d->text, so);
-    nb.append_n(newtext, nlen);
-    nb.append_n(d->text + eo, d->len - eo);
-    doc_set_text(d, nb.cstr(), nb.len);
-    nb.drop();
-    return 1;
-}
+};
 
 /* ---- language detection ------------------------------------------------ */
 
@@ -248,70 +258,86 @@ static int detect_lang(int override_lang, const char *language_id, const char *u
 
 /* ---- open-document workspace ------------------------------------------- */
 
-typedef struct ClspWorkspace {
-    ClspDoc **docs;
+class Workspace {
+    Document **docs;
     size_t count;
     size_t cap;
-} ClspWorkspace;
 
-static ClspWorkspace *ws_new(void) {
-    ClspWorkspace *w = (ClspWorkspace *)calloc(1u, sizeof(ClspWorkspace));
-    if (w == (ClspWorkspace *)0) abort();
-    return w;
-}
-
-static void ws_free(ClspWorkspace *w) {
-    if (w == (ClspWorkspace *)0) return;
-    for (size_t i = 0; i < w->count; i++) doc_free(w->docs[i]);
-    free(w->docs);
-    free(w);
-}
-
-static ClspDoc *ws_find(ClspWorkspace *w, const char *uri) {
-    for (size_t i = 0; i < w->count; i++) {
-        if (clsp_streq(w->docs[i]->uri, uri)) return w->docs[i];
+    Workspace() {
+        this->docs = (Document **)0;
+        this->count = 0;
+        this->cap = 0;
     }
-    return (ClspDoc *)0;
-}
 
-static ClspDoc **docs_table_grow(ClspDoc **oldtab, size_t count, size_t ncap) {
-    ClspDoc **nd = (ClspDoc **)malloc(ncap * sizeof(ClspDoc *));
-    if (nd == (ClspDoc **)0) abort();
-    if (oldtab != (ClspDoc **)0 && count > 0u)
-        memcpy(nd, oldtab, count * sizeof(ClspDoc *));
-    clsp_mem_release(oldtab);
-    return nd;
-}
+    void drop(void) {
+        for (size_t i = 0; i < this->count; i++) {
+            this->docs[i]->drop();
+            free(this->docs[i]);
+        }
+        free(this->docs);
+        this->docs = (Document **)0;
+        this->count = 0;
+        this->cap = 0;
+    }
 
-static ClspDoc *ws_open(ClspWorkspace *w, const char *uri, int lang, const char *text, size_t len, int version) {
-    ClspDoc *d = ws_find(w, uri);
-    if (d != (ClspDoc *)0) {
+    size_t size(void) { return this->count; }
+
+    Document *at(size_t i) { return this->docs[i]; }
+
+    Document *find(const char *uri) {
+        for (size_t i = 0; i < this->count; i++) {
+            if (clsp_streq(this->docs[i]->uri_str(), uri)) return this->docs[i];
+        }
+        return (Document *)0;
+    }
+
+    Document **grow_docs(Document **oldtab, size_t kept, size_t ncap) {
+        Document **nd = (Document **)malloc(ncap * sizeof(Document *));
+        if (nd == (Document **)0) abort();
+        if (oldtab != (Document **)0 && kept > 0u) memcpy(nd, oldtab, kept * sizeof(Document *));
+        free(oldtab);
+        return nd;
+    }
+
+    void open(const char *uri, int lang, const char *text, size_t len, int version) {
+        Document *d = this->find(uri);
+        if (d != (Document *)0) {
+            d->lang = lang;
+            d->version = version;
+            d->set_text(text, len);
+            return;
+        }
+        d = (Document *)calloc(1u, sizeof(Document));
+        if (d == (Document *)0) abort();
+        d->uri = string(uri);
         d->lang = lang;
         d->version = version;
-        doc_set_text(d, text, len);
-        return d;
-    }
-    d = doc_new(uri, lang, text, len, version);
-    if (w->count == w->cap) {
-        size_t ncap = w->cap == 0 ? 8u : w->cap * 2u;
-        w->docs = docs_table_grow(w->docs, w->count, ncap);
-        w->cap = ncap;
-    }
-    w->docs[w->count++] = d;
-    return d;
-}
-
-static int ws_close(ClspWorkspace *w, const char *uri) {
-    for (size_t i = 0; i < w->count; i++) {
-        if (clsp_streq(w->docs[i]->uri, uri)) {
-            ClspDoc *victim = w->docs[i];
-            for (size_t j = i + 1u; j < w->count; j++) w->docs[j - 1u] = w->docs[j];
-            w->count--;
-            doc_free(victim);
-            return 1;
+        d->len = 0;
+        d->line_starts = (size_t *)0;
+        d->line_count = 0;
+        d->line_cap = 0;
+        d->text = string("");
+        d->set_text(text, len);
+        if (this->count == this->cap) {
+            size_t ncap = this->cap == 0 ? 8u : this->cap * 2u;
+            this->docs = this->grow_docs(this->docs, this->count, ncap);
+            this->cap = ncap;
         }
+        this->docs[this->count++] = d;
     }
-    return 0;
-}
+
+    int close(const char *uri) {
+        for (size_t i = 0; i < this->count; i++) {
+            if (clsp_streq(this->docs[i]->uri_str(), uri)) {
+                this->docs[i]->drop();
+                free(this->docs[i]);
+                for (size_t j = i + 1u; j < this->count; j++) this->docs[j - 1u] = this->docs[j];
+                this->count--;
+                return 1;
+            }
+        }
+        return 0;
+    }
+};
 
 #endif

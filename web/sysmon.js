@@ -4,10 +4,11 @@
  * sysmon.wasm exports the regular CLI shim, so `sysmon --once`,
  * `--ansi-dump` and `--test` run inside web/term.js. It also exports the
  * frame API added by apps/sysmon/wasm/sysmon_wasm.c (cp_tui_open,
- * cp_tui_frame, cp_tui_key), which drives the same draw_sysmon()/handle_key()
+ * cp_tui_frame, cp_tui_key), which drives the same SysmonView::draw()/MonState::handle_key()
  * code as the native interactive mode. The wasm sandbox has no kernel, so the
- * telemetry probe reports a simulated 4-core machine (see sysmon_probe.hp's
- * __wasm32__ branch) and the numbers move as the page samples it.
+ * telemetry probe reports a simulated 4-core machine (see SystemProbe's
+ * __wasm32__ branch in apps/sysmon/src/sysmon.cp) and the numbers move as the
+ * page samples it.
  */
 (function () {
   'use strict';

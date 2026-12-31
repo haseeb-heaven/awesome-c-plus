@@ -858,13 +858,13 @@ static QueryResult *run_statement(SelectStmt *stmt, EngineConfig *cfg) {
     projop->out_names = all_names;
     {
         Sb sb;
-        sb_init_q(&sb);
-        sb_puts(&sb, "[");
+        sb.init_q();
+        sb.puts("[");
         for (int i = 0; i < nsel; i++) {
-            if (i > 0) sb_puts(&sb, ", ");
-            sb_puts(&sb, out_names[i]);
+            if (i > 0) sb.puts(", ");
+            sb.puts(out_names[i]);
         }
-        sb_puts(&sb, "]");
+        sb.puts("]");
         PlanNode *pn = plan_new("Projection", sb.p ? sb.p : "");
         pn->est_rows = cur_op->pn ? cur_op->pn->est_rows : -1;
         plan_add(pn, cur_op->pn);
@@ -893,15 +893,15 @@ static QueryResult *run_statement(SelectStmt *stmt, EngineConfig *cfg) {
         sop->skeys = skeys;
         sop->nskeys = nsort;
         Sb sb;
-        sb_init_q(&sb);
-        sb_puts(&sb, "[");
+        sb.init_q();
+        sb.puts("[");
         for (int i = 0; i < nsort; i++) {
-            if (i > 0) sb_puts(&sb, ", ");
-            sb_puts(&sb, out_names[skeys[i].col - nsel]);
-            sb_puts(&sb, " ");
-            sb_puts(&sb, skeys[i].desc ? "DESC" : "ASC");
+            if (i > 0) sb.puts(", ");
+            sb.puts(out_names[skeys[i].col - nsel]);
+            sb.puts(" ");
+            sb.puts(skeys[i].desc ? "DESC" : "ASC");
         }
-        sb_puts(&sb, "]");
+        sb.puts("]");
         PlanNode *pn = plan_new("Sort", sb.p ? sb.p : "");
         pn->est_rows = cur_op->pn ? cur_op->pn->est_rows : -1;
         plan_add(pn, cur_op->pn);

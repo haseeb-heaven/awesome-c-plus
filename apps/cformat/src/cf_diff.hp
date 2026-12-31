@@ -17,7 +17,7 @@ static void cf_split_lines(const char *s, size_t len, CfStrList *out) {
         size_t b = e;
         if (b > p && s[b - 1u] == '\r')
             b--;
-        cf_slist_push_n(out, s + p, b - p);
+        out->push_n(s + p, b - p);
         p = e < len ? e + 1u : len;
     }
 }
@@ -191,11 +191,11 @@ static int cf_diff_ops(const CfStrList *a, const CfStrList *b, CfOpVec *ops) {
 static void cf_diff_render(const CfStrList *a, const CfStrList *b,
                            const CfOpVec *ops, const char *old_label,
                            const char *new_label, CfBuf *out, int context) {
-    cf_buf_puts(out, "--- ");
-    cf_buf_puts(out, old_label);
-    cf_buf_puts(out, "\n+++ ");
-    cf_buf_puts(out, new_label);
-    cf_buf_puts(out, "\n");
+    out->puts("--- ");
+    out->puts(old_label);
+    out->puts("\n+++ ");
+    out->puts(new_label);
+    out->puts("\n");
     size_t nops = ops->count;
     size_t i = 0;
     while (i < nops) {
@@ -258,20 +258,20 @@ static void cf_diff_render(const CfStrList *a, const CfStrList *b,
         char hdr[96];
         snprintf(hdr, sizeof(hdr), "@@ -%ld,%ld +%ld,%ld @@\n", a_line, a_cnt,
                  b_line, b_cnt);
-        cf_buf_puts(out, hdr);
+        out->puts(hdr);
         for (q = hstart; q < hend; q++) {
             const CfOp *op = &ops->items[q];
             if (op->kind == CF_OP_EQUAL) {
-                cf_buf_putc(out, ' ');
-                cf_buf_putn(out, a->items[op->a], a->lens[op->a]);
+                out->putc(' ');
+                out->putn(a->items[op->a], a->lens[op->a]);
             } else if (op->kind == CF_OP_DELETE) {
-                cf_buf_putc(out, '-');
-                cf_buf_putn(out, a->items[op->a], a->lens[op->a]);
+                out->putc('-');
+                out->putn(a->items[op->a], a->lens[op->a]);
             } else {
-                cf_buf_putc(out, '+');
-                cf_buf_putn(out, b->items[op->b], b->lens[op->b]);
+                out->putc('+');
+                out->putn(b->items[op->b], b->lens[op->b]);
             }
-            cf_buf_putc(out, '\n');
+            out->putc('\n');
         }
         i = hend;
     }
@@ -282,16 +282,17 @@ static long cf_unified_diff(const char *old_text, size_t old_len,
                             const char *new_text, size_t new_len,
                             const char *old_label, const char *new_label,
                             CfBuf *out) {
-    CfStrList a, b;
-    cf_slist_init(&a);
-    cf_slist_init(&b);
+    CfStrList a;
+    CfStrList b;
+    a.init();
+    b.init();
     cf_split_lines(old_text, old_len, &a);
     cf_split_lines(new_text, new_len, &b);
     CfOpVec ops;
     cf_opvec_init(&ops);
     if (cf_diff_ops(&a, &b, &ops) != 0) {
-        cf_slist_free(&a);
-        cf_slist_free(&b);
+        a.drop();
+        b.drop();
         cf_opvec_free(&ops);
         return 0;
     }
@@ -303,8 +304,8 @@ static long cf_unified_diff(const char *old_text, size_t old_len,
     }
     if (changed > 0)
         cf_diff_render(&a, &b, &ops, old_label, new_label, out, 3);
-    cf_slist_free(&a);
-    cf_slist_free(&b);
+    a.drop();
+    b.drop();
     cf_opvec_free(&ops);
     return changed;
 }

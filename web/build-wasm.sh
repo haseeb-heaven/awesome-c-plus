@@ -135,9 +135,24 @@ restore_hp() { # restore_hp <dir>
 # self-contained. See web/wasm_shim/flatten_hp.py.
 lower_core() { # lower_core <src.cp> <out.c> <name>
   local src="$1" out="$2" name="$3"
+  # Snapshot the transient cplus-hp-*.h headers while c+ lowers the core (same
+  # pipeline as lower()); this keeps the C+ stdlib headers as real includes so
+  # the safety analyser sees them in SDK context.
+  local hpdir="$BUILD/hp_core_$name"
+  rm -rf "$hpdir"; mkdir -p "$hpdir"
+  rm -f "$out"
+  snapshot_hp "$hpdir" &
+  local watcher=$!
+  TMPDIR="$hpdir" "$CPLUS" "$src" --release --no-werror --emit-c "$out" -o "$BUILD/_link_probe" >"$BUILD/lower.log" 2>&1 || true
+  stop_snapshot "$watcher"
+  restore_hp "$hpdir"
+  if [ -s "$out" ]; then
+    python3 "$SHIM/inline_hp.py" "$out"
+    return 0
+  fi
+  # fallback: flatten local + SDK headers then lower
   local flat="$BUILD/$name.flat.cp"
   python3 "$SHIM/flatten_hp.py" "$src" "$flat" -I "$SDKDIR" -I "$SDKDIR/stdlib"
-  rm -f "$out"
   CPLUS_KEEP_TEMP=1 "$CPLUS" "$flat" --release --no-werror --emit-c "$out" -o "$BUILD/_link_probe" >"$BUILD/lower.log" 2>&1 || true
   if [ ! -s "$out" ]; then echo "error: c+ could not lower $src (see $BUILD/lower.log)" >&2; exit 1; fi
 }
@@ -310,9 +325,28 @@ build_cui_app() { # build_cui_app <name> <project-dir> <wrapper.c>
     echo "error: c+ could not lower $proj/src/main.cp (see $BUILD/lower.log)" >&2; exit 1
   fi
   python3 "$SHIM/inline_hp.py" "$BUILD/$name.c"
+  # Every STL string reserves its own VM arena; 64 MiB each quickly exhausts
+  # the browser memory ceiling, so the cui apps reserve 4 MiB per string.
+  python3 - "$BUILD/$name.c" <<'PYCUI'
+import sys
+p = sys.argv[1]
+with open(p, encoding="utf-8", errors="replace") as f:
+    s = f.read()
+s = s.replace("#define CPLUS_STL_STRING_RESERVE ((size_t)64u * 1024u * 1024u)",
+              "#define CPLUS_STL_STRING_RESERVE ((size_t)2u * 1024u * 1024u)")
+s = s.replace("#define STDLIB_DATASTACK_RESERVE ((size_t)256u * 1024u * 1024u)",
+              "#define STDLIB_DATASTACK_RESERVE ((size_t)4u * 1024u * 1024u)")
+s = s.replace("#define STDLIB_ARENA_RESERVE ((size_t)64u * 1024u * 1024u)",
+              "#define STDLIB_ARENA_RESERVE ((size_t)2u * 1024u * 1024u)")
+# wasm32 without threads has no TLS: the per-thread scratch pointers the STL
+# string layer keeps would stay null, so they become plain statics.
+s = s.replace("__thread ", "")
+with open(p, "w", encoding="utf-8") as f:
+    f.write(s)
+PYCUI
   local obj="$BUILD/${name}_wrap.o"
   clang --target=wasm32 "${CFLAGS[@]}" -x c -DCP_LOWERED_SOURCE="\"$BUILD/$name.c\"" \
-    -I "$ROOT/apps/common" -I "$SDKDIR/third_party/stb" \
+    -I "$ROOT/apps/common" -I "$SDKDIR/stdlib" -I "$SDKDIR/third_party/stb" \
     -c "$wrapper" -o "$obj"
   link_wasm "$OUT/$name.wasm" "$obj" "$BUILD/sdl3_wasm.o" "$BUILD/wasm_libc_cui.o" "$BUILD/stb_wasm.o" "$BUILD/font_data.o" \
     -- "$CUI_MEM_INIT" "$CUI_MEM_MAX"
@@ -335,12 +369,7 @@ build_app() { # build_app <name> <src.cp> [include-dir]
 # wasm wrapper (it keeps the CLI shim and adds extra exports on top).
 build_app_hp() {
   local name="$1" src="$2" inc="$3" wrapper="$4"
-  local flat="$BUILD/$name.flat.cp"
-  python3 "$SHIM/flatten_hp.py" "$src" "$flat" -I "$SDKDIR" -I "$SDKDIR/stdlib"
-  rm -f "$BUILD/$name.c"
-  CPLUS_KEEP_TEMP=1 "$CPLUS" "$flat" --release --no-werror --emit-c "$BUILD/$name.c" \
-    -o "$BUILD/_link_probe" >"$BUILD/lower.log" 2>&1 || true
-  if [ ! -s "$BUILD/$name.c" ]; then echo "error: c+ could not lower $src (see $BUILD/lower.log)" >&2; exit 1; fi
+  lower "$src" "$BUILD/$name.c"
   local obj="$BUILD/${name}_wrap.o"
   clang --target=wasm32 "${CFLAGS[@]}" -x c -DCP_LOWERED_SOURCE="\"$BUILD/$name.c\"" \
         -I "$inc" -c "$wrapper" -o "$obj"

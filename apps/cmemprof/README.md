@@ -338,7 +338,7 @@ knobs for large workloads.
 apps/cmemprof/
   build.sh, build.ps1, run.sh
   src/cmemprof.cp      CLI: run / report / selftest, option parsing, child launcher
-  src/cm_analyze.hp    trace reader, replay, stacks, symbolization, text/JSON/SVG
+  (analyzer classes live in src/cmemprof.cp: trace reader, replay, stacks, symbolization, text/JSON/SVG)
   src/libcmemprof.cp   allocation interposer (built as a shared library)
   dist/cmemprof/cmemprof-macos-arm64 + libcmemprof (the interposer)
 tests/cmemprof/        end-to-end tests + C fixtures

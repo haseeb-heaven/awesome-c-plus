@@ -458,14 +458,8 @@ static void hex_to_buf(const char *hex, Buf *out) {
         int hi = hex_nibble(hex[i]);
         int lo = hex_nibble(hex[i + 1u]);
         if (hi < 0 || lo < 0) break;
-        buf_putc(out, (hi << 4) | lo);
+        out->putc( (hi << 4) | lo);
     }
-}
-
-static int buf_equals(Buf *b, const char *s) {
-    size_t n = strlen(s);
-    if (buf_size(b) != n) return 0;
-    return memcmp(buf_bytes(b), s, n) == 0;
 }
 
 static void write_text_file(const char *path, const char *text) {
@@ -587,29 +581,29 @@ static int selftest_compression(void) {
     Buf out;
     int ok = 1;
     int i;
-    buf_init(&in);
-    buf_init(&out);
+    in.init();
+    out.init();
     hex_to_buf(FIX_RAW_DEFLATE, &in);
-    ok &= (cmc_inflate_raw(buf_bytes(&in), buf_size(&in), &out, (size_t)1024 * 1024) == 0);
-    ok &= (buf_size(&out) == (size_t)FIX_RAW_LEN);
+    ok &= (cmc_inflate_raw(in.bytes(), in.size(), &out, (size_t)1024 * 1024) == 0);
+    ok &= (out.size() == (size_t)FIX_RAW_LEN);
     for (i = 0; i < 20 && ok; i++) {
         const char *s = "The quick brown fox jumps over the lazy dog. ";
-        ok &= (memcmp(buf_bytes(&out) + (size_t)i * 45u, s, 45u) == 0);
+        ok &= (memcmp(out.bytes() + (size_t)i * 45u, s, 45u) == 0);
     }
-    buf_clear(&out);
-    buf_clear(&in);
+    out.clear();
+    in.clear();
     hex_to_buf(FIX_GZIP, &in);
-    ok &= (cmc_gunzip(buf_bytes(&in), buf_size(&in), &out, (size_t)1024 * 1024) == 0);
-    ok &= buf_equals(&out, "hello gzip world\nsecond line\n");
-    buf_clear(&out);
-    buf_clear(&in);
+    ok &= (cmc_gunzip(in.bytes(), in.size(), &out, (size_t)1024 * 1024) == 0);
+    ok &= out.equals( "hello gzip world\nsecond line\n");
+    out.clear();
+    in.clear();
     hex_to_buf(FIX_GZIP, &in);
     /* corrupt header must fail cleanly */
-    buf_bytes(&in)[0] = 0;
-    ok &= (cmc_gunzip(buf_bytes(&in), buf_size(&in), &out, (size_t)1024 * 1024) != 0);
+    in.bytes()[0] = 0;
+    ok &= (cmc_gunzip(in.bytes(), in.size(), &out, (size_t)1024 * 1024) != 0);
     st_check("inflate_gzip", ok);
-    buf_drop(&in);
-    buf_drop(&out);
+    in.drop();
+    out.drop();
     return ok;
 }
 
@@ -656,7 +650,7 @@ static int selftest_ops(const char *base) {
     char err[512];
     Buf b;
     int ok = 1;
-    buf_init(&b);
+    b.init();
     snprintf(src, sizeof(src), "%s/op-src", base);
     snprintf(dst, sizeof(dst), "%s/op-dst", base);
     snprintf(moved, sizeof(moved), "%s/op-moved", base);
@@ -675,8 +669,8 @@ static int selftest_ops(const char *base) {
     symlink("a.txt", path);
     ok &= (fs_copy_entry(src, dst, err, sizeof(err)) == 0);
     snprintf(path, sizeof(path), "%s/d/e/c.txt", dst);
-    ok &= (cmc_file_read(path, &b, 0u) == 0 && buf_equals(&b, "gamma\n"));
-    buf_clear(&b);
+    ok &= (cmc_file_read(path, &b, 0u) == 0 && b.equals( "gamma\n"));
+    b.clear();
     snprintf(path, sizeof(path), "%s/lnk", dst);
     {
         char target[256];
@@ -702,7 +696,7 @@ static int selftest_ops(const char *base) {
     err[0] = 0;
     ok &= (fs_remove_tree(src, err, sizeof(err)) != 0 && err[0] != 0);
     st_check("copy_move_delete", ok);
-    buf_drop(&b);
+    b.drop();
     return ok;
 }
 
@@ -713,7 +707,7 @@ static int selftest_editor(const char *base) {
     Buf b;
     int ok = 1;
     Key k;
-    buf_init(&b);
+    b.init();
     snprintf(path, sizeof(path), "%s/edit.txt", base);
     write_text_file(path, "hello\nworld\n");
     ok &= (editor_open(&ed, path, err, sizeof(err)) == 0);
@@ -744,7 +738,7 @@ static int selftest_editor(const char *base) {
     ok &= (editor_find(&ed, "HELLO", 0) == 0);
     ok &= (editor_save(&ed, err, sizeof(err)) == 0);
     ok &= (cmc_file_read(path, &b, 0u) == 0);
-    ok &= buf_equals(&b, "hello there\nworld\nbye\n");
+    ok &= b.equals( "hello there\nworld\nbye\n");
     editor_free(&ed);
     /* read-only file: saving must fail with an error message */
     {
@@ -760,7 +754,7 @@ static int selftest_editor(const char *base) {
         chmod(path, 0644);
     }
     st_check("editor_edit_save", ok);
-    buf_drop(&b);
+    b.drop();
     return ok;
 }
 
@@ -768,8 +762,8 @@ static int selftest_viewer(void) {
     Viewer v;
     Buf b;
     int ok = 1;
-    buf_init(&b);
-    buf_append_str(&b, "alpha\nbeta\nGamma\nbeta again\n");
+    b.init();
+    b.append_str( "alpha\nbeta\nGamma\nbeta again\n");
     viewer_load_data(&v, "mem.txt", "mem.txt", &b, 0);
     ok &= (v.nlines == 4);
     ok &= (viewer_search(&v, "beta") == 2);
@@ -778,7 +772,7 @@ static int selftest_viewer(void) {
     ok &= (viewer_jump(&v, 6, 10), v.top == 0);
     ok &= (viewer_line_at(&v, 12) == 2);
     viewer_free(&v);
-    buf_drop(&b);
+    b.drop();
     st_check("viewer_index_search", ok);
     return ok;
 }
@@ -792,17 +786,17 @@ static int selftest_archives(const char *base) {
     ArcList list = ArcList();
     int ok = 1;
     int count = 0;
-    buf_init(&b);
-    buf_init(&data);
+    b.init();
+    data.init();
     hex_to_buf(FIX_ZIP, &b);
     snprintf(path, sizeof(path), "%s/arch.zip", base);
-    cmc_file_write(path, buf_bytes(&b), buf_size(&b), 0644u);
+    cmc_file_write(path, b.bytes(), b.size(), 0644u);
     list.init();
     err[0] = 0;
     ok &= (arc_list_file(path, &list, err, sizeof(err)) == 0);
     ok &= (list.size() == 3);
-    ok &= (arc_read_entry(path, "hello.txt", &data, 4096u, err, sizeof(err)) == 0 && buf_equals(&data, "hello from zip\n"));
-    ok &= (arc_read_entry(path, "dir/inner.txt", &data, 4096u, err, sizeof(err)) == 0 && buf_equals(&data, "nested content\n"));
+    ok &= (arc_read_entry(path, "hello.txt", &data, 4096u, err, sizeof(err)) == 0 && data.equals( "hello from zip\n"));
+    ok &= (arc_read_entry(path, "dir/inner.txt", &data, 4096u, err, sizeof(err)) == 0 && data.equals( "nested content\n"));
     err[0] = 0;
     ok &= (arc_read_entry(path, "missing.txt", &data, 4096u, err, sizeof(err)) != 0 && err[0] != 0);
     list.drop();
@@ -811,47 +805,47 @@ static int selftest_archives(const char *base) {
     {
         char bad[512];
         Buf junk;
-        buf_init(&junk);
+        junk.init();
         hex_to_buf(FIX_ZIP, &junk);
         snprintf(bad, sizeof(bad), "%s/bad.zip", base);
-        cmc_file_write(bad, buf_bytes(&junk), buf_size(&junk) / 2u, 0644u);
+        cmc_file_write(bad, junk.bytes(), junk.size() / 2u, 0644u);
         err[0] = 0;
         ok &= (arc_list_file(bad, &list, err, sizeof(err)) != 0 && err[0] != 0);
-        buf_drop(&junk);
+        junk.drop();
     }
     list.drop();
     /* tar */
-    buf_clear(&b);
+    b.clear();
     hex_to_buf(FIX_TAR, &b);
     snprintf(path, sizeof(path), "%s/arch.tar", base);
-    cmc_file_write(path, buf_bytes(&b), buf_size(&b), 0644u);
+    cmc_file_write(path, b.bytes(), b.size(), 0644u);
     list.init();
     ok &= (arc_list_file(path, &list, err, sizeof(err)) == 0);
     ok &= (list.size() == 3);
-    ok &= (arc_read_entry(path, "a.txt", &data, 4096u, err, sizeof(err)) == 0 && buf_equals(&data, "alpha\n"));
-    ok &= (arc_read_entry(path, "sub/plain.txt", &data, 4096u, err, sizeof(err)) == 0 && buf_equals(&data, "beta beta beta\n"));
+    ok &= (arc_read_entry(path, "a.txt", &data, 4096u, err, sizeof(err)) == 0 && data.equals( "alpha\n"));
+    ok &= (arc_read_entry(path, "sub/plain.txt", &data, 4096u, err, sizeof(err)) == 0 && data.equals( "beta beta beta\n"));
     list.drop();
     /* tar.gz */
-    buf_clear(&b);
+    b.clear();
     hex_to_buf(FIX_TGZ, &b);
     snprintf(path, sizeof(path), "%s/arch.tar.gz", base);
-    cmc_file_write(path, buf_bytes(&b), buf_size(&b), 0644u);
+    cmc_file_write(path, b.bytes(), b.size(), 0644u);
     list.init();
     ok &= (arc_list_file(path, &list, err, sizeof(err)) == 0);
     ok &= (list.size() == 3);
-    ok &= (arc_read_entry(path, "sub/plain.txt", &data, 4096u, err, sizeof(err)) == 0 && buf_equals(&data, "beta beta beta\n"));
+    ok &= (arc_read_entry(path, "sub/plain.txt", &data, 4096u, err, sizeof(err)) == 0 && data.equals( "beta beta beta\n"));
     /* directory extraction from the zip */
     snprintf(dst, sizeof(dst), "%s/arch-out", base);
     ok &= (arc_extract_path(path, "sub", dst, &count, err, sizeof(err)) == 0);
     {
         char p2[768];
         Buf chk;
-        buf_init(&chk);
+        chk.init();
         snprintf(p2, sizeof(p2), "%s/sub/plain.txt", dst);
-        ok &= (cmc_file_read(p2, &chk, 0u) == 0 && buf_equals(&chk, "beta beta beta\n"));
-        buf_drop(&chk);
+        ok &= (cmc_file_read(p2, &chk, 0u) == 0 && chk.equals( "beta beta beta\n"));
+        chk.drop();
     }
-    buf_clear(&b);
+    b.clear();
     hex_to_buf(FIX_ZIP, &b);
     snprintf(path, sizeof(path), "%s/arch.zip", base);
     snprintf(dst, sizeof(dst), "%s/zip-out", base);
@@ -860,15 +854,15 @@ static int selftest_archives(const char *base) {
     {
         char p2[768];
         Buf chk;
-        buf_init(&chk);
+        chk.init();
         snprintf(p2, sizeof(p2), "%s/dir/inner.txt", dst);
-        ok &= (cmc_file_read(p2, &chk, 0u) == 0 && buf_equals(&chk, "nested content\n"));
-        buf_drop(&chk);
+        ok &= (cmc_file_read(p2, &chk, 0u) == 0 && chk.equals( "nested content\n"));
+        chk.drop();
     }
     st_check("archive_zip_tar_tgz", ok);
     list.drop();
-    buf_drop(&b);
-    buf_drop(&data);
+    b.drop();
+    data.drop();
     return ok;
 }
 
@@ -942,11 +936,11 @@ static int selftest_script_flows(const char *base) {
     ok &= (app.mode == MODE_FILES);
     {
         Buf chk;
-        buf_init(&chk);
+        chk.init();
         snprintf(p, sizeof(p), "%s/doc.txt", work);
         ok &= (cmc_file_read(p, &chk, 0u) == 0);
-        ok &= (strstr(buf_cstr(&chk), "doc line one") != (char *)0 && buf_bytes(&chk)[0] == 'X');
-        buf_drop(&chk);
+        ok &= (strstr(chk.cstr(), "doc line one") != (char *)0 && chk.bytes()[0] == 'X');
+        chk.drop();
     }
     /* delete f1.txt with confirmation */
     cmc_str_copy(script, sizeof(script), "home down down down f8 enter");
@@ -1000,15 +994,15 @@ static int selftest_script_archive(const char *base) {
     Out out = Out();
     int ok = 1;
     Buf zb;
-    buf_init(&zb);
+    zb.init();
     hex_to_buf(FIX_ZIP, &zb);
     snprintf(work, sizeof(work), "%s/arcwork", base);
     snprintf(dest, sizeof(dest), "%s/arcdest", base);
     fs_mkdir_p(work, (char *)0, 0u);
     fs_mkdir_p(dest, (char *)0, 0u);
     snprintf(p, sizeof(p), "%s/sample.zip", work);
-    cmc_file_write(p, buf_bytes(&zb), buf_size(&zb), 0644u);
-    buf_drop(&zb);
+    cmc_file_write(p, zb.bytes(), zb.size(), 0644u);
+    zb.drop();
     screen.init(100, 30);
     out.init();
     ok &= (app_init(&app, work, dest) == 0);
@@ -1036,9 +1030,9 @@ static int selftest_script_archive(const char *base) {
     ok &= (cmc_exists(p));
     {
         Buf chk;
-        buf_init(&chk);
-        ok &= (cmc_file_read(p, &chk, 0u) == 0 && buf_equals(&chk, "hello from zip\n"));
-        buf_drop(&chk);
+        chk.init();
+        ok &= (cmc_file_read(p, &chk, 0u) == 0 && chk.equals( "hello from zip\n"));
+        chk.drop();
     }
     /* leave the archive with Left */
     cmc_str_copy(p, sizeof(p), "left");

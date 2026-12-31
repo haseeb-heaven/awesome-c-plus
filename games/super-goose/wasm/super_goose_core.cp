@@ -6,6 +6,8 @@
  * 6 checkpoint.
  */
 #include <cplus/cplus.h>
+#include "../src/types.hp"
+#include "stdlib/ctl/vector.hp"
 #include "../src/game.hp"
 
 /* Key bit masks mirroring web/wasm_shim/game_keys.h (the wrapper passes the
@@ -52,6 +54,7 @@ int sg_core_init(void) {
         return SG_W * SG_H;
     if (!fb_init(&g_fb, SG_W, SG_H))
         return 0;
+    g_game = PlatformGame();
     g_game.reset(g_seed);
     g_last_over = 0;
     g_ready = 1;

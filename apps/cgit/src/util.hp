@@ -1,11 +1,15 @@
-/* cgit — shared helpers: growable buffers, string vectors, filesystem.
- *
- * Plain C-style helpers (structs + functions) so the C+ safe-mode analyzers
- * can follow ownership: every allocation goes through cg_alloc/cg_realloc
- * and is released by the matching *_free function.
+/* cgit — shared helpers: the Buf byte buffer class, the StrVec string vector
+ * class and filesystem utilities.  Dynamic storage comes from the C+ stdlib
+ * checked heap (stdlib/error.hp); every Buf/StrVec release goes through its
+ * drop() destructor.
  */
 #ifndef CGIT_UTIL_HP
 #define CGIT_UTIL_HP
+
+#include <cplus/cplus.h>
+#include "stdlib/error.hp"
+#include "stdlib/ctl/vector.hp"
+#include "stdlib/ctl/string.hp"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -23,7 +27,7 @@
 #define CGIT_VERSION "0.1.0"
 
 static void *cg_alloc(size_t n) {
-    void *p = malloc(n == 0u ? 1u : n);
+    void *p = stdlib_alloc(n == 0u ? 1u : n);
     if (p == (void *)0) {
         fprintf(stderr, "cgit: out of memory\n");
         exit(128);
@@ -32,7 +36,7 @@ static void *cg_alloc(size_t n) {
 }
 
 static void *cg_realloc(void *p, size_t n) {
-    void *q = realloc(p, n == 0u ? 1u : n);
+    void *q = stdlib_realloc(p, n == 0u ? 1u : n);
     if (q == (void *)0) {
         fprintf(stderr, "cgit: out of memory\n");
         exit(128);
@@ -42,7 +46,7 @@ static void *cg_realloc(void *p, size_t n) {
 
 static void cg_free(void *p) {
     if (p != (void *)0)
-        free(p);
+        stdlib_release(p);
 }
 
 static char *cg_strdup(const char *s) {
@@ -114,195 +118,131 @@ static int cg_hexval(int c) {
 
 /* ---------------------------------------------------------------- Buf ---- */
 
-struct Buf {
+/* Growable byte buffer backed by the stdlib checked heap. */
+class Buf {
     unsigned char *data;
     size_t len;
     size_t cap;
-};
 
-static void buf_init(struct Buf *b) {
-    b->data = (unsigned char *)0;
-    b->len = 0u;
-    b->cap = 0u;
-}
+  public:
+    Buf() {
+        this->data = (unsigned char *)0;
+        this->len = 0u;
+        this->cap = 0u;
+    }
 
-static void buf_free(struct Buf *b) {
-    cg_free(b->data);
-    b->data = (unsigned char *)0;
-    b->len = 0u;
-    b->cap = 0u;
-}
+    void init(void) {
+        this->data = (unsigned char *)0;
+        this->len = 0u;
+        this->cap = 0u;
+    }
 
-static void buf_clear(struct Buf *b) { b->len = 0u; }
+    void drop(void) {
+        cg_free(this->data);
+        this->data = (unsigned char *)0;
+        this->len = 0u;
+        this->cap = 0u;
+    }
 
-static int buf_reserve(struct Buf *b, size_t need) {
-    size_t next;
-    unsigned char *p;
-    if (need <= b->cap)
+    void clear(void) { this->len = 0u; }
+
+    int reserve(size_t need) {
+        size_t next;
+        unsigned char *p;
+        if (need <= this->cap)
+            return 0;
+        next = this->cap == 0u ? 64u : this->cap;
+        while (next < need) {
+            if (next > ((size_t)-1) / 2u)
+                return -1;
+            next *= 2u;
+        }
+        p = (unsigned char *)cg_realloc(this->data, next);
+        this->data = p;
+        this->cap = next;
         return 0;
-    next = b->cap == 0u ? 64u : b->cap;
-    while (next < need) {
-        if (next > ((size_t)-1) / 2u)
+    }
+
+    int add(const void *src, size_t n) {
+        if (n == 0u)
+            return 0;
+        if (this->reserve(this->len + n) != 0)
             return -1;
-        next *= 2u;
-    }
-    p = (unsigned char *)cg_realloc(b->data, next);
-    b->data = p;
-    b->cap = next;
-    return 0;
-}
-
-static int buf_add(struct Buf *b, const void *src, size_t n) {
-    if (n == 0u)
+        memcpy(this->data + this->len, src, n);
+        this->len += n;
         return 0;
-    if (buf_reserve(b, b->len + n) != 0)
-        return -1;
-    memcpy(b->data + b->len, src, n);
-    b->len += n;
-    return 0;
-}
-
-static int buf_addc(struct Buf *b, int c) {
-    unsigned char ch = (unsigned char)c;
-    if (buf_reserve(b, b->len + 1u) != 0)
-        return -1;
-    b->data[b->len] = ch;
-    b->len += 1u;
-    return 0;
-}
-
-static int buf_adds(struct Buf *b, const char *s) {
-    return buf_add(b, s, strlen(s));
-}
-
-static int buf_addf(struct Buf *b, const char *fmt, ...) {
-    va_list ap;
-    va_list ap2;
-    int need;
-    if (buf_reserve(b, b->len + 128u) != 0)
-        return -1;
-    va_start(ap, fmt);
-    va_copy(ap2, ap);
-    need = vsnprintf((char *)b->data + b->len, b->cap - b->len, fmt, ap);
-    va_end(ap);
-    if (need < 0) {
-        va_end(ap2);
-        return -1;
     }
-    if ((size_t)need + 1u > b->cap - b->len) {
-        if (buf_reserve(b, b->len + (size_t)need + 1u) != 0) {
+
+    int addc(int c) {
+        unsigned char ch = (unsigned char)c;
+        if (this->reserve(this->len + 1u) != 0)
+            return -1;
+        this->data[this->len] = ch;
+        this->len += 1u;
+        return 0;
+    }
+
+    int adds(const char *s) { return this->add(s, strlen(s)); }
+
+    int addf(const char *fmt, ...) {
+        va_list ap;
+        va_list ap2;
+        int need;
+        if (this->reserve(this->len + 128u) != 0)
+            return -1;
+        va_start(ap, fmt);
+        va_copy(ap2, ap);
+        need = vsnprintf((char *)this->data + this->len, this->cap - this->len, fmt, ap);
+        va_end(ap);
+        if (need < 0) {
             va_end(ap2);
             return -1;
         }
-        vsnprintf((char *)b->data + b->len, b->cap - b->len, fmt, ap2);
+        if ((size_t)need + 1u > this->cap - this->len) {
+            if (this->reserve(this->len + (size_t)need + 1u) != 0) {
+                va_end(ap2);
+                return -1;
+            }
+            vsnprintf((char *)this->data + this->len, this->cap - this->len, fmt, ap2);
+        }
+        va_end(ap2);
+        this->len += (size_t)need;
+        return 0;
     }
-    va_end(ap2);
-    b->len += (size_t)need;
-    return 0;
-}
 
-static int buf_add_be32(struct Buf *b, uint32_t v) {
-    unsigned char t[4];
-    t[0] = (unsigned char)((v >> 24) & 0xffu);
-    t[1] = (unsigned char)((v >> 16) & 0xffu);
-    t[2] = (unsigned char)((v >> 8) & 0xffu);
-    t[3] = (unsigned char)(v & 0xffu);
-    return buf_add(b, t, 4u);
-}
+    /* Moves the contents of `other` into this buffer, leaving it empty. */
+    void take_from(Buf *other) {
+        this->data = other->data;
+        this->len = other->len;
+        this->cap = other->cap;
+        other->data = (unsigned char *)0;
+        other->len = 0u;
+        other->cap = 0u;
+    }
+
+    int add_be32(uint32_t v) {
+        unsigned char t[4];
+        t[0] = (unsigned char)((v >> 24) & 0xffu);
+        t[1] = (unsigned char)((v >> 16) & 0xffu);
+        t[2] = (unsigned char)((v >> 8) & 0xffu);
+        t[3] = (unsigned char)(v & 0xffu);
+        return this->add(t, 4u);
+    }
+
+    /* NUL-terminates the buffer (without counting the terminator in len). */
+    const char *cstr(void) {
+        if (this->reserve(this->len + 1u) != 0)
+            return "";
+        this->data[this->len] = '\0';
+        return (const char *)this->data;
+    }
+};
 
 static uint32_t cg_be32(const unsigned char *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
 
-/* NUL-terminates the buffer (without counting the terminator in len). */
-static const char *buf_cstr(struct Buf *b) {
-    if (buf_reserve(b, b->len + 1u) != 0)
-        return "";
-    b->data[b->len] = '\0';
-    return (const char *)b->data;
-}
-
 /* ------------------------------------------------------------- StrVec ---- */
-
-struct StrVec {
-    char **items;
-    size_t count;
-    size_t cap;
-};
-
-static void sv_init(struct StrVec *v) {
-    v->items = (char **)0;
-    v->count = 0u;
-    v->cap = 0u;
-}
-
-static void sv_free(struct StrVec *v) {
-    size_t i;
-    for (i = 0; i < v->count; i++)
-        cg_free(v->items[i]);
-    cg_free(v->items);
-    v->items = (char **)0;
-    v->count = 0u;
-    v->cap = 0u;
-}
-
-static void sv_clear(struct StrVec *v) {
-    size_t i;
-    for (i = 0; i < v->count; i++)
-        cg_free(v->items[i]);
-    v->count = 0u;
-}
-
-static int sv_reserve(struct StrVec *v, size_t want) {
-    size_t next;
-    char **grown;
-    if (want <= v->cap)
-        return 0;
-    next = v->cap == 0u ? 8u : v->cap;
-    while (next < want) {
-        if (next > ((size_t)-1) / 2u)
-            return -1;
-        next *= 2u;
-    }
-    grown = (char **)cg_realloc(v->items, next * sizeof(char *));
-    v->items = grown;
-    v->cap = next;
-    return 0;
-}
-
-static int sv_push(struct StrVec *v, const char *s) {
-    if (sv_reserve(v, v->count + 1u) != 0)
-        return -1;
-    v->items[v->count] = cg_strdup(s);
-    v->count += 1u;
-    return 0;
-}
-
-static int sv_push_take(struct StrVec *v, char *s) {
-    if (sv_reserve(v, v->count + 1u) != 0) {
-        cg_free(s);
-        return -1;
-    }
-    v->items[v->count] = s;
-    v->count += 1u;
-    return 0;
-}
-
-static int sv_find(struct StrVec *v, const char *s) {
-    size_t i;
-    for (i = 0; i < v->count; i++)
-        if (cg_streq(v->items[i], s))
-            return (int)i;
-    return -1;
-}
-
-static void sv_remove_at(struct StrVec *v, size_t index) {
-    if (index >= v->count)
-        return;
-    cg_free(v->items[index]);
-    memmove(&v->items[index], &v->items[index + 1u], (v->count - index - 1u) * sizeof(char *));
-    v->count -= 1u;
-}
 
 static int cg_cmp_strptr(const void *a, const void *b) {
     const char *const *x = (const char *const *)a;
@@ -310,10 +250,98 @@ static int cg_cmp_strptr(const void *a, const void *b) {
     return strcmp(*x, *y);
 }
 
-static void sv_sort(struct StrVec *v) {
-    if (v->count > 1u)
-        qsort(v->items, v->count, sizeof(char *), cg_cmp_strptr);
-}
+/* Growable vector of owned C strings. */
+class StrVec {
+    char **items;
+    size_t count;
+    size_t cap;
+
+  public:
+    StrVec() {
+        this->items = (char **)0;
+        this->count = 0u;
+        this->cap = 0u;
+    }
+
+    void init(void) {
+        this->items = (char **)0;
+        this->count = 0u;
+        this->cap = 0u;
+    }
+
+    void drop(void) {
+        size_t i;
+        for (i = 0; i < this->count; i++)
+            cg_free(this->items[i]);
+        cg_free(this->items);
+        this->items = (char **)0;
+        this->count = 0u;
+        this->cap = 0u;
+    }
+
+    void clear(void) {
+        size_t i;
+        for (i = 0; i < this->count; i++)
+            cg_free(this->items[i]);
+        this->count = 0u;
+    }
+
+    int reserve(size_t want) {
+        size_t next;
+        char **grown;
+        if (want <= this->cap)
+            return 0;
+        next = this->cap == 0u ? 8u : this->cap;
+        while (next < want) {
+            if (next > ((size_t)-1) / 2u)
+                return -1;
+            next *= 2u;
+        }
+        grown = (char **)cg_realloc(this->items, next * sizeof(char *));
+        this->items = grown;
+        this->cap = next;
+        return 0;
+    }
+
+    int push(const char *s) {
+        if (this->reserve(this->count + 1u) != 0)
+            return -1;
+        this->items[this->count] = cg_strdup(s);
+        this->count += 1u;
+        return 0;
+    }
+
+    int push_take(char *s) {
+        if (this->reserve(this->count + 1u) != 0) {
+            cg_free(s);
+            return -1;
+        }
+        this->items[this->count] = s;
+        this->count += 1u;
+        return 0;
+    }
+
+    int find(const char *s) {
+        size_t i;
+        for (i = 0; i < this->count; i++)
+            if (cg_streq(this->items[i], s))
+                return (int)i;
+        return -1;
+    }
+
+    void remove_at(size_t index) {
+        if (index >= this->count)
+            return;
+        cg_free(this->items[index]);
+        memmove(&this->items[index], &this->items[index + 1u], (this->count - index - 1u) * sizeof(char *));
+        this->count -= 1u;
+    }
+
+    void sort(void) {
+        if (this->count > 1u)
+            qsort(this->items, this->count, sizeof(char *), cg_cmp_strptr);
+    }
+};
 
 /* ---------------------------------------------------------- filesystem ---- */
 
@@ -397,16 +425,16 @@ static int cg_ensure_parent(const char *path) {
     return rc;
 }
 
-static int cg_read_file(const char *path, struct Buf *out) {
+static int cg_read_file(const char *path, Buf *out) {
     FILE *f;
     unsigned char chunk[65536];
     size_t n;
-    buf_clear(out);
+    out->clear();
     f = fopen(path, "rb");
     if (f == (FILE *)0)
         return -1;
     while ((n = fread(chunk, 1u, sizeof(chunk), f)) > 0u) {
-        if (buf_add(out, chunk, n) != 0) {
+        if (out->add(chunk, n) != 0) {
             fclose(f);
             return -1;
         }
@@ -480,7 +508,7 @@ static void cg_prune_empty_dirs(const char *start, const char *stop) {
     cg_free(cur);
 }
 
-static int cg_list_dir(const char *path, struct StrVec *out) {
+static int cg_list_dir(const char *path, StrVec *out) {
     DIR *d = opendir(path);
     struct dirent *ent;
     if (d == (DIR *)0)
@@ -488,10 +516,10 @@ static int cg_list_dir(const char *path, struct StrVec *out) {
     while ((ent = readdir(d)) != (struct dirent *)0) {
         if (cg_streq(ent->d_name, ".") || cg_streq(ent->d_name, ".."))
             continue;
-        sv_push(out, ent->d_name);
+        out->push(ent->d_name);
     }
     closedir(d);
-    sv_sort(out);
+    out->sort();
     return 0;
 }
 
@@ -499,11 +527,11 @@ static int cg_cmp_be(const unsigned char *a, const unsigned char *b, size_t n);
 
 /* Recursively collects relative file paths under root (sorted), skipping any
  * directory named `.git`. */
-static void cg_walk_files_rec(const char *root, const char *rel, struct StrVec *out) {
+static void cg_walk_files_rec(const char *root, const char *rel, StrVec *out) {
     char *full = rel[0] == '\0' ? cg_strdup(root) : cg_fmt("%s/%s", root, rel);
-    struct StrVec names;
+    StrVec names;
     size_t i;
-    sv_init(&names);
+    names.init();
     if (cg_list_dir(full, &names) == 0) {
         for (i = 0; i < names.count; i++) {
             const char *name = names.items[i];
@@ -516,18 +544,18 @@ static void cg_walk_files_rec(const char *root, const char *rel, struct StrVec *
             if (cg_is_dir(child_full) && !cg_is_symlink(child_full))
                 cg_walk_files_rec(root, child_rel, out);
             else
-                sv_push(out, child_rel);
+                out->push(child_rel);
             cg_free(child_rel);
             cg_free(child_full);
         }
     }
-    sv_free(&names);
+    names.drop();
     cg_free(full);
 }
 
-static void cg_walk_files(const char *root, struct StrVec *out) {
+static void cg_walk_files(const char *root, StrVec *out) {
     cg_walk_files_rec(root, "", out);
-    sv_sort(out);
+    out->sort();
 }
 
 static char *cg_abs_path(const char *path) {

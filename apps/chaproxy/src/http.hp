@@ -3,7 +3,11 @@
  * The proxy buffers each request's head and body before contacting an
  * upstream, which makes retries safe and lets it replace chunked request
  * bodies with a Content-Length.  Responses are parsed only to learn their
- * framing and then streamed. */
+ * framing and then streamed.
+ *
+ * HttpReq and HttpResp carry their own parser and rewriter methods;
+ * HttpHeaders owns the parsed header table and ChunkDec owns the chunked
+ * transfer state machine. */
 #ifndef CHAPROXY_HTTP_HP
 #define CHAPROXY_HTTP_HP
 
@@ -24,60 +28,9 @@
 #define RF_CHUNKED 2
 #define RF_CLOSE 3
 
-typedef struct HttpHeader {
-    char *name;
-    char *value;
-} HttpHeader;
-
-typedef struct HttpReq {
-    char method[24];
-    char target[1024];
-    char path[1024];
-    char query[512];
-    char version[16];
-    char *raw;
-    size_t raw_len;
-    HttpHeader headers[HTTP_MAX_HEADERS];
-    int nheaders;
-    int has_host;
-    char host_value[256];
-    long long content_length; /* -1 when absent */
-    int chunked;
-    int keepalive;
-    int expect_continue;
-} HttpReq;
-
-typedef struct HttpResp {
-    char version[16];
-    int status;
-    char reason[128];
-    char *raw;
-    size_t raw_len;
-    HttpHeader headers[HTTP_MAX_HEADERS];
-    int nheaders;
-    int chunked;
-    long long content_length; /* -1 when absent */
-} HttpResp;
-
-typedef struct RespFraming {
-    int mode;
-    long long remaining;
-    int keepalive;
-} RespFraming;
-
-static void http_req_reset(HttpReq *r) {
-    if (r->raw)
-        cplus_free_registered(r->raw, __FILE__, __LINE__);
-    memset(r, 0, sizeof(*r));
-    r->content_length = -1;
-}
-
-static void http_resp_reset(HttpResp *r) {
-    if (r->raw)
-        cplus_free_registered(r->raw, __FILE__, __LINE__);
-    memset(r, 0, sizeof(*r));
-    r->content_length = -1;
-}
+/* ------------------------------------------------------------------ */
+/* Small pure helpers                                                  */
+/* ------------------------------------------------------------------ */
 
 static int http_hexval(int c) {
     if (c >= '0' && c <= '9')
@@ -127,83 +80,6 @@ static ssize_t http_head_end(const char *d, size_t n) {
     return -1;
 }
 
-/* Parse the header lines of a NUL-terminated raw head starting at the first
- * line after the start line.  Returns 0 or -1 (malformed header line). */
-static int http_parse_header_lines(char *p, HttpHeader *headers, int *nheaders) {
-    int count = 0;
-    while (p && *p) {
-        char *line = p;
-        char *nl = strchr(p, '\n');
-        char *colon;
-        char *name;
-        char *value;
-        size_t vlen;
-        if (nl) {
-            *nl = 0;
-            p = nl + 1;
-        } else {
-            p = nullptr;
-        }
-        {
-            size_t ll = strlen(line);
-            if (ll > 0 && line[ll - 1] == '\r')
-                line[--ll] = 0;
-            if (ll == 0)
-                break;
-        }
-        if (line[0] == ' ' || line[0] == '\t') {
-            return -1; /* obsolete line folding is rejected */
-        }
-        colon = strchr(line, ':');
-        if (!colon || colon == line)
-            return -1;
-        name = line;
-        value = colon + 1;
-        *colon = 0;
-        if (!http_is_token(name, strlen(name)))
-            return -1;
-        /* Name is NUL terminated at the colon already.  Trim the value. */
-        while (*value == ' ' || *value == '\t')
-            value++;
-        vlen = strlen(value);
-        while (vlen > 0 && (value[vlen - 1] == ' ' || value[vlen - 1] == '\t'))
-            value[--vlen] = 0;
-        {
-            size_t i;
-            for (i = 0; i < vlen; i++) {
-                unsigned char c = (unsigned char)value[i];
-                if (c < 0x20 && c != '\t')
-                    return -1;
-                if (c == 0x7f)
-                    return -1;
-            }
-        }
-        if (count >= HTTP_MAX_HEADERS)
-            return -2;
-        headers[count].name = name;
-        headers[count].value = value;
-        count++;
-    }
-    *nheaders = count;
-    return 0;
-}
-
-static const char *http_header_get(const HttpHeader *headers, int n, const char *name) {
-    int i;
-    for (i = 0; i < n; i++)
-        if (strcasecmp(headers[i].name, name) == 0)
-            return headers[i].value;
-    return nullptr;
-}
-
-static int http_header_count(const HttpHeader *headers, int n, const char *name) {
-    int i, c = 0;
-    for (i = 0; i < n; i++)
-        if (strcasecmp(headers[i].name, name) == 0)
-            c++;
-    return c;
-}
-
 /* Comma separated token search, case-insensitive. */
 static int http_header_has_token(const char *value, const char *token) {
     size_t tlen;
@@ -247,10 +123,201 @@ static int http_parse_content_length(const char *s, long long *out) {
     return 0;
 }
 
-/* Parse the request line + headers already copied into req->raw.  Returns 0
+/* ------------------------------------------------------------------ */
+/* Header table                                                        */
+/* ------------------------------------------------------------------ */
+
+class HttpHeader {
+    char *name;
+    char *value;
+
+  public:
+    HttpHeader() {
+        this->name = nullptr;
+        this->value = nullptr;
+    }
+};
+
+class HttpHeaders {
+    HttpHeader items[HTTP_MAX_HEADERS];
+    int count;
+
+  public:
+    HttpHeaders() { this->count = 0; }
+
+    void reset(void) { this->count = 0; }
+
+    int size(void) { return this->count; }
+
+    const char *name_at(int i) { return this->items[i].name; }
+
+    const char *value_at(int i) { return this->items[i].value; }
+
+    const char *get(const char *name) {
+        int i;
+        for (i = 0; i < this->count; i++)
+            if (strcasecmp(this->items[i].name, name) == 0)
+                return this->items[i].value;
+        return nullptr;
+    }
+
+    int count_named(const char *name) {
+        int i, c = 0;
+        for (i = 0; i < this->count; i++)
+            if (strcasecmp(this->items[i].name, name) == 0)
+                c++;
+        return c;
+    }
+
+    /* Parse the header lines of a NUL-terminated raw head starting at the
+     * first line after the start line.  Returns 0 or -1 (malformed header
+     * line) or -2 (too many headers). */
+    int parse_lines(char *p) {
+        int n = 0;
+        while (p && *p) {
+            char *line = p;
+            char *nl = strchr(p, '\n');
+            char *colon;
+            char *name;
+            char *value;
+            size_t vlen;
+            if (nl) {
+                *nl = 0;
+                p = nl + 1;
+            } else {
+                p = nullptr;
+            }
+            {
+                size_t ll = strlen(line);
+                if (ll > 0 && line[ll - 1] == '\r')
+                    line[--ll] = 0;
+                if (ll == 0)
+                    break;
+            }
+            if (line[0] == ' ' || line[0] == '\t') {
+                return -1; /* obsolete line folding is rejected */
+            }
+            colon = strchr(line, ':');
+            if (!colon || colon == line)
+                return -1;
+            name = line;
+            value = colon + 1;
+            *colon = 0;
+            if (!http_is_token(name, strlen(name)))
+                return -1;
+            /* Name is NUL terminated at the colon already.  Trim the value. */
+            while (*value == ' ' || *value == '\t')
+                value++;
+            vlen = strlen(value);
+            while (vlen > 0 && (value[vlen - 1] == ' ' || value[vlen - 1] == '\t'))
+                value[--vlen] = 0;
+            {
+                size_t i;
+                for (i = 0; i < vlen; i++) {
+                    unsigned char c = (unsigned char)value[i];
+                    if (c < 0x20 && c != '\t')
+                        return -1;
+                    if (c == 0x7f)
+                        return -1;
+                }
+            }
+            if (n >= HTTP_MAX_HEADERS)
+                return -2;
+            this->items[n].name = name;
+            this->items[n].value = value;
+            n++;
+        }
+        this->count = n;
+        return 0;
+    }
+};
+
+/* ------------------------------------------------------------------ */
+/* Response framing                                                    */
+/* ------------------------------------------------------------------ */
+
+class RespFraming {
+    int mode;
+    long long remaining;
+    int keepalive;
+
+  public:
+    RespFraming() {
+        this->mode = RF_NONE;
+        this->remaining = 0;
+        this->keepalive = 0;
+    }
+};
+
+/* ------------------------------------------------------------------ */
+/* Request                                                             */
+/* ------------------------------------------------------------------ */
+
+class HttpReq {
+    char method[24];
+    char target[1024];
+    char path[1024];
+    char query[512];
+    char version[16];
+    Buf raw;
+    HttpHeaders hdrs;
+    int has_host;
+    char host_value[256];
+    long long content_length; /* -1 when absent */
+    int chunked;
+    int keepalive;
+    int expect_continue;
+
+  public:
+    HttpReq() {
+        this->method[0] = 0;
+        this->target[0] = 0;
+        this->path[0] = 0;
+        this->query[0] = 0;
+        this->version[0] = 0;
+        this->has_host = 0;
+        this->host_value[0] = 0;
+        this->content_length = -1;
+        this->chunked = 0;
+        this->keepalive = 0;
+        this->expect_continue = 0;
+    }
+
+    void reset(void) {
+        this->raw.reset();
+        this->method[0] = 0;
+        this->target[0] = 0;
+        this->path[0] = 0;
+        this->query[0] = 0;
+        this->version[0] = 0;
+        this->hdrs.reset();
+        this->has_host = 0;
+        this->host_value[0] = 0;
+        this->content_length = -1;
+        this->chunked = 0;
+        this->keepalive = 0;
+        this->expect_continue = 0;
+    }
+
+    int set_raw(const char *p, size_t n) {
+        return this->raw.set_n(p, n);
+    }
+
+    int header_count(const char *name) { return this->hdrs.count_named(name); }
+
+    const char *header(const char *name) { return this->hdrs.get(name); }
+
+    int method_is(const char *m) { return strcmp(this->method, m) == 0; }
+
+    int parse_head(int *err_status);
+    int build_upstream(Buf *out, const Buf *body, const char *client_ip, int preserve_host,
+                       const char *upstream_label, int keepalive_upstream);
+};
+
+/* Parse the request line + headers already copied into this->raw.  Returns 0
  * or -1 with *err_status set to the HTTP status to reply with. */
-static int http_parse_req_head(HttpReq *req, int *err_status) {
-    char *line = req->raw;
+int HttpReq::parse_head(int *err_status) {
+    char *line = this->raw.data;
     char *nl;
     char *sp1;
     char *sp2;
@@ -282,11 +349,11 @@ static int http_parse_req_head(HttpReq *req, int *err_status) {
     *sp1 = 0;
     *sp2 = 0;
     mlen = strlen(line);
-    if (mlen == 0 || mlen >= sizeof(req->method))
+    if (mlen == 0 || mlen >= sizeof(this->method))
         return -1;
     if (!http_is_token(line, mlen))
         return -1;
-    cp_copy(req->method, sizeof(req->method), line);
+    cp_copy(this->method, sizeof(this->method), line);
     {
         const char *ver = sp2 + 1;
         size_t vlen = strlen(ver);
@@ -295,11 +362,11 @@ static int http_parse_req_head(HttpReq *req, int *err_status) {
             return -1;
         }
         if (ver[5] == '1' && ver[7] == '1') {
-            cp_copy(req->version, sizeof(req->version), "HTTP/1.1");
-            req->keepalive = 1;
+            cp_copy(this->version, sizeof(this->version), "HTTP/1.1");
+            this->keepalive = 1;
         } else if (ver[5] == '1' && ver[7] == '0') {
-            cp_copy(req->version, sizeof(req->version), "HTTP/1.0");
-            req->keepalive = 0;
+            cp_copy(this->version, sizeof(this->version), "HTTP/1.0");
+            this->keepalive = 0;
         } else if (ver[5] == '2' || ver[5] == '3' || ver[5] == '0' || ver[5] == '9') {
             *err_status = 505;
             return -1;
@@ -313,8 +380,8 @@ static int http_parse_req_head(HttpReq *req, int *err_status) {
         const char *t = sp1 + 1;
         size_t tlen = strlen(t);
         const char *path_start = t;
-        if (tlen == 0 || tlen >= sizeof(req->target)) {
-            *err_status = tlen >= sizeof(req->target) ? 414 : 400;
+        if (tlen == 0 || tlen >= sizeof(this->target)) {
+            *err_status = tlen >= sizeof(this->target) ? 414 : 400;
             return -1;
         }
         {
@@ -339,25 +406,25 @@ static int http_parse_req_head(HttpReq *req, int *err_status) {
         } else {
             return -1;
         }
-        cp_copy(req->target, sizeof(req->target), path_start);
+        cp_copy(this->target, sizeof(this->target), path_start);
         {
-            const char *q = strchr(req->target, '?');
+            const char *q = strchr(this->target, '?');
             if (q) {
-                size_t plen = (size_t)(q - req->target);
-                if (plen >= sizeof(req->path))
-                    plen = sizeof(req->path) - 1;
-                memcpy(req->path, req->target, plen);
-                req->path[plen] = 0;
-                cp_copy(req->query, sizeof(req->query), q + 1);
+                size_t plen = (size_t)(q - this->target);
+                if (plen >= sizeof(this->path))
+                    plen = sizeof(this->path) - 1;
+                memcpy(this->path, this->target, plen);
+                this->path[plen] = 0;
+                cp_copy(this->query, sizeof(this->query), q + 1);
             } else {
-                cp_copy(req->path, sizeof(req->path), req->target);
+                cp_copy(this->path, sizeof(this->path), this->target);
             }
         }
-        if (req->path[0] == 0)
-            cp_copy(req->path, sizeof(req->path), "/");
+        if (this->path[0] == 0)
+            cp_copy(this->path, sizeof(this->path), "/");
     }
 
-    rc = http_parse_header_lines(rest, req->headers, &req->nheaders);
+    rc = this->hdrs.parse_lines(rest);
     if (rc == -2) {
         *err_status = 431;
         return -1;
@@ -366,31 +433,31 @@ static int http_parse_req_head(HttpReq *req, int *err_status) {
         return -1;
 
     {
-        int host_count = http_header_count(req->headers, req->nheaders, "Host");
-        const char *host = http_header_get(req->headers, req->nheaders, "Host");
-        const char *cl = http_header_get(req->headers, req->nheaders, "Content-Length");
-        int cl_count = http_header_count(req->headers, req->nheaders, "Content-Length");
-        const char *te = http_header_get(req->headers, req->nheaders, "Transfer-Encoding");
-        const char *conn = http_header_get(req->headers, req->nheaders, "Connection");
-        const char *expect = http_header_get(req->headers, req->nheaders, "Expect");
+        int host_count = this->hdrs.count_named("Host");
+        const char *host = this->hdrs.get("Host");
+        const char *cl = this->hdrs.get("Content-Length");
+        int cl_count = this->hdrs.count_named("Content-Length");
+        const char *te = this->hdrs.get("Transfer-Encoding");
+        const char *conn = this->hdrs.get("Connection");
+        const char *expect = this->hdrs.get("Expect");
 
         if (host_count > 1)
             return -1;
-        req->has_host = host_count == 1 && host && host[0];
-        if (req->has_host)
-            cp_copy(req->host_value, sizeof(req->host_value), host);
-        if (strcmp(req->version, "HTTP/1.1") == 0 && !req->has_host) {
+        this->has_host = host_count == 1 && host && host[0];
+        if (this->has_host)
+            cp_copy(this->host_value, sizeof(this->host_value), host);
+        if (strcmp(this->version, "HTTP/1.1") == 0 && !this->has_host) {
             *err_status = 400;
             return -1;
         }
         if (cl_count > 1)
             return -1;
         if (cl) {
-            if (http_parse_content_length(cl, &req->content_length) != 0)
+            if (http_parse_content_length(cl, &this->content_length) != 0)
                 return -1;
         }
         if (te && te[0]) {
-            if (req->content_length >= 0)
+            if (this->content_length >= 0)
                 return -1;
             if (!http_header_has_token(te, "chunked")) {
                 *err_status = 501;
@@ -401,23 +468,69 @@ static int http_parse_req_head(HttpReq *req, int *err_status) {
                 *err_status = 501;
                 return -1;
             }
-            req->chunked = 1;
-            req->content_length = -1;
+            this->chunked = 1;
+            this->content_length = -1;
         }
         if (http_header_has_token(conn, "close"))
-            req->keepalive = 0;
+            this->keepalive = 0;
         else if (http_header_has_token(conn, "keep-alive"))
-            req->keepalive = 1;
+            this->keepalive = 1;
         if (expect && http_header_has_token(expect, "100-continue"))
-            req->expect_continue = 1;
+            this->expect_continue = 1;
     }
     *err_status = 200;
     return 0;
 }
 
-/* Parse a copied response head in resp->raw.  Returns 0 or -1 (bad gateway). */
-static int http_parse_resp_head(HttpResp *resp) {
-    char *line = resp->raw;
+/* ------------------------------------------------------------------ */
+/* Response                                                            */
+/* ------------------------------------------------------------------ */
+
+class HttpResp {
+    char version[16];
+    int status;
+    char reason[128];
+    Buf raw;
+    HttpHeaders hdrs;
+    int chunked;
+    long long content_length; /* -1 when absent */
+
+  public:
+    HttpResp() {
+        this->version[0] = 0;
+        this->status = 0;
+        this->reason[0] = 0;
+        this->chunked = 0;
+        this->content_length = -1;
+    }
+
+    void reset(void) {
+        this->raw.reset();
+        this->version[0] = 0;
+        this->status = 0;
+        this->reason[0] = 0;
+        this->hdrs.reset();
+        this->chunked = 0;
+        this->content_length = -1;
+    }
+
+    int set_raw(const char *p, size_t n) {
+        return this->raw.set_n(p, n);
+    }
+
+    int header_count(const char *name) { return this->hdrs.count_named(name); }
+
+    const char *header(const char *name) { return this->hdrs.get(name); }
+
+    int parse_head(void);
+    int build_client_head(Buf *out, const char *method, int client_keepalive,
+                          int keepalive_enabled, int idle_timeout_ms,
+                          const char *upstream_label, int attempts, RespFraming *fr);
+};
+
+/* Parse a copied response head in this->raw.  Returns 0 or -1 (bad gateway). */
+int HttpResp::parse_head(void) {
+    char *line = this->raw.data;
     char *nl;
     char *rest;
     char *sp1;
@@ -442,10 +555,10 @@ static int http_parse_resp_head(HttpResp *resp) {
         return -1;
     {
         size_t vlen = (size_t)(sp1 - line);
-        if (vlen >= sizeof(resp->version))
+        if (vlen >= sizeof(this->version))
             return -1;
-        memcpy(resp->version, line, vlen);
-        resp->version[vlen] = 0;
+        memcpy(this->version, line, vlen);
+        this->version[vlen] = 0;
     }
     while (*sp1 == ' ')
         sp1++;
@@ -454,28 +567,28 @@ static int http_parse_resp_head(HttpResp *resp) {
         return -1;
     if (sp1[3] != ' ' && sp1[3] != 0)
         return -1;
-    resp->status = (sp1[0] - '0') * 100 + (sp1[1] - '0') * 10 + (sp1[2] - '0');
+    this->status = (sp1[0] - '0') * 100 + (sp1[1] - '0') * 10 + (sp1[2] - '0');
     sp2 = sp1 + 3;
     while (*sp2 == ' ')
         sp2++;
-    cp_copy(resp->reason, sizeof(resp->reason), sp2);
-    rc = http_parse_header_lines(rest, resp->headers, &resp->nheaders);
+    cp_copy(this->reason, sizeof(this->reason), sp2);
+    rc = this->hdrs.parse_lines(rest);
     if (rc == -2)
         return -1;
     if (rc != 0)
         return -1;
     {
-        const char *cl = http_header_get(resp->headers, resp->nheaders, "Content-Length");
-        const char *te = http_header_get(resp->headers, resp->nheaders, "Transfer-Encoding");
-        int cl_count = http_header_count(resp->headers, resp->nheaders, "Content-Length");
+        const char *cl = this->hdrs.get("Content-Length");
+        const char *te = this->hdrs.get("Transfer-Encoding");
+        int cl_count = this->hdrs.count_named("Content-Length");
         if (cl_count > 1)
             return -1;
         if (te && http_header_has_token(te, "chunked"))
-            resp->chunked = 1;
+            this->chunked = 1;
         if (cl) {
-            if (resp->chunked)
+            if (this->chunked)
                 return -1;
-            if (http_parse_content_length(cl, &resp->content_length) != 0)
+            if (http_parse_content_length(cl, &this->content_length) != 0)
                 return -1;
         }
     }
@@ -486,50 +599,60 @@ static int http_parse_resp_head(HttpResp *resp) {
 /* Chunked transfer decoding / scanning                                */
 /* ------------------------------------------------------------------ */
 
-typedef struct ChunkDec {
+class ChunkDec {
     int state; /* 0 size line, 1 data, 2 data CRLF, 3 trailers, 4 done */
     unsigned long long remaining;
     char line[264];
     int line_len;
-} ChunkDec;
 
-static void chunk_dec_init(ChunkDec *d) {
-    d->state = 0;
-    d->remaining = 0;
-    d->line_len = 0;
-}
+  public:
+    ChunkDec() {
+        this->state = 0;
+        this->remaining = 0;
+        this->line_len = 0;
+    }
 
-/* Decode chunked encoding from `in`.  Decoded bytes are appended to `out` when
- * it is non-NULL (max_out caps the total, -1 = unlimited; exceeding it fails
- * with 413).  *consumed reports how many input bytes were used.  Returns 1
- * when the terminating zero chunk and trailers were consumed, 0 when more
- * input is needed, -1 on a protocol error (*err_status set). */
-static int chunk_decode(ChunkDec *d, const char *in, size_t in_len, size_t *consumed,
-                        Buf *out, long long max_out, int *err_status) {
+    void init(void) {
+        this->state = 0;
+        this->remaining = 0;
+        this->line_len = 0;
+    }
+
+    /* Decode chunked encoding from `in`.  Decoded bytes are appended to `out`
+     * when it is non-NULL (max_out caps the total, -1 = unlimited; exceeding
+     * it fails with 413).  `consumed` reports how many input bytes were used.
+     * Returns 1 when the terminating zero chunk and trailers were consumed, 0
+     * when more input is needed, -1 on a protocol error (*err_status set). */
+    int decode(const char *in, size_t in_len, size_t *consumed, Buf *out, long long max_out,
+               int *err_status);
+};
+
+int ChunkDec::decode(const char *in, size_t in_len, size_t *consumed, Buf *out,
+                     long long max_out, int *err_status) {
     size_t i = 0;
     for (;;) {
-        if (d->state == 4)
+        if (this->state == 4)
             break;
-        if (d->state == 0 || d->state == 3) {
+        if (this->state == 0 || this->state == 3) {
             char ch;
             if (i >= in_len)
                 break;
             ch = in[i++];
             if (ch == '\n') {
-                int ll = d->line_len;
-                if (ll > 0 && d->line[ll - 1] == '\r')
+                int ll = this->line_len;
+                if (ll > 0 && this->line[ll - 1] == '\r')
                     ll--;
-                d->line[ll] = 0;
-                d->line_len = 0;
-                if (d->state == 3) {
+                this->line[ll] = 0;
+                this->line_len = 0;
+                if (this->state == 3) {
                     if (ll == 0)
-                        d->state = 4;
+                        this->state = 4;
                 } else {
                     unsigned long long sz = 0;
                     int digits = 0;
                     int k;
                     for (k = 0; k < ll; k++) {
-                        char c = d->line[k];
+                        char c = this->line[k];
                         int v;
                         if (c == ';' || c == ' ' || c == '\t')
                             break;
@@ -550,45 +673,46 @@ static int chunk_decode(ChunkDec *d, const char *in, size_t in_len, size_t *cons
                         return -1;
                     }
                     if (sz == 0) {
-                        d->state = 3;
+                        this->state = 3;
                     } else {
-                        d->remaining = sz;
-                        d->state = 1;
+                        this->remaining = sz;
+                        this->state = 1;
                     }
                 }
             } else {
-                if (d->line_len >= (int)sizeof(d->line) - 2) {
+                if (this->line_len >= (int)sizeof(this->line) - 2) {
                     *err_status = 400;
                     return -1;
                 }
-                d->line[d->line_len++] = ch;
+                this->line[this->line_len++] = ch;
             }
             continue;
         }
-        if (d->state == 1) {
+        if (this->state == 1) {
             size_t avail;
             size_t take;
             if (i >= in_len)
                 break;
             avail = in_len - i;
-            take = (unsigned long long)avail < d->remaining ? avail : (size_t)d->remaining;
+            take = (unsigned long long)avail < this->remaining ? avail
+                                                               : (size_t)this->remaining;
             if (out) {
                 if (max_out >= 0 && (long long)out->len + (long long)take > max_out) {
                     *err_status = 413;
                     return -1;
                 }
-                if (buf_append(out, in + i, take) != 0) {
+                if (out->append(in + i, take) != 0) {
                     *err_status = 500;
                     return -1;
                 }
             }
             i += take;
-            d->remaining -= take;
-            if (d->remaining == 0)
-                d->state = 2;
+            this->remaining -= take;
+            if (this->remaining == 0)
+                this->state = 2;
             continue;
         }
-        if (d->state == 2) {
+        if (this->state == 2) {
             if (i >= in_len)
                 break;
             if (in[i] == '\r') {
@@ -605,13 +729,13 @@ static int chunk_decode(ChunkDec *d, const char *in, size_t in_len, size_t *cons
                 *err_status = 400;
                 return -1;
             }
-            d->state = 0;
+            this->state = 0;
             continue;
         }
         break;
     }
     *consumed = i;
-    return d->state == 4 ? 1 : 0;
+    return this->state == 4 ? 1 : 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -674,85 +798,84 @@ static int http_header_is_hop(const char *name, int for_request) {
 /* Build the request sent upstream: hop-by-hop headers removed, a single
  * Content-Length for the buffered body, forwarding headers added and
  * `Connection: close` so every attempt uses a fresh connection. */
-static int http_build_upstream_request(Buf *out, const HttpReq *req, const Buf *body,
-                                       const char *client_ip, int preserve_host,
-                                       const char *upstream_label, int keepalive_upstream) {
+int HttpReq::build_upstream(Buf *out, const Buf *body, const char *client_ip,
+                            int preserve_host, const char *upstream_label,
+                            int keepalive_upstream) {
     int i;
     int have_xff = 0;
-    int have_body = (body && body->len > 0) || req->content_length >= 0 || req->chunked ||
-                    strcmp(req->method, "POST") == 0 || strcmp(req->method, "PUT") == 0 ||
-                    strcmp(req->method, "PATCH") == 0;
-    buf_reset(out);
-    if (buf_printf(out, "%s %s HTTP/1.1\r\n", req->method, req->target) < 0)
+    int have_body = (body && body->len > 0) || this->content_length >= 0 || this->chunked ||
+                    strcmp(this->method, "POST") == 0 || strcmp(this->method, "PUT") == 0 ||
+                    strcmp(this->method, "PATCH") == 0;
+    out->reset();
+    if (out->printfmt("%s %s HTTP/1.1\r\n", this->method, this->target) < 0)
         return -1;
-    if (!req->has_host || !preserve_host) {
-        if (buf_printf(out, "Host: %s\r\n", upstream_label) < 0)
+    if (!this->has_host || !preserve_host) {
+        if (out->printfmt("Host: %s\r\n", upstream_label) < 0)
             return -1;
     }
-    for (i = 0; i < req->nheaders; i++) {
-        const char *n = req->headers[i].name;
-        const char *v = req->headers[i].value;
+    for (i = 0; i < this->hdrs.size(); i++) {
+        const char *n = this->hdrs.name_at(i);
+        const char *v = this->hdrs.value_at(i);
         if (http_header_is_hop(n, 1))
             continue;
         if (strcasecmp(n, "Host") == 0) {
-            if (preserve_host && buf_printf(out, "Host: %s\r\n", v) < 0)
+            if (preserve_host && out->printfmt("Host: %s\r\n", v) < 0)
                 return -1;
             continue;
         }
         if (strcasecmp(n, "X-Forwarded-For") == 0) {
-            if (!have_xff && buf_printf(out, "X-Forwarded-For: %s%s%s\r\n", v,
-                                        client_ip && client_ip[0] ? ", " : "",
-                                        client_ip ? client_ip : "") < 0)
+            if (!have_xff && out->printfmt("X-Forwarded-For: %s%s%s\r\n", v,
+                                           client_ip && client_ip[0] ? ", " : "",
+                                           client_ip ? client_ip : "") < 0)
                 return -1;
             have_xff = 1;
             continue;
         }
         if (strcasecmp(n, "Via") == 0)
             continue;
-        if (buf_printf(out, "%s: %s\r\n", n, v) < 0)
+        if (out->printfmt("%s: %s\r\n", n, v) < 0)
             return -1;
     }
     if (!have_xff && client_ip && client_ip[0]) {
-        if (buf_printf(out, "X-Forwarded-For: %s\r\n", client_ip) < 0)
+        if (out->printfmt("X-Forwarded-For: %s\r\n", client_ip) < 0)
             return -1;
     }
-    if (req->has_host && buf_printf(out, "X-Forwarded-Host: %s\r\n", req->host_value) < 0)
+    if (this->has_host && out->printfmt("X-Forwarded-Host: %s\r\n", this->host_value) < 0)
         return -1;
-    if (buf_append_str(out, "X-Forwarded-Proto: http\r\n") < 0)
+    if (out->append_str("X-Forwarded-Proto: http\r\n") < 0)
         return -1;
-    if (buf_append_str(out, "Via: 1.1 chaproxy\r\n") < 0)
+    if (out->append_str("Via: 1.1 chaproxy\r\n") < 0)
         return -1;
-    if (have_body && buf_printf(out, "Content-Length: %llu\r\n",
-                                (unsigned long long)(body ? body->len : 0)) < 0)
+    if (have_body && out->printfmt("Content-Length: %llu\r\n",
+                                   (unsigned long long)(body ? body->len : 0)) < 0)
         return -1;
-    if (buf_append_str(out, keepalive_upstream ? "Connection: keep-alive\r\n\r\n"
-                                                : "Connection: close\r\n\r\n") < 0)
+    if (out->append_str(keepalive_upstream ? "Connection: keep-alive\r\n\r\n"
+                                           : "Connection: close\r\n\r\n") < 0)
         return -1;
-    if (body && body->len > 0 && buf_append(out, body->data, body->len) < 0)
+    if (body && body->len > 0 && out->append(body->data, body->len) < 0)
         return -1;
     return 0;
 }
 
 /* Build the response head sent to the client from the upstream response.
  * Returns 0 and fills `fr`, or -1 on allocation failure. */
-static int http_build_client_response_head(Buf *out, const HttpResp *resp, const char *method,
-                                           int client_keepalive, int keepalive_enabled,
-                                           int idle_timeout_ms, const char *upstream_label,
-                                           int attempts, RespFraming *fr) {
+int HttpResp::build_client_head(Buf *out, const char *method, int client_keepalive,
+                                int keepalive_enabled, int idle_timeout_ms,
+                                const char *upstream_label, int attempts, RespFraming *fr) {
     int i;
     int keep;
-    const char *reason = resp->reason[0] ? resp->reason : http_reason(resp->status);
+    const char *reason = this->reason[0] ? this->reason : http_reason(this->status);
 
     fr->mode = RF_CLOSE;
     fr->remaining = 0;
-    if (strcmp(method, "HEAD") == 0 || (resp->status >= 100 && resp->status < 200) ||
-        resp->status == 204 || resp->status == 304) {
+    if (strcmp(method, "HEAD") == 0 || (this->status >= 100 && this->status < 200) ||
+        this->status == 204 || this->status == 304) {
         fr->mode = RF_NONE;
-    } else if (resp->chunked) {
+    } else if (this->chunked) {
         fr->mode = RF_CHUNKED;
-    } else if (resp->content_length >= 0) {
+    } else if (this->content_length >= 0) {
         fr->mode = RF_LENGTH;
-        fr->remaining = resp->content_length;
+        fr->remaining = this->content_length;
     } else {
         fr->mode = RF_CLOSE;
     }
@@ -761,34 +884,34 @@ static int http_build_client_response_head(Buf *out, const HttpResp *resp, const
     keep = client_keepalive && keepalive_enabled && fr->mode != RF_CLOSE;
     fr->keepalive = keep;
 
-    buf_reset(out);
-    if (buf_printf(out, "HTTP/1.1 %d %s\r\n", resp->status, reason) < 0)
+    out->reset();
+    if (out->printfmt("HTTP/1.1 %d %s\r\n", this->status, reason) < 0)
         return -1;
-    for (i = 0; i < resp->nheaders; i++) {
-        const char *n = resp->headers[i].name;
-        const char *v = resp->headers[i].value;
+    for (i = 0; i < this->hdrs.size(); i++) {
+        const char *n = this->hdrs.name_at(i);
+        const char *v = this->hdrs.value_at(i);
         if (http_header_is_hop(n, 0))
             continue;
-        if (buf_printf(out, "%s: %s\r\n", n, v) < 0)
+        if (out->printfmt("%s: %s\r\n", n, v) < 0)
             return -1;
     }
-    if (buf_printf(out, "X-Chaproxy-Upstream: %s\r\n", upstream_label) < 0)
+    if (out->printfmt("X-Chaproxy-Upstream: %s\r\n", upstream_label) < 0)
         return -1;
-    if (buf_printf(out, "X-Chaproxy-Attempts: %d\r\n", attempts) < 0)
+    if (out->printfmt("X-Chaproxy-Attempts: %d\r\n", attempts) < 0)
         return -1;
-    if (buf_append_str(out, "Via: 1.1 chaproxy\r\n") < 0)
+    if (out->append_str("Via: 1.1 chaproxy\r\n") < 0)
         return -1;
     if (keep) {
-        if (buf_append_str(out, "Connection: keep-alive\r\n") < 0)
+        if (out->append_str("Connection: keep-alive\r\n") < 0)
             return -1;
         if (idle_timeout_ms > 0 &&
-            buf_printf(out, "Keep-Alive: timeout=%d\r\n", (idle_timeout_ms + 999) / 1000) < 0)
+            out->printfmt("Keep-Alive: timeout=%d\r\n", (idle_timeout_ms + 999) / 1000) < 0)
             return -1;
     } else {
-        if (buf_append_str(out, "Connection: close\r\n") < 0)
+        if (out->append_str("Connection: close\r\n") < 0)
             return -1;
     }
-    if (buf_append_str(out, "\r\n") < 0)
+    if (out->append_str("\r\n") < 0)
         return -1;
     return 0;
 }

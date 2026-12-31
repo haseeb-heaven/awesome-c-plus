@@ -173,14 +173,14 @@ static void sb_put_clipped(SB *b, const char *text, int width) {
         if (*p == '\t') {
             int pad = 4 - (col % 4);
             while (pad-- > 0 && col < width) {
-                sb_putc(b, ' ');
+                b->putc(' ');
                 col++;
             }
             p++;
             continue;
         }
         if (*p < 0x20u || *p == 0x7fu) {
-            sb_putc(b, ' ');
+            b->putc(' ');
             col++;
             p++;
             continue;
@@ -189,7 +189,7 @@ static void sb_put_clipped(SB *b, const char *text, int width) {
             int n = utf8_len(*p);
             int k;
             for (k = 0; k < n && p[k] != '\0'; k++)
-                sb_putc(b, (char)p[k]);
+                b->putc((char)p[k]);
             p += n;
             col++;
         }
@@ -217,13 +217,13 @@ static int text_cells(const char *text) {
 static void res_init(CmdResult *r) {
     memset(r, 0, sizeof(*r));
     r->ok = 1;
-    sb_init(&r->text);
-    sb_init(&r->output);
+    r->text.init();
+    r->output.init();
 }
 
 static void res_free(CmdResult *r) {
-    sb_free(&r->text);
-    sb_free(&r->output);
+    r->text.drop();
+    r->output.drop();
     if (r->data != (JVal *)0)
         jfree(r->data);
     r->data = (JVal *)0;
@@ -396,33 +396,33 @@ static void app_stop_line(App *a, SB *b) {
     const char *base = base_name(a->cur_file);
     if (strcmp(a->state, "stopped") == 0) {
         if (a->cur_file[0] != '\0' && a->cur_line > 0)
-            sb_printf(b, "Stopped at %s:%d in %s", base, a->cur_line, a->cur_func);
+            b->printf("Stopped at %s:%d in %s", base, a->cur_line, a->cur_func);
         else if (a->cur_file[0] != '\0')
-            sb_printf(b, "Stopped in %s", a->cur_func);
+            b->printf("Stopped in %s", a->cur_func);
         else
-            sb_printf(b, "Stopped in %s (pc %s)", a->cur_func, a->cur_pc);
+            b->printf("Stopped in %s (pc %s)", a->cur_func, a->cur_pc);
         if (strcmp(a->reason, "breakpoint") == 0) {
             if (a->bp_id > 0)
-                sb_printf(b, " (breakpoint %d)", a->bp_id);
+                b->printf(" (breakpoint %d)", a->bp_id);
             else
-                sb_puts(b, " (breakpoint)");
+                b->puts(" (breakpoint)");
         } else if (strcmp(a->reason, "watchpoint") == 0) {
-            sb_puts(b, " (watchpoint)");
+            b->puts(" (watchpoint)");
         } else if (strcmp(a->reason, "step") == 0) {
-            sb_puts(b, " (step)");
+            b->puts(" (step)");
         } else if (strcmp(a->reason, "signal") == 0) {
-            sb_puts(b, " (signal)");
+            b->puts(" (signal)");
         } else if (strcmp(a->reason, "exception") == 0) {
-            sb_puts(b, " (exception)");
+            b->puts(" (exception)");
         } else {
-            sb_printf(b, " (%s)", a->reason);
+            b->printf(" (%s)", a->reason);
         }
     } else if (strcmp(a->state, "exited") == 0) {
-        sb_printf(b, "Program exited with code %d", a->proc_exit);
+        b->printf("Program exited with code %d", a->proc_exit);
     } else if (strcmp(a->state, "crashed") == 0) {
-        sb_puts(b, "Program crashed (signal)");
+        b->puts("Program crashed (signal)");
     } else {
-        sb_puts(b, "No process running.");
+        b->puts("No process running.");
     }
 }
 
@@ -430,19 +430,19 @@ static void app_stop_line(App *a, SB *b) {
 static void app_state_short(App *a, SB *b) {
     if (strcmp(a->state, "stopped") == 0) {
         if (a->cur_file[0] != '\0' && a->cur_line > 0)
-            sb_printf(b, "stopped at %s:%d in %s", base_name(a->cur_file), a->cur_line, a->cur_func);
+            b->printf("stopped at %s:%d in %s", base_name(a->cur_file), a->cur_line, a->cur_func);
         else
-            sb_printf(b, "stopped in %s", a->cur_func);
+            b->printf("stopped in %s", a->cur_func);
         if (strcmp(a->reason, "breakpoint") == 0)
-            sb_printf(b, " [breakpoint %d]", a->bp_id);
+            b->printf(" [breakpoint %d]", a->bp_id);
         else
-            sb_printf(b, " [%s]", a->reason);
+            b->printf(" [%s]", a->reason);
     } else if (strcmp(a->state, "exited") == 0) {
-        sb_printf(b, "exited with code %d", a->proc_exit);
+        b->printf("exited with code %d", a->proc_exit);
     } else if (strcmp(a->state, "crashed") == 0) {
-        sb_puts(b, "crashed");
+        b->puts("crashed");
     } else {
-        sb_puts(b, "not started");
+        b->puts("not started");
     }
 }
 
@@ -451,8 +451,8 @@ static void app_state_short(App *a, SB *b) {
 static int app_exchange_impl(App *a, SB *req, CmdResult *r) {
     JVal *resp = (JVal *)0;
     char err[512];
-    sb_putc(req, '}');
-    if (backend_send(&a->be, sb_cstr(req), &resp, a->timeout_ms, err, sizeof(err)) != 0) {
+    req->putc('}');
+    if (backend_send(&a->be, req->cstr(), &resp, a->timeout_ms, err, sizeof(err)) != 0) {
         res_fail(r, "%s", err);
         return -1;
     }
@@ -537,15 +537,15 @@ static int app_refresh_bps(App *a, CmdResult *r) {
     CmdResult tmp;
     (void)r;
     res_init(&tmp);
-    sb_init(&req);
+    req.init();
     backend_request(&a->be, &req, "breakpoints");
     if (app_exchange(a, &req, &data, &tmp) != 0) {
-        sb_free(&req);
+        req.drop();
         res_free(&tmp);
         return -1;
     }
     app_parse_bps(a, jget(data, "breakpoints"));
-    sb_free(&req);
+    req.drop();
     res_free(&tmp);
     return 0;
 }
@@ -615,7 +615,7 @@ static int argv_split(const char *text, char ***out_argv) {
             p++;
         if (*p == '\0')
             break;
-        sb_init(&item);
+        item.init();
         while (*p != '\0' && (quote || (*p != ' ' && *p != '\t'))) {
             if (*p == '"') {
                 quote = !quote;
@@ -624,17 +624,17 @@ static int argv_split(const char *text, char ***out_argv) {
             }
             if (*p == '\\' && p[1] != '\0') {
                 p++;
-                sb_putc(&item, *p++);
+                item.putc(*p++);
                 continue;
             }
-            sb_putc(&item, *p++);
+            item.putc(*p++);
         }
         if (n >= cap) {
             char **grown;
             cap *= 2;
             grown = (char **)stdlib_realloc(argv, sizeof(char *) * (size_t)cap);
             if (grown == (char **)0) {
-                sb_free(&item);
+                item.drop();
                 break;
             }
             argv = grown;
@@ -642,6 +642,9 @@ static int argv_split(const char *text, char ***out_argv) {
         argv[n++] = item.p != (char *)0 ? item.p : (char *)stdlib_alloc(1);
         if (argv[n - 1] != (char *)0 && item.p == (char *)0)
             argv[n - 1][0] = '\0';
+        item.p = (char *)0;
+        item.len = 0;
+        item.cap = 0;
     }
     *out_argv = argv;
     return n;
@@ -666,22 +669,22 @@ static void format_hexdump(SB *out, const char *addr_str, const unsigned char *b
     for (row = 0; row < len; row += 16) {
         int i;
         int n = len - row < 16 ? len - row : 16;
-        sb_printf(out, "0x%llx: ", base + (unsigned long long)row);
+        out->printf("0x%llx: ", base + (unsigned long long)row);
         for (i = 0; i < 16; i++) {
             if (i < n)
-                sb_printf(out, "%02x ", bytes[row + i]);
+                out->printf("%02x ", bytes[row + i]);
             else
-                sb_puts(out, "   ");
+                out->puts("   ");
             if (i == 7)
-                sb_putc(out, ' ');
+                out->putc(' ');
         }
-        sb_putc(out, ' ');
-        sb_putc(out, '|');
+        out->putc(' ');
+        out->putc('|');
         for (i = 0; i < n; i++) {
             unsigned char c = bytes[row + i];
-            sb_putc(out, (c >= 0x20u && c < 0x7fu) ? (char)c : '.');
+            out->putc((c >= 0x20u && c < 0x7fu) ? (char)c : '.');
         }
-        sb_puts(out, "|\n");
+        out->puts("|\n");
     }
 }
 
@@ -711,33 +714,32 @@ static void format_variable(SB *out, JVal *v) {
     const char *value = jstr(jget(v, "value"), "");
     const char *summary = jstr(jget(v, "summary"), "");
     const char *type = jstr(jget(v, "type"), "");
-    sb_printf(out, "%s = ", jstr(jget(v, "name"), "?"));
+    out->printf("%s = ", jstr(jget(v, "name"), "?"));
     if (value[0] != '\0' || summary[0] == '\0')
-        sb_puts(out, value);
+        out->puts(value);
     if (summary[0] != '\0') {
         if (value[0] != '\0' && strcmp(value, summary) != 0)
-            sb_putc(out, ' ');
-        sb_puts(out, summary);
+            out->putc(' ');
+        out->puts(summary);
     }
     if (type[0] != '\0')
-        sb_printf(out, " (%s)", type);
-    sb_putc(out, '\n');
+        out->printf(" (%s)", type);
+    out->putc('\n');
 }
 
 static void format_breakpoint_line(SB *out, BpInfo *bp) {
     if (bp->loc_count > 0 && bp->line > 0) {
         if (bp->func[0] != '\0')
-            sb_printf(out, "%s:%d in %s", base_name(bp->file), bp->line, bp->func);
+            out->printf("%s:%d in %s", base_name(bp->file), bp->line, bp->func);
         else
-            sb_printf(out, "%s:%d", base_name(bp->file), bp->line);
+            out->printf("%s:%d", base_name(bp->file), bp->line);
     } else {
-        sb_puts(out, "(pending)");
+        out->puts("(pending)");
     }
 }
 
 static void help_text(SB *out) {
-    sb_puts(out,
-        "Commands:\n"
+    out->puts("Commands:\n"
         "  break <func|file:line|*addr>    set a breakpoint (alias b)\n"
         "  tbreak <spec>                   one-shot breakpoint\n"
         "  delete <id> | delete all        remove breakpoint(s) (alias d)\n"
@@ -779,16 +781,16 @@ static void cmd_break(App *a, const char *rest, int one_shot, CmdResult *r) {
         res_fail(r, "usage: %s <function|file:line|*address>", one_shot ? "tbreak" : "break");
         return;
     }
-    sb_init(&req);
+    req.init();
     backend_request(&a->be, &req, "break");
-    sb_puts(&req, ",\"target\":");
-    sb_json_str(&req, rest);
-    sb_printf(&req, ",\"one_shot\":%s", one_shot ? "true" : "false");
+    req.puts(",\"target\":");
+    req.json_str(rest);
+    req.printf(",\"one_shot\":%s", one_shot ? "true" : "false");
     if (app_exchange(a, &req, &data, r) != 0) {
-        sb_free(&req);
+        req.drop();
         return;
     }
-    sb_free(&req);
+    req.drop();
     r->data = data;
     memset(&info, 0, sizeof(info));
     info.id = jint(jget(data, "id"), 0);
@@ -804,15 +806,15 @@ static void cmd_break(App *a, const char *rest, int one_shot, CmdResult *r) {
     }
     if (info.loc_count > 0 && info.line > 0) {
         if (info.loc_count > 1)
-            sb_printf(&r->text, "Breakpoint %d at %s:%d in %s (%d locations)%s\n", info.id,
+            r->text.printf("Breakpoint %d at %s:%d in %s (%d locations)%s\n", info.id,
                       base_name(info.file), info.line, info.func, info.loc_count,
                       info.one_shot ? " [one-shot]" : "");
         else
-            sb_printf(&r->text, "Breakpoint %d at %s:%d in %s%s\n", info.id,
+            r->text.printf("Breakpoint %d at %s:%d in %s%s\n", info.id,
                       base_name(info.file), info.line, info.func,
                       info.one_shot ? " [one-shot]" : "");
     } else {
-        sb_printf(&r->text, "Breakpoint %d is pending (no code location resolved yet)\n", info.id);
+        r->text.printf("Breakpoint %d is pending (no code location resolved yet)\n", info.id);
     }
     (void)app_refresh_bps(a, r);
 }
@@ -828,27 +830,27 @@ static void cmd_delete(App *a, const char *rest, CmdResult *r) {
         res_fail(r, "usage: delete <id>|all");
         return;
     }
-    sb_init(&req);
+    req.init();
     backend_request(&a->be, &req, "delete");
     if (strcmp(tmp, "all") == 0) {
-        sb_puts(&req, ",\"all\":true");
+        req.puts(",\"all\":true");
     } else if (parse_int_strict(tmp, &id) == 0 && id > 0) {
-        sb_printf(&req, ",\"bp\":%d", id);
+        req.printf(",\"bp\":%d", id);
     } else {
-        sb_free(&req);
+        req.drop();
         res_fail(r, "usage: delete <id>|all (got '%s')", tmp);
         return;
     }
     if (app_exchange(a, &req, &data, r) != 0) {
-        sb_free(&req);
+        req.drop();
         return;
     }
-    sb_free(&req);
+    req.drop();
     r->data = data;
     if (strcmp(tmp, "all") == 0)
-        sb_puts(&r->text, "Deleted all breakpoints.\n");
+        r->text.puts("Deleted all breakpoints.\n");
     else
-        sb_printf(&r->text, "Deleted breakpoint %d.\n", id);
+        r->text.printf("Deleted breakpoint %d.\n", id);
     (void)app_refresh_bps(a, r);
 }
 
@@ -863,16 +865,16 @@ static void cmd_toggle_bp(App *a, const char *rest, int on, CmdResult *r) {
         res_fail(r, "usage: %s <id>", on ? "enable" : "disable");
         return;
     }
-    sb_init(&req);
+    req.init();
     backend_request(&a->be, &req, "enable");
-    sb_printf(&req, ",\"bp\":%d,\"on\":%s", id, on ? "true" : "false");
+    req.printf(",\"bp\":%d,\"on\":%s", id, on ? "true" : "false");
     if (app_exchange(a, &req, &data, r) != 0) {
-        sb_free(&req);
+        req.drop();
         return;
     }
-    sb_free(&req);
+    req.drop();
     r->data = data;
-    sb_printf(&r->text, "Breakpoint %d %s.\n", id, on ? "enabled" : "disabled");
+    r->text.printf("Breakpoint %d %s.\n", id, on ? "enabled" : "disabled");
     (void)app_refresh_bps(a, r);
 }
 
@@ -880,26 +882,26 @@ static void cmd_breakpoints(App *a, CmdResult *r) {
     int i;
     JVal *data = (JVal *)0;
     SB req;
-    sb_init(&req);
+    req.init();
     backend_request(&a->be, &req, "breakpoints");
     if (app_exchange(a, &req, &data, r) != 0) {
-        sb_free(&req);
+        req.drop();
         return;
     }
-    sb_free(&req);
+    req.drop();
     r->data = data;
     app_parse_bps(a, jget(data, "breakpoints"));
     if (a->nbps == 0) {
-        sb_puts(&r->text, "No breakpoints.\n");
+        r->text.puts("No breakpoints.\n");
         return;
     }
-    sb_puts(&r->text, "Num  Type        Disp  Enb  Hits  Where\n");
+    r->text.puts("Num  Type        Disp  Enb  Hits  Where\n");
     for (i = 0; i < a->nbps; i++) {
         BpInfo *bp = &a->bps[i];
-        sb_printf(&r->text, "%-4d %-11s %-5s %-4s %-5d ", bp->id, "breakpoint",
+        r->text.printf("%-4d %-11s %-5s %-4s %-5d ", bp->id, "breakpoint",
                   bp->one_shot ? "del" : "keep", bp->enabled ? "yes" : "no", bp->hits);
         format_breakpoint_line(&r->text, bp);
-        sb_putc(&r->text, '\n');
+        r->text.putc('\n');
     }
 }
 
@@ -911,25 +913,25 @@ static void cmd_run(App *a, const char *rest, CmdResult *r) {
     int i;
     if (rest[0] != '\0')
         nargs = argv_split(rest, &args);
-    sb_init(&req);
+    req.init();
     backend_request(&a->be, &req, "run");
     if (nargs > 0 && args != (char **)0) {
-        sb_puts(&req, ",\"args\":[");
+        req.puts(",\"args\":[");
         for (i = 0; i < nargs; i++) {
             char *arg = args[i];
             if (i > 0)
-                sb_putc(&req, ',');
-            sb_json_str(&req, arg != (char *)0 ? arg : "");
+                req.putc(',');
+            req.json_str(arg != (char *)0 ? arg : "");
         }
-        sb_putc(&req, ']');
+        req.putc(']');
     }
     if (args != (char **)0)
         argv_free(args, nargs);
     if (app_exchange(a, &req, &data, r) != 0) {
-        sb_free(&req);
+        req.drop();
         return;
     }
-    sb_free(&req);
+    req.drop();
     a->be.out_offset = 0;
     r->data = (JVal *)0;
     jfree(data);
@@ -940,15 +942,15 @@ static void cmd_run(App *a, const char *rest, CmdResult *r) {
 static void cmd_exec_control(App *a, const char *op, CmdResult *r) {
     SB req;
     JVal *data = (JVal *)0;
-    sb_init(&req);
+    req.init();
     backend_request(&a->be, &req, op);
     if (app_exchange(a, &req, &data, r) != 0) {
-        sb_free(&req);
+        req.drop();
         return;
     }
-    sb_free(&req);
+    req.drop();
     if (strcmp(op, "kill") == 0) {
-        sb_puts(&r->text, "Killed the process.\n");
+        r->text.puts("Killed the process.\n");
     } else {
         r->prints_stop = 1;
     }
@@ -965,17 +967,17 @@ static void cmd_vars(App *a, const char *op, int only_args, CmdResult *r) {
     SB req;
     JVal *data = (JVal *)0;
     int i, n;
-    sb_init(&req);
+    req.init();
     backend_request(&a->be, &req, op);
     if (app_exchange(a, &req, &data, r) != 0) {
-        sb_free(&req);
+        req.drop();
         return;
     }
-    sb_free(&req);
+    req.drop();
     r->data = data;
     n = jcount(jget(data, "variables"));
     if (n == 0) {
-        sb_printf(&r->text, "%s\n", only_args ? "No arguments." : "No locals.");
+        r->text.printf("%s\n", only_args ? "No arguments." : "No locals.");
         return;
     }
     for (i = 0; i < n; i++)
@@ -986,15 +988,15 @@ static void cmd_print(App *a, const char *rest, int is_set, CmdResult *r) {
     SB req;
     JVal *data = (JVal *)0;
     char expr[1024];
-    sb_init(&req);
+    req.init();
     backend_request(&a->be, &req, "print");
-    sb_puts(&req, ",\"expr\":");
-    sb_json_str(&req, rest);
+    req.puts(",\"expr\":");
+    req.json_str(rest);
     if (app_exchange(a, &req, &data, r) != 0) {
-        sb_free(&req);
+        req.drop();
         return;
     }
-    sb_free(&req);
+    req.drop();
     r->data = data;
     snprintf(expr, sizeof(expr), "%s", rest);
     trim_inplace(expr);
@@ -1004,20 +1006,20 @@ static void cmd_print(App *a, const char *rest, int is_set, CmdResult *r) {
             *eq = '\0';
             trim_inplace(expr);
         }
-        sb_printf(&r->text, "%s = %s", expr, jstr(jget(data, "value"), ""));
+        r->text.printf("%s = %s", expr, jstr(jget(data, "value"), ""));
         if (jstr(jget(data, "type"), "")[0] != '\0')
-            sb_printf(&r->text, " (%s)", jstr(jget(data, "type"), ""));
-        sb_putc(&r->text, '\n');
+            r->text.printf(" (%s)", jstr(jget(data, "type"), ""));
+        r->text.putc('\n');
     } else {
-        sb_printf(&r->text, "%s = %s", jstr(jget(data, "name"), "$"), jstr(jget(data, "value"), ""));
+        r->text.printf("%s = %s", jstr(jget(data, "name"), "$"), jstr(jget(data, "value"), ""));
         if (jstr(jget(data, "summary"), "")[0] != '\0') {
             if (jstr(jget(data, "value"), "")[0] != '\0')
-                sb_putc(&r->text, ' ');
-            sb_puts(&r->text, jstr(jget(data, "summary"), ""));
+                r->text.putc(' ');
+            r->text.puts(jstr(jget(data, "summary"), ""));
         }
         if (jstr(jget(data, "type"), "")[0] != '\0')
-            sb_printf(&r->text, " (%s)", jstr(jget(data, "type"), ""));
-        sb_putc(&r->text, '\n');
+            r->text.printf(" (%s)", jstr(jget(data, "type"), ""));
+        r->text.putc('\n');
     }
     (void)a;
 }
@@ -1026,13 +1028,13 @@ static void cmd_backtrace(App *a, CmdResult *r) {
     SB req;
     JVal *data = (JVal *)0;
     int i, n;
-    sb_init(&req);
+    req.init();
     backend_request(&a->be, &req, "backtrace");
     if (app_exchange(a, &req, &data, r) != 0) {
-        sb_free(&req);
+        req.drop();
         return;
     }
-    sb_free(&req);
+    req.drop();
     r->data = data;
     a->sel_frame = jint(jget(data, "selected"), 0);
     n = jcount(jget(data, "frames"));
@@ -1041,14 +1043,14 @@ static void cmd_backtrace(App *a, CmdResult *r) {
         int idx = jint(jget(f, "index"), i);
         const char *file = jstr(jget(f, "file"), "");
         int line = jint(jget(f, "line"), 0);
-        sb_printf(&r->text, "%s#%d  %s", idx == a->sel_frame ? "> " : "  ", idx,
+        r->text.printf("%s#%d  %s", idx == a->sel_frame ? "> " : "  ", idx,
                   jstr(jget(f, "func"), "??"));
         if (file[0] != '\0' && line > 0)
-            sb_printf(&r->text, " at %s:%d", base_name(file), line);
-        sb_printf(&r->text, " (pc %s)\n", jstr(jget(f, "pc"), "?"));
+            r->text.printf(" at %s:%d", base_name(file), line);
+        r->text.printf(" (pc %s)\n", jstr(jget(f, "pc"), "?"));
     }
     if (n == 0)
-        sb_puts(&r->text, "No stack frames.\n");
+        r->text.puts("No stack frames.\n");
 }
 
 static void cmd_frame(App *a, const char *rest, CmdResult *r) {
@@ -1059,22 +1061,22 @@ static void cmd_frame(App *a, const char *rest, CmdResult *r) {
         res_fail(r, "usage: frame <n>");
         return;
     }
-    sb_init(&req);
+    req.init();
     backend_request(&a->be, &req, "frame");
-    sb_printf(&req, ",\"index\":%d", idx);
+    req.printf(",\"index\":%d", idx);
     if (app_exchange(a, &req, &data, r) != 0) {
-        sb_free(&req);
+        req.drop();
         return;
     }
-    sb_free(&req);
+    req.drop();
     r->data = data;
     a->sel_frame = idx;
     {
         JVal *f = jget(data, "frame");
-        sb_printf(&r->text, "Switched to frame %d: %s", idx, jstr(jget(f, "func"), "??"));
+        r->text.printf("Switched to frame %d: %s", idx, jstr(jget(f, "func"), "??"));
         if (jstr(jget(f, "file"), "")[0] != '\0' && jint(jget(f, "line"), 0) > 0)
-            sb_printf(&r->text, " at %s:%d", base_name(jstr(jget(f, "file"), "")), jint(jget(f, "line"), 0));
-        sb_putc(&r->text, '\n');
+            r->text.printf(" at %s:%d", base_name(jstr(jget(f, "file"), "")), jint(jget(f, "line"), 0));
+        r->text.putc('\n');
     }
 }
 
@@ -1082,22 +1084,22 @@ static void cmd_registers(App *a, CmdResult *r) {
     SB req;
     JVal *data = (JVal *)0;
     int i, n;
-    sb_init(&req);
+    req.init();
     backend_request(&a->be, &req, "registers");
     if (app_exchange(a, &req, &data, r) != 0) {
-        sb_free(&req);
+        req.drop();
         return;
     }
-    sb_free(&req);
+    req.drop();
     r->data = data;
     n = jcount(jget(data, "registers"));
     if (n == 0) {
-        sb_puts(&r->text, "No registers available.\n");
+        r->text.puts("No registers available.\n");
         return;
     }
     for (i = 0; i < n; i++) {
         JVal *reg = jidx(jget(data, "registers"), i);
-        sb_printf(&r->text, "%-5s = %s\n", jstr(jget(reg, "name"), "?"), jstr(jget(reg, "value"), ""));
+        r->text.printf("%-5s = %s\n", jstr(jget(reg, "name"), "?"), jstr(jget(reg, "value"), ""));
     }
 }
 
@@ -1111,17 +1113,17 @@ static void cmd_register(App *a, const char *rest, CmdResult *r) {
         res_fail(r, "usage: register <name>");
         return;
     }
-    sb_init(&req);
+    req.init();
     backend_request(&a->be, &req, "register");
-    sb_puts(&req, ",\"name\":");
-    sb_json_str(&req, name);
+    req.puts(",\"name\":");
+    req.json_str(name);
     if (app_exchange(a, &req, &data, r) != 0) {
-        sb_free(&req);
+        req.drop();
         return;
     }
-    sb_free(&req);
+    req.drop();
     r->data = data;
-    sb_printf(&r->text, "%s = %s\n", jstr(jget(data, "name"), name), jstr(jget(data, "value"), ""));
+    r->text.printf("%s = %s\n", jstr(jget(data, "name"), name), jstr(jget(data, "value"), ""));
 }
 
 static void cmd_memory(App *a, const char *rest, CmdResult *r) {
@@ -1175,17 +1177,17 @@ static void cmd_memory(App *a, const char *rest, CmdResult *r) {
             return;
         }
     }
-    sb_init(&req);
+    req.init();
     backend_request(&a->be, &req, "memory");
-    sb_puts(&req, ",\"addr\":");
-    sb_json_str(&req, addr);
-    sb_printf(&req, ",\"count\":%d,\"unit\":", count);
-    sb_json_str(&req, unit_name);
+    req.puts(",\"addr\":");
+    req.json_str(addr);
+    req.printf(",\"count\":%d,\"unit\":", count);
+    req.json_str(unit_name);
     if (app_exchange(a, &req, &data, r) != 0) {
-        sb_free(&req);
+        req.drop();
         return;
     }
-    sb_free(&req);
+    req.drop();
     r->data = data;
     decoded = hex_decode(jstr(jget(data, "hex"), ""), a->mem_bytes, (int)sizeof(a->mem_bytes));
     if (decoded >= 0) {
@@ -1203,50 +1205,50 @@ static void cmd_disassemble(App *a, const char *rest, CmdResult *r) {
     int i, n;
     snprintf(func, sizeof(func), "%s", rest);
     trim_inplace(func);
-    sb_init(&req);
+    req.init();
     backend_request(&a->be, &req, "disassemble");
     if (func[0] != '\0') {
-        sb_puts(&req, ",\"func\":");
-        sb_json_str(&req, func);
+        req.puts(",\"func\":");
+        req.json_str(func);
     }
     if (app_exchange(a, &req, &data, r) != 0) {
-        sb_free(&req);
+        req.drop();
         return;
     }
-    sb_free(&req);
+    req.drop();
     r->data = data;
     n = jcount(jget(data, "instructions"));
     for (i = 0; i < n; i++) {
         JVal *ins = jidx(jget(data, "instructions"), i);
-        sb_printf(&r->text, "%s  %-8s %s\n", jstr(jget(ins, "addr"), "?"),
+        r->text.printf("%s  %-8s %s\n", jstr(jget(ins, "addr"), "?"),
                   jstr(jget(ins, "mnemonic"), "?"), jstr(jget(ins, "operands"), ""));
     }
     if (n == 0)
-        sb_puts(&r->text, "No instructions.\n");
+        r->text.puts("No instructions.\n");
 }
 
 static void cmd_threads(App *a, CmdResult *r) {
     SB req;
     JVal *data = (JVal *)0;
     int i, n;
-    sb_init(&req);
+    req.init();
     backend_request(&a->be, &req, "threads");
     if (app_exchange(a, &req, &data, r) != 0) {
-        sb_free(&req);
+        req.drop();
         return;
     }
-    sb_free(&req);
+    req.drop();
     r->data = data;
     n = jcount(jget(data, "threads"));
     for (i = 0; i < n; i++) {
         JVal *t = jidx(jget(data, "threads"), i);
         int idx = jint(jget(t, "index"), 0);
         JVal *f = jget(t, "frame");
-        sb_printf(&r->text, "%s thread #%d (id %d) %s", idx == a->thread_id ? "*" : " ", idx,
+        r->text.printf("%s thread #%d (id %d) %s", idx == a->thread_id ? "*" : " ", idx,
                   jint(jget(t, "id"), 0), jstr(jget(f, "func"), "??"));
         if (jstr(jget(f, "file"), "")[0] != '\0')
-            sb_printf(&r->text, " at %s:%d", base_name(jstr(jget(f, "file"), "")), jint(jget(f, "line"), 0));
-        sb_putc(&r->text, '\n');
+            r->text.printf(" at %s:%d", base_name(jstr(jget(f, "file"), "")), jint(jget(f, "line"), 0));
+        r->text.putc('\n');
     }
 }
 
@@ -1320,17 +1322,17 @@ static void cmd_list(App *a, const char *rest, CmdResult *r) {
     for (i = first; i <= last; i++) {
         int is_cur = (i == a->cur_line &&
                       (file == (char *)0 || strcmp(file, a->cur_file) == 0));
-        sb_printf(&r->text, "%s %4d  %s\n", is_cur ? ">" : " ", i, a->src_lines[i - 1]);
+        r->text.printf("%s %4d  %s\n", is_cur ? ">" : " ", i, a->src_lines[i - 1]);
     }
 }
 
 static void cmd_status(App *a, CmdResult *r) {
     SB state;
-    sb_init(&state);
+    state.init();
     app_state_short(a, &state);
-    sb_printf(&r->text, "program: %s\nstate: %s\nbreakpoints: %d\nthreads: %d\n",
-              a->program, sb_cstr(&state), a->nbps, a->thread_count);
-    sb_free(&state);
+    r->text.printf("program: %s\nstate: %s\nbreakpoints: %d\nthreads: %d\n",
+              a->program, state.cstr(), a->nbps, a->thread_count);
+    state.drop();
 }
 
 static int app_command(App *a, const char *line, CmdResult *r) {
@@ -1417,20 +1419,20 @@ static int app_command(App *a, const char *line, CmdResult *r) {
     }
     if (r->prints_stop && r->ok) {
         SB stop;
-        sb_init(&stop);
+        stop.init();
         app_stop_line(a, &stop);
-        sb_puts(&stop, "\n");
+        stop.puts("\n");
         if (r->text.len > 0) {
             SB combined;
-            sb_init(&combined);
-            sb_putn(&combined, sb_cstr(&r->text), r->text.len);
-            sb_putn(&combined, sb_cstr(&stop), stop.len);
-            sb_free(&r->text);
+            combined.init();
+            combined.putn(r->text.cstr(), r->text.len);
+            combined.putn(stop.cstr(), stop.len);
+            r->text.drop();
             r->text = combined;
         } else {
-            sb_putn(&r->text, sb_cstr(&stop), stop.len);
+            r->text.putn(stop.cstr(), stop.len);
         }
-        sb_free(&stop);
+        stop.drop();
     }
     backend_drain_output(&a->be, &r->output);
     return r->ok ? 0 : 1;
@@ -1451,36 +1453,36 @@ static void print_result_text(FILE *out, const char *cmd, CmdResult *r) {
 
 static void print_result_json(FILE *out, const char *cmd, CmdResult *r, App *a) {
     SB j;
-    sb_init(&j);
-    sb_puts(&j, "{\"cmd\":");
-    sb_json_str(&j, cmd);
-    sb_printf(&j, ",\"ok\":%s", r->ok ? "true" : "false");
-    sb_puts(&j, ",\"text\":");
-    sb_json_str(&j, sb_cstr(&r->text));
-    sb_puts(&j, ",\"output\":");
-    sb_json_str(&j, sb_cstr(&r->output));
+    j.init();
+    j.puts("{\"cmd\":");
+    j.json_str(cmd);
+    j.printf(",\"ok\":%s", r->ok ? "true" : "false");
+    j.puts(",\"text\":");
+    j.json_str(r->text.cstr());
+    j.puts(",\"output\":");
+    j.json_str(r->output.cstr());
     if (!r->ok) {
-        sb_puts(&j, ",\"error\":");
-        sb_json_str(&j, r->error);
+        j.puts(",\"error\":");
+        j.json_str(r->error);
     }
     if (r->data != (JVal *)0) {
-        sb_puts(&j, ",\"data\":");
+        j.puts(",\"data\":");
         jwrite(&j, r->data);
     }
-    sb_puts(&j, ",\"stop\":{\"state\":");
-    sb_json_str(&j, a->state);
-    sb_puts(&j, ",\"reason\":");
-    sb_json_str(&j, a->reason);
-    sb_printf(&j, ",\"exit_code\":%d,\"bp_id\":%d,\"file\":", a->proc_exit, a->bp_id);
-    sb_json_str(&j, a->cur_file);
-    sb_printf(&j, ",\"line\":%d,\"func\":", a->cur_line);
-    sb_json_str(&j, a->cur_func);
-    sb_puts(&j, ",\"pc\":");
-    sb_json_str(&j, a->cur_pc);
-    sb_puts(&j, "}}");
-    fprintf(out, "%s\n", sb_cstr(&j));
+    j.puts(",\"stop\":{\"state\":");
+    j.json_str(a->state);
+    j.puts(",\"reason\":");
+    j.json_str(a->reason);
+    j.printf(",\"exit_code\":%d,\"bp_id\":%d,\"file\":", a->proc_exit, a->bp_id);
+    j.json_str(a->cur_file);
+    j.printf(",\"line\":%d,\"func\":", a->cur_line);
+    j.json_str(a->cur_func);
+    j.puts(",\"pc\":");
+    j.json_str(a->cur_pc);
+    j.puts("}}");
+    fprintf(out, "%s\n", j.cstr());
     fflush(out);
-    sb_free(&j);
+    j.drop();
 }
 
 static int run_commands_batch(App *a, char **cmds, int ncmds, int json) {
@@ -1528,7 +1530,7 @@ typedef struct Row {
 } Row;
 
 static void row_begin(Row *row, int cols) {
-    sb_init(&row->b);
+    row->b.init();
     row->cols = cols;
     row->used = 0;
     row->last = 0;
@@ -1540,14 +1542,14 @@ static void row_text(Row *row, const char *text) {
         if (*p == '\t') {
             int pad = 4 - (row->used % 4);
             while (pad-- > 0 && row->used < row->cols) {
-                sb_putc(&row->b, ' ');
+                row->b.putc(' ');
                 row->used++;
             }
             p++;
             continue;
         }
         if (*p < 0x20u || *p == 0x7fu) {
-            sb_putc(&row->b, ' ');
+            row->b.putc(' ');
             row->used++;
             p++;
             continue;
@@ -1556,7 +1558,7 @@ static void row_text(Row *row, const char *text) {
             int n = utf8_len(*p);
             int k;
             for (k = 0; k < n && p[k] != '\0'; k++)
-                sb_putc(&row->b, (char)p[k]);
+                row->b.putc((char)p[k]);
             p += n;
             row->used++;
         }
@@ -1566,32 +1568,32 @@ static void row_text(Row *row, const char *text) {
 static void row_color(Row *row, const char *sgr, const char *text) {
     if (row->used >= row->cols)
         return;
-    sb_puts(&row->b, sgr);
+    row->b.puts(sgr);
     row_text(row, text);
-    sb_puts(&row->b, CLR_RESET);
+    row->b.puts(CLR_RESET);
 }
 
 static void row_pad(Row *row) {
     while (row->used < row->cols) {
-        sb_putc(&row->b, ' ');
+        row->b.putc(' ');
         row->used++;
     }
 }
 
 static void row_finish(Row *row, SB *out) {
     row_pad(row);
-    sb_puts(&row->b, CLR_RESET);
-    sb_putn(out, row->b.p, row->b.len);
+    row->b.puts(CLR_RESET);
+    out->putn(row->b.p, row->b.len);
     if (!row->last)
-        sb_puts(out, "\r\n");
-    sb_free(&row->b);
+        out->puts("\r\n");
+    row->b.drop();
 }
 
 /* Appends `n` copies of a box-drawing horizontal glyph. */
 static void row_rule(Row *row, const char *glyph, int n) {
     int i;
     for (i = 0; i < n && row->used < row->cols; i++) {
-        sb_puts(&row->b, glyph);
+        row->b.puts(glyph);
         row->used++;
     }
 }
@@ -1758,10 +1760,10 @@ static JVal *tui_call(App *a, const char *cmd, const char *extra_json) {
     JVal *data = (JVal *)0;
     CmdResult r;
     res_init(&r);
-    sb_init(&req);
+    req.init();
     backend_request(&a->be, &req, cmd);
     if (extra_json != (const char *)0)
-        sb_puts(&req, extra_json);
+        req.puts(extra_json);
     if (app_exchange(a, &req, &data, &r) != 0) {
         if (getenv("CGDB_DEBUG") != (char *)0)
             fprintf(stderr, "[cgdb] %s failed: %s\n", cmd, r.error);
@@ -1770,7 +1772,7 @@ static JVal *tui_call(App *a, const char *cmd, const char *extra_json) {
         r.data = (JVal *)0;
     }
     res_free(&r);
-    sb_free(&req);
+    req.drop();
     return data;
 }
 
@@ -1844,16 +1846,16 @@ static void tui_load_disasm(Tui *t) {
     SB extra;
     int i, n;
     t->ninsns = 0;
-    sb_init(&extra);
+    extra.init();
     if (t->app->cur_func[0] != '\0' && strcmp(t->app->cur_func, "??") != 0) {
         char func[128];
         snprintf(func, sizeof(func), "%s", t->app->cur_func);
         /* strip a leading frame marker that lldb sometimes includes */
-        sb_puts(&extra, ",\"func\":");
-        sb_json_str(&extra, func);
+        extra.puts(",\"func\":");
+        extra.json_str(func);
     }
-    data = tui_call(t->app, "disassemble", extra.p != (char *)0 ? sb_cstr(&extra) : (const char *)0);
-    sb_free(&extra);
+    data = tui_call(t->app, "disassemble", extra.p != (char *)0 ? extra.cstr() : (const char *)0);
+    extra.drop();
     if (data == (JVal *)0)
         return;
     n = jcount(jget(data, "instructions"));
@@ -1875,9 +1877,9 @@ static void tui_load_memory(Tui *t) {
     if (strcmp(a->state, "stopped") != 0 || a->mem_valid)
         return;
     res_init(&r);
-    sb_init(&req);
+    req.init();
     backend_request(&a->be, &req, "memory");
-    sb_puts(&req, ",\"addr\":\"$sp\",\"count\":64,\"unit\":\"bytes\"");
+    req.puts(",\"addr\":\"$sp\",\"count\":64,\"unit\":\"bytes\"");
     if (app_exchange(a, &req, &data, &r) == 0 && data != (JVal *)0) {
         int decoded = hex_decode(jstr(jget(data, "hex"), ""), a->mem_bytes, (int)sizeof(a->mem_bytes));
         if (decoded >= 0) {
@@ -1887,7 +1889,7 @@ static void tui_load_memory(Tui *t) {
         }
     }
     res_free(&r);
-    sb_free(&req);
+    req.drop();
 }
 
 static void tui_load_pane(Tui *t) {
@@ -1962,15 +1964,15 @@ static void tui_lookup_entry(Tui *t) {
 static void row_seg(Row *row, const char *sgr, const char *text) {
     if (row->used >= row->cols)
         return;
-    sb_puts(&row->b, sgr);
+    row->b.puts(sgr);
     row_text(row, text);
-    sb_puts(&row->b, CLR_RESET);
+    row->b.puts(CLR_RESET);
 }
 
 static void row_seg_raw(Row *row, const char *sgr, const char *text) {
     if (row->used >= row->cols)
         return;
-    sb_puts(&row->b, sgr);
+    row->b.puts(sgr);
     row_text(row, text);
 }
 
@@ -2066,19 +2068,19 @@ static void tui_source_row(Tui *t, int idx, int main_h, Row *row) {
             if (code_w > 0) {
                 const unsigned char *p = (const unsigned char *)text;
                 int col = 0;
-                sb_puts(&row->b, bg);
+                row->b.puts(bg);
                 while (*p != '\0' && col < code_w) {
                     if (*p == '\t') {
                         int pad = 4 - (col % 4);
                         while (pad-- > 0 && col < code_w) {
-                            sb_putc(&row->b, ' ');
+                            row->b.putc(' ');
                             col++;
                         }
                         p++;
                         continue;
                     }
                     if (*p < 0x20u || *p == 0x7fu) {
-                        sb_putc(&row->b, ' ');
+                        row->b.putc(' ');
                         col++;
                         p++;
                         continue;
@@ -2087,13 +2089,13 @@ static void tui_source_row(Tui *t, int idx, int main_h, Row *row) {
                         int n = utf8_len(*p);
                         int k;
                         for (k = 0; k < n && p[k] != '\0'; k++)
-                            sb_putc(&row->b, (char)p[k]);
+                            row->b.putc((char)p[k]);
                         p += n;
                         col++;
                         row->used++;
                     }
                 }
-                sb_puts(&row->b, CLR_RESET);
+                row->b.puts(CLR_RESET);
             }
             row_pad(row);
             row_seg_raw(row, bg, "│");
@@ -2232,7 +2234,7 @@ static void tui_pane_row(Tui *t, int idx, int main_h, Row *row) {
                     {
                         int used_cells = text_cells(r->name) + 1 + text_cells(r->value);
                         while (used_cells < half) {
-                            sb_putc(&row->b, ' ');
+                            row->b.putc(' ');
                             row->used++;
                             used_cells++;
                         }
@@ -2266,25 +2268,25 @@ static void tui_pane_row(Tui *t, int idx, int main_h, Row *row) {
                     int i;
                     unsigned long long base = strtoull(a->mem_addr, (char **)0, 0);
                     SB part;
-                    sb_init(&part);
-                    sb_printf(&part, "0x%llx: ", base + (unsigned long long)row_off);
+                    part.init();
+                    part.printf("0x%llx: ", base + (unsigned long long)row_off);
                     for (i = 0; i < n && i < 8; i++)
-                        sb_printf(&part, "%02x ", a->mem_bytes[row_off + i]);
-                    row_seg(row, CLR_DIM, sb_cstr(&part));
-                    sb_reset(&part);
+                        part.printf("%02x ", a->mem_bytes[row_off + i]);
+                    row_seg(row, CLR_DIM, part.cstr());
+                    part.reset();
                     for (i = 8; i < n; i++)
-                        sb_printf(&part, "%02x ", a->mem_bytes[row_off + i]);
+                        part.printf("%02x ", a->mem_bytes[row_off + i]);
                     if (n > 8) {
-                        row_seg(row, CLR_BOLD, sb_cstr(&part));
-                        sb_reset(&part);
+                        row_seg(row, CLR_BOLD, part.cstr());
+                        part.reset();
                     }
                     for (i = 0; i < n; i++) {
                         unsigned char c = a->mem_bytes[row_off + i];
-                        sb_putc(&part, (c >= 0x20u && c < 0x7fu) ? (char)c : '.');
+                        part.putc((c >= 0x20u && c < 0x7fu) ? (char)c : '.');
                     }
-                    sb_puts(&part, "  ");
-                    row_seg(row, CLR_CYAN, sb_cstr(&part));
-                    sb_free(&part);
+                    part.puts("  ");
+                    row_seg(row, CLR_CYAN, part.cstr());
+                    part.drop();
                 }
             }
         } else if (t->right_mode == PANE_BREAKPOINTS) {
@@ -2349,40 +2351,42 @@ static void tui_render(Tui *t, SB *out) {
     content_h = main_h - 2;
     tui_clamp_scroll(t, content_h);
 
-    sb_puts(out, "\x1b[?25l\x1b[H");
+    out->puts("\x1b[?25l\x1b[H");
 
     {
         Row row;
-        SB left, state, right;
+        SB left;
+        SB state;
+        SB right;
         int lw, rw, gap;
         row_begin(&row, cols);
         row.last = 1;
-        sb_init(&left);
-        sb_init(&state);
-        sb_init(&right);
+        left.init();
+        state.init();
+        right.init();
         app_state_short(a, &state);
-        sb_printf(&left, " cgdb %s  │ %s  │ %s", CGDB_VERSION, base_name(a->program), sb_cstr(&state));
+        left.printf(" cgdb %s  │ %s  │ %s", CGDB_VERSION, base_name(a->program), state.cstr());
         if (a->cur_pc[0] != '\0')
-            sb_printf(&right, "pc %s  threads %d ", a->cur_pc, a->thread_count > 0 ? a->thread_count : 0);
-        lw = text_cells(sb_cstr(&left));
-        rw = text_cells(sb_cstr(&right));
+            right.printf("pc %s  threads %d ", a->cur_pc, a->thread_count > 0 ? a->thread_count : 0);
+        lw = text_cells(left.cstr());
+        rw = text_cells(right.cstr());
         gap = cols - lw - rw;
         if (gap < 1)
             gap = 1;
-        row_seg_raw(&row, CLR_REVERSE, sb_cstr(&left));
+        row_seg_raw(&row, CLR_REVERSE, left.cstr());
         {
             int k;
             for (k = 0; k < gap && row.used < row.cols; k++) {
-                sb_putc(&row.b, ' ');
+                row.b.putc(' ');
                 row.used++;
             }
         }
-        row_seg_raw(&row, CLR_REVERSE, sb_cstr(&right));
+        row_seg_raw(&row, CLR_REVERSE, right.cstr());
         row_finish(&row, out);
-        sb_free(&left);
-        sb_free(&state);
-        sb_free(&right);
-        sb_puts(out, "\r\n");
+        left.drop();
+        state.drop();
+        right.drop();
+        out->puts("\r\n");
         line_no++;
     }
 
@@ -2392,16 +2396,16 @@ static void tui_render(Tui *t, SB *out) {
         row_begin(&rrow, right_w);
         tui_source_row(t, i, main_h, &lrow);
         tui_pane_row(t, i, main_h, &rrow);
-        sb_puts(&lrow.b, CLR_RESET);
-        sb_puts(&rrow.b, CLR_RESET);
-        sb_puts(out, CLR_RESET);
-        sb_putn(out, lrow.b.p, lrow.b.len);
-        sb_putn(out, rrow.b.p, rrow.b.len);
-        sb_puts(out, "\x1b[K");
-        sb_free(&lrow.b);
-        sb_free(&rrow.b);
+        lrow.b.puts(CLR_RESET);
+        rrow.b.puts(CLR_RESET);
+        out->puts(CLR_RESET);
+        out->putn(lrow.b.p, lrow.b.len);
+        out->putn(rrow.b.p, rrow.b.len);
+        out->puts("\x1b[K");
+        lrow.b.drop();
+        rrow.b.drop();
         if (line_no < rows - 1)
-            sb_puts(out, "\r\n");
+            out->puts("\r\n");
         line_no++;
     }
 
@@ -2412,7 +2416,7 @@ static void tui_render(Tui *t, SB *out) {
         row_seg(&row, CLR_DIM, "─");
         row_rule(&row, "─", cols - 1);
         row_finish(&row, out);
-        sb_puts(out, "\r\n");
+        out->puts("\r\n");
         line_no++;
     }
     {
@@ -2427,7 +2431,7 @@ static void tui_render(Tui *t, SB *out) {
                 row_seg(&row, t->log[idx].err ? CLR_BRED : CLR_WHITE, t->log[idx].text);
             }
             row_finish(&row, out);
-            sb_puts(out, "\r\n");
+            out->puts("\r\n");
             line_no++;
         }
     }
@@ -2462,7 +2466,7 @@ static void tui_render(Tui *t, SB *out) {
         row_finish(&row, out);
     }
     if (t->prompt_on) {
-        sb_printf(out, "\x1b[%d;%dH\x1b[?25h", cursor_row, cursor_col);
+        out->printf("\x1b[%d;%dH\x1b[?25h", cursor_row, cursor_col);
     }
 }
 
@@ -2559,7 +2563,7 @@ static void tui_after_command(Tui *t, CmdResult *r, const char *line) {
     snprintf(echo, sizeof(echo), "(cgdb) %s", line);
     tui_log(t, echo, 0);
     if (r->output.len > 0)
-        tui_log_lines(t, sb_cstr(&r->output), 0);
+        tui_log_lines(t, r->output.cstr(), 0);
     if (!r->ok) {
         char e[2200];
         snprintf(e, sizeof(e), "error: %s", r->error);
@@ -2575,7 +2579,7 @@ static void tui_after_command(Tui *t, CmdResult *r, const char *line) {
         t->msg[0] = '\0';
         t->msg_err = 0;
         if (r->text.len > 0)
-            tui_log_lines(t, sb_cstr(&r->text), 0);
+            tui_log_lines(t, r->text.cstr(), 0);
     }
     if (r->quit)
         t->quit = 1;
@@ -2746,10 +2750,10 @@ static int tui_run(App *a, char **init_cmds, int ninit, int pane) {
     while (!t.quit) {
         SB frame;
         KeyEvent ev;
-        sb_init(&frame);
+        frame.init();
         tui_render(&t, &frame);
-        write_all_fd(STDOUT_FILENO, sb_cstr(&frame), frame.len);
-        sb_free(&frame);
+        write_all_fd(STDOUT_FILENO, frame.cstr(), frame.len);
+        frame.drop();
         prev_rows = t.rows;
         prev_cols = t.cols;
         for (;;) {
@@ -2800,10 +2804,10 @@ static int run_dump_ui(App *a, char **cmds, int ncmds, int rows, int cols, int p
             break;
     }
     tui_refresh(&t);
-    sb_init(&out);
+    out.init();
     tui_render(&t, &out);
-    write_all_fd(STDOUT_FILENO, sb_cstr(&out), out.len);
-    sb_free(&out);
+    write_all_fd(STDOUT_FILENO, out.cstr(), out.len);
+    out.drop();
     tui_free(&t);
     return 0;
 }
@@ -2814,19 +2818,19 @@ static int app_open_target(App *a, const char *program, char **args, int nargs, 
     SB req;
     int i;
     int rc;
-    sb_init(&req);
+    req.init();
     backend_request(&a->be, &req, "init");
-    sb_puts(&req, ",\"program\":");
-    sb_json_str(&req, program);
-    sb_puts(&req, ",\"args\":[");
+    req.puts(",\"program\":");
+    req.json_str(program);
+    req.puts(",\"args\":[");
     for (i = 0; i < nargs; i++) {
         if (i > 0)
-            sb_putc(&req, ',');
-        sb_json_str(&req, args[i]);
+            req.putc(',');
+        req.json_str(args[i]);
     }
-    sb_puts(&req, "]");
+    req.puts("]");
     rc = app_exchange_impl(a, &req, r);
-    sb_free(&req);
+    req.drop();
     if (rc == 0)
         snprintf(a->program, sizeof(a->program), "%s", program);
     return rc;
@@ -2854,18 +2858,18 @@ static int selftest_unit(void) {
     SB b;
     JVal *v;
     char err[160];
-    sb_init(&b);
+    b.init();
     sb_put_clipped(&b, "abcdefgh", 5);
-    st_check(strcmp(sb_cstr(&b), "abcde") == 0, "clipping truncates to display width");
-    sb_reset(&b);
+    st_check(strcmp(b.cstr(), "abcde") == 0, "clipping truncates to display width");
+    b.reset();
     sb_put_clipped(&b, "a\tb", 10);
-    st_check(strcmp(sb_cstr(&b), "a   b") == 0, "tabs expand to 4-column stops");
-    sb_reset(&b);
-    sb_json_str(&b, "a\"b\\c\nd");
-    v = jparse(sb_cstr(&b), err, sizeof(err));
+    st_check(strcmp(b.cstr(), "a   b") == 0, "tabs expand to 4-column stops");
+    b.reset();
+    b.json_str("a\"b\\c\nd");
+    v = jparse(b.cstr(), err, sizeof(err));
     st_check(v != (JVal *)0 && strcmp(jstr(v, ""), "a\"b\\c\nd") == 0, "JSON string round-trip with escapes");
     jfree(v);
-    sb_reset(&b);
+    b.reset();
     v = jparse("{\"a\":1,\"b\":[true,null,\"x\"],\"c\":{\"d\":2.5}}", err, sizeof(err));
     st_check(v != (JVal *)0, "JSON object parses");
     if (v != (JVal *)0) {
@@ -2899,7 +2903,7 @@ static int selftest_unit(void) {
     {
         unsigned char bytes[3] = {0x41, 0x00, 0x7f};
         unsigned char back[4];
-        sb_reset(&b);
+        b.reset();
         format_hexdump(&b, "0x1000", bytes, 3);
         st_check(sb_has(&b, "0x1000: 41 00 7f") && sb_has(&b, "|A..|"), "hexdump formats address, bytes and ASCII");
         st_check(hex_decode("41007f", back, 4) == 3 && back[0] == 0x41 && back[2] == 0x7f, "hex_decode reverses hexdump input");
@@ -2916,7 +2920,7 @@ static int selftest_unit(void) {
         int w = text_cells("héllo");
         st_check(w == 5, "text_cells counts codepoints");
     }
-    sb_free(&b);
+    b.drop();
     return 0;
 }
 

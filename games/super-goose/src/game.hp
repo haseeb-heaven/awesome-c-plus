@@ -12,239 +12,27 @@
  * the GPU; the same quads are software-rendered into the 960x540 framebuffer
  * (games/common/fb.hp).
  *
+ * Modern C+ layout: foes, the feather, coin popups, particles and the save
+ * document are classes with their own behaviour (types.hp); the tile map,
+ * bump timers and entity pools are C+ stdlib vectors; the HUD and banner
+ * text is a stdlib `string` line (games/common/text.hp).  A translation unit
+ * includes types.hp, then `stdlib/ctl/vector.hp`, then this header.
+ *
  * Controls: Left/A and Right/D move, Space/W/Up jump, P pause, R retry,
  * N new game, 1-4 stage select, Esc quits.
  */
 #ifndef SUPER_GOOSE_GAME_HP
 #define SUPER_GOOSE_GAME_HP
-#include <cplus/cplus.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <math.h>
-#include "../../common/fb.hp"
-
-#define SG_W 960
-#define SG_H 540
-#define SG_TILE 36.0f
-#define SG_MAP_W 112
-#define SG_MAP_H 15
-#define SG_MAX_WORLDS 4
-#define SG_MAX_TILES 1680
-#define SG_MAX_ENEMIES 16
-#define SG_MAX_POPUPS 12
-#define SG_MAX_PARTS 64
-#define SG_PI 3.14159265358979323846f
-
-struct SgEnemy {
-    int alive;
-    float squish_t;
-    float x;
-    float y;
-    float vx;
-    float vy;
-    float w;
-    float h;
-};
-
-struct SgFeather {
-    int active;
-    float x;
-    float y;
-    float vx;
-    float vy;
-};
-
-struct SgCoinPopup {
-    float life;
-    float x;
-    float y;
-};
-
-struct SgParticle {
-    float x;
-    float y;
-    float vx;
-    float vy;
-    float life;
-    uint8_t r;
-    uint8_t g;
-    uint8_t b;
-};
-
-struct SgSaveData {
-    int world_num;
-    int unlocked_world;
-    int checkpoint;
-    int score;
-    int coins;
-    int big;
-};
-
-class SgRng {
-public:
-    uint32_t state;
-
-    void seed(uint64_t s) {
-        uint32_t v = (uint32_t)(s ^ (s >> 32));
-        if (v == 0) v = 0x9e3779b9u;
-        this->state = v;
-    }
-    uint32_t next(void) {
-        uint32_t x = this->state;
-        x ^= x << 13;
-        x ^= x >> 17;
-        x ^= x << 5;
-        this->state = x;
-        return x;
-    }
-    float flt(void) {
-        return (float)((this->next() >> 8) & 0xFFFFFFu) / 16777216.0f;
-    }
-};
-
-static inline float sg_clampf(float v, int lo, int hi) {
-    if (v < (float)lo) return (float)lo;
-    if (v > (float)hi) return (float)hi;
-    return v;
-}
-static inline float sg_minf(float a, float b) { return a < b ? a : b; }
-static inline float sg_maxf(float a, float b) { return a > b ? a : b; }
-static inline int sg_clampi(int v, int lo, int hi) {
-    if (v < lo) return lo;
-    if (v > hi) return hi;
-    return v;
-}
-
-static inline void sg_quad(Framebuffer *fb, float x, float y, float w, float h,
-                           int r, int g, int b, int a, int *count) {
-    if (w <= 0.0f || h <= 0.0f || a <= 0) return;
-    if (count) (*count)++;
-    int x0 = (int)floorf(x + 0.5f);
-    int y0 = (int)floorf(y + 0.5f);
-    int x1 = (int)floorf(x + w + 0.5f);
-    int y1 = (int)floorf(y + h + 0.5f);
-    if (x1 <= x0 || y1 <= y0) return;
-    uint32_t c = rgb(r, g, b);
-    if (a >= 255) fb_rect(fb, x0, y0, x1 - x0, y1 - y0, c);
-    else fb_rect_alpha(fb, x0, y0, x1 - x0, y1 - y0, c, (float)a / 255.0f);
-}
-
-/* ---- save file (same JSON schema as the Goose original) ---- */
-static void sg_default_save(struct SgSaveData *s) {
-    s->world_num = 1;
-    s->unlocked_world = 1;
-    s->checkpoint = 0;
-    s->score = 0;
-    s->coins = 0;
-    s->big = 0;
-}
-
-static int sg_find_int(const char *text, const char *key, int *out) {
-    char pat[64];
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char *p = strstr(text, pat);
-    if (p == NULL) return 0;
-    p = strchr(p + strlen(pat), ':');
-    if (p == NULL) return 0;
-    p++;
-    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
-    CPLUS_NULLABLE char *end = NULL;
-    long v = strtol(p, &end, 10);
-    if (end == p) return 0;
-    *out = (int)v;
-    return 1;
-}
-
-static int sg_find_bool(const char *text, const char *key, int *out) {
-    char pat[64];
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char *p = strstr(text, pat);
-    if (p == NULL) return 0;
-    p = strchr(p + strlen(pat), ':');
-    if (p == NULL) return 0;
-    p++;
-    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
-    if (strncmp(p, "true", 4) == 0) { *out = 1; return 1; }
-    if (strncmp(p, "false", 5) == 0) { *out = 0; return 1; }
-    return 0;
-}
-
-static int decode_save_json(const char *text, struct SgSaveData *s) {
-    sg_default_save(s);
-    if (text == NULL) return 0;
-    const char *p = text;
-    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
-    if (*p != '{') return 0;
-    CPLUS_NULLABLE const char *last = NULL;
-    for (const char *q = text; *q != '\0'; q++) {
-        if (*q != ' ' && *q != '\t' && *q != '\n' && *q != '\r') last = q;
-    }
-    if (last == NULL || *last != '}') return 0;
-    if (!sg_find_int(text, "world_num", &s->world_num)) return 0;
-    if (!sg_find_int(text, "unlocked_world", &s->unlocked_world)) return 0;
-    if (!sg_find_bool(text, "checkpoint", &s->checkpoint)) return 0;
-    if (!sg_find_int(text, "score", &s->score)) return 0;
-    if (!sg_find_int(text, "coins", &s->coins)) return 0;
-    if (!sg_find_bool(text, "big", &s->big)) return 0;
-    s->world_num = sg_clampi(s->world_num, 1, SG_MAX_WORLDS);
-    s->unlocked_world = sg_clampi(s->unlocked_world > s->world_num ? s->unlocked_world : s->world_num, 1, SG_MAX_WORLDS);
-    if (s->score < 0) s->score = 0;
-    if (s->coins < 0) s->coins = 0;
-    return 1;
-}
-
-static void encode_save_json(const struct SgSaveData *s, char *out, size_t cap) {
-    snprintf(out, cap,
-             "{\"version\":1,\"world_num\":%d,\"unlocked_world\":%d,\"checkpoint\":%s,"
-             "\"score\":%d,\"coins\":%d,\"big\":%s}\n",
-             s->world_num, s->unlocked_world, s->checkpoint ? "true" : "false",
-             s->score, s->coins, s->big ? "true" : "false");
-}
-
-static int save_progress_file(const char *path, const struct SgSaveData *s) {
-    char buf[512];
-    char tmp[1024];
-    encode_save_json(s, buf, sizeof(buf));
-    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-    FILE *f = fopen(tmp, "wb");
-    if (f == NULL) return 0;
-    size_t len = strlen(buf);
-    int ok = (fwrite(buf, 1, len, f) == len);
-    if (fclose(f) != 0) ok = 0;
-    if (!ok) {
-        remove(tmp);
-        return 0;
-    }
-    if (rename(tmp, path) != 0) {
-        remove(tmp);
-        return 0;
-    }
-    return 1;
-}
-
-static int load_progress_file(const char *path, struct SgSaveData *s) {
-    FILE *f = fopen(path, "rb");
-    if (f == NULL) {
-        sg_default_save(s);
-        return 0;
-    }
-    char buf[1024];
-    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
-    fclose(f);
-    buf[n] = '\0';
-    return decode_save_json(buf, s);
-}
+#include "types.hp"
 
 class PlatformGame {
 public:
-    uint8_t tiles[SG_MAX_TILES];
-    float bump[SG_MAX_TILES];
-    struct SgEnemy enemies[SG_MAX_ENEMIES];
-    struct SgCoinPopup popups[SG_MAX_POPUPS];
-    struct SgParticle parts[SG_MAX_PARTS];
-    struct SgFeather feather;
+    vector<unsigned char> tiles;
+    vector<float> bump;
+    vector<SgEnemy> enemies;
+    vector<SgCoinPopup> popups;
+    vector<SgParticle> parts;
+    SgFeather feather;
     SgRng prng;
 
     int world_num;
@@ -286,7 +74,19 @@ public:
     int sfx_clear;
     int sfx_checkpoint;
 
-    PlatformGame(void) { this->reset(1); }
+    PlatformGame(void);
+    void drop(void);
+
+    int enemy_count(void) { return (int)this->enemies.length(); }
+    SgEnemy enemy(int idx) { return this->enemies.at((size_t)idx); }
+    void set_enemy(int idx, SgEnemy e) { this->enemies.set((size_t)idx, e); }
+    void clear_enemies(void) {
+        for (int i = 0; i < (int)this->enemies.length(); i++) {
+            SgEnemy e = this->enemies.at((size_t)i);
+            e.alive = 0;
+            this->enemies.set((size_t)i, e);
+        }
+    }
 
     void reset(uint64_t seed);
     char tile_at(int tx, int ty);
@@ -301,22 +101,53 @@ public:
     float player_h(void);
     void spawn_parts(float x, float y, int r, int g, int b, int count);
     void spawn_popup(float x, float y);
+    void place_enemy_at(int i, float col, float speed);
     void bonk_block(int tx, int ty);
     int collide_rect_tiles(float rx, float ry, float rw, float rh);
     float demo_controller(int *want_jump);
     void step(float dt, float move_in, int jump_pressed, int jump_held, int demo_ai);
     void retry_current_world(void);
-    void make_save_data(struct SgSaveData *s);
-    void apply_save_data(const struct SgSaveData *s);
+    void make_save_data(SgSaveData *s);
+    void apply_save_data(const SgSaveData *s);
     int render(Framebuffer *fb);
     void draw_hud(Framebuffer *fb);
 };
+
+PlatformGame::PlatformGame(void) {
+    for (int i = 0; i < SG_MAX_TILES; i++) {
+        unsigned char dot = (unsigned char)'.';
+        float zero = 0.0f;
+        this->tiles.push(dot);
+        this->bump.push(zero);
+    }
+    for (int i = 0; i < SG_MAX_ENEMIES; i++) {
+        SgEnemy e = SgEnemy();
+        this->enemies.push(e);
+    }
+    for (int i = 0; i < SG_MAX_POPUPS; i++) {
+        SgCoinPopup p = SgCoinPopup();
+        this->popups.push(p);
+    }
+    for (int i = 0; i < SG_MAX_PARTS; i++) {
+        SgParticle p = SgParticle();
+        this->parts.push(p);
+    }
+    this->reset(1);
+}
+
+void PlatformGame::drop(void) {
+    this->tiles.drop();
+    this->bump.drop();
+    this->enemies.drop();
+    this->popups.drop();
+    this->parts.drop();
+}
 
 char PlatformGame::tile_at(int tx, int ty) {
     if (tx < 0 || tx >= SG_MAP_W) return 'S';
     if (ty < 0) return '.';
     if (ty >= SG_MAP_H) return '.';
-    return (char)this->tiles[ty * SG_MAP_W + tx];
+    return (char)this->tiles.at((size_t)(ty * SG_MAP_W + tx));
 }
 
 int PlatformGame::is_solid_tile(char ch) {
@@ -326,7 +157,7 @@ int PlatformGame::is_solid_tile(char ch) {
 
 void PlatformGame::set_tile(int tx, int ty, char ch) {
     if (tx < 0 || tx >= SG_MAP_W || ty < 0 || ty >= SG_MAP_H) return;
-    this->tiles[ty * SG_MAP_W + tx] = (uint8_t)ch;
+    this->tiles.set((size_t)(ty * SG_MAP_W + tx), (unsigned char)ch);
 }
 
 void PlatformGame::fill_ground(int x0, int x1) {
@@ -360,44 +191,31 @@ float PlatformGame::player_w(void) { return 26.0f; }
 float PlatformGame::player_h(void) { return this->big ? 42.0f : 32.0f; }
 
 void PlatformGame::load_level_at(int level_num, int at_checkpoint) {
-    int lv = sg_clampi(level_num, 1, SG_MAX_WORLDS);
+    int lv = level_num;
+    if (lv < 1) lv = 1;
+    if (lv > SG_MAX_WORLDS) lv = SG_MAX_WORLDS;
     this->world_num = lv;
     if (this->world_num > this->unlocked_world) this->unlocked_world = this->world_num;
     this->checkpoint_tx = 0;
-    for (int i = 0; i < SG_MAX_TILES; i++) {
-        this->tiles[i] = (uint8_t)'.';
-        this->bump[i] = 0.0f;
+    for (int i = 0; i < (int)this->tiles.length(); i++) {
+        this->tiles.set((size_t)i, (unsigned char)'.');
     }
-    for (int i = 0; i < SG_MAX_ENEMIES; i++) {
-        this->enemies[i].alive = 0;
-        this->enemies[i].squish_t = 0.0f;
-        this->enemies[i].x = 0.0f;
-        this->enemies[i].y = 0.0f;
-        this->enemies[i].vx = 0.0f;
-        this->enemies[i].vy = 0.0f;
-        this->enemies[i].w = 0.0f;
-        this->enemies[i].h = 0.0f;
+    for (int i = 0; i < (int)this->bump.length(); i++) {
+        this->bump.set((size_t)i, 0.0f);
     }
-    for (int i = 0; i < SG_MAX_POPUPS; i++) {
-        this->popups[i].life = 0.0f;
-        this->popups[i].x = 0.0f;
-        this->popups[i].y = 0.0f;
+    for (int i = 0; i < (int)this->enemies.length(); i++) {
+        SgEnemy e = SgEnemy();
+        this->enemies.set((size_t)i, e);
     }
-    for (int i = 0; i < SG_MAX_PARTS; i++) {
-        this->parts[i].x = 0.0f;
-        this->parts[i].y = 0.0f;
-        this->parts[i].vx = 0.0f;
-        this->parts[i].vy = 0.0f;
-        this->parts[i].life = 0.0f;
-        this->parts[i].r = 0;
-        this->parts[i].g = 0;
-        this->parts[i].b = 0;
+    for (int i = 0; i < (int)this->popups.length(); i++) {
+        SgCoinPopup p = SgCoinPopup();
+        this->popups.set((size_t)i, p);
     }
-    this->feather.active = 0;
-    this->feather.x = 0.0f;
-    this->feather.y = 0.0f;
-    this->feather.vx = 0.0f;
-    this->feather.vy = 0.0f;
+    for (int i = 0; i < (int)this->parts.length(); i++) {
+        SgParticle p = SgParticle();
+        this->parts.set((size_t)i, p);
+    }
+    this->feather = SgFeather();
 
     if (lv == 1) {
         /* World 1-1 Sunny Meadow */
@@ -452,17 +270,14 @@ void PlatformGame::load_level_at(int level_num, int at_checkpoint) {
         for (int y = 4; y < 13; y++) this->set_tile(98, y, 'F');
         this->set_tile(98, 12, 'S');
 
-        float exs[8] = {16.0f, 21.0f, 38.0f, 46.0f, 58.0f, 68.0f, 74.0f, 82.0f};
-        for (int i = 0; i < 8; i++) {
-            this->enemies[i].alive = 1;
-            this->enemies[i].squish_t = 0.0f;
-            this->enemies[i].x = exs[i] * SG_TILE;
-            this->enemies[i].y = 12.0f * SG_TILE;
-            this->enemies[i].vx = -72.0f;
-            this->enemies[i].vy = 0.0f;
-            this->enemies[i].w = 30.0f;
-            this->enemies[i].h = 28.0f;
-        }
+        this->place_enemy_at(0, 16.0f, -72.0f);
+        this->place_enemy_at(1, 21.0f, -72.0f);
+        this->place_enemy_at(2, 38.0f, -72.0f);
+        this->place_enemy_at(3, 46.0f, -72.0f);
+        this->place_enemy_at(4, 58.0f, -72.0f);
+        this->place_enemy_at(5, 68.0f, -72.0f);
+        this->place_enemy_at(6, 74.0f, -72.0f);
+        this->place_enemy_at(7, 82.0f, -72.0f);
     } else if (lv == 2) {
         /* World 1-2 Twilight Highlands */
         this->fill_ground(0, 22);
@@ -502,17 +317,14 @@ void PlatformGame::load_level_at(int level_num, int at_checkpoint) {
         for (int y = 4; y < 13; y++) this->set_tile(99, y, 'F');
         this->set_tile(99, 12, 'S');
 
-        float exs[8] = {13.0f, 28.0f, 35.0f, 44.0f, 58.0f, 62.0f, 68.0f, 82.0f};
-        for (int i = 0; i < 8; i++) {
-            this->enemies[i].alive = 1;
-            this->enemies[i].squish_t = 0.0f;
-            this->enemies[i].x = exs[i] * SG_TILE;
-            this->enemies[i].y = 12.0f * SG_TILE;
-            this->enemies[i].vx = -86.0f;
-            this->enemies[i].vy = 0.0f;
-            this->enemies[i].w = 30.0f;
-            this->enemies[i].h = 28.0f;
-        }
+        this->place_enemy_at(0, 13.0f, -86.0f);
+        this->place_enemy_at(1, 28.0f, -86.0f);
+        this->place_enemy_at(2, 35.0f, -86.0f);
+        this->place_enemy_at(3, 44.0f, -86.0f);
+        this->place_enemy_at(4, 58.0f, -86.0f);
+        this->place_enemy_at(5, 62.0f, -86.0f);
+        this->place_enemy_at(6, 68.0f, -86.0f);
+        this->place_enemy_at(7, 82.0f, -86.0f);
     } else if (lv == 3) {
         /* World 1-3 Sunset Sky Bridges */
         this->fill_ground(0, 18);
@@ -572,17 +384,15 @@ void PlatformGame::load_level_at(int level_num, int at_checkpoint) {
         for (int y = 4; y < 13; y++) this->set_tile(99, y, 'F');
         this->set_tile(99, 12, 'S');
 
-        float exs[9] = {14.0f, 24.0f, 32.0f, 41.0f, 47.0f, 58.0f, 69.0f, 75.0f, 85.0f};
-        for (int i = 0; i < 9; i++) {
-            this->enemies[i].alive = 1;
-            this->enemies[i].squish_t = 0.0f;
-            this->enemies[i].x = exs[i] * SG_TILE;
-            this->enemies[i].y = 12.0f * SG_TILE;
-            this->enemies[i].vx = -92.0f;
-            this->enemies[i].vy = 0.0f;
-            this->enemies[i].w = 30.0f;
-            this->enemies[i].h = 28.0f;
-        }
+        this->place_enemy_at(0, 14.0f, -92.0f);
+        this->place_enemy_at(1, 24.0f, -92.0f);
+        this->place_enemy_at(2, 32.0f, -92.0f);
+        this->place_enemy_at(3, 41.0f, -92.0f);
+        this->place_enemy_at(4, 47.0f, -92.0f);
+        this->place_enemy_at(5, 58.0f, -92.0f);
+        this->place_enemy_at(6, 69.0f, -92.0f);
+        this->place_enemy_at(7, 75.0f, -92.0f);
+        this->place_enemy_at(8, 85.0f, -92.0f);
     } else {
         /* World 1-4 Crimson Fortress */
         this->fill_ground(0, 17);
@@ -635,17 +445,16 @@ void PlatformGame::load_level_at(int level_num, int at_checkpoint) {
         for (int y = 4; y < 13; y++) this->set_tile(99, y, 'F');
         this->set_tile(99, 12, 'S');
 
-        float exs[10] = {13.0f, 21.0f, 31.0f, 42.0f, 44.0f, 62.0f, 63.0f, 71.0f, 79.0f, 84.0f};
-        for (int i = 0; i < 10; i++) {
-            this->enemies[i].alive = 1;
-            this->enemies[i].squish_t = 0.0f;
-            this->enemies[i].x = exs[i] * SG_TILE;
-            this->enemies[i].y = 12.0f * SG_TILE;
-            this->enemies[i].vx = -98.0f;
-            this->enemies[i].vy = 0.0f;
-            this->enemies[i].w = 30.0f;
-            this->enemies[i].h = 28.0f;
-        }
+        this->place_enemy_at(0, 13.0f, -98.0f);
+        this->place_enemy_at(1, 21.0f, -98.0f);
+        this->place_enemy_at(2, 31.0f, -98.0f);
+        this->place_enemy_at(3, 42.0f, -98.0f);
+        this->place_enemy_at(4, 44.0f, -98.0f);
+        this->place_enemy_at(5, 62.0f, -98.0f);
+        this->place_enemy_at(6, 63.0f, -98.0f);
+        this->place_enemy_at(7, 71.0f, -98.0f);
+        this->place_enemy_at(8, 79.0f, -98.0f);
+        this->place_enemy_at(9, 84.0f, -98.0f);
     }
 
     float ph = this->big ? 42.0f : 32.0f;
@@ -654,10 +463,15 @@ void PlatformGame::load_level_at(int level_num, int at_checkpoint) {
         this->py = 13.0f * SG_TILE - ph;
         this->checkpoint_reached = 1;
         this->invuln_t = 1.0f;
-        this->cam_x = sg_clampf(this->px - (float)SG_W * 0.35f, 0, (int)((float)SG_MAP_W * SG_TILE - (float)SG_W));
-        for (int i = 0; i < SG_MAX_ENEMIES; i++) {
-            if (this->enemies[i].alive && this->enemies[i].x < (float)(this->checkpoint_tx + 3) * SG_TILE)
-                this->enemies[i].alive = 0;
+        this->cam_x = this->px - (float)SG_W * 0.35f;
+        if (this->cam_x < 0.0f) this->cam_x = 0.0f;
+        if (this->cam_x > (float)((int)((float)SG_MAP_W * SG_TILE - (float)SG_W))) this->cam_x = (float)((int)((float)SG_MAP_W * SG_TILE - (float)SG_W));
+        for (int i = 0; i < (int)this->enemies.length(); i++) {
+            SgEnemy e = this->enemies.at((size_t)i);
+            if (e.alive && e.x < (float)(this->checkpoint_tx + 3) * SG_TILE) {
+                e.alive = 0;
+                this->enemies.set((size_t)i, e);
+            }
         }
     } else {
         this->px = 3.0f * SG_TILE;
@@ -683,9 +497,11 @@ void PlatformGame::load_level(int level_num) {
 }
 
 void PlatformGame::reset(uint64_t seed) {
-    for (int i = 0; i < SG_MAX_TILES; i++) {
-        this->tiles[i] = (uint8_t)'.';
-        this->bump[i] = 0.0f;
+    for (int i = 0; i < (int)this->tiles.length(); i++) {
+        this->tiles.set((size_t)i, (unsigned char)'.');
+    }
+    for (int i = 0; i < (int)this->bump.length(); i++) {
+        this->bump.set((size_t)i, 0.0f);
     }
     this->world_num = 1;
     this->unlocked_world = 1;
@@ -728,50 +544,60 @@ void PlatformGame::reset(uint64_t seed) {
 
 void PlatformGame::spawn_parts(float x, float y, int r, int g, int b, int count) {
     int s = 0;
-    for (int i = 0; i < SG_MAX_PARTS; i++) {
+    for (int i = 0; i < (int)this->parts.length(); i++) {
         if (s >= count) break;
-        if (this->parts[i].life <= 0.0f) {
+        SgParticle p = this->parts.at((size_t)i);
+        if (!p.alive()) {
             float ang = this->prng.flt() * 6.28318530718f;
             float spd = 60.0f + this->prng.flt() * 170.0f;
-            this->parts[i].x = x;
-            this->parts[i].y = y;
-            this->parts[i].vx = cosf(ang) * spd;
-            this->parts[i].vy = sinf(ang) * spd - 90.0f;
-            this->parts[i].life = 0.45f;
-            this->parts[i].r = (uint8_t)r;
-            this->parts[i].g = (uint8_t)g;
-            this->parts[i].b = (uint8_t)b;
+            p.x = x;
+            p.y = y;
+            p.vx = cosf(ang) * spd;
+            p.vy = sinf(ang) * spd - 90.0f;
+            p.life = 0.45f;
+            p.r = r;
+            p.g = g;
+            p.b = b;
+            this->parts.set((size_t)i, p);
             s++;
         }
     }
 }
 
 void PlatformGame::spawn_popup(float x, float y) {
-    for (int i = 0; i < SG_MAX_POPUPS; i++) {
-        if (this->popups[i].life <= 0.0f) {
-            this->popups[i].life = 0.55f;
-            this->popups[i].x = x;
-            this->popups[i].y = y;
+    for (int i = 0; i < (int)this->popups.length(); i++) {
+        SgCoinPopup p = this->popups.at((size_t)i);
+        if (p.life <= 0.0f) {
+            p.life = 0.55f;
+            p.x = x;
+            p.y = y;
+            this->popups.set((size_t)i, p);
             return;
         }
     }
 }
 
+void PlatformGame::place_enemy_at(int i, float col, float speed) {
+    SgEnemy e = SgEnemy();
+    e.place(col * SG_TILE, 12.0f * SG_TILE, speed, 30.0f, 28.0f);
+    this->enemies.set((size_t)i, e);
+}
+
 void PlatformGame::bonk_block(int tx, int ty) {
     if (tx < 0 || tx >= SG_MAP_W || ty < 0 || ty >= SG_MAP_H) return;
     int idx = ty * SG_MAP_W + tx;
-    char ch = (char)this->tiles[idx];
+    char ch = (char)this->tiles.at((size_t)idx);
     if (ch == '?') {
-        this->tiles[idx] = (uint8_t)'U';
-        this->bump[idx] = 1.0f;
+        this->tiles.set((size_t)idx, (unsigned char)'U');
+        this->bump.set((size_t)idx, 1.0f);
         this->coins++;
         this->score += 100;
         this->sfx_coin = 1;
         this->spawn_popup((float)tx * SG_TILE + 10.0f, (float)ty * SG_TILE - 12.0f);
         this->spawn_parts((float)tx * SG_TILE + 18.0f, (float)ty * SG_TILE, 255, 220, 70, 8);
     } else if (ch == 'M') {
-        this->tiles[idx] = (uint8_t)'U';
-        this->bump[idx] = 1.0f;
+        this->tiles.set((size_t)idx, (unsigned char)'U');
+        this->bump.set((size_t)idx, 1.0f);
         this->feather.active = 1;
         this->feather.x = (float)tx * SG_TILE + 6.0f;
         this->feather.y = (float)ty * SG_TILE - 28.0f;
@@ -780,7 +606,7 @@ void PlatformGame::bonk_block(int tx, int ty) {
         this->sfx_power = 1;
         this->spawn_parts((float)tx * SG_TILE + 18.0f, (float)ty * SG_TILE, 255, 235, 130, 10);
     } else if (ch == 'B') {
-        this->bump[idx] = 0.7f;
+        this->bump.set((size_t)idx, 0.7f);
         this->spawn_parts((float)tx * SG_TILE + 18.0f, (float)ty * SG_TILE + 18.0f, 215, 110, 65, 6);
     }
 }
@@ -813,8 +639,8 @@ float PlatformGame::demo_controller(int *want_jump) {
     char above_ch = this->tile_at(cur_tx, body_ty - 2);
     if (above_ch == '?' || above_ch == 'M') jump = 1;
 
-    for (int i = 0; i < SG_MAX_ENEMIES; i++) {
-        struct SgEnemy e = this->enemies[i];
+    for (int i = 0; i < (int)this->enemies.length(); i++) {
+        SgEnemy e = this->enemies.at((size_t)i);
         if (e.alive && e.x > this->px && e.x < this->px + 75.0f && fabsf(e.y - this->py) < 42.0f)
             jump = 1;
     }
@@ -833,7 +659,7 @@ void PlatformGame::step(float dt, float move_in, int jump_pressed, int jump_held
     if (this->paused || this->game_over) return;
 
     this->time_s += dt;
-    if (this->banner_t > 0.0f) this->banner_t = sg_maxf(this->banner_t - dt, 0.0f);
+    if (this->banner_t > 0.0f) this->banner_t = fmaxf(this->banner_t - dt, 0.0f);
     if (this->won_level) {
         this->win_timer -= dt;
         if (this->win_timer <= 0.0f) {
@@ -862,24 +688,29 @@ void PlatformGame::step(float dt, float move_in, int jump_pressed, int jump_held
         j_hold = dj || this->vy < 0.0f;
     }
 
-    this->time_left = sg_maxf(this->time_left - dt, 0.0f);
-    if (this->invuln_t > 0.0f) this->invuln_t = sg_maxf(this->invuln_t - dt, 0.0f);
+    this->time_left = fmaxf(this->time_left - dt, 0.0f);
+    if (this->invuln_t > 0.0f) this->invuln_t = fmaxf(this->invuln_t - dt, 0.0f);
 
-    for (int i = 0; i < SG_MAX_TILES; i++) {
-        if (this->bump[i] > 0.0f) this->bump[i] = sg_maxf(this->bump[i] - dt * 5.5f, 0.0f);
+    for (int i = 0; i < (int)this->bump.length(); i++) {
+        float b = this->bump.at((size_t)i);
+        if (b > 0.0f) this->bump.set((size_t)i, fmaxf(b - dt * 5.5f, 0.0f));
     }
-    for (int i = 0; i < SG_MAX_POPUPS; i++) {
-        if (this->popups[i].life > 0.0f) {
-            this->popups[i].y -= 75.0f * dt;
-            this->popups[i].life -= dt;
+    for (int i = 0; i < (int)this->popups.length(); i++) {
+        SgCoinPopup p = this->popups.at((size_t)i);
+        if (p.life > 0.0f) {
+            p.y -= 75.0f * dt;
+            p.life -= dt;
+            this->popups.set((size_t)i, p);
         }
     }
-    for (int i = 0; i < SG_MAX_PARTS; i++) {
-        if (this->parts[i].life > 0.0f) {
-            this->parts[i].x += this->parts[i].vx * dt;
-            this->parts[i].y += this->parts[i].vy * dt;
-            this->parts[i].vy += 520.0f * dt;
-            this->parts[i].life -= dt;
+    for (int i = 0; i < (int)this->parts.length(); i++) {
+        SgParticle p = this->parts.at((size_t)i);
+        if (p.alive()) {
+            p.x += p.vx * dt;
+            p.y += p.vy * dt;
+            p.vy += 520.0f * dt;
+            p.life -= dt;
+            this->parts.set((size_t)i, p);
         }
     }
 
@@ -888,7 +719,7 @@ void PlatformGame::step(float dt, float move_in, int jump_pressed, int jump_held
         this->facing = move_x;
         float accel = this->on_ground ? 1450.0f : 950.0f;
         this->vx += move_x * accel * dt;
-        this->vx = sg_clampf(this->vx, -255, 255);
+        this->vx = fminf(fmaxf(this->vx, -255.0f), 255.0f);
     } else {
         float fric = this->on_ground ? 1600.0f : 220.0f;
         if (fabsf(this->vx) <= fric * dt) this->vx = 0.0f;
@@ -898,9 +729,9 @@ void PlatformGame::step(float dt, float move_in, int jump_pressed, int jump_held
 
     /* coyote time & jump buffer */
     if (this->on_ground) this->coyote_t = 0.10f;
-    else this->coyote_t = sg_maxf(this->coyote_t - dt, 0.0f);
+    else this->coyote_t = fmaxf(this->coyote_t - dt, 0.0f);
     if (j_press) this->jump_buf_t = 0.10f;
-    else this->jump_buf_t = sg_maxf(this->jump_buf_t - dt, 0.0f);
+    else this->jump_buf_t = fmaxf(this->jump_buf_t - dt, 0.0f);
 
     if (this->jump_buf_t > 0.0f && this->coyote_t > 0.0f) {
         this->vy = -660.0f;
@@ -912,7 +743,7 @@ void PlatformGame::step(float dt, float move_in, int jump_pressed, int jump_held
     }
     if (!j_hold && this->vy < -220.0f) this->vy = -220.0f;
 
-    this->vy = sg_minf(this->vy + 1380.0f * dt, 680.0f);
+    this->vy = fminf(this->vy + 1380.0f * dt, 680.0f);
 
     float pw = this->player_w();
     float ph = this->player_h();
@@ -995,7 +826,7 @@ void PlatformGame::step(float dt, float move_in, int jump_pressed, int jump_held
 
     /* Golden Feather power-up physics */
     if (this->feather.active) {
-        this->feather.vy = sg_minf(this->feather.vy + 780.0f * dt, 360.0f);
+        this->feather.vy = fminf(this->feather.vy + 780.0f * dt, 360.0f);
         this->feather.x += this->feather.vx * dt;
         if (this->collide_rect_tiles(this->feather.x, this->feather.y, 24.0f, 24.0f)) {
             this->feather.vx = -this->feather.vx;
@@ -1021,11 +852,14 @@ void PlatformGame::step(float dt, float move_in, int jump_pressed, int jump_held
     }
 
     /* patrolling enemies */
-    for (int i = 0; i < SG_MAX_ENEMIES; i++) {
-        if (this->enemies[i].squish_t > 0.0f) this->enemies[i].squish_t -= dt;
-        if (!this->enemies[i].alive) continue;
-        struct SgEnemy e = this->enemies[i];
-        e.vy = sg_minf(e.vy + 980.0f * dt, 480.0f);
+    for (int i = 0; i < (int)this->enemies.length(); i++) {
+        SgEnemy e = this->enemies.at((size_t)i);
+        if (e.squish_t > 0.0f) e.squish_t -= dt;
+        if (!e.alive) {
+            this->enemies.set((size_t)i, e);
+            continue;
+        }
+        e.vy = fminf(e.vy + 980.0f * dt, 480.0f);
         e.x += e.vx * dt;
         if (this->collide_rect_tiles(e.x, e.y, e.w, e.h)) {
             e.vx = -e.vx;
@@ -1041,14 +875,14 @@ void PlatformGame::step(float dt, float move_in, int jump_pressed, int jump_held
         int ground_tx = (int)floorf(ahead_x / SG_TILE);
         int ground_ty = (int)floorf((e.y + e.h + 4.0f) / SG_TILE);
         if (!this->is_solid_tile(this->tile_at(ground_tx, ground_ty))) e.vx = -e.vx;
-        this->enemies[i] = e;
+        this->enemies.set((size_t)i, e);
 
         /* player vs enemy */
         float cur_ph = this->player_h();
         if (this->px + pw > e.x && this->px < e.x + e.w && this->py + cur_ph > e.y && this->py < e.y + e.h) {
             if (this->vy > 0.0f && this->py + cur_ph <= e.y + e.h * 0.65f) {
-                this->enemies[i].alive = 0;
-                this->enemies[i].squish_t = 0.35f;
+                e.stomp();
+                this->enemies.set((size_t)i, e);
                 this->vy = -380.0f;
                 this->score += 200;
                 this->sfx_stomp = 1;
@@ -1084,11 +918,13 @@ void PlatformGame::step(float dt, float move_in, int jump_pressed, int jump_held
     /* camera follow */
     float target_cam = this->px - (float)SG_W * 0.35f;
     float max_cam = (float)SG_MAP_W * SG_TILE - (float)SG_W;
-    this->cam_x = sg_clampf(target_cam, 0, (int)max_cam);
+    this->cam_x = fminf(fmaxf(target_cam, 0.0f), max_cam);
 }
 
 void PlatformGame::retry_current_world(void) {
-    int target_w = sg_clampi(this->world_num, 1, SG_MAX_WORLDS);
+    int target_w = this->world_num;
+    if (target_w < 1) target_w = 1;
+    if (target_w > SG_MAX_WORLDS) target_w = SG_MAX_WORLDS;
     int use_cp = this->checkpoint_reached;
     this->lives = 3;
     this->big = 0;
@@ -1097,13 +933,14 @@ void PlatformGame::retry_current_world(void) {
     this->load_level_at(target_w, use_cp);
 }
 
-void PlatformGame::make_save_data(struct SgSaveData *s) {
-    int save_world = (this->won_level && !this->won_game)
-                         ? sg_clampi(this->world_num + 1, 1, SG_MAX_WORLDS)
-                         : sg_clampi(this->world_num, 1, SG_MAX_WORLDS);
+void PlatformGame::make_save_data(SgSaveData *s) {
+    int save_world = (this->won_level && !this->won_game) ? this->world_num + 1 : this->world_num;
+    if (save_world < 1) save_world = 1;
+    if (save_world > SG_MAX_WORLDS) save_world = SG_MAX_WORLDS;
     int save_cp = this->won_level ? 0 : this->checkpoint_reached;
-    int unlocked = sg_clampi(this->unlocked_world > save_world ? this->unlocked_world : save_world,
-                             1, SG_MAX_WORLDS);
+    int unlocked = this->unlocked_world > save_world ? this->unlocked_world : save_world;
+    if (unlocked < 1) unlocked = 1;
+    if (unlocked > SG_MAX_WORLDS) unlocked = SG_MAX_WORLDS;
     s->world_num = save_world;
     s->unlocked_world = unlocked;
     s->checkpoint = save_cp;
@@ -1112,10 +949,14 @@ void PlatformGame::make_save_data(struct SgSaveData *s) {
     s->big = this->big;
 }
 
-void PlatformGame::apply_save_data(const struct SgSaveData *s) {
-    int w = sg_clampi(s->world_num, 1, SG_MAX_WORLDS);
+void PlatformGame::apply_save_data(const SgSaveData *s) {
+    int w = s->world_num;
+    if (w < 1) w = 1;
+    if (w > SG_MAX_WORLDS) w = SG_MAX_WORLDS;
     int unlocked = s->unlocked_world > w ? s->unlocked_world : w;
-    this->unlocked_world = sg_clampi(unlocked, 1, SG_MAX_WORLDS);
+    if (unlocked < 1) unlocked = 1;
+    if (unlocked > SG_MAX_WORLDS) unlocked = SG_MAX_WORLDS;
+    this->unlocked_world = unlocked;
     this->score = s->score > 0 ? s->score : 0;
     this->coins = s->coins > 0 ? s->coins : 0;
     this->big = s->big;
@@ -1130,26 +971,27 @@ void PlatformGame::apply_save_data(const struct SgSaveData *s) {
 }
 
 int PlatformGame::render(Framebuffer *fb) {
-    int n = 0;
+    SgBatch batch = SgBatch();
+    batch.begin(fb);
     int world = this->world_num;
 
     /* 1. sky gradient per world */
     if (world == 1) {
-        sg_quad(fb, 0.0f, 0.0f, (float)SG_W, 200.0f, 68, 146, 236, 255, &n);
-        sg_quad(fb, 0.0f, 200.0f, (float)SG_W, 180.0f, 108, 182, 248, 255, &n);
-        sg_quad(fb, 0.0f, 380.0f, (float)SG_W, 160.0f, 148, 212, 254, 255, &n);
+        batch.quad(0.0f, 0.0f, (float)SG_W, 200.0f, 68, 146, 236, 255);
+        batch.quad(0.0f, 200.0f, (float)SG_W, 180.0f, 108, 182, 248, 255);
+        batch.quad(0.0f, 380.0f, (float)SG_W, 160.0f, 148, 212, 254, 255);
     } else if (world == 2) {
-        sg_quad(fb, 0.0f, 0.0f, (float)SG_W, 200.0f, 24, 22, 54, 255, &n);
-        sg_quad(fb, 0.0f, 200.0f, (float)SG_W, 180.0f, 48, 36, 86, 255, &n);
-        sg_quad(fb, 0.0f, 380.0f, (float)SG_W, 160.0f, 86, 48, 98, 255, &n);
+        batch.quad(0.0f, 0.0f, (float)SG_W, 200.0f, 24, 22, 54, 255);
+        batch.quad(0.0f, 200.0f, (float)SG_W, 180.0f, 48, 36, 86, 255);
+        batch.quad(0.0f, 380.0f, (float)SG_W, 160.0f, 86, 48, 98, 255);
     } else if (world == 3) {
-        sg_quad(fb, 0.0f, 0.0f, (float)SG_W, 200.0f, 156, 62, 86, 255, &n);
-        sg_quad(fb, 0.0f, 200.0f, (float)SG_W, 180.0f, 218, 114, 72, 255, &n);
-        sg_quad(fb, 0.0f, 380.0f, (float)SG_W, 160.0f, 248, 176, 94, 255, &n);
+        batch.quad(0.0f, 0.0f, (float)SG_W, 200.0f, 156, 62, 86, 255);
+        batch.quad(0.0f, 200.0f, (float)SG_W, 180.0f, 218, 114, 72, 255);
+        batch.quad(0.0f, 380.0f, (float)SG_W, 160.0f, 248, 176, 94, 255);
     } else {
-        sg_quad(fb, 0.0f, 0.0f, (float)SG_W, 200.0f, 36, 12, 22, 255, &n);
-        sg_quad(fb, 0.0f, 200.0f, (float)SG_W, 180.0f, 74, 20, 28, 255, &n);
-        sg_quad(fb, 0.0f, 380.0f, (float)SG_W, 160.0f, 118, 32, 26, 255, &n);
+        batch.quad(0.0f, 0.0f, (float)SG_W, 200.0f, 36, 12, 22, 255);
+        batch.quad(0.0f, 200.0f, (float)SG_W, 180.0f, 74, 20, 28, 255);
+        batch.quad(0.0f, 380.0f, (float)SG_W, 160.0f, 118, 32, 26, 255);
     }
 
     /* 2. parallax clouds & rolling hills */
@@ -1161,8 +1003,8 @@ int PlatformGame::render(Framebuffer *fb) {
         float cx = (float)c * 320.0f - this->cam_x * 0.3f + 60.0f;
         float cy = 78.0f + (float)(c % 3) * 34.0f;
         if (cx > -140.0f && cx < (float)SG_W + 40.0f) {
-            sg_quad(fb, cx, cy, 88.0f, 26.0f, cc_r, cc_g, cc_b, cc_a, &n);
-            sg_quad(fb, cx + 16.0f, cy - 14.0f, 52.0f, 16.0f, cc_r, cc_g, cc_b, cc_a, &n);
+            batch.quad(cx, cy, 88.0f, 26.0f, cc_r, cc_g, cc_b, cc_a);
+            batch.quad(cx + 16.0f, cy - 14.0f, 52.0f, 16.0f, cc_r, cc_g, cc_b, cc_a);
         }
     }
     int hill_r = 72, hill_g = 168, hill_b = 92;
@@ -1174,18 +1016,22 @@ int PlatformGame::render(Framebuffer *fb) {
         float hx = (float)h * 260.0f - this->cam_x * 0.5f - 20.0f;
         if (hx > -220.0f && hx < (float)SG_W + 40.0f) {
             float hh = 80.0f + (float)(h % 2) * 34.0f;
-            sg_quad(fb, hx, 13.0f * SG_TILE - hh, 160.0f, hh, hill_r, hill_g, hill_b, 255, &n);
-            sg_quad(fb, hx + 26.0f, 13.0f * SG_TILE - hh - 22.0f, 108.0f, 26.0f, hi_r, hi_g, hi_b, 255, &n);
+            batch.quad(hx, 13.0f * SG_TILE - hh, 160.0f, hh, hill_r, hill_g, hill_b, 255);
+            batch.quad(hx + 26.0f, 13.0f * SG_TILE - hh - 22.0f, 108.0f, 26.0f, hi_r, hi_g, hi_b, 255);
         }
     }
 
     /* animated magma floor in World 1-4 */
     if (world == 4) {
         int glow = (int)(sinf(this->time_s * 4.5f) * 18.0f);
-        int lava_r = sg_clampi(235 + glow, 200, 255);
-        int lava_g = sg_clampi(72 + glow, 40, 130);
-        sg_quad(fb, 0.0f, 13.75f * SG_TILE, (float)SG_W, 1.25f * SG_TILE, lava_r, lava_g, 20, 255, &n);
-        sg_quad(fb, 0.0f, 13.75f * SG_TILE, (float)SG_W, 6.0f, 255, 205, 65, 255, &n);
+        int lava_r = 235 + glow;
+        if (lava_r < 200) lava_r = 200;
+        if (lava_r > 255) lava_r = 255;
+        int lava_g = 72 + glow;
+        if (lava_g < 40) lava_g = 40;
+        if (lava_g > 130) lava_g = 130;
+        batch.quad(0.0f, 13.75f * SG_TILE, (float)SG_W, 1.25f * SG_TILE, lava_r, lava_g, 20, 255);
+        batch.quad(0.0f, 13.75f * SG_TILE, (float)SG_W, 6.0f, 255, 205, 65, 255);
     }
 
     /* Victory Castle behind the flagpole */
@@ -1195,12 +1041,12 @@ int PlatformGame::render(Framebuffer *fb) {
         float cy = 9.0f * SG_TILE;
         float cw = 144.0f;
         float ch = 4.0f * SG_TILE;
-        sg_quad(fb, castle_x, cy, cw, ch, 132, 138, 156, 255, &n);
-        sg_quad(fb, castle_x + 28.0f, cy - 32.0f, 88.0f, 32.0f, 148, 154, 174, 255, &n);
+        batch.quad(castle_x, cy, cw, ch, 132, 138, 156, 255);
+        batch.quad(castle_x + 28.0f, cy - 32.0f, 88.0f, 32.0f, 148, 154, 174, 255);
         for (int b = 0; b < 5; b++)
-            sg_quad(fb, castle_x + (float)b * 30.0f + 4.0f, cy - 12.0f, 18.0f, 12.0f, 168, 174, 194, 255, &n);
-        sg_quad(fb, castle_x + 52.0f, cy + ch - 62.0f, 40.0f, 62.0f, 28, 22, 34, 255, &n);
-        sg_quad(fb, castle_x + 58.0f, cy + ch - 70.0f, 28.0f, 10.0f, 28, 22, 34, 255, &n);
+            batch.quad(castle_x + (float)b * 30.0f + 4.0f, cy - 12.0f, 18.0f, 12.0f, 168, 174, 194, 255);
+        batch.quad(castle_x + 52.0f, cy + ch - 62.0f, 40.0f, 62.0f, 28, 22, 34, 255);
+        batch.quad(castle_x + 58.0f, cy + ch - 70.0f, 28.0f, 10.0f, 28, 22, 34, 255);
     }
 
     /* 3. visible tilemap */
@@ -1211,91 +1057,91 @@ int PlatformGame::render(Framebuffer *fb) {
     for (int ty = 0; ty < SG_MAP_H; ty++) {
         for (int tx = tx0; tx <= tx1; tx++) {
             int idx = ty * SG_MAP_W + tx;
-            char ch = (char)this->tiles[idx];
+            char ch = (char)this->tiles.at((size_t)idx);
             if (ch == '.') continue;
             float sx = (float)tx * SG_TILE - this->cam_x;
-            float bump_y = -sinf(this->bump[idx] * SG_PI) * 10.0f;
+            float bump_y = -sinf(this->bump.at((size_t)idx) * SG_PI) * 10.0f;
             float sy = (float)ty * SG_TILE + bump_y;
             if (ch == 'G') {
                 if (world == 4) {
-                    sg_quad(fb, sx, sy, SG_TILE, SG_TILE, 58, 56, 68, 255, &n);
-                    sg_quad(fb, sx, sy, SG_TILE, 10.0f, 92, 96, 114, 255, &n);
-                    sg_quad(fb, sx, sy, SG_TILE, 4.0f, 136, 142, 166, 255, &n);
+                    batch.quad(sx, sy, SG_TILE, SG_TILE, 58, 56, 68, 255);
+                    batch.quad(sx, sy, SG_TILE, 10.0f, 92, 96, 114, 255);
+                    batch.quad(sx, sy, SG_TILE, 4.0f, 136, 142, 166, 255);
                 } else if (world == 3) {
-                    sg_quad(fb, sx, sy, SG_TILE, SG_TILE, 136, 82, 46, 255, &n);
-                    sg_quad(fb, sx, sy, SG_TILE, 10.0f, 196, 154, 48, 255, &n);
-                    sg_quad(fb, sx, sy, SG_TILE, 4.0f, 238, 198, 86, 255, &n);
+                    batch.quad(sx, sy, SG_TILE, SG_TILE, 136, 82, 46, 255);
+                    batch.quad(sx, sy, SG_TILE, 10.0f, 196, 154, 48, 255);
+                    batch.quad(sx, sy, SG_TILE, 4.0f, 238, 198, 86, 255);
                 } else if (world == 2) {
-                    sg_quad(fb, sx, sy, SG_TILE, SG_TILE, 94, 62, 48, 255, &n);
-                    sg_quad(fb, sx, sy, SG_TILE, 10.0f, 46, 152, 92, 255, &n);
-                    sg_quad(fb, sx, sy, SG_TILE, 4.0f, 86, 196, 134, 255, &n);
+                    batch.quad(sx, sy, SG_TILE, SG_TILE, 94, 62, 48, 255);
+                    batch.quad(sx, sy, SG_TILE, 10.0f, 46, 152, 92, 255);
+                    batch.quad(sx, sy, SG_TILE, 4.0f, 86, 196, 134, 255);
                 } else {
-                    sg_quad(fb, sx, sy, SG_TILE, SG_TILE, 138, 86, 48, 255, &n);
-                    sg_quad(fb, sx, sy, SG_TILE, 10.0f, 56, 186, 72, 255, &n);
-                    sg_quad(fb, sx, sy, SG_TILE, 4.0f, 110, 224, 114, 255, &n);
+                    batch.quad(sx, sy, SG_TILE, SG_TILE, 138, 86, 48, 255);
+                    batch.quad(sx, sy, SG_TILE, 10.0f, 56, 186, 72, 255);
+                    batch.quad(sx, sy, SG_TILE, 4.0f, 110, 224, 114, 255);
                 }
             } else if (ch == 'D') {
                 if (world == 4) {
-                    sg_quad(fb, sx, sy, SG_TILE, SG_TILE, 44, 42, 54, 255, &n);
-                    sg_quad(fb, sx + 6.0f, sy + 8.0f, 8.0f, 8.0f, 32, 30, 40, 255, &n);
+                    batch.quad(sx, sy, SG_TILE, SG_TILE, 44, 42, 54, 255);
+                    batch.quad(sx + 6.0f, sy + 8.0f, 8.0f, 8.0f, 32, 30, 40, 255);
                 } else {
-                    sg_quad(fb, sx, sy, SG_TILE, SG_TILE, 114, 68, 38, 255, &n);
-                    sg_quad(fb, sx + 6.0f, sy + 8.0f, 8.0f, 8.0f, 94, 54, 28, 255, &n);
+                    batch.quad(sx, sy, SG_TILE, SG_TILE, 114, 68, 38, 255);
+                    batch.quad(sx + 6.0f, sy + 8.0f, 8.0f, 8.0f, 94, 54, 28, 255);
                 }
             } else if (ch == 'B') {
-                sg_quad(fb, sx, sy, SG_TILE, SG_TILE, 196, 92, 52, 255, &n);
-                sg_quad(fb, sx, sy + 16.0f, SG_TILE, 3.0f, 95, 42, 24, 255, &n);
-                sg_quad(fb, sx + 16.0f, sy, 3.0f, 16.0f, 95, 42, 24, 255, &n);
-                sg_quad(fb, sx + 30.0f, sy + 19.0f, 3.0f, 17.0f, 95, 42, 24, 255, &n);
+                batch.quad(sx, sy, SG_TILE, SG_TILE, 196, 92, 52, 255);
+                batch.quad(sx, sy + 16.0f, SG_TILE, 3.0f, 95, 42, 24, 255);
+                batch.quad(sx + 16.0f, sy, 3.0f, 16.0f, 95, 42, 24, 255);
+                batch.quad(sx + 30.0f, sy + 19.0f, 3.0f, 17.0f, 95, 42, 24, 255);
             } else if (ch == '?' || ch == 'M') {
-                sg_quad(fb, sx, sy, SG_TILE, SG_TILE, 245, 180, 28, 255, &n);
-                sg_quad(fb, sx + 2.0f, sy + 2.0f, SG_TILE - 4.0f, 3.0f, 255, 232, 120, 255, &n);
-                sg_quad(fb, sx, sy + SG_TILE - 3.0f, SG_TILE, 3.0f, 175, 110, 12, 255, &n);
-                sg_quad(fb, sx + 12.0f, sy + 8.0f, 12.0f, 4.0f, 110, 56, 10, 255, &n);
-                sg_quad(fb, sx + 20.0f, sy + 12.0f, 4.0f, 6.0f, 110, 56, 10, 255, &n);
-                sg_quad(fb, sx + 15.0f, sy + 16.0f, 6.0f, 4.0f, 110, 56, 10, 255, &n);
-                sg_quad(fb, sx + 15.0f, sy + 24.0f, 5.0f, 4.0f, 110, 56, 10, 255, &n);
+                batch.quad(sx, sy, SG_TILE, SG_TILE, 245, 180, 28, 255);
+                batch.quad(sx + 2.0f, sy + 2.0f, SG_TILE - 4.0f, 3.0f, 255, 232, 120, 255);
+                batch.quad(sx, sy + SG_TILE - 3.0f, SG_TILE, 3.0f, 175, 110, 12, 255);
+                batch.quad(sx + 12.0f, sy + 8.0f, 12.0f, 4.0f, 110, 56, 10, 255);
+                batch.quad(sx + 20.0f, sy + 12.0f, 4.0f, 6.0f, 110, 56, 10, 255);
+                batch.quad(sx + 15.0f, sy + 16.0f, 6.0f, 4.0f, 110, 56, 10, 255);
+                batch.quad(sx + 15.0f, sy + 24.0f, 5.0f, 4.0f, 110, 56, 10, 255);
             } else if (ch == 'U') {
-                sg_quad(fb, sx, sy, SG_TILE, SG_TILE, 120, 86, 62, 255, &n);
-                sg_quad(fb, sx + 3.0f, sy + 3.0f, SG_TILE - 6.0f, SG_TILE - 6.0f, 96, 68, 48, 255, &n);
+                batch.quad(sx, sy, SG_TILE, SG_TILE, 120, 86, 62, 255);
+                batch.quad(sx + 3.0f, sy + 3.0f, SG_TILE - 6.0f, SG_TILE - 6.0f, 96, 68, 48, 255);
             } else if (ch == '[' || ch == ']') {
-                sg_quad(fb, sx, sy, SG_TILE, SG_TILE, 36, 172, 56, 255, &n);
-                sg_quad(fb, sx, sy, SG_TILE, 4.0f, 120, 236, 124, 255, &n);
+                batch.quad(sx, sy, SG_TILE, SG_TILE, 36, 172, 56, 255);
+                batch.quad(sx, sy, SG_TILE, 4.0f, 120, 236, 124, 255);
                 if (ch == '[')
-                    sg_quad(fb, sx + 8.0f, sy + 4.0f, 8.0f, SG_TILE - 4.0f, 96, 224, 104, 255, &n);
-                sg_quad(fb, sx, sy + SG_TILE - 4.0f, SG_TILE, 4.0f, 20, 112, 34, 255, &n);
+                    batch.quad(sx + 8.0f, sy + 4.0f, 8.0f, SG_TILE - 4.0f, 96, 224, 104, 255);
+                batch.quad(sx, sy + SG_TILE - 4.0f, SG_TILE, 4.0f, 20, 112, 34, 255);
             } else if (ch == '{' || ch == '}') {
                 float inset = (ch == '{') ? 4.0f : 0.0f;
                 float pwq = SG_TILE - 4.0f;
-                sg_quad(fb, sx + inset, sy, pwq, SG_TILE, 30, 152, 48, 255, &n);
+                batch.quad(sx + inset, sy, pwq, SG_TILE, 30, 152, 48, 255);
                 if (ch == '{')
-                    sg_quad(fb, sx + 10.0f, sy, 8.0f, SG_TILE, 86, 212, 94, 255, &n);
+                    batch.quad(sx + 10.0f, sy, 8.0f, SG_TILE, 86, 212, 94, 255);
             } else if (ch == 'S') {
-                sg_quad(fb, sx, sy, SG_TILE, SG_TILE, 118, 128, 148, 255, &n);
-                sg_quad(fb, sx + 2.0f, sy + 2.0f, SG_TILE - 4.0f, 4.0f, 168, 180, 202, 255, &n);
+                batch.quad(sx, sy, SG_TILE, SG_TILE, 118, 128, 148, 255);
+                batch.quad(sx + 2.0f, sy + 2.0f, SG_TILE - 4.0f, 4.0f, 168, 180, 202, 255);
             } else if (ch == 'C') {
                 float bob = sinf(this->time_s * 6.0f + (float)tx) * 3.0f;
-                sg_quad(fb, sx + 9.0f, sy + 6.0f + bob, 18.0f, 24.0f, 255, 212, 44, 255, &n);
-                sg_quad(fb, sx + 14.0f, sy + 10.0f + bob, 8.0f, 16.0f, 255, 246, 168, 255, &n);
+                batch.quad(sx + 9.0f, sy + 6.0f + bob, 18.0f, 24.0f, 255, 212, 44, 255);
+                batch.quad(sx + 14.0f, sy + 10.0f + bob, 8.0f, 16.0f, 255, 246, 168, 255);
             } else if (ch == 'F') {
-                sg_quad(fb, sx + 15.0f, sy, 6.0f, SG_TILE, 225, 232, 242, 255, &n);
+                batch.quad(sx + 15.0f, sy, 6.0f, SG_TILE, 225, 232, 242, 255);
                 if (ty == 4) {
-                    sg_quad(fb, sx + 14.0f, sy - 6.0f, 8.0f, 8.0f, 255, 215, 50, 255, &n);
-                    sg_quad(fb, sx - 16.0f, sy + 4.0f, 32.0f, 20.0f, 36, 200, 96, 255, &n);
+                    batch.quad(sx + 14.0f, sy - 6.0f, 8.0f, 8.0f, 255, 215, 50, 255);
+                    batch.quad(sx - 16.0f, sy + 4.0f, 32.0f, 20.0f, 36, 200, 96, 255);
                 }
             } else if (ch == 'K') {
-                sg_quad(fb, sx + 15.0f, sy, 6.0f, SG_TILE, 215, 224, 236, 255, &n);
+                batch.quad(sx + 15.0f, sy, 6.0f, SG_TILE, 215, 224, 236, 255);
                 if (ty == 12) {
-                    sg_quad(fb, sx + 8.0f, sy + SG_TILE - 8.0f, 20.0f, 8.0f, 130, 140, 158, 255, &n);
+                    batch.quad(sx + 8.0f, sy + SG_TILE - 8.0f, 20.0f, 8.0f, 130, 140, 158, 255);
                 } else if (ty == 10) {
                     if (this->checkpoint_reached) {
                         float wave = sinf(this->time_s * 8.0f) * 2.0f;
-                        sg_quad(fb, sx + 14.0f, sy - 5.0f, 8.0f, 8.0f, 255, 215, 50, 255, &n);
-                        sg_quad(fb, sx + 21.0f, sy + 2.0f + wave, 26.0f, 16.0f, 52, 211, 153, 255, &n);
-                        sg_quad(fb, sx + 24.0f, sy + 6.0f + wave, 12.0f, 6.0f, 255, 224, 70, 255, &n);
+                        batch.quad(sx + 14.0f, sy - 5.0f, 8.0f, 8.0f, 255, 215, 50, 255);
+                        batch.quad(sx + 21.0f, sy + 2.0f + wave, 26.0f, 16.0f, 52, 211, 153, 255);
+                        batch.quad(sx + 24.0f, sy + 6.0f + wave, 12.0f, 6.0f, 255, 224, 70, 255);
                     } else {
-                        sg_quad(fb, sx + 14.0f, sy - 5.0f, 8.0f, 8.0f, 210, 220, 235, 255, &n);
-                        sg_quad(fb, sx + 21.0f, sy + 18.0f, 22.0f, 14.0f, 239, 68, 68, 255, &n);
+                        batch.quad(sx + 14.0f, sy - 5.0f, 8.0f, 8.0f, 210, 220, 235, 255);
+                        batch.quad(sx + 21.0f, sy + 18.0f, 22.0f, 14.0f, 239, 68, 68, 255);
                     }
                 }
             }
@@ -1306,26 +1152,26 @@ int PlatformGame::render(Framebuffer *fb) {
     if (this->feather.active) {
         float fx = this->feather.x - this->cam_x;
         float fy = this->feather.y;
-        sg_quad(fb, fx, fy + 4.0f, 24.0f, 14.0f, 255, 215, 45, 255, &n);
-        sg_quad(fb, fx + 4.0f, fy, 16.0f, 22.0f, 255, 242, 130, 255, &n);
+        batch.quad(fx, fy + 4.0f, 24.0f, 14.0f, 255, 215, 45, 255);
+        batch.quad(fx + 4.0f, fy, 16.0f, 22.0f, 255, 242, 130, 255);
     }
 
     /* 5. patrolling foes */
-    for (int i = 0; i < SG_MAX_ENEMIES; i++) {
-        struct SgEnemy e = this->enemies[i];
+    for (int i = 0; i < (int)this->enemies.length(); i++) {
+        SgEnemy e = this->enemies.at((size_t)i);
         if (!e.alive && e.squish_t <= 0.0f) continue;
         float ex = e.x - this->cam_x;
         if (ex < -50.0f || ex > (float)SG_W + 50.0f) continue;
         if (!e.alive) {
-            sg_quad(fb, ex, e.y + e.h - 8.0f, e.w, 8.0f, 160, 84, 52, 255, &n);
+            batch.quad(ex, e.y + e.h - 8.0f, e.w, 8.0f, 160, 84, 52, 255);
             continue;
         }
-        sg_quad(fb, ex, e.y, e.w, 16.0f, 176, 86, 52, 255, &n);
-        sg_quad(fb, ex + 4.0f, e.y + 16.0f, e.w - 8.0f, 12.0f, 238, 206, 172, 255, &n);
-        sg_quad(fb, ex + 6.0f, e.y + 6.0f, 5.0f, 6.0f, 255, 255, 255, 255, &n);
-        sg_quad(fb, ex + e.w - 11.0f, e.y + 6.0f, 5.0f, 6.0f, 255, 255, 255, 255, &n);
-        sg_quad(fb, ex + 7.0f, e.y + 8.0f, 3.0f, 4.0f, 20, 20, 28, 255, &n);
-        sg_quad(fb, ex + e.w - 10.0f, e.y + 8.0f, 3.0f, 4.0f, 20, 20, 28, 255, &n);
+        batch.quad(ex, e.y, e.w, 16.0f, 176, 86, 52, 255);
+        batch.quad(ex + 4.0f, e.y + 16.0f, e.w - 8.0f, 12.0f, 238, 206, 172, 255);
+        batch.quad(ex + 6.0f, e.y + 6.0f, 5.0f, 6.0f, 255, 255, 255, 255);
+        batch.quad(ex + e.w - 11.0f, e.y + 6.0f, 5.0f, 6.0f, 255, 255, 255, 255);
+        batch.quad(ex + 7.0f, e.y + 8.0f, 3.0f, 4.0f, 20, 20, 28, 255);
+        batch.quad(ex + e.w - 10.0f, e.y + 8.0f, 3.0f, 4.0f, 20, 20, 28, 255);
     }
 
     /* 6. Super Goose hero */
@@ -1338,78 +1184,105 @@ int PlatformGame::render(Framebuffer *fb) {
         float dir = this->facing;
         float stride = this->on_ground ? sinf(this->walk_phase) * 5.0f : 4.0f;
 
-        sg_quad(fb, hx + 4.0f + stride, hy + ph - 7.0f, 8.0f, 7.0f, 249, 115, 22, 255, &n);
-        sg_quad(fb, hx + 14.0f - stride, hy + ph - 7.0f, 8.0f, 7.0f, 234, 88, 12, 255, &n);
-        sg_quad(fb, hx + 2.0f, hy + ph - 22.0f, 22.0f, 16.0f, 248, 250, 252, 255, &n);
-        sg_quad(fb, hx + (dir >= 0.0f ? 10.0f : 4.0f), hy + 6.0f, 13.0f, ph - 16.0f,
-                248, 250, 252, 255, &n);
+        batch.quad(hx + 4.0f + stride, hy + ph - 7.0f, 8.0f, 7.0f, 249, 115, 22, 255);
+        batch.quad(hx + 14.0f - stride, hy + ph - 7.0f, 8.0f, 7.0f, 234, 88, 12, 255);
+        batch.quad(hx + 2.0f, hy + ph - 22.0f, 22.0f, 16.0f, 248, 250, 252, 255);
+        batch.quad(hx + (dir >= 0.0f ? 10.0f : 4.0f), hy + 6.0f, 13.0f, ph - 16.0f,
+                   248, 250, 252, 255);
         if (this->big)
-            sg_quad(fb, hx + (dir >= 0.0f ? 9.0f : 3.0f), hy + 17.0f, 15.0f, 5.0f, 239, 68, 68, 255, &n);
+            batch.quad(hx + (dir >= 0.0f ? 9.0f : 3.0f), hy + 17.0f, 15.0f, 5.0f, 239, 68, 68, 255);
         float wing_y = hy + ph - 20.0f + (this->on_ground ? 0.0f : -3.0f);
-        sg_quad(fb, hx + (dir >= 0.0f ? 3.0f : 11.0f), wing_y, 12.0f, 9.0f, 203, 213, 225, 255, &n);
-        sg_quad(fb, hx + (dir >= 0.0f ? 8.0f : 2.0f), hy, 16.0f, 8.0f, 225, 36, 48, 255, &n);
+        batch.quad(hx + (dir >= 0.0f ? 3.0f : 11.0f), wing_y, 12.0f, 9.0f, 203, 213, 225, 255);
+        batch.quad(hx + (dir >= 0.0f ? 8.0f : 2.0f), hy, 16.0f, 8.0f, 225, 36, 48, 255);
         if (this->big)
-            sg_quad(fb, hx + (dir >= 0.0f ? 13.0f : 7.0f), hy + 2.0f, 6.0f, 4.0f, 255, 215, 60, 255, &n);
-        sg_quad(fb, hx + (dir >= 0.0f ? 12.0f : 0.0f), hy + 5.0f, 14.0f, 4.0f, 195, 24, 34, 255, &n);
+            batch.quad(hx + (dir >= 0.0f ? 13.0f : 7.0f), hy + 2.0f, 6.0f, 4.0f, 255, 215, 60, 255);
+        batch.quad(hx + (dir >= 0.0f ? 12.0f : 0.0f), hy + 5.0f, 14.0f, 4.0f, 195, 24, 34, 255);
         float eye_x = (dir >= 0.0f) ? (hx + 17.0f) : (hx + 6.0f);
-        sg_quad(fb, eye_x, hy + 10.0f, 4.0f, 4.0f, 20, 24, 36, 255, &n);
+        batch.quad(eye_x, hy + 10.0f, 4.0f, 4.0f, 20, 24, 36, 255);
         float beak_x = (dir >= 0.0f) ? (hx + 22.0f) : (hx - 5.0f);
-        sg_quad(fb, beak_x, hy + 12.0f, 9.0f, 6.0f, 249, 115, 22, 255, &n);
+        batch.quad(beak_x, hy + 12.0f, 9.0f, 6.0f, 249, 115, 22, 255);
     }
 
     /* 7. coin popups & particles */
-    for (int i = 0; i < SG_MAX_POPUPS; i++) {
-        struct SgCoinPopup pc = this->popups[i];
+    for (int i = 0; i < (int)this->popups.length(); i++) {
+        SgCoinPopup pc = this->popups.at((size_t)i);
         if (pc.life > 0.0f)
-            sg_quad(fb, pc.x - this->cam_x, pc.y, 14.0f, 18.0f, 255, 224, 64, 255, &n);
+            batch.quad(pc.x - this->cam_x, pc.y, 14.0f, 18.0f, 255, 224, 64, 255);
     }
-    for (int i = 0; i < SG_MAX_PARTS; i++) {
-        struct SgParticle p = this->parts[i];
-        if (p.life > 0.0f)
-            sg_quad(fb, p.x - this->cam_x - 3.0f, p.y - 3.0f, 6.0f, 6.0f, p.r, p.g, p.b, 255, &n);
+    for (int i = 0; i < (int)this->parts.length(); i++) {
+        SgParticle p = this->parts.at((size_t)i);
+        if (p.alive())
+            batch.quad(p.x - this->cam_x - 3.0f, p.y - 3.0f, 6.0f, 6.0f, p.r, p.g, p.b, 255);
     }
-    return n;
+    return batch.quads;
 }
 
 void PlatformGame::draw_hud(Framebuffer *fb) {
-    char buf[160];
+    Text text = Text();
     int y = 11;
-    snprintf(buf, sizeof(buf), "GOOSE %d", this->score);
-    fb_text(fb, 16, y, buf, rgb(255, 255, 255), 2);
-    snprintf(buf, sizeof(buf), "COINS: %d", this->coins);
-    fb_text(fb, (int)(SG_W * 0.30f) - fb_text_w(buf, 2) / 2, y, buf, rgb(255, 224, 70), 2);
-    if (this->checkpoint_reached) snprintf(buf, sizeof(buf), "WORLD 1-%d [CP]", this->world_num);
-    else snprintf(buf, sizeof(buf), "WORLD 1-%d", this->world_num);
-    fb_text(fb, (int)(SG_W * 0.47f) - fb_text_w(buf, 2) / 2, y, buf, rgb(220, 240, 255), 2);
-    snprintf(buf, sizeof(buf), "LIVES: %d", this->lives);
-    fb_text(fb, (int)(SG_W * 0.64f) - fb_text_w(buf, 2) / 2, y, buf, rgb(255, 130, 130), 2);
-    snprintf(buf, sizeof(buf), "TIME: %d", (int)this->time_left);
-    fb_text(fb, SG_W - 16 - fb_text_w(buf, 2), y, buf, rgb(240, 248, 255), 2);
+    text.add("GOOSE ");
+    text.add_int(this->score);
+    fb_text(fb, 16, y, text.c_str(), rgb(255, 255, 255), 2);
+    text.clear();
+    text.add("COINS: ");
+    text.add_int(this->coins);
+    fb_text(fb, (int)(SG_W * 0.30f) - fb_text_w(text.c_str(), 2) / 2, y, text.c_str(), rgb(255, 224, 70), 2);
+    text.clear();
+    text.add("WORLD 1-");
+    text.add_int(this->world_num);
+    if (this->checkpoint_reached) text.add(" [CP]");
+    fb_text(fb, (int)(SG_W * 0.47f) - fb_text_w(text.c_str(), 2) / 2, y, text.c_str(), rgb(220, 240, 255), 2);
+    text.clear();
+    text.add("LIVES: ");
+    text.add_int(this->lives);
+    fb_text(fb, (int)(SG_W * 0.64f) - fb_text_w(text.c_str(), 2) / 2, y, text.c_str(), rgb(255, 130, 130), 2);
+    text.clear();
+    text.add("TIME: ");
+    text.add_int((int)this->time_left);
+    fb_text(fb, SG_W - 16 - fb_text_w(text.c_str(), 2), y, text.c_str(), rgb(240, 248, 255), 2);
 
     if (this->game_over || this->paused || this->won_level) {
-        if (this->won_game)
-            snprintf(buf, sizeof(buf), "VICTORY! ALL 4 WORLDS CLEARED! Press SPACE or R to Play Again");
-        else if (this->won_level)
-            snprintf(buf, sizeof(buf), "WORLD 1-%d CLEAR! Saved World 1-%d...", this->world_num, this->world_num + 1);
-        else if (this->game_over) {
-            if (this->checkpoint_reached)
-                snprintf(buf, sizeof(buf), "GAME OVER - SPACE/R: Continue World 1-%d (Checkpoint) | N: New Game", this->world_num);
-            else
-                snprintf(buf, sizeof(buf), "GAME OVER - SPACE/R: Retry World 1-%d | N: New Game", this->world_num);
+        text.clear();
+        if (this->won_game) {
+            text.add("VICTORY! ALL 4 WORLDS CLEARED! Press SPACE or R to Play Again");
+        } else if (this->won_level) {
+            text.add("WORLD 1-");
+            text.add_int(this->world_num);
+            text.add(" CLEAR! Saved World 1-");
+            text.add_int(this->world_num + 1);
+            text.add("...");
+        } else if (this->game_over) {
+            if (this->checkpoint_reached) {
+                text.add("GAME OVER - SPACE/R: Continue World 1-");
+                text.add_int(this->world_num);
+                text.add(" (Checkpoint) | N: New Game");
+            } else {
+                text.add("GAME OVER - SPACE/R: Retry World 1-");
+                text.add_int(this->world_num);
+                text.add(" | N: New Game");
+            }
         } else {
-            snprintf(buf, sizeof(buf), "PAUSED - Press P to Resume");
+            text.add("PAUSED - Press P to Resume");
         }
-        fb_text(fb, (SG_W - fb_text_w(buf, 2)) / 2, 200, buf, rgb(255, 250, 210), 2);
+        fb_text(fb, (SG_W - fb_text_w(text.c_str(), 2)) / 2, 200, text.c_str(), rgb(255, 250, 210), 2);
     } else if (this->banner_t > 0.0f && this->banner_kind > 0) {
-        if (this->banner_kind == 1)
-            snprintf(buf, sizeof(buf), "CHECKPOINT SAVED - WORLD 1-%d", this->world_num);
-        else if (this->banner_kind == 2)
-            snprintf(buf, sizeof(buf), "LEVEL SAVED - WORLD 1-%d", this->world_num);
-        else if (this->checkpoint_reached)
-            snprintf(buf, sizeof(buf), "RESUMED WORLD 1-%d (CHECKPOINT)", this->world_num);
-        else
-            snprintf(buf, sizeof(buf), "RESUMED WORLD 1-%d", this->world_num);
-        fb_text(fb, (SG_W - fb_text_w(buf, 2)) / 2, 240, buf, rgb(140, 255, 190), 2);
+        text.clear();
+        if (this->banner_kind == 1) {
+            text.add("CHECKPOINT SAVED - WORLD 1-");
+            text.add_int(this->world_num);
+        } else if (this->banner_kind == 2) {
+            text.add("LEVEL SAVED - WORLD 1-");
+            text.add_int(this->world_num);
+        } else if (this->checkpoint_reached) {
+            text.add("RESUMED WORLD 1-");
+            text.add_int(this->world_num);
+            text.add(" (CHECKPOINT)");
+        } else {
+            text.add("RESUMED WORLD 1-");
+            text.add_int(this->world_num);
+        }
+        fb_text(fb, (SG_W - fb_text_w(text.c_str(), 2)) / 2, 240, text.c_str(), rgb(140, 255, 190), 2);
     }
+    text.drop();
 }
 #endif

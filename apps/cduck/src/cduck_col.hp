@@ -262,15 +262,15 @@ static Batch *table_slice(Table *t, int row0, int nrows) {
 
 static void val_format(Sb *b, Value v) {
     if (v.t == TY_NULL) {
-        sb_puts(b, "NULL");
+        b->puts("NULL");
     } else if (v.t == TY_BOOL) {
-        sb_puts(b, v.i ? "true" : "false");
+        b->puts(v.i ? "true" : "false");
     } else if (v.t == TY_INT) {
-        sb_printf(b, "%lld", (long long)v.i);
+        b->printf("%lld", (long long)v.i);
     } else if (v.t == TY_DOUBLE) {
-        sb_printf(b, "%.15g", v.d);
+        b->printf("%.15g", v.d);
     } else {
-        sb_putn(b, v.s ? v.s : "", v.slen);
+        b->putn(v.s ? v.s : "", v.slen);
     }
 }
 

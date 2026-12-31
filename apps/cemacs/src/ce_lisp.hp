@@ -211,7 +211,7 @@ static SVal *lp_expr(LispParser *p) {
     if (c == '"') {
         p->pos++;
         Str s;
-        str_init(&s);
+        s.init();
         bool closed = false;
         while (p->pos < p->len) {
             char ch = p->src[p->pos++];
@@ -228,16 +228,16 @@ static SVal *lp_expr(LispParser *p) {
                 else if (e == '0') ch = 0;
                 else ch = e;
             }
-            str_addc(&s, ch);
+            s.addc(ch);
         }
         if (!closed) {
             p->err = true;
             snprintf(p->errmsg, sizeof p->errmsg, "unterminated string");
-            str_free(&s);
+            s.drop();
             return sv_nil();
         }
         SVal *v = sv_str_n(s.data ? s.data : "", s.len);
-        str_free(&s);
+        s.drop();
         return v;
     }
     size_t start = p->pos;
@@ -430,7 +430,7 @@ static void sv_fmt(Str *out, const char *fmt, SVal *args) {
             char spec = fmt[i + 1];
             i++;
             if (spec == '%') {
-                str_addc(out, '%');
+                out->addc('%');
                 continue;
             }
             SVal *v = a && a->t == SV_LIST ? a->car : sv_nil();
@@ -441,23 +441,23 @@ static void sv_fmt(Str *out, const char *fmt, SVal *args) {
                 a = NULL;
             }
             if (spec == 's') {
-                if (v->t == SV_STR || v->t == SV_SYM) str_add(out, v->str);
-                else if (v->t == SV_NUM) str_addf(out, "%g", v->num);
-                else if (v->t == SV_NIL) str_add(out, "nil");
-                else if (v->t == SV_FUNC) str_add(out, "#<lambda>");
-                else str_add(out, "(list)");
+                if (v->t == SV_STR || v->t == SV_SYM) out->add(v->str);
+                else if (v->t == SV_NUM) out->addf("%g", v->num);
+                else if (v->t == SV_NIL) out->add("nil");
+                else if (v->t == SV_FUNC) out->add("#<lambda>");
+                else out->add("(list)");
             } else if (spec == 'd') {
-                str_addf(out, "%.0f", v->t == SV_NUM ? v->num : 0.0);
+                out->addf("%.0f", v->t == SV_NUM ? v->num : 0.0);
             } else if (spec == 'f' || spec == 'g') {
-                str_addf(out, "%g", v->t == SV_NUM ? v->num : 0.0);
+                out->addf("%g", v->t == SV_NUM ? v->num : 0.0);
             } else if (spec == 'c') {
-                if (v->t == SV_NUM) str_addc(out, (char)(int)v->num);
+                if (v->t == SV_NUM) out->addc((char)(int)v->num);
             } else {
-                str_addc(out, '%');
-                str_addc(out, spec);
+                out->addc('%');
+                out->addc(spec);
             }
         } else {
-            str_addc(out, fmt[i]);
+            out->addc(fmt[i]);
         }
     }
     (void)ai;
@@ -547,18 +547,18 @@ static SVal *lisp_call_builtin(int id, SVal *args) {
     }
     case B_CONCAT: {
         Str s;
-        str_init(&s);
+        s.init();
         for (SVal *a = args; a && a->t == SV_LIST; a = a->cdr) {
             SVal *v = a->car;
-            if (v->t == SV_STR || v->t == SV_SYM) str_addn(&s, v->str, strlen(v->str));
-            else if (v->t == SV_NUM) str_addf(&s, "%g", v->num);
+            if (v->t == SV_STR || v->t == SV_SYM) s.addn(v->str, strlen(v->str));
+            else if (v->t == SV_NUM) s.addf("%g", v->num);
             else if (v->t != SV_NIL) {
-                str_free(&s);
+                s.drop();
                 return lisp_fail("concat expects strings");
             }
         }
         SVal *r = sv_str_n(s.data ? s.data : "", s.len);
-        str_free(&s);
+        s.drop();
         return r;
     }
     case B_LENGTH: {
@@ -606,10 +606,10 @@ static SVal *lisp_call_builtin(int id, SVal *args) {
         const char *f = "";
         if (!sv_arg_str(sv_nth(args, 0), &f)) return lisp_fail("format expects a format string");
         Str out;
-        str_init(&out);
+        out.init();
         sv_fmt(&out, f, args && args->t == SV_LIST ? args->cdr : sv_nil());
         SVal *r = sv_str_n(out.data ? out.data : "", out.len);
-        str_free(&out);
+        out.drop();
         return r;
     }
     case B_LIST: {
@@ -693,13 +693,13 @@ static SVal *lisp_call_builtin(int id, SVal *args) {
     }
     case B_MESSAGE: case B_PRINC: case B_PRINT: {
         Str out;
-        str_init(&out);
+        out.init();
         for (SVal *a = args; a && a->t == SV_LIST; a = a->cdr) {
             SVal *v = a->car;
-            if (v->t == SV_STR || v->t == SV_SYM) str_add(&out, v->str);
-            else if (v->t == SV_NUM) str_addf(&out, "%g", v->num);
-            else if (v->t == SV_NIL) str_add(&out, "nil");
-            else str_add(&out, "(list)");
+            if (v->t == SV_STR || v->t == SV_SYM) out.add(v->str);
+            else if (v->t == SV_NUM) out.addf("%g", v->num);
+            else if (v->t == SV_NIL) out.add("nil");
+            else out.add("(list)");
         }
         if (ed) {
             snprintf(ed->echo, sizeof ed->echo, "%s", out.data ? out.data : "");
@@ -710,7 +710,7 @@ static SVal *lisp_call_builtin(int id, SVal *args) {
             fflush(stdout);
         }
         SVal *r = sv_str_n(out.data ? out.data : "", out.len);
-        str_free(&out);
+        out.drop();
         return r;
     }
     case B_INSERT: {
@@ -963,14 +963,14 @@ static SVal *lisp_call_builtin(int id, SVal *args) {
     }
     case B_ERROR: {
         Str out;
-        str_init(&out);
+        out.init();
         for (SVal *a = args; a && a->t == SV_LIST; a = a->cdr) {
             SVal *v = a->car;
-            if (v->t == SV_STR || v->t == SV_SYM) str_add(&out, v->str);
-            else if (v->t == SV_NUM) str_addf(&out, "%g", v->num);
+            if (v->t == SV_STR || v->t == SV_SYM) out.add(v->str);
+            else if (v->t == SV_NUM) out.addf("%g", v->num);
         }
         SVal *r = lisp_fail("%s", out.data ? out.data : "error");
-        str_free(&out);
+        out.drop();
         return r;
     }
     case B_EXIT:
@@ -1227,47 +1227,47 @@ static SVal *sv_eval(SVal *x, Env *env) {
 
 static void lisp_print_val(Str *out, SVal *v) {
     if (!v || v->t == SV_NIL) {
-        str_add(out, "nil");
+        out->add("nil");
         return;
     }
     switch (v->t) {
     case SV_NUM:
-        if (v->num == (double)(long long)v->num) str_addf(out, "%lld", (long long)v->num);
-        else str_addf(out, "%g", v->num);
+        if (v->num == (double)(long long)v->num) out->addf("%lld", (long long)v->num);
+        else out->addf("%g", v->num);
         break;
     case SV_STR:
-        str_addc(out, '"');
+        out->addc('"');
         for (const char *p = v->str; *p; p++) {
-            if (*p == '\n') str_add(out, "\\n");
-            else if (*p == '\t') str_add(out, "\\t");
-            else if (*p == '"') str_add(out, "\\\"");
-            else if (*p == '\\') str_add(out, "\\\\");
-            else str_addc(out, *p);
+            if (*p == '\n') out->add("\\n");
+            else if (*p == '\t') out->add("\\t");
+            else if (*p == '"') out->add("\\\"");
+            else if (*p == '\\') out->add("\\\\");
+            else out->addc(*p);
         }
-        str_addc(out, '"');
+        out->addc('"');
         break;
     case SV_SYM:
-        str_add(out, v->str);
+        out->add(v->str);
         break;
     case SV_LIST: {
-        str_addc(out, '(');
+        out->addc('(');
         bool first = true;
         for (SVal *a = v; a && a->t == SV_LIST; a = a->cdr) {
-            if (!first) str_addc(out, ' ');
+            if (!first) out->addc(' ');
             first = false;
             lisp_print_val(out, a->car);
         }
-        str_addc(out, ')');
+        out->addc(')');
         break;
     }
     case SV_FUNC:
-        str_add(out, "#<lambda>");
+        out->add("#<lambda>");
         break;
     case SV_BUILTIN:
-        str_add(out, "#<builtin>");
+        out->add("#<builtin>");
         break;
     default:
-        str_add(out, "nil");
+        out->add("nil");
         break;
     }
 }

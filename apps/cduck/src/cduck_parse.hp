@@ -750,10 +750,10 @@ static TableRef *parse_table_primary(Parser *p) {
             char *part = p_take_ident(p);
             if (part == nullptr) return nullptr;
             Sb sb;
-            sb_init(&sb);
-            sb_puts(&sb, name);
-            sb_putc(&sb, '.');
-            sb_puts(&sb, part);
+            sb.init();
+            sb.puts(name);
+            sb.putc('.');
+            sb.puts(part);
             name = qm_strndup(sb.p ? sb.p : "", sb.n);
         }
         tr->kind = TR_TABLE;

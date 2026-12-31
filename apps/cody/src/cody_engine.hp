@@ -43,48 +43,13 @@ static size_t cody_align8(size_t n) {
     return (n + 7u) & ~(size_t)7u;
 }
 
-static CPLUS_NULLABLE void *cody_arena_alloc(CodyArena *a, size_t n) {
-    if (n == 0) n = 1;
-    size_t need = cody_align8(n);
-    if (need < n || need > 0x40000000u) return NULL;
-    if (a->tail == NULL || (uint64_t)a->tail->used + (uint64_t)need > (uint64_t)a->tail->cap) {
-        uint32_t cap = CODY_PAGE_BYTES;
-        if (need > (size_t)cap) cap = (uint32_t)need;
-        CPLUS_NULLABLE CodyPage *p = (CPLUS_NULLABLE CodyPage *)malloc(sizeof(CodyPage));
-        if (p == NULL) return NULL;
-        p->data = (CPLUS_NULLABLE unsigned char *)malloc((size_t)cap);
-        if (p->data == NULL) {
-            free(p);
-            return NULL;
-        }
-        p->next = NULL;
-        p->used = 0;
-        p->cap = cap;
-        if (a->tail != NULL) a->tail->next = p;
-        else a->head = p;
-        a->tail = p;
-        a->pages++;
-        a->bytes += (uint64_t)cap;
-    }
-    CPLUS_NULLABLE unsigned char *ptr = a->tail->data + a->tail->used;
-    a->tail->used += (uint32_t)need;
-    memset(ptr, 0, need);
-    return ptr;
-}
+static CPLUS_NULLABLE void *cody_arena_alloc(CodyArena *a, size_t n) { return a->alloc(n); }
 
-static void cody_arena_free(CodyArena *a) {
-    CPLUS_NULLABLE CodyPage *p = a->head;
-    while (p != NULL) {
-        CPLUS_NULLABLE CodyPage *next = p->next;
-        free(p->data);
-        free(p);
-        p = next;
-    }
-    a->head = NULL;
-    a->tail = NULL;
-    a->pages = 0;
-    a->bytes = 0;
-}
+
+
+static void cody_arena_free(CodyArena *a) { a->free_all(); }
+
+
 
 /* --------------------------------------------------------------- document */
 

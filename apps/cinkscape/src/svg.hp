@@ -1,6 +1,6 @@
 /* cinkscape — svg.hp: vector document model (rect, circle, ellipse, line,
- * polygon/polyline-as-path, path, text), an SVG reader and an SVG writer.
- * Written for Modern C+ (checked mode). */
+ * polygon/polyline-as-path, path, text), geometry queries, an SVG reader and
+ * an SVG writer — all Modern C+ classes. */
 #ifndef CINK_SVG_HP
 #define CINK_SVG_HP
 
@@ -14,1281 +14,1602 @@
 
 enum { SK_PATH = 0, SK_RECT, SK_CIRCLE, SK_ELLIPSE, SK_LINE, SK_TEXT };
 
-typedef struct Shape {
+/* ---- growable text buffer over the C+ CTL string ----------------------- */
+class Text {
+    string buf;
+
+    Text(void) {
+        this->buf = string("");
+    }
+
+    void add(const char *t) { this->buf.append(t); }
+
+    void addn(const char *t, size_t n) {
+        for (size_t i = 0; i < n; i++) this->buf.push_back(t[i]);
+    }
+
+    void addc(char c) { this->buf.push_back(c); }
+
+    void addf(const char *fmt, ...) {
+        char tmp[512];
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(tmp, sizeof tmp, fmt, ap);
+        va_end(ap);
+        this->buf.append(tmp);
+    }
+
+    void add_num(double v) {
+        char tmp[32];
+        fmt_num_buf(tmp, sizeof tmp, v);
+        this->buf.append(tmp);
+    }
+
+    void add_escaped(const char *t) {
+        for (size_t i = 0; t[i] != '\0'; i++) {
+            char c = t[i];
+            if (c == '&') this->add("&amp;");
+            else if (c == '<') this->add("&lt;");
+            else if (c == '>') this->add("&gt;");
+            else if (c == '"') this->add("&quot;");
+            else this->addc(c);
+        }
+    }
+
+    const char *data(void) {
+        const char *p = this->buf.c_str();
+        return p ? p : "";
+    }
+
+    size_t len(void) { return this->buf.len(); }
+
+    void clear(void) { this->buf.clear(); }
+
+    void drop(void) { this->buf.drop(); }
+};
+
+/* ---- flattened geometry ------------------------------------------------ */
+class FlatSub {
+    double *x;
+    double *y;
+    int count_n;
+    int cap;
+    int closed;
+
+    FlatSub(void) {
+        this->x = NULL;
+        this->y = NULL;
+        this->count_n = 0;
+        this->cap = 0;
+        this->closed = 0;
+    }
+
+    void push(double px, double py) {
+        if (this->count_n >= this->cap) {
+            int nc = this->cap ? this->cap * 2 : 64;
+            double *nx = (double *)stdlib_alloc(sizeof(double) * (size_t)nc);
+            double *ny = (double *)stdlib_alloc(sizeof(double) * (size_t)nc);
+            if (nx == NULL || ny == NULL) {
+                if (nx != NULL) stdlib_release(nx);
+                if (ny != NULL) stdlib_release(ny);
+                return;
+            }
+            if (this->count_n > 0) {
+                memcpy(nx, this->x, sizeof(double) * (size_t)this->count_n);
+                memcpy(ny, this->y, sizeof(double) * (size_t)this->count_n);
+            }
+            if (this->x != NULL) stdlib_release(this->x);
+            if (this->y != NULL) stdlib_release(this->y);
+            this->x = nx;
+            this->y = ny;
+            this->cap = nc;
+        }
+        this->x[this->count_n] = px;
+        this->y[this->count_n] = py;
+        this->count_n++;
+    }
+
+    void clear(void) {
+        this->count_n = 0;
+        this->closed = 0;
+    }
+
+    int count(void) { return this->count_n; }
+    double px(int i) { return this->x[i]; }
+    double py(int i) { return this->y[i]; }
+
+    void drop(void) {
+        if (this->x != NULL) stdlib_release(this->x);
+        if (this->y != NULL) stdlib_release(this->y);
+        this->x = NULL;
+        this->y = NULL;
+        this->count_n = 0;
+        this->cap = 0;
+    }
+};
+
+class FlatGeom {
+    FlatSub subs[CINK_MAX_SUB];
+    int n;
+
+    FlatGeom(void) { this->n = 0; }
+
+    void drop(void) {
+        for (int i = 0; i < this->n; i++) this->subs[i].drop();
+        this->n = 0;
+    }
+};
+
+/* ---- presentation style ------------------------------------------------ */
+class Style {
+    int has_fill;
+    int has_stroke;
+    double fr;
+    double fg;
+    double fb;
+    double sr;
+    double sg;
+    double sb;
+    double sw;
+    double fill_op;
+    double stroke_op;
+    double opacity;
+
+    Style(void) {
+        this->has_fill = 1;
+        this->fr = 0; this->fg = 0; this->fb = 0;
+        this->has_stroke = 0;
+        this->sr = 0; this->sg = 0; this->sb = 0;
+        this->sw = 1.0;
+        this->fill_op = 1.0;
+        this->stroke_op = 1.0;
+        this->opacity = 1.0;
+    }
+
+    int applyProp(const char *name, const char *val) {
+        while (*name == ' ') name++;
+        while (*val == ' ') val++;
+        if (strcmp(name, "fill") == 0) {
+            if (strcmp(val, "none") == 0) { this->has_fill = 0; return 1; }
+            Color c = Color();
+            if (!c.parse(val)) return 0;
+            this->has_fill = 1; this->fr = c.r; this->fg = c.g; this->fb = c.b;
+            return 1;
+        }
+        if (strcmp(name, "stroke") == 0) {
+            if (strcmp(val, "none") == 0) { this->has_stroke = 0; return 1; }
+            Color c = Color();
+            if (!c.parse(val)) return 0;
+            this->has_stroke = 1; this->sr = c.r; this->sg = c.g; this->sb = c.b;
+            return 1;
+        }
+        if (strcmp(name, "stroke-width") == 0) {
+            double v;
+            NumberScanner sc = NumberScanner();
+            sc.begin(val, strlen(val));
+            if (sc.list(&v, 1) != 1 || v < 0) return 0;
+            this->sw = v;
+            return 1;
+        }
+        if (strcmp(name, "opacity") == 0) {
+            double v;
+            NumberScanner sc = NumberScanner();
+            sc.begin(val, strlen(val));
+            if (sc.list(&v, 1) != 1) return 0;
+            this->opacity = clamp01(v);
+            return 1;
+        }
+        if (strcmp(name, "fill-opacity") == 0) {
+            double v;
+            NumberScanner sc = NumberScanner();
+            sc.begin(val, strlen(val));
+            if (sc.list(&v, 1) != 1) return 0;
+            this->fill_op = clamp01(v);
+            return 1;
+        }
+        if (strcmp(name, "stroke-opacity") == 0) {
+            double v;
+            NumberScanner sc = NumberScanner();
+            sc.begin(val, strlen(val));
+            if (sc.list(&v, 1) != 1) return 0;
+            this->stroke_op = clamp01(v);
+            return 1;
+        }
+        return 1; /* other props are ignored */
+    }
+
+    int applyInline(const char *style) {
+        char buf[1024];
+        snprintf(buf, sizeof buf, "%s", style);
+        char *p = buf;
+        while (*p != '\0') {
+            char *semi = strchr(p, ';');
+            if (semi != NULL) *semi = '\0';
+            char *colon = strchr(p, ':');
+            if (colon != NULL) {
+                *colon = '\0';
+                const char *v = colon + 1;
+                while (*v == ' ') v++;
+                if (!this->applyProp(p, v)) return 0;
+            }
+            if (semi == NULL) break;
+            p = semi + 1;
+        }
+        return 1;
+    }
+};
+
+/* ---- path state -------------------------------------------------------- */
+class PathState {
+    int sub;        /* current subpath, -1 before the first M */
+    double cx;      /* current point */
+    double cy;
+    double sx;      /* current subpath start */
+    double sy;
+    char prev;      /* previous command letter (uppercase) */
+    double qx;      /* last quadratic control point (for T) */
+    double qy;
+
+    PathState(void) {
+        this->sub = -1;
+        this->cx = 0; this->cy = 0;
+        this->sx = 0; this->sy = 0;
+        this->prev = 0;
+        this->qx = 0; this->qy = 0;
+    }
+};
+
+/* ---- shape ------------------------------------------------------------- */
+class Shape {
     int kind;
     char name[48];
     /* rect */
-    double x, y, w, h, rx, ry;
+    double x;
+    double y;
+    double w;
+    double h;
+    double rx;
+    double ry;
     /* circle / ellipse */
-    double cx, cy, r, erx, ery;
+    double cx;
+    double cy;
+    double r;
+    double erx;
+    double ery;
     /* line */
-    double x1, y1, x2, y2;
+    double x1;
+    double y1;
+    double x2;
+    double y2;
     /* text */
     char text[CINK_MAX_TEXT];
-    double font_size, anchor; /* 0 start, 1 middle, 2 end */
+    double font_size;
+    double anchor; /* 0 start, 1 middle, 2 end */
     /* path nodes (also used when a shape is converted to a path) */
-    int n_nodes, n_sub;
-    double nx[CINK_MAX_NODES], ny[CINK_MAX_NODES];
-    double ix[CINK_MAX_NODES], iy[CINK_MAX_NODES];
-    double ox[CINK_MAX_NODES], oy[CINK_MAX_NODES];
-    int sub_first[CINK_MAX_SUB], sub_end[CINK_MAX_SUB];
+    int n_nodes;
+    int n_sub;
+    double nx[CINK_MAX_NODES];
+    double ny[CINK_MAX_NODES];
+    double ix[CINK_MAX_NODES];
+    double iy[CINK_MAX_NODES];
+    double ox[CINK_MAX_NODES];
+    double oy[CINK_MAX_NODES];
+    int sub_first[CINK_MAX_SUB];
+    int sub_end[CINK_MAX_SUB];
     unsigned char sub_closed[CINK_MAX_SUB];
     /* paint */
-    int has_fill, has_stroke;
-    double fr, fg, fb, sr, sg, sb;
-    double fill_op, stroke_op, opacity, stroke_width;
+    int has_fill;
+    int has_stroke;
+    double fr;
+    double fg;
+    double fb;
+    double sr;
+    double sg;
+    double sb;
+    double fill_op;
+    double stroke_op;
+    double opacity;
+    double stroke_width;
     /* local -> document transform */
     double xf[6];
-} Shape;
 
-typedef struct Doc {
-    Shape shapes[CINK_MAX_SHAPES];
-    int n;
-    double vb_x, vb_y, vb_w, vb_h;
-    double width, height;
-    int has_vb;
-} Doc;
+    Shape(void) {
+        this->defaults();
+    }
 
-static inline Mat shape_mat(const Shape *s) {
-    Mat m = {s->xf[0], s->xf[1], s->xf[2], s->xf[3], s->xf[4], s->xf[5]};
-    return m;
-}
+    void defaults(void) {
+        memset(this, 0, sizeof(Shape));
+        this->kind = SK_PATH;
+        this->has_fill = 0;
+        this->fill_op = 1.0;
+        this->stroke_op = 1.0;
+        this->opacity = 1.0;
+        this->stroke_width = 1.0;
+        this->font_size = 16.0;
+        Mat id = mat_identity();
+        this->setMat(id);
+    }
 
-static inline void shape_set_mat(Shape *s, Mat m) {
-    s->xf[0] = m.a; s->xf[1] = m.b; s->xf[2] = m.c;
-    s->xf[3] = m.d; s->xf[4] = m.e; s->xf[5] = m.f;
-}
+    Mat mat(void) {
+        Mat m = Mat();
+        m.set(this->xf[0], this->xf[1], this->xf[2], this->xf[3], this->xf[4], this->xf[5]);
+        return m;
+    }
 
-static inline void shape_zero_fields(Shape *dst_shape, size_t nbytes) {
-    memset(dst_shape, 0, nbytes);
-}
+    void setMat(Mat m) {
+        this->xf[0] = m.a; this->xf[1] = m.b; this->xf[2] = m.c;
+        this->xf[3] = m.d; this->xf[4] = m.e; this->xf[5] = m.f;
+    }
 
-static inline void shape_defaults(Shape *sh) {
-    shape_zero_fields(sh, sizeof(Shape));
-    sh->kind = SK_PATH;
-    sh->has_fill = 0;
-    sh->fr = 0; sh->fg = 0; sh->fb = 0;
-    sh->sr = 0; sh->sg = 0; sh->sb = 0;
-    sh->fill_op = 1.0;
-    sh->stroke_op = 1.0;
-    sh->opacity = 1.0;
-    sh->stroke_width = 1.0;
-    sh->font_size = 16.0;
-    Mat m = mat_identity();
-    shape_set_mat(sh, m);
-}
-
-static inline int shapecap_left(const Doc *d) { return CINK_MAX_SHAPES - d->n; }
-
-/* ---- growable string buffer ------------------------------------------- */
-typedef struct { CPLUS_NULLABLE char *data; size_t len, cap; } Str;
-
-static inline void str_init(Str *s) {
-    s->data = NULL;
-    s->len = 0;
-    s->cap = 0;
-}
-
-static inline int str_reserve(Str *s, size_t extra) {
-    size_t need = s->len + extra + 1;
-    if (need <= s->cap) return 1;
-    size_t cap = s->cap ? s->cap * 2 : 512;
-    while (cap < need) cap *= 2;
-    char *p = (char *)realloc(s->data, cap);
-    if (p == NULL) return 0;
-    s->data = p;
-    s->cap = cap;
-    return 1;
-}
-
-static inline void str_addn(Str *s, const char *t, size_t n) {
-    if (!str_reserve(s, n)) return;
-    memcpy(s->data + s->len, t, n);
-    s->len += n;
-    s->data[s->len] = '\0';
-}
-
-static inline void str_add(Str *s, const char *t) { str_addn(s, t, strlen(t)); }
-
-static inline void str_addc(Str *s, char c) { str_addn(s, &c, 1); }
-
-static inline void str_addf(Str *s, const char *fmt, ...) {
-    char tmp[512];
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(tmp, sizeof tmp, fmt, ap);
-    va_end(ap);
-    str_add(s, tmp);
-}
-
-static inline void str_free(Str *s) {
-    free(s->data);
-    s->data = NULL;
-    s->len = 0;
-    s->cap = 0;
-}
-
-/* ---- nodes ------------------------------------------------------------- */
-static inline int shape_add_node(Shape *s, double x, double y, int new_sub) {
-    if (s->n_nodes >= CINK_MAX_NODES) return -1;
-    int i = s->n_nodes++;
-    s->nx[i] = x; s->ny[i] = y;
-    s->ix[i] = x; s->iy[i] = y;
-    s->ox[i] = x; s->oy[i] = y;
-    if (new_sub) {
-        if (s->n_sub >= CINK_MAX_SUB) { s->n_nodes--; return -1; }
-        s->sub_first[s->n_sub] = i;
-        s->sub_end[s->n_sub] = i + 1;
-        s->sub_closed[s->n_sub] = 0;
-        s->n_sub++;
-    } else {
-        if (s->n_sub == 0) {
-            s->sub_first[0] = 0;
-            s->sub_end[0] = 1;
-            s->sub_closed[0] = 0;
-            s->n_sub = 1;
-        } else {
-            s->sub_end[s->n_sub - 1] = s->n_nodes;
+    const char *kindName(void) {
+        switch (this->kind) {
+            case SK_RECT: return "rect";
+            case SK_CIRCLE: return "circle";
+            case SK_ELLIPSE: return "ellipse";
+            case SK_LINE: return "line";
+            case SK_TEXT: return "text";
+            default: return "path";
         }
     }
-    return i;
-}
 
-/* Convert rect / circle / ellipse / line to an editable path (in place). */
-static void shape_to_path(Shape *s) {
-    if (s->kind == SK_PATH || s->kind == SK_TEXT) return;
-    if (s->kind == SK_RECT) {
-        double x = s->x, y = s->y, w = s->w, h = s->h;
-        if (w < 0) { x += w; w = -w; }
-        if (h < 0) { y += h; h = -h; }
-        double rx = s->rx, ry = s->ry;
-        if (rx > 0 && ry <= 0) ry = rx;
-        if (ry > 0 && rx <= 0) rx = ry;
-        if (rx > w / 2) rx = w / 2;
-        if (ry > h / 2) ry = h / 2;
-        s->kind = SK_PATH;
-        s->n_nodes = 0; s->n_sub = 0;
-        if (rx <= 0 || ry <= 0) {
-            shape_add_node(s, x, y, 1);
-            shape_add_node(s, x + w, y, 0);
-            shape_add_node(s, x + w, y + h, 0);
-            shape_add_node(s, x, y + h, 0);
-            s->sub_closed[0] = 1;
-        } else {
-            double k = CINK_KAPPA;
-            int a = shape_add_node(s, x + rx, y, 1);
-            int b = shape_add_node(s, x + w - rx, y, 0);
-            int c = shape_add_node(s, x + w, y + ry, 0);
-            int d = shape_add_node(s, x + w, y + h - ry, 0);
-            int e = shape_add_node(s, x + w - rx, y + h, 0);
-            int f = shape_add_node(s, x + rx, y + h, 0);
-            int g = shape_add_node(s, x, y + h - ry, 0);
-            int hh = shape_add_node(s, x, y + ry, 0);
-            s->ox[b] = x + w - rx + rx * k; s->oy[b] = y;
-            s->ix[c] = x + w; s->iy[c] = y + ry - ry * k;
-            s->ox[d] = x + w; s->oy[d] = y + h - ry + ry * k;
-            s->ix[e] = x + w - rx + rx * k; s->iy[e] = y + h;
-            s->ox[f] = x + rx - rx * k; s->oy[f] = y + h;
-            s->ix[g] = x; s->iy[g] = y + h - ry + ry * k;
-            s->ox[hh] = x; s->oy[hh] = y + ry - ry * k;
-            s->ix[a] = x + rx - rx * k; s->iy[a] = y;
-            s->sub_closed[0] = 1;
-        }
-    } else if (s->kind == SK_CIRCLE || s->kind == SK_ELLIPSE) {
-        double rx = s->kind == SK_CIRCLE ? s->r : s->erx;
-        double ry = s->kind == SK_CIRCLE ? s->r : s->ery;
-        double cx = s->cx, cy = s->cy;
-        s->kind = SK_PATH;
-        s->n_nodes = 0; s->n_sub = 0;
-        int a = shape_add_node(s, cx + rx, cy, 1);
-        int b = shape_add_node(s, cx, cy + ry, 0);
-        int c = shape_add_node(s, cx - rx, cy, 0);
-        int d = shape_add_node(s, cx, cy - ry, 0);
-        double kx = rx * CINK_KAPPA, ky = ry * CINK_KAPPA;
-        s->ox[a] = cx + rx; s->oy[a] = cy + ky;
-        s->ix[b] = cx + kx; s->iy[b] = cy + ry;
-        s->ox[b] = cx - kx; s->oy[b] = cy + ry;
-        s->ix[c] = cx - rx; s->iy[c] = cy + ky;
-        s->ox[c] = cx - rx; s->oy[c] = cy - ky;
-        s->ix[d] = cx - kx; s->iy[d] = cy - ry;
-        s->ox[d] = cx + kx; s->oy[d] = cy - ry;
-        s->ix[a] = cx + rx; s->iy[a] = cy - ky;
-        s->sub_closed[0] = 1;
-    } else if (s->kind == SK_LINE) {
-        double ax = s->x1, ay = s->y1, bx = s->x2, by = s->y2;
-        s->kind = SK_PATH;
-        s->n_nodes = 0; s->n_sub = 0;
-        shape_add_node(s, ax, ay, 1);
-        shape_add_node(s, bx, by, 0);
+    void defaultName(int idx, char *nbuf, size_t cap) {
+        const char *kind = this->kind == SK_RECT ? "rect" : this->kind == SK_CIRCLE ? "circle" :
+                           this->kind == SK_ELLIPSE ? "ellipse" : this->kind == SK_LINE ? "line" :
+                           this->kind == SK_TEXT ? "text" : "path";
+        snprintf(nbuf, cap, "%s-%d", kind, idx + 1);
     }
-}
 
-/* ---- path data parser -------------------------------------------------- */
-typedef struct {
-    int sub;        /* current subpath, -1 before the first M */
-    double cx, cy;  /* current point */
-    double sx, sy;  /* current subpath start */
-    char prev;      /* previous command letter (uppercase) */
-    double qx, qy;  /* last quadratic control point (for T) */
-} PathState;
+    int addNode(double px, double py, int new_sub) {
+        if (this->n_nodes >= CINK_MAX_NODES) return -1;
+        int i = this->n_nodes++;
+        this->nx[i] = px; this->ny[i] = py;
+        this->ix[i] = px; this->iy[i] = py;
+        this->ox[i] = px; this->oy[i] = py;
+        if (new_sub) {
+            if (this->n_sub >= CINK_MAX_SUB) { this->n_nodes--; return -1; }
+            this->sub_first[this->n_sub] = i;
+            this->sub_end[this->n_sub] = i + 1;
+            this->sub_closed[this->n_sub] = 0;
+            this->n_sub++;
+        } else {
+            if (this->n_sub == 0) {
+                this->sub_first[0] = 0;
+                this->sub_end[0] = 1;
+                this->sub_closed[0] = 0;
+                this->n_sub = 1;
+            } else {
+                this->sub_end[this->n_sub - 1] = this->n_nodes;
+            }
+        }
+        return i;
+    }
 
-static int path_parse_d(Shape *s, const char *d, size_t len) {
-    size_t pos = 0;
-    char cmd = 0;
-    PathState st;
-    memset(&st, 0, sizeof st);
-    st.sub = -1;
-    int last_idx = -1;
-    while (1) {
-        skip_sep(d, len, &pos);
-        if (pos >= len) break;
-        char c = d[pos];
-        if (isalpha((unsigned char)c)) {
-            cmd = c;
-            pos++;
-        } else if (cmd == 0) {
+    void addLineNode(double px, double py) {
+        int new_sub = this->n_nodes == 0 ? 1 : 0;
+        this->addNode(px, py, new_sub);
+    }
+
+    /* Append a node with explicit handles (bezier pen drag). */
+    void addCurveNode(double px, double py, double ixv, double iyv, double oxv, double oyv) {
+        int new_sub = this->n_nodes == 0 ? 1 : 0;
+        int i = this->addNode(px, py, new_sub);
+        if (i >= 0) {
+            this->ix[i] = ixv; this->iy[i] = iyv;
+            this->ox[i] = oxv; this->oy[i] = oyv;
+        }
+    }
+
+    /* Convert rect / circle / ellipse / line to an editable path (in place). */
+    void toPath(void) {
+        if (this->kind == SK_PATH || this->kind == SK_TEXT) return;
+        if (this->kind == SK_RECT) {
+            double px = this->x, py = this->y, pw = this->w, ph = this->h;
+            if (pw < 0) { px += pw; pw = -pw; }
+            if (ph < 0) { py += ph; ph = -ph; }
+            double crx = this->rx, cry = this->ry;
+            if (crx > 0 && cry <= 0) cry = crx;
+            if (cry > 0 && crx <= 0) crx = cry;
+            if (crx > pw / 2) crx = pw / 2;
+            if (cry > ph / 2) cry = ph / 2;
+            this->kind = SK_PATH;
+            this->n_nodes = 0; this->n_sub = 0;
+            if (crx <= 0 || cry <= 0) {
+                this->addNode(px, py, 1);
+                this->addNode(px + pw, py, 0);
+                this->addNode(px + pw, py + ph, 0);
+                this->addNode(px, py + ph, 0);
+                this->sub_closed[0] = 1;
+            } else {
+                double k = CINK_KAPPA;
+                int a = this->addNode(px + crx, py, 1);
+                int b = this->addNode(px + pw - crx, py, 0);
+                int c = this->addNode(px + pw, py + cry, 0);
+                int d = this->addNode(px + pw, py + ph - cry, 0);
+                int e = this->addNode(px + pw - crx, py + ph, 0);
+                int f = this->addNode(px + crx, py + ph, 0);
+                int g = this->addNode(px, py + ph - cry, 0);
+                int hh = this->addNode(px, py + cry, 0);
+                this->ox[b] = px + pw - crx + crx * k; this->oy[b] = py;
+                this->ix[c] = px + pw; this->iy[c] = py + cry - cry * k;
+                this->ox[d] = px + pw; this->oy[d] = py + ph - cry + cry * k;
+                this->ix[e] = px + pw - crx + crx * k; this->iy[e] = py + ph;
+                this->ox[f] = px + crx - crx * k; this->oy[f] = py + ph;
+                this->ix[g] = px; this->iy[g] = py + ph - cry + cry * k;
+                this->ox[hh] = px; this->oy[hh] = py + cry - cry * k;
+                this->ix[a] = px + crx - crx * k; this->iy[a] = py;
+                this->sub_closed[0] = 1;
+            }
+        } else if (this->kind == SK_CIRCLE || this->kind == SK_ELLIPSE) {
+            double crx = this->kind == SK_CIRCLE ? this->r : this->erx;
+            double cry = this->kind == SK_CIRCLE ? this->r : this->ery;
+            double ccx = this->cx, ccy = this->cy;
+            this->kind = SK_PATH;
+            this->n_nodes = 0; this->n_sub = 0;
+            int a = this->addNode(ccx + crx, ccy, 1);
+            int b = this->addNode(ccx, ccy + cry, 0);
+            int c = this->addNode(ccx - crx, ccy, 0);
+            int d = this->addNode(ccx, ccy - cry, 0);
+            double kx = crx * CINK_KAPPA, ky = cry * CINK_KAPPA;
+            this->ox[a] = ccx + crx; this->oy[a] = ccy + ky;
+            this->ix[b] = ccx + kx; this->iy[b] = ccy + cry;
+            this->ox[b] = ccx - kx; this->oy[b] = ccy + cry;
+            this->ix[c] = ccx - crx; this->iy[c] = ccy + ky;
+            this->ox[c] = ccx - crx; this->oy[c] = ccy - ky;
+            this->ix[d] = ccx - kx; this->iy[d] = ccy - cry;
+            this->ox[d] = ccx + kx; this->oy[d] = ccy - cry;
+            this->ix[a] = ccx + crx; this->iy[a] = ccy - ky;
+            this->sub_closed[0] = 1;
+        } else if (this->kind == SK_LINE) {
+            double ax = this->x1, ay = this->y1, bx = this->x2, by = this->y2;
+            this->kind = SK_PATH;
+            this->n_nodes = 0; this->n_sub = 0;
+            this->addNode(ax, ay, 1);
+            this->addNode(bx, by, 0);
+        }
+    }
+
+    int parsePathD(const char *d, size_t len) {
+        NumberScanner sc = NumberScanner();
+        sc.begin(d, len);
+        char cmd = 0;
+        PathState st = PathState();
+        int last_idx = -1;
+        while (1) {
+            sc.skip_sep();
+            if (sc.pos >= len) break;
+            char c = d[sc.pos];
+            if (isalpha((unsigned char)c)) {
+                cmd = c;
+                sc.pos++;
+            } else if (cmd == 0) {
+                return 0;
+            }
+            char up = (char)toupper((unsigned char)cmd);
+            if (up == 'Z') {
+                if (st.sub < 0) return 0;
+                this->sub_closed[st.sub] = 1;
+                /* merge a trailing node that lands on the subpath start */
+                int first = this->sub_first[st.sub];
+                int last = this->sub_end[st.sub] - 1;
+                if (last > first && dabs(this->nx[last] - this->nx[first]) < 1e-9 &&
+                    dabs(this->ny[last] - this->ny[first]) < 1e-9) {
+                    this->ix[first] = this->ix[last];
+                    this->iy[first] = this->iy[last];
+                    this->n_nodes--;
+                    this->sub_end[st.sub] = last;
+                    for (int k = st.sub + 1; k < this->n_sub; k++) {
+                        this->sub_first[k]--;
+                        this->sub_end[k]--;
+                    }
+                }
+                st.cx = this->nx[first];
+                st.cy = this->ny[first];
+                st.prev = 'Z';
+                cmd = 0;
+                continue;
+            }
+            if (up == 'M') {
+                double px, py;
+                if (!sc.next(&px) || !sc.next(&py)) return 0;
+                if (cmd == 'm') { px += st.cx; py += st.cy; }
+                last_idx = this->addNode(px, py, 1);
+                if (last_idx < 0) return 0;
+                st.sub = this->n_sub - 1;
+                st.cx = px; st.cy = py;
+                st.sx = px; st.sy = py;
+                st.prev = 'M';
+                cmd = cmd == 'm' ? 'l' : 'L';
+                continue;
+            }
+            if (st.sub < 0) return 0;
+            if (up == 'L') {
+                double px, py;
+                if (!sc.next(&px) || !sc.next(&py)) return 0;
+                if (cmd == 'l') { px += st.cx; py += st.cy; }
+                last_idx = this->addNode(px, py, 0);
+                if (last_idx < 0) return 0;
+                st.cx = px; st.cy = py; st.prev = 'L';
+                continue;
+            }
+            if (up == 'H') {
+                double px;
+                if (!sc.next(&px)) return 0;
+                if (cmd == 'h') px += st.cx;
+                last_idx = this->addNode(px, st.cy, 0);
+                if (last_idx < 0) return 0;
+                st.cx = px; st.prev = 'H';
+                continue;
+            }
+            if (up == 'V') {
+                double py;
+                if (!sc.next(&py)) return 0;
+                if (cmd == 'v') py += st.cy;
+                last_idx = this->addNode(st.cx, py, 0);
+                if (last_idx < 0) return 0;
+                st.cy = py; st.prev = 'V';
+                continue;
+            }
+            if (up == 'C') {
+                double v[6];
+                for (int k = 0; k < 6; k++) {
+                    if (!sc.next(&v[k])) return 0;
+                }
+                if (cmd == 'c') {
+                    for (int k = 0; k < 6; k += 2) { v[k] += st.cx; v[k + 1] += st.cy; }
+                }
+                this->ox[last_idx] = v[0]; this->oy[last_idx] = v[1];
+                last_idx = this->addNode(v[4], v[5], 0);
+                if (last_idx < 0) return 0;
+                this->ix[last_idx] = v[2]; this->iy[last_idx] = v[3];
+                st.cx = v[4]; st.cy = v[5]; st.prev = 'C';
+                continue;
+            }
+            if (up == 'S') {
+                double v[4];
+                for (int k = 0; k < 4; k++) {
+                    if (!sc.next(&v[k])) return 0;
+                }
+                if (cmd == 's') {
+                    for (int k = 0; k < 4; k += 2) { v[k] += st.cx; v[k + 1] += st.cy; }
+                }
+                double c1x = st.cx, c1y = st.cy;
+                if (st.prev == 'C' || st.prev == 'S') {
+                    c1x = 2 * st.cx - this->ox[last_idx];
+                    c1y = 2 * st.cy - this->oy[last_idx];
+                }
+                this->ox[last_idx] = c1x; this->oy[last_idx] = c1y;
+                last_idx = this->addNode(v[2], v[3], 0);
+                if (last_idx < 0) return 0;
+                this->ix[last_idx] = v[0]; this->iy[last_idx] = v[1];
+                st.cx = v[2]; st.cy = v[3]; st.prev = 'S';
+                continue;
+            }
+            if (up == 'Q' || up == 'T') {
+                double qx, qy, px, py;
+                if (up == 'Q') {
+                    if (!sc.next(&qx) || !sc.next(&qy) || !sc.next(&px) || !sc.next(&py)) return 0;
+                    if (cmd == 'q') { qx += st.cx; qy += st.cy; px += st.cx; py += st.cy; }
+                } else {
+                    if (!sc.next(&px) || !sc.next(&py)) return 0;
+                    if (cmd == 't') { px += st.cx; py += st.cy; }
+                    if (st.prev == 'Q' || st.prev == 'T') {
+                        qx = 2 * st.cx - st.qx; qy = 2 * st.cy - st.qy;
+                    } else {
+                        qx = st.cx; qy = st.cy;
+                    }
+                }
+                double c1x = st.cx + 2.0 / 3.0 * (qx - st.cx);
+                double c1y = st.cy + 2.0 / 3.0 * (qy - st.cy);
+                double c2x = px + 2.0 / 3.0 * (qx - px);
+                double c2y = py + 2.0 / 3.0 * (qy - py);
+                this->ox[last_idx] = c1x; this->oy[last_idx] = c1y;
+                last_idx = this->addNode(px, py, 0);
+                if (last_idx < 0) return 0;
+                this->ix[last_idx] = c2x; this->iy[last_idx] = c2y;
+                st.qx = qx; st.qy = qy;
+                st.cx = px; st.cy = py; st.prev = up;
+                continue;
+            }
+            if (up == 'A') {
+                double v[7];
+                for (int k = 0; k < 3; k++) {
+                    if (!sc.next(&v[k])) return 0;
+                }
+                /* flags are single characters 0/1 */
+                sc.skip_sep();
+                if (sc.pos >= len || (d[sc.pos] != '0' && d[sc.pos] != '1')) return 0;
+                v[3] = d[sc.pos] == '1' ? 1 : 0; sc.pos++;
+                sc.skip_sep();
+                if (sc.pos >= len || (d[sc.pos] != '0' && d[sc.pos] != '1')) return 0;
+                v[4] = d[sc.pos] == '1' ? 1 : 0; sc.pos++;
+                for (int k = 5; k < 7; k++) {
+                    if (!sc.next(&v[k])) return 0;
+                }
+                double px = v[5], py = v[6];
+                if (cmd == 'a') { px += st.cx; py += st.cy; }
+                ArcCubics arc = ArcCubics();
+                arc.convert(st.cx, st.cy, v[0], v[1], v[2], (int)v[3], (int)v[4], px, py);
+                for (int k = 0; k < arc.n; k++) {
+                    this->ox[last_idx] = arc.segs[k][0]; this->oy[last_idx] = arc.segs[k][1];
+                    last_idx = this->addNode(arc.segs[k][4], arc.segs[k][5], 0);
+                    if (last_idx < 0) return 0;
+                    this->ix[last_idx] = arc.segs[k][2]; this->iy[last_idx] = arc.segs[k][3];
+                }
+                st.cx = px; st.cy = py; st.prev = 'A';
+                continue;
+            }
             return 0;
         }
-        char up = (char)toupper((unsigned char)cmd);
-        if (up == 'Z') {
-            if (st.sub < 0) return 0;
-            s->sub_closed[st.sub] = 1;
-            /* merge a trailing node that lands on the subpath start */
-            int first = s->sub_first[st.sub];
-            int last = s->sub_end[st.sub] - 1;
-            if (last > first && dabs(s->nx[last] - s->nx[first]) < 1e-9 &&
-                dabs(s->ny[last] - s->ny[first]) < 1e-9) {
-                s->ix[first] = s->ix[last];
-                s->iy[first] = s->iy[last];
-                s->n_nodes--;
-                s->sub_end[st.sub] = last;
-                for (int k = st.sub + 1; k < s->n_sub; k++) {
-                    s->sub_first[k]--;
-                    s->sub_end[k]--;
-                }
-            }
-            st.cx = s->nx[first];
-            st.cy = s->ny[first];
-            st.prev = 'Z';
-            cmd = 0;
-            continue;
-        }
-        if (up == 'M') {
-            double x, y;
-            if (!parse_number(d, len, &pos, &x) || !parse_number(d, len, &pos, &y)) return 0;
-            if (cmd == 'm') { x += st.cx; y += st.cy; }
-            last_idx = shape_add_node(s, x, y, 1);
-            if (last_idx < 0) return 0;
-            st.sub = s->n_sub - 1;
-            st.cx = x; st.cy = y;
-            st.sx = x; st.sy = y;
-            st.prev = 'M';
-            cmd = cmd == 'm' ? 'l' : 'L';
-            continue;
-        }
-        if (st.sub < 0) return 0;
-        if (up == 'L') {
-            double x, y;
-            if (!parse_number(d, len, &pos, &x) || !parse_number(d, len, &pos, &y)) return 0;
-            if (cmd == 'l') { x += st.cx; y += st.cy; }
-            last_idx = shape_add_node(s, x, y, 0);
-            if (last_idx < 0) return 0;
-            st.cx = x; st.cy = y; st.prev = 'L';
-            continue;
-        }
-        if (up == 'H') {
-            double x;
-            if (!parse_number(d, len, &pos, &x)) return 0;
-            if (cmd == 'h') x += st.cx;
-            last_idx = shape_add_node(s, x, st.cy, 0);
-            if (last_idx < 0) return 0;
-            st.cx = x; st.prev = 'H';
-            continue;
-        }
-        if (up == 'V') {
-            double y;
-            if (!parse_number(d, len, &pos, &y)) return 0;
-            if (cmd == 'v') y += st.cy;
-            last_idx = shape_add_node(s, st.cx, y, 0);
-            if (last_idx < 0) return 0;
-            st.cy = y; st.prev = 'V';
-            continue;
-        }
-        if (up == 'C') {
-            double v[6];
-            for (int k = 0; k < 6; k++) {
-                if (!parse_number(d, len, &pos, &v[k])) return 0;
-            }
-            if (cmd == 'c') {
-                for (int k = 0; k < 6; k += 2) { v[k] += st.cx; v[k + 1] += st.cy; }
-            }
-            s->ox[last_idx] = v[0]; s->oy[last_idx] = v[1];
-            last_idx = shape_add_node(s, v[4], v[5], 0);
-            if (last_idx < 0) return 0;
-            s->ix[last_idx] = v[2]; s->iy[last_idx] = v[3];
-            st.cx = v[4]; st.cy = v[5]; st.prev = 'C';
-            continue;
-        }
-        if (up == 'S') {
-            double v[4];
-            for (int k = 0; k < 4; k++) {
-                if (!parse_number(d, len, &pos, &v[k])) return 0;
-            }
-            if (cmd == 's') {
-                for (int k = 0; k < 4; k += 2) { v[k] += st.cx; v[k + 1] += st.cy; }
-            }
-            double c1x = st.cx, c1y = st.cy;
-            if (st.prev == 'C' || st.prev == 'S') {
-                c1x = 2 * st.cx - s->ox[last_idx];
-                c1y = 2 * st.cy - s->oy[last_idx];
-            }
-            s->ox[last_idx] = c1x; s->oy[last_idx] = c1y;
-            last_idx = shape_add_node(s, v[2], v[3], 0);
-            if (last_idx < 0) return 0;
-            s->ix[last_idx] = v[0]; s->iy[last_idx] = v[1];
-            st.cx = v[2]; st.cy = v[3]; st.prev = 'S';
-            continue;
-        }
-        if (up == 'Q' || up == 'T') {
-            double qx, qy, x, y;
-            if (up == 'Q') {
-                if (!parse_number(d, len, &pos, &qx) || !parse_number(d, len, &pos, &qy) ||
-                    !parse_number(d, len, &pos, &x) || !parse_number(d, len, &pos, &y)) return 0;
-                if (cmd == 'q') { qx += st.cx; qy += st.cy; x += st.cx; y += st.cy; }
-            } else {
-                if (!parse_number(d, len, &pos, &x) || !parse_number(d, len, &pos, &y)) return 0;
-                if (cmd == 't') { x += st.cx; y += st.cy; }
-                if (st.prev == 'Q' || st.prev == 'T') {
-                    qx = 2 * st.cx - st.qx; qy = 2 * st.cy - st.qy;
+        return this->n_nodes > 0;
+    }
+
+    /* ---- geometry queries ---- */
+    int isLineSeg(int a, int b) {
+        return dabs(this->ox[a] - this->nx[a]) < 1e-9 && dabs(this->oy[a] - this->ny[a]) < 1e-9 &&
+               dabs(this->ix[b] - this->nx[b]) < 1e-9 && dabs(this->iy[b] - this->ny[b]) < 1e-9;
+    }
+
+    /* Flatten the shape (local geometry) through `view` into polylines. Closed
+     * subpaths repeat their first point at the end. */
+    int flatten(Mat view, double tol, FlatGeom *geom) {
+        geom->n = 0;
+        if (this->kind == SK_TEXT) return 0;
+        Shape tmp = *this;
+        Shape *tp = &tmp;
+        tp->toPath();
+        if (tp->n_sub <= 0) return 0;
+        for (int k = 0; k < tp->n_sub; k++) {
+            int first = tp->sub_first[k];
+            int end = tp->sub_end[k];
+            if (geom->n >= CINK_MAX_SUB) break;
+            FlatSub *fs = &geom->subs[geom->n];
+            fs->clear();
+            double sx, sy;
+            view.apply(tp->nx[first], tp->ny[first], &sx, &sy);
+            fs->push(sx, sy);
+            for (int i = first + 1; i < end; i++) {
+                int a = i - 1;
+                double x4, y4;
+                view.apply(tp->nx[i], tp->ny[i], &x4, &y4);
+                if (tp->isLineSeg(a, i)) {
+                    fs->push(x4, y4);
                 } else {
-                    qx = st.cx; qy = st.cy;
+                    double x1, y1, x2, y2, x3, y3;
+                    view.apply(tp->ox[a], tp->oy[a], &x1, &y1);
+                    view.apply(tp->ix[i], tp->iy[i], &x2, &y2);
+                    view.apply(tp->nx[a], tp->ny[a], &x3, &y3);
+                    this->flattenCubic(fs, x3, y3, x1, y1, x2, y2, x4, y4, tol, 0);
                 }
             }
-            double c1x = st.cx + 2.0 / 3.0 * (qx - st.cx);
-            double c1y = st.cy + 2.0 / 3.0 * (qy - st.cy);
-            double c2x = x + 2.0 / 3.0 * (qx - x);
-            double c2y = y + 2.0 / 3.0 * (qy - y);
-            s->ox[last_idx] = c1x; s->oy[last_idx] = c1y;
-            last_idx = shape_add_node(s, x, y, 0);
-            if (last_idx < 0) return 0;
-            s->ix[last_idx] = c2x; s->iy[last_idx] = c2y;
-            st.qx = qx; st.qy = qy;
-            st.cx = x; st.cy = y; st.prev = up;
-            continue;
+            if (tp->sub_closed[k] && end - first > 1) {
+                int a = end - 1;
+                double sxw, syw;
+                view.apply(tp->nx[first], tp->ny[first], &sxw, &syw);
+                if (tp->isLineSeg(a, first)) {
+                    fs->push(sxw, syw);
+                } else {
+                    double x1, y1, x2, y2, x3, y3;
+                    view.apply(tp->ox[a], tp->oy[a], &x1, &y1);
+                    view.apply(tp->ix[first], tp->iy[first], &x2, &y2);
+                    view.apply(tp->nx[a], tp->ny[a], &x3, &y3);
+                    this->flattenCubic(fs, x3, y3, x1, y1, x2, y2, sxw, syw, tol, 0);
+                }
+            }
+            if (fs->count() > 0) {
+                fs->closed = tp->sub_closed[k];
+                geom->n++;
+            } else {
+                fs->clear();
+            }
         }
-        if (up == 'A') {
-            double v[7];
-            for (int k = 0; k < 3; k++) {
-                if (!parse_number(d, len, &pos, &v[k])) return 0;
+        return geom->n;
+    }
+
+    void flattenCubic(FlatSub *fs, double x0, double y0, double x1, double y1,
+                      double x2, double y2, double x3, double y3, double tol, int depth) {
+        double dx = x3 - x0, dy = y3 - y0;
+        double c1 = dabs((x1 - x0) * dy - (y1 - y0) * dx);
+        double c2 = dabs((x2 - x0) * dy - (y2 - y0) * dx);
+        double chord = sqrt(dx * dx + dy * dy);
+        if (depth >= 12 || (c1 + c2) <= tol * (chord + 1e-12)) {
+            fs->push(x3, y3);
+            return;
+        }
+        double x01 = (x0 + x1) / 2, y01 = (y0 + y1) / 2;
+        double x12 = (x1 + x2) / 2, y12 = (y1 + y2) / 2;
+        double x23 = (x2 + x3) / 2, y23 = (y2 + y3) / 2;
+        double x012 = (x01 + x12) / 2, y012 = (y01 + y12) / 2;
+        double x123 = (x12 + x23) / 2, y123 = (y12 + y23) / 2;
+        double xm = (x012 + x123) / 2, ym = (y012 + y123) / 2;
+        this->flattenCubic(fs, x0, y0, x01, y01, x012, y012, xm, ym, tol, depth + 1);
+        this->flattenCubic(fs, xm, ym, x123, y123, x23, y23, x3, y3, tol, depth + 1);
+    }
+
+    double textWidth(void) {
+        size_t n = strlen(this->text);
+        return (double)n * 6.0 * (this->font_size / 7.0);
+    }
+
+    void textBboxLocal(Box *b) {
+        double tw = this->textWidth();
+        double x0 = this->x;
+        if (this->anchor == 1) x0 -= tw / 2.0;
+        else if (this->anchor == 2) x0 -= tw;
+        b->x0 = x0;
+        b->x1 = x0 + tw;
+        b->y0 = this->y - this->font_size;
+        b->y1 = this->y;
+    }
+
+    /* Document-space bounding box of the shape's geometry (without stroke). */
+    int bbox(Box *bbox_res) {
+        if (this->kind == SK_TEXT) {
+            Box lb = Box();
+            this->textBboxLocal(&lb);
+            Mat m = this->mat();
+            double cx[4] = {lb.x0, lb.x1, lb.x1, lb.x0};
+            double cy[4] = {lb.y0, lb.y0, lb.y1, lb.y1};
+            double px, py;
+            m.apply(cx[0], cy[0], &px, &py);
+            bbox_res->x0 = px; bbox_res->x1 = px; bbox_res->y0 = py; bbox_res->y1 = py;
+            for (int i = 1; i < 4; i++) {
+                m.apply(cx[i], cy[i], &px, &py);
+                bbox_res->grow(px, py);
             }
-            /* flags are single characters 0/1 */
-            skip_sep(d, len, &pos);
-            if (pos >= len || (d[pos] != '0' && d[pos] != '1')) return 0;
-            v[3] = d[pos] == '1' ? 1 : 0; pos++;
-            skip_sep(d, len, &pos);
-            if (pos >= len || (d[pos] != '0' && d[pos] != '1')) return 0;
-            v[4] = d[pos] == '1' ? 1 : 0; pos++;
-            for (int k = 5; k < 7; k++) {
-                if (!parse_number(d, len, &pos, &v[k])) return 0;
+            return 1;
+        }
+        Mat m = this->mat();
+        FlatGeom g = FlatGeom();
+        if (this->flatten(m, 0.05, &g) == 0) {
+            g.drop();
+            return 0;
+        }
+        int any = 0;
+        for (int k = 0; k < g.n; k++) {
+            FlatSub *fsub = &g.subs[k];
+            int cnt = fsub->count();
+            for (int i = 0; i < cnt; i++) {
+                double px = fsub->px(i), py = fsub->py(i);
+                if (!any) {
+                    bbox_res->x0 = px; bbox_res->x1 = px;
+                    bbox_res->y0 = py; bbox_res->y1 = py;
+                    any = 1;
+                } else {
+                    bbox_res->grow(px, py);
+                }
             }
-            double x = v[5], y = v[6];
-            if (cmd == 'a') { x += st.cx; y += st.cy; }
-            double cub[8][6];
-            int nc = 0;
-            arc_to_cubics(st.cx, st.cy, v[0], v[1], v[2], (int)v[3], (int)v[4], x, y, cub, &nc);
-            for (int k = 0; k < nc; k++) {
-                s->ox[last_idx] = cub[k][0]; s->oy[last_idx] = cub[k][1];
-                last_idx = shape_add_node(s, cub[k][4], cub[k][5], 0);
-                if (last_idx < 0) return 0;
-                s->ix[last_idx] = cub[k][2]; s->iy[last_idx] = cub[k][3];
+        }
+        g.drop();
+        return any;
+    }
+
+    double distPointSeg(double px, double py, double x0, double y0,
+                               double x1, double y1, double *t_out) {
+        double dx = x1 - x0, dy = y1 - y0;
+        double len2 = dx * dx + dy * dy;
+        double t = 0.0;
+        if (len2 > 1e-18) t = ((px - x0) * dx + (py - y0) * dy) / len2;
+        if (t < 0.0) t = 0.0;
+        if (t > 1.0) t = 1.0;
+        if (t_out != NULL) *t_out = t;
+        double qx = x0 + dx * t, qy = y0 + dy * t;
+        return sqrt((px - qx) * (px - qx) + (py - qy) * (py - qy));
+    }
+
+    int pointInFlat(FlatGeom *g, double px, double py) {
+        int inside = 0;
+        for (int k = 0; k < g->n; k++) {
+            FlatSub *fsub = &g->subs[k];
+            int cnt = fsub->count();
+            for (int i = 0; i + 1 < cnt; i++) {
+                double x0 = fsub->px(i), y0 = fsub->py(i);
+                double x1 = fsub->px(i + 1), y1 = fsub->py(i + 1);
+                if ((y0 > py) != (y1 > py)) {
+                    double xi = x0 + (py - y0) * (x1 - x0) / (y1 - y0);
+                    if (px < xi) inside = !inside;
+                }
             }
-            st.cx = x; st.cy = y; st.prev = 'A';
-            continue;
+        }
+        return inside;
+    }
+
+    /* Distance from a document point to the shape outline (stroke-aware). */
+    double distance(double wx, double wy) {
+        Mat m = this->mat();
+        Mat inv = m.invert();
+        double lx, ly;
+        inv.apply(wx, wy, &lx, &ly);
+        Mat id = mat_identity();
+        FlatGeom g = FlatGeom();
+        if (this->flatten(id, 0.1, &g) == 0) {
+            g.drop();
+            return 1e30;
+        }
+        double best = 1e30;
+        for (int k = 0; k < g.n; k++) {
+            FlatSub *fsub = &g.subs[k];
+            int cnt = fsub->count();
+            for (int i = 0; i + 1 < cnt; i++) {
+                double d = this->distPointSeg(lx, ly, fsub->px(i), fsub->py(i),
+                                              fsub->px(i + 1), fsub->py(i + 1), NULL);
+                if (d < best) best = d;
+            }
+            if (cnt == 1) {
+                double d = sqrt((lx - fsub->px(0)) * (lx - fsub->px(0)) +
+                                (ly - fsub->py(0)) * (ly - fsub->py(0)));
+                if (d < best) best = d;
+            }
+        }
+        g.drop();
+        return best;
+    }
+
+    /* Hit test in document space; tol is in document units. */
+    int hit(double wx, double wy, double tol) {
+        if (this->kind == SK_TEXT) {
+            Box b = Box();
+            if (!this->bbox(&b)) return 0;
+            return wx >= b.x0 - tol && wx <= b.x1 + tol && wy >= b.y0 - tol && wy <= b.y1 + tol;
+        }
+        double scale = 1.0;
+        if (this->has_stroke) scale = 0.5 * this->stroke_width;
+        if (this->has_fill || !this->has_stroke) {
+            Mat m = this->mat();
+            Mat inv = m.invert();
+            double lx, ly;
+            inv.apply(wx, wy, &lx, &ly);
+            Mat id = mat_identity();
+            FlatGeom g = FlatGeom();
+            if (this->flatten(id, 0.1, &g) > 0) {
+                int inside = this->pointInFlat(&g, lx, ly);
+                g.drop();
+                if (inside) return 1;
+            } else {
+                g.drop();
+            }
+        }
+        if (this->has_stroke) {
+            double d = this->distance(wx, wy);
+            if (d <= scale + tol) return 1;
         }
         return 0;
     }
-    return s->n_nodes > 0;
-}
 
-/* ---- attribute helpers ------------------------------------------------- */
-typedef struct { CPLUS_NULLABLE const char *start; size_t len; } Span;
+    /* Nearest point on the shape outline in document space. Returns 0 when the
+     * shape has no segments. *seg_index is the flat segment ordinal. */
+    int nearest(double wx, double wy, double *resx, double *resy,
+                double *resdist, int *resseg) {
+        Mat m = this->mat();
+        Mat inv = m.invert();
+        double lx, ly;
+        inv.apply(wx, wy, &lx, &ly);
+        Mat id = mat_identity();
+        FlatGeom g = FlatGeom();
+        if (this->flatten(id, 0.08, &g) == 0) {
+            g.drop();
+            return 0;
+        }
+        double best = 1e30, bx = 0, by = 0, bt = 0;
+        int bseg = -1, ord = 0;
+        for (int k = 0; k < g.n; k++) {
+            FlatSub *fsub = &g.subs[k];
+            int cnt = fsub->count();
+            for (int i = 0; i + 1 < cnt; i++) {
+                double t = 0;
+                double d = this->distPointSeg(lx, ly, fsub->px(i), fsub->py(i),
+                                              fsub->px(i + 1), fsub->py(i + 1), &t);
+                if (d < best) {
+                    best = d;
+                    bx = fsub->px(i) + (fsub->px(i + 1) - fsub->px(i)) * t;
+                    by = fsub->py(i) + (fsub->py(i + 1) - fsub->py(i)) * t;
+                    bt = t;
+                    bseg = ord;
+                }
+                ord++;
+            }
+        }
+        g.drop();
+        if (bseg < 0) return 0;
+        if (resx != NULL) *resx = bx;
+        if (resy != NULL) *resy = by;
+        if (resdist != NULL) *resdist = best;
+        (void)bt;
+        if (resseg != NULL) *resseg = bseg;
+        return 1;
+    }
 
-typedef struct {
+    /* ---- editing operations ---- */
+    void bake(void) {
+        Mat m = this->mat();
+        if (m.isIdentity()) return;
+        if (this->kind == SK_TEXT) return;
+        if (!m.isAxisAligned()) {
+            this->toPath();
+            for (int i = 0; i < this->n_nodes; i++) {
+                double xx, yy;
+                m.apply(this->nx[i], this->ny[i], &xx, &yy);
+                this->nx[i] = xx; this->ny[i] = yy;
+                m.apply(this->ix[i], this->iy[i], &xx, &yy);
+                this->ix[i] = xx; this->iy[i] = yy;
+                m.apply(this->ox[i], this->oy[i], &xx, &yy);
+                this->ox[i] = xx; this->oy[i] = yy;
+            }
+            Mat id = mat_identity();
+        this->setMat(id);
+            return;
+        }
+        if (this->kind == SK_RECT) {
+            double nxx = m.a * this->x + m.e, nyy = m.d * this->y + m.f;
+            double nw = m.a * this->w, nh = m.d * this->h;
+            if (nw < 0) { nxx += nw; nw = -nw; }
+            if (nh < 0) { nyy += nh; nh = -nh; }
+            this->x = nxx; this->y = nyy; this->w = nw; this->h = nh;
+            this->rx *= dabs(m.a); this->ry *= dabs(m.d);
+        } else if (this->kind == SK_CIRCLE || this->kind == SK_ELLIPSE) {
+            double crx = this->kind == SK_CIRCLE ? this->r : this->erx;
+            double cry = this->kind == SK_CIRCLE ? this->r : this->ery;
+            this->cx = m.a * this->cx + m.e;
+            this->cy = m.d * this->cy + m.f;
+            crx *= dabs(m.a);
+            cry *= dabs(m.d);
+            if (dabs(crx - cry) < 1e-9) { this->kind = SK_CIRCLE; this->r = crx; }
+            else { this->kind = SK_ELLIPSE; this->erx = crx; this->ery = cry; }
+        } else if (this->kind == SK_LINE) {
+            double lx1, ly1, lx2, ly2;
+            m.apply(this->x1, this->y1, &lx1, &ly1);
+            m.apply(this->x2, this->y2, &lx2, &ly2);
+            this->x1 = lx1; this->y1 = ly1; this->x2 = lx2; this->y2 = ly2;
+        } else if (this->kind == SK_PATH) {
+            for (int i = 0; i < this->n_nodes; i++) {
+                double xx, yy;
+                m.apply(this->nx[i], this->ny[i], &xx, &yy);
+                this->nx[i] = xx; this->ny[i] = yy;
+                m.apply(this->ix[i], this->iy[i], &xx, &yy);
+                this->ix[i] = xx; this->iy[i] = yy;
+                m.apply(this->ox[i], this->oy[i], &xx, &yy);
+                this->ox[i] = xx; this->oy[i] = yy;
+            }
+        }
+        Mat id = mat_identity();
+        this->setMat(id);
+    }
+
+    void translate(double dx, double dy) {
+        if (this->kind == SK_TEXT) {
+            Mat tm = this->mat();
+            Mat inv = tm.invert();
+            double lx, ly;
+            inv.apply(dx, dy, &lx, &ly);
+            this->x += lx;
+            this->y += ly;
+            return;
+        }
+        this->bake();
+        if (this->kind == SK_RECT) { this->x += dx; this->y += dy; }
+        else if (this->kind == SK_CIRCLE || this->kind == SK_ELLIPSE) { this->cx += dx; this->cy += dy; }
+        else if (this->kind == SK_LINE) { this->x1 += dx; this->y1 += dy; this->x2 += dx; this->y2 += dy; }
+        else if (this->kind == SK_PATH) {
+            for (int i = 0; i < this->n_nodes; i++) {
+                this->nx[i] += dx; this->ny[i] += dy;
+                this->ix[i] += dx; this->iy[i] += dy;
+                this->ox[i] += dx; this->oy[i] += dy;
+            }
+        }
+    }
+
+    void scaleAbout(double sx, double sy, double cx0, double cy0) {
+        if (this->kind == SK_TEXT) {
+            this->x = cx0 + (this->x - cx0) * sx;
+            this->y = cy0 + (this->y - cy0) * sy;
+            double f = (dabs(sx) + dabs(sy)) / 2.0;
+            if (f > 1e-6) this->font_size *= f;
+            return;
+        }
+        this->bake();
+        if (this->kind == SK_RECT) {
+            double x0 = cx0 + (this->x - cx0) * sx;
+            double y0 = cy0 + (this->y - cy0) * sy;
+            double nw = this->w * sx, nh = this->h * sy;
+            if (nw < 0) { x0 += nw; nw = -nw; }
+            if (nh < 0) { y0 += nh; nh = -nh; }
+            this->x = x0; this->y = y0; this->w = nw; this->h = nh;
+            this->rx *= dabs(sx); this->ry *= dabs(sy);
+        } else if (this->kind == SK_CIRCLE || this->kind == SK_ELLIPSE) {
+            double crx = this->kind == SK_CIRCLE ? this->r : this->erx;
+            double cry = this->kind == SK_CIRCLE ? this->r : this->ery;
+            this->cx = cx0 + (this->cx - cx0) * sx;
+            this->cy = cy0 + (this->cy - cy0) * sy;
+            crx *= dabs(sx); cry *= dabs(sy);
+            if (dabs(crx - cry) < 1e-9) { this->kind = SK_CIRCLE; this->r = crx; }
+            else { this->kind = SK_ELLIPSE; this->erx = crx; this->ery = cry; }
+        } else if (this->kind == SK_LINE) {
+            this->x1 = cx0 + (this->x1 - cx0) * sx; this->y1 = cy0 + (this->y1 - cy0) * sy;
+            this->x2 = cx0 + (this->x2 - cx0) * sx; this->y2 = cy0 + (this->y2 - cy0) * sy;
+        } else if (this->kind == SK_PATH) {
+            for (int i = 0; i < this->n_nodes; i++) {
+                this->nx[i] = cx0 + (this->nx[i] - cx0) * sx; this->ny[i] = cy0 + (this->ny[i] - cy0) * sy;
+                this->ix[i] = cx0 + (this->ix[i] - cx0) * sx; this->iy[i] = cy0 + (this->iy[i] - cy0) * sy;
+                this->ox[i] = cx0 + (this->ox[i] - cx0) * sx; this->oy[i] = cy0 + (this->oy[i] - cy0) * sy;
+            }
+        }
+    }
+
+    int insertNodeAt(int pos, double px, double py, double ixv, double iyv, double oxv, double oyv) {
+        if (this->kind != SK_PATH) return -1;
+        if (this->n_nodes >= CINK_MAX_NODES || pos < 0 || pos > this->n_nodes) return -1;
+        for (int i = this->n_nodes; i > pos; i--) {
+            this->nx[i] = this->nx[i - 1]; this->ny[i] = this->ny[i - 1];
+            this->ix[i] = this->ix[i - 1]; this->iy[i] = this->iy[i - 1];
+            this->ox[i] = this->ox[i - 1]; this->oy[i] = this->oy[i - 1];
+        }
+        this->nx[pos] = px; this->ny[pos] = py;
+        this->ix[pos] = ixv; this->iy[pos] = iyv;
+        this->ox[pos] = oxv; this->oy[pos] = oyv;
+        this->n_nodes++;
+        for (int k = 0; k < this->n_sub; k++) {
+            if (this->sub_first[k] >= pos) {
+                this->sub_first[k]++;
+                this->sub_end[k]++;
+            } else if (this->sub_end[k] >= pos) {
+                this->sub_end[k]++;
+            }
+        }
+        return pos;
+    }
+
+    int deleteNode(int idx) {
+        if (this->kind != SK_PATH || idx < 0 || idx >= this->n_nodes) return 0;
+        int sub = -1;
+        for (int k = 0; k < this->n_sub; k++) {
+            if (idx >= this->sub_first[k] && idx < this->sub_end[k]) { sub = k; break; }
+        }
+        for (int i = idx; i + 1 < this->n_nodes; i++) {
+            this->nx[i] = this->nx[i + 1]; this->ny[i] = this->ny[i + 1];
+            this->ix[i] = this->ix[i + 1]; this->iy[i] = this->iy[i + 1];
+            this->ox[i] = this->ox[i + 1]; this->oy[i] = this->oy[i + 1];
+        }
+        this->n_nodes--;
+        for (int k = 0; k < this->n_sub; k++) {
+            if (this->sub_first[k] > idx) this->sub_first[k]--;
+            if (this->sub_end[k] > idx) this->sub_end[k]--;
+        }
+        if (sub >= 0 && this->sub_end[sub] <= this->sub_first[sub]) {
+            for (int k = sub; k + 1 < this->n_sub; k++) {
+                this->sub_first[k] = this->sub_first[k + 1];
+                this->sub_end[k] = this->sub_end[k + 1];
+                this->sub_closed[k] = this->sub_closed[k + 1];
+            }
+            this->n_sub--;
+        }
+        return 1;
+    }
+
+    /* Split the segment that starts at node `a` at parameter t, inserting a
+     * curve-preserving node. The wrap segment of a closed subpath has
+     * a == last node of the subpath. */
+    int splitSegment(int a, double t) {
+        if (this->kind != SK_PATH || a < 0 || a >= this->n_nodes) return -1;
+        int sub = -1;
+        for (int k = 0; k < this->n_sub; k++) {
+            if (a >= this->sub_first[k] && a < this->sub_end[k]) { sub = k; break; }
+        }
+        if (sub < 0) return -1;
+        int b;
+        if (a + 1 < this->sub_end[sub]) {
+            b = a + 1;
+        } else if (this->sub_closed[sub] && this->sub_end[sub] - this->sub_first[sub] > 1) {
+            b = this->sub_first[sub];
+        } else {
+            return -1;
+        }
+        if (t < 0.001) t = 0.001;
+        if (t > 0.999) t = 0.999;
+        double p0x = this->nx[a], p0y = this->ny[a];
+        double p3x = this->nx[b], p3y = this->ny[b];
+        double p1x, p1y, p2x, p2y;
+        int linear = this->isLineSeg(a, b);
+        if (linear) {
+            p1x = p0x + (p3x - p0x) / 3.0; p1y = p0y + (p3y - p0y) / 3.0;
+            p2x = p0x + 2.0 * (p3x - p0x) / 3.0; p2y = p0y + 2.0 * (p3y - p0y) / 3.0;
+        } else {
+            p1x = this->ox[a]; p1y = this->oy[a];
+            p2x = this->ix[b]; p2y = this->iy[b];
+        }
+        double q0x = p0x + (p1x - p0x) * t, q0y = p0y + (p1y - p0y) * t;
+        double q1x = p1x + (p2x - p1x) * t, q1y = p1y + (p2y - p1y) * t;
+        double q2x = p2x + (p3x - p2x) * t, q2y = p2y + (p3y - p2y) * t;
+        double r0x = q0x + (q1x - q0x) * t, r0y = q0y + (q1y - q0y) * t;
+        double r1x = q1x + (q2x - q1x) * t, r1y = q1y + (q2y - q1y) * t;
+        double mx = r0x + (r1x - r0x) * t, my = r0y + (r1y - r0y) * t;
+        if (linear) {
+            this->ix[b] = p3x; this->iy[b] = p3y;
+            double ex = p0x + (p3x - p0x) * t, ey = p0y + (p3y - p0y) * t;
+            int pos = a + 1;
+            return this->insertNodeAt(pos, ex, ey, ex, ey, ex, ey);
+        }
+        this->ox[a] = q0x; this->oy[a] = q0y;
+        this->ix[b] = q2x; this->iy[b] = q2y;
+        int pos = a + 1;
+        return this->insertNodeAt(pos, mx, my, r0x, r0y, r1x, r1y);
+    }
+
+    void setFillDefault(void) {
+        this->has_fill = 1;
+        this->fr = 0.40 * 255; this->fg = 0.50 * 255; this->fb = 0.95 * 255;
+    }
+
+    /* Apply key=value style tokens to the shape. */
+    int applyKv(char **toks, int ntoks) {
+        for (int i = 0; i < ntoks; i++) {
+            CPLUS_NULLABLE char *eq = strchr(toks[i], '=');
+            if (eq == NULL) return 0;
+            *eq = '\0';
+            const char *k = toks[i];
+            const char *v = eq + 1;
+            if (strcmp(k, "fill") == 0) {
+                if (strcmp(v, "none") == 0) { this->has_fill = 0; continue; }
+                Color c = Color();
+                if (!c.parse(v)) return 0;
+                this->has_fill = 1; this->fr = c.r; this->fg = c.g; this->fb = c.b;
+            } else if (strcmp(k, "stroke") == 0) {
+                if (strcmp(v, "none") == 0) { this->has_stroke = 0; continue; }
+                Color c = Color();
+                if (!c.parse(v)) return 0;
+                this->has_stroke = 1; this->sr = c.r; this->sg = c.g; this->sb = c.b;
+            } else if (strcmp(k, "sw") == 0) {
+                double d;
+                if (!parse_dd_full(v, &d) || d < 0) return 0;
+                this->stroke_width = d;
+            } else if (strcmp(k, "opacity") == 0) {
+                double d;
+                if (!parse_dd_full(v, &d)) return 0;
+                this->opacity = clamp01(d);
+            } else if (strcmp(k, "size") == 0) {
+                double d;
+                if (!parse_dd_full(v, &d) || d <= 0) return 0;
+                this->font_size = d;
+            } else if (strcmp(k, "radius") == 0) {
+                double d;
+                if (!parse_dd_full(v, &d) || d < 0) return 0;
+                this->rx = d; this->ry = d;
+            } else if (strcmp(k, "name") == 0) {
+                snprintf(this->name, sizeof this->name, "%s", v);
+            } else {
+                return 0;
+            }
+        }
+        return 1;
+    }
+
+    void applyStyle(Style st, Mat xfm) {
+        this->has_fill = st.has_fill;
+        this->fr = st.fr; this->fg = st.fg; this->fb = st.fb;
+        this->has_stroke = st.has_stroke;
+        this->sr = st.sr; this->sg = st.sg; this->sb = st.sb;
+        this->stroke_width = st.sw;
+        this->fill_op = st.fill_op;
+        this->stroke_op = st.stroke_op;
+        this->opacity = st.opacity;
+        this->setMat(xfm);
+    }
+
+    /* ---- serialisation helpers ---- */
+    void paintAttrs(Text *txt) {
+        char hx[16];
+        if (this->has_fill) {
+            Color c = Color();
+            c.set(this->fr, this->fg, this->fb);
+            c.hex(hx, sizeof hx);
+            txt->addf(" fill=\"%s\"", hx);
+        } else {
+            txt->add(" fill=\"none\"");
+        }
+        if (this->has_stroke) {
+            Color c = Color();
+            c.set(this->sr, this->sg, this->sb);
+            c.hex(hx, sizeof hx);
+            txt->addf(" stroke=\"%s\"", hx);
+            char num[32];
+            fmt_num_buf(num, sizeof num, this->stroke_width);
+            txt->addf(" stroke-width=\"%s\"", num);
+        }
+        if (dabs(this->opacity - 1.0) > 1e-9) txt->addf(" opacity=\"%.4g\"", this->opacity);
+        if (dabs(this->fill_op - 1.0) > 1e-9) txt->addf(" fill-opacity=\"%.4g\"", this->fill_op);
+        if (dabs(this->stroke_op - 1.0) > 1e-9) txt->addf(" stroke-opacity=\"%.4g\"", this->stroke_op);
+        Mat m = this->mat();
+        if (!m.isIdentity()) {
+            char mm[6][24];
+            snprintf(mm[0], 24, "%.6g", this->xf[0]); snprintf(mm[1], 24, "%.6g", this->xf[1]);
+            snprintf(mm[2], 24, "%.6g", this->xf[2]); snprintf(mm[3], 24, "%.6g", this->xf[3]);
+            snprintf(mm[4], 24, "%.6g", this->xf[4]); snprintf(mm[5], 24, "%.6g", this->xf[5]);
+            txt->addf(" transform=\"matrix(%s %s %s %s %s %s)\"",
+                      mm[0], mm[1], mm[2], mm[3], mm[4], mm[5]);
+        }
+    }
+
+    void appendPathD(Text *txt) {
+        int sub = 0;
+        for (int i = 0; i < this->n_nodes; i++) {
+            int first = (sub < this->n_sub) ? this->sub_first[sub] : 0;
+            if (i == first) {
+                char a[32], b[32];
+                fmt_num_buf(a, sizeof a, this->nx[i]); fmt_num_buf(b, sizeof b, this->ny[i]);
+                txt->addf("M %s %s", a, b);
+                sub++;
+            } else {
+                int prev = i - 1;
+                int has_c1 = dabs(this->ox[prev] - this->nx[prev]) > 1e-9 || dabs(this->oy[prev] - this->ny[prev]) > 1e-9;
+                int has_c2 = dabs(this->ix[i] - this->nx[i]) > 1e-9 || dabs(this->iy[i] - this->ny[i]) > 1e-9;
+                if (has_c1 || has_c2) {
+                    char v[6][32];
+                    fmt_num_buf(v[0], 32, this->ox[prev]); fmt_num_buf(v[1], 32, this->oy[prev]);
+                    fmt_num_buf(v[2], 32, this->ix[i]); fmt_num_buf(v[3], 32, this->iy[i]);
+                    fmt_num_buf(v[4], 32, this->nx[i]); fmt_num_buf(v[5], 32, this->ny[i]);
+                    txt->addf(" C %s %s %s %s %s %s", v[0], v[1], v[2], v[3], v[4], v[5]);
+                } else {
+                    char a[32], b[32];
+                    fmt_num_buf(a, sizeof a, this->nx[i]); fmt_num_buf(b, sizeof b, this->ny[i]);
+                    txt->addf(" L %s %s", a, b);
+                }
+            }
+            /* close subpath once its last node has been written */
+            if (sub > 0 && sub <= this->n_sub && i == this->sub_end[sub - 1] - 1 && this->sub_closed[sub - 1]) {
+                int f = this->sub_first[sub - 1];
+                int has_c1 = dabs(this->ox[i] - this->nx[i]) > 1e-9 || dabs(this->oy[i] - this->ny[i]) > 1e-9;
+                int has_c2 = dabs(this->ix[f] - this->nx[f]) > 1e-9 || dabs(this->iy[f] - this->ny[f]) > 1e-9;
+                if ((has_c1 || has_c2) && i != f) {
+                    char v[6][32];
+                    fmt_num_buf(v[0], 32, this->ox[i]); fmt_num_buf(v[1], 32, this->oy[i]);
+                    fmt_num_buf(v[2], 32, this->ix[f]); fmt_num_buf(v[3], 32, this->iy[f]);
+                    fmt_num_buf(v[4], 32, this->nx[f]); fmt_num_buf(v[5], 32, this->ny[f]);
+                    txt->addf(" C %s %s %s %s %s %s", v[0], v[1], v[2], v[3], v[4], v[5]);
+                }
+                txt->add(" Z");
+            }
+        }
+    }
+};
+
+/* ---- attributes -------------------------------------------------------- */
+class Span {
+    const char *start;
+    size_t len;
+
+    Span(void) {
+        this->start = NULL;
+        this->len = 0;
+    }
+
+    Span(const char *s, size_t n) {
+        this->start = s;
+        this->len = n;
+    }
+
+    int eq(const char *lit) {
+        size_t n = strlen(lit);
+        return this->len == n && strncmp(this->start, lit, n) == 0;
+    }
+
+    void copy(char *dst, size_t cap) {
+        size_t n = this->len;
+        if (n >= cap) n = cap - 1;
+        memcpy(dst, this->start, n);
+        dst[n] = '\0';
+    }
+
+    void decode(char *dst, size_t cap) {
+        size_t o = 0;
+        for (size_t i = 0; i < this->len && o + 1 < cap; i++) {
+            char c = this->start[i];
+            if (c == '&') {
+                size_t j = i + 1;
+                while (j < this->len && this->start[j] != ';' && j - i < 10) j++;
+                if (j < this->len && this->start[j] == ';') {
+                    Span ent = Span(this->start + i + 1, j - i - 1);
+                    char repl = 0;
+                    if (ent.eq("amp")) repl = '&';
+                    else if (ent.eq("lt")) repl = '<';
+                    else if (ent.eq("gt")) repl = '>';
+                    else if (ent.eq("quot")) repl = '"';
+                    else if (ent.eq("apos")) repl = '\'';
+                    else if (ent.len > 1 && ent.start[0] == '#') {
+                        int code = 0;
+                        if (ent.start[1] == 'x' || ent.start[1] == 'X') {
+                            for (size_t k = 2; k < ent.len; k++) {
+                                int h = hex_val(ent.start[k]);
+                                if (h < 0) { code = 0; break; }
+                                code = code * 16 + h;
+                            }
+                        } else {
+                            for (size_t k = 1; k < ent.len; k++) {
+                                if (ent.start[k] < '0' || ent.start[k] > '9') { code = 0; break; }
+                                code = code * 10 + (ent.start[k] - '0');
+                            }
+                        }
+                        if (code > 0 && code < 128) repl = (char)code;
+                    }
+                    if (repl != 0) {
+                        dst[o++] = repl;
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+            dst[o++] = c;
+        }
+        dst[o] = '\0';
+    }
+
+    double leadingNumber(double fallback) {
+        char buf[64];
+        this->copy(buf, sizeof buf);
+        NumberScanner sc = NumberScanner();
+        sc.begin(buf, strlen(buf));
+        double v;
+        if (sc.list(&v, 1) != 1) return fallback;
+        return v;
+    }
+};
+
+class Attr {
     char name[28];
     Span val;
-} Attr;
 
-static inline int span_eq(Span sp, const char *lit) {
-    size_t n = strlen(lit);
-    return sp.len == n && strncmp(sp.start, lit, n) == 0;
-}
-
-static void decode_span(Span sp, char *out, size_t cap) {
-    size_t o = 0;
-    for (size_t i = 0; i < sp.len && o + 1 < cap; i++) {
-        char c = sp.start[i];
-        if (c == '&') {
-            size_t j = i + 1;
-            while (j < sp.len && sp.start[j] != ';' && j - i < 10) j++;
-            if (j < sp.len && sp.start[j] == ';') {
-                Span ent = {sp.start + i + 1, j - i - 1};
-                char repl = 0;
-                if (span_eq(ent, "amp")) repl = '&';
-                else if (span_eq(ent, "lt")) repl = '<';
-                else if (span_eq(ent, "gt")) repl = '>';
-                else if (span_eq(ent, "quot")) repl = '"';
-                else if (span_eq(ent, "apos")) repl = '\'';
-                else if (ent.len > 1 && ent.start[0] == '#') {
-                    int code = 0;
-                    if (ent.start[1] == 'x' || ent.start[1] == 'X') {
-                        for (size_t k = 2; k < ent.len; k++) {
-                            int h = hex_val(ent.start[k]);
-                            if (h < 0) { code = 0; break; }
-                            code = code * 16 + h;
-                        }
-                    } else {
-                        for (size_t k = 1; k < ent.len; k++) {
-                            if (ent.start[k] < '0' || ent.start[k] > '9') { code = 0; break; }
-                            code = code * 10 + (ent.start[k] - '0');
-                        }
-                    }
-                    if (code > 0 && code < 128) repl = (char)code;
-                }
-                if (repl != 0) {
-                    out[o++] = repl;
-                    i = j;
-                    continue;
-                }
-            }
-        }
-        out[o++] = c;
+    Attr(void) {
+        this->name[0] = '\0';
     }
-    out[o] = '\0';
-}
+};
 
-static void span_copy(Span sp, char *out, size_t cap) {
-    size_t n = sp.len;
-    if (n >= cap) n = cap - 1;
-    memcpy(out, sp.start, n);
-    out[n] = '\0';
-}
+/* ---- whole-file helpers ------------------------------------------------ */
+class FileData {
+    char *data;
+    size_t len;
 
-/* ---- transform lists --------------------------------------------------- */
-static int svg_parse_transform(const char *s, Mat *out) {
-    Mat m = mat_identity();
-    size_t len = strlen(s), pos = 0;
-    while (1) {
-        skip_sep(s, len, &pos);
-        if (pos >= len) break;
-        size_t ns = pos;
-        while (pos < len && (isalpha((unsigned char)s[pos]))) pos++;
-        if (pos == ns) return 0;
-        char fname[24];
-        size_t nl = pos - ns;
-        if (nl >= sizeof fname) nl = sizeof(fname) - 1;
-        memcpy(fname, s + ns, nl);
-        fname[nl] = '\0';
-        while (pos < len && s[pos] == ' ') pos++;
-        if (pos >= len || s[pos] != '(') return 0;
-        pos++;
-        size_t vs = pos;
-        while (pos < len && s[pos] != ')') pos++;
-        if (pos >= len) return 0;
-        char args[256];
-        size_t al = pos - vs;
-        if (al >= sizeof args) al = sizeof(args) - 1;
-        memcpy(args, s + vs, al);
-        args[al] = '\0';
-        pos++;
-        double v[6];
-        int n = parse_number_list(args, v, 6);
-        Mat t = mat_identity();
-        if (strcmp(fname, "translate") == 0) {
-            if (n < 1) return 0;
-            t = mat_translate(v[0], n > 1 ? v[1] : 0.0);
-        } else if (strcmp(fname, "scale") == 0) {
-            if (n < 1) return 0;
-            t = mat_scale(v[0], n > 1 ? v[1] : v[0]);
-        } else if (strcmp(fname, "rotate") == 0) {
-            if (n < 1) return 0;
-            if (n >= 3) {
-                t = mat_mul(mat_translate(v[1], v[2]), mat_rotate_deg(v[0]));
-                t = mat_mul(t, mat_translate(-v[1], -v[2]));
-            } else {
-                t = mat_rotate_deg(v[0]);
-            }
-        } else if (strcmp(fname, "skewX") == 0) {
-            if (n < 1) return 0;
-            t.a = 1; t.b = 0; t.c = tan(v[0] * M_PI / 180.0); t.d = 1; t.e = 0; t.f = 0;
-        } else if (strcmp(fname, "skewY") == 0) {
-            if (n < 1) return 0;
-            t.a = 1; t.b = tan(v[0] * M_PI / 180.0); t.c = 0; t.d = 1; t.e = 0; t.f = 0;
-        } else if (strcmp(fname, "matrix") == 0) {
-            if (n != 6) return 0;
-            t.a = v[0]; t.b = v[1]; t.c = v[2]; t.d = v[3]; t.e = v[4]; t.f = v[5];
-        } else {
+    FileData(void) {
+        this->data = NULL;
+        this->len = 0;
+    }
+
+    void drop(void) {
+        if (this->data != NULL) stdlib_release(this->data);
+        this->data = NULL;
+        this->len = 0;
+    }
+
+    int load(const char *path) {
+        FILE *f = fopen(path, "rb");
+        if (f == NULL) return 0;
+        long sz = -1;
+        if (fseek(f, 0, SEEK_END) == 0) sz = ftell(f);
+        if (!(sz >= 0 && sz <= 32 * 1024 * 1024 && fseek(f, 0, SEEK_SET) == 0)) {
+            fclose(f);
             return 0;
         }
-        m = mat_mul(m, t);
-    }
-    *out = m;
-    return 1;
-}
-
-/* ---- styles ------------------------------------------------------------ */
-typedef struct {
-    int has_fill, has_stroke;
-    double fr, fg, fb, sr, sg, sb;
-    double sw, fill_op, stroke_op, opacity;
-} Style;
-
-static void style_default(Style *st) {
-    st->has_fill = 1;
-    st->fr = 0; st->fg = 0; st->fb = 0;
-    st->has_stroke = 0;
-    st->sr = 0; st->sg = 0; st->sb = 0;
-    st->sw = 1.0;
-    st->fill_op = 1.0;
-    st->stroke_op = 1.0;
-    st->opacity = 1.0;
-}
-
-static int style_apply_prop(Style *st, const char *name, const char *val) {
-    while (*name == ' ') name++;
-    while (*val == ' ') val++;
-    if (strcmp(name, "fill") == 0) {
-        if (strcmp(val, "none") == 0) { st->has_fill = 0; return 1; }
-        double r, g, b;
-        if (!color_parse(val, &r, &g, &b)) return 0;
-        st->has_fill = 1; st->fr = r; st->fg = g; st->fb = b;
+        char *buf = (char *)stdlib_alloc((size_t)sz + 1);
+        if (buf == NULL) { fclose(f); return 0; }
+        size_t got = fread(buf, 1, (size_t)sz, f);
+        buf[got] = '\0';
+        fclose(f);
+        this->data = buf;
+        this->len = got;
         return 1;
     }
-    if (strcmp(name, "stroke") == 0) {
-        if (strcmp(val, "none") == 0) { st->has_stroke = 0; return 1; }
-        double r, g, b;
-        if (!color_parse(val, &r, &g, &b)) return 0;
-        st->has_stroke = 1; st->sr = r; st->sg = g; st->sb = b;
-        return 1;
-    }
-    if (strcmp(name, "stroke-width") == 0) {
-        double v;
-        if (parse_number_list(val, &v, 1) != 1 || v < 0) return 0;
-        st->sw = v;
-        return 1;
-    }
-    if (strcmp(name, "opacity") == 0) {
-        double v;
-        if (parse_number_list(val, &v, 1) != 1) return 0;
-        st->opacity = clamp01(v);
-        return 1;
-    }
-    if (strcmp(name, "fill-opacity") == 0) {
-        double v;
-        if (parse_number_list(val, &v, 1) != 1) return 0;
-        st->fill_op = clamp01(v);
-        return 1;
-    }
-    if (strcmp(name, "stroke-opacity") == 0) {
-        double v;
-        if (parse_number_list(val, &v, 1) != 1) return 0;
-        st->stroke_op = clamp01(v);
-        return 1;
-    }
-    return 1; /* other props are ignored */
-}
 
-static int style_apply_inline(Style *st, const char *style) {
-    char buf[1024];
-    snprintf(buf, sizeof buf, "%s", style);
-    char *p = buf;
-    while (*p != '\0') {
-        char *semi = strchr(p, ';');
-        if (semi != NULL) *semi = '\0';
-        char *colon = strchr(p, ':');
-        if (colon != NULL) {
-            *colon = '\0';
-            const char *v = colon + 1;
-            while (*v == ' ') v++;
-            if (!style_apply_prop(st, p, v)) return 0;
-        }
-        if (semi == NULL) break;
-        p = semi + 1;
+    int store(const char *path, const char *bytes, size_t n) {
+        FILE *f = fopen(path, "wb");
+        if (f == NULL) return 0;
+        size_t wrote = fwrite(bytes, 1, n, f);
+        int ok = wrote == n;
+        if (fclose(f) != 0) ok = 0;
+        return ok;
     }
-    return 1;
-}
+};
 
-/* ---- parser ------------------------------------------------------------ */
-typedef struct {
-    const char *src;
-    size_t len, pos;
-    Style style[24];
-    Mat xf[24];
-    int depth;
-    int err;
-    char errmsg[200];
-} SParser;
+/* ---- document ---------------------------------------------------------- */
+class Doc {
+    Shape shapes[CINK_MAX_SHAPES];
+    int n;
+    double vb_x;
+    double vb_y;
+    double vb_w;
+    double vb_h;
+    double width;
+    double height;
+    int has_vb;
 
-static void sp_set_err(SParser *p, const char *msg) {
-    if (!p->err) {
-        p->err = 1;
-        snprintf(p->errmsg, sizeof p->errmsg, "%s (at byte %lu)", msg, (unsigned long)p->pos);
+    Doc(void) {
+        this->n = 0;
+        this->vb_x = 0; this->vb_y = 0; this->vb_w = 800; this->vb_h = 600;
+        this->width = 800; this->height = 600;
+        this->has_vb = 0;
     }
-}
 
-static CPLUS_NULLABLE Shape *doc_add(Doc *d) {
-    if (d->n >= CINK_MAX_SHAPES) return NULL;
-    Shape *s = &d->shapes[d->n++];
-    shape_defaults(s);
-    return s;
-}
-
-static void apply_style_to_shape(Shape *s, const Style *st, Mat xf) {
-    s->has_fill = st->has_fill;
-    s->fr = st->fr; s->fg = st->fg; s->fb = st->fb;
-    s->has_stroke = st->has_stroke;
-    s->sr = st->sr; s->sg = st->sg; s->sb = st->sb;
-    s->stroke_width = st->sw;
-    s->fill_op = st->fill_op;
-    s->stroke_op = st->stroke_op;
-    s->opacity = st->opacity;
-    shape_set_mat(s, xf);
-}
-
-static int attr_index(const Attr *attrs, int n, const char *name) {
-    for (int i = 0; i < n; i++) {
-        if (strcmp(attrs[i].name, name) == 0) return i;
+    void resetForParse(void) {
+        this->n = 0;
+        this->vb_x = 0; this->vb_y = 0; this->vb_w = 800; this->vb_h = 600;
+        this->width = 0; this->height = 0;
+        this->has_vb = 0;
     }
-    return -1;
-}
 
-static double span_leading_number(Span sp, double fallback) {
-    char buf[64];
-    span_copy(sp, buf, sizeof buf);
-    double v;
-    if (parse_number_list(buf, &v, 1) != 1) return fallback;
-    return v;
-}
+    CPLUS_NULLABLE Shape *add(void) {
+        if (this->n >= CINK_MAX_SHAPES) return NULL;
+        Shape *s = &this->shapes[this->n++];
+        s->defaults();
+        return s;
+    }
 
-/* Reads attributes up to the closing '>' / '/>' (self_closing set). */
-static int sp_read_tag(SParser *p, char *tag, size_t tagcap, Attr *attrs, int max_attrs,
-                       int *self_closing) {
-    const char *src = p->src;
-    size_t len = p->len;
-    size_t i = p->pos;
-    size_t ts = i;
-    while (i < len && (isalnum((unsigned char)src[i]) || src[i] == '-' || src[i] == '_' || src[i] == ':')) i++;
-    size_t tl = i - ts;
-    if (tl >= tagcap) tl = tagcap - 1;
-    memcpy(tag, src + ts, tl);
-    tag[tl] = '\0';
-    int na = 0;
-    *self_closing = 0;
-    while (i < len) {
-        while (i < len && (isspace((unsigned char)src[i]))) i++;
-        if (i >= len) { p->pos = i; return 0; }
-        if (src[i] == '>') { i++; break; }
-        if (src[i] == '/' && i + 1 < len && src[i + 1] == '>') { *self_closing = 1; i += 2; break; }
-        if (src[i] == '/') { i++; continue; }
-        size_t ns = i;
-        while (i < len && src[i] != '=' && src[i] != '>' && !isspace((unsigned char)src[i]) && src[i] != '/') i++;
-        size_t nl = i - ns;
-        char aname[28];
-        if (nl >= sizeof aname) nl = sizeof(aname) - 1;
-        memcpy(aname, src + ns, nl);
-        aname[nl] = '\0';
-        while (i < len && isspace((unsigned char)src[i])) i++;
-        Span val = {NULL, 0};
-        if (i < len && src[i] == '=') {
-            i++;
-            while (i < len && isspace((unsigned char)src[i])) i++;
-            if (i < len && (src[i] == '"' || src[i] == '\'')) {
-                char q = src[i++];
-                size_t vs = i;
-                while (i < len && src[i] != q) i++;
-                if (i >= len) { p->pos = i; return 0; }
-                val.start = src + vs;
-                val.len = i - vs;
-                i++;
+    void serialize(Text *txt) {
+        txt->addf("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%g\" height=\"%g\" viewBox=\"%g %g %g %g\">\n",
+                  this->width, this->height, this->vb_x, this->vb_y, this->vb_w, this->vb_h);
+        for (int i = 0; i < this->n; i++) {
+            Shape *s = &this->shapes[i];
+            char nm[64];
+            if (s->name[0] != '\0') snprintf(nm, sizeof nm, "%s", s->name);
+            else s->defaultName(i, nm, sizeof nm);
+            txt->add("  <");
+            if (s->kind == SK_RECT) {
+                txt->add("rect id=\""); txt->add_escaped(nm); txt->add("\"");
+                txt->add(" x=\""); txt->add_num(s->x); txt->add("\"");
+                txt->add(" y=\""); txt->add_num(s->y); txt->add("\"");
+                txt->add(" width=\""); txt->add_num(s->w); txt->add("\"");
+                txt->add(" height=\""); txt->add_num(s->h); txt->add("\"");
+                if (s->rx > 0) { txt->add(" rx=\""); txt->add_num(s->rx); txt->add("\""); }
+                if (s->ry > 0) { txt->add(" ry=\""); txt->add_num(s->ry); txt->add("\""); }
+                s->paintAttrs(txt);
+                txt->add("/>\n");
+            } else if (s->kind == SK_CIRCLE) {
+                txt->add("circle id=\""); txt->add_escaped(nm); txt->add("\"");
+                txt->add(" cx=\""); txt->add_num(s->cx); txt->add("\"");
+                txt->add(" cy=\""); txt->add_num(s->cy); txt->add("\"");
+                txt->add(" r=\""); txt->add_num(s->r); txt->add("\"");
+                s->paintAttrs(txt);
+                txt->add("/>\n");
+            } else if (s->kind == SK_ELLIPSE) {
+                txt->add("ellipse id=\""); txt->add_escaped(nm); txt->add("\"");
+                txt->add(" cx=\""); txt->add_num(s->cx); txt->add("\"");
+                txt->add(" cy=\""); txt->add_num(s->cy); txt->add("\"");
+                txt->add(" rx=\""); txt->add_num(s->erx); txt->add("\"");
+                txt->add(" ry=\""); txt->add_num(s->ery); txt->add("\"");
+                s->paintAttrs(txt);
+                txt->add("/>\n");
+            } else if (s->kind == SK_LINE) {
+                txt->add("line id=\""); txt->add_escaped(nm); txt->add("\"");
+                txt->add(" x1=\""); txt->add_num(s->x1); txt->add("\"");
+                txt->add(" y1=\""); txt->add_num(s->y1); txt->add("\"");
+                txt->add(" x2=\""); txt->add_num(s->x2); txt->add("\"");
+                txt->add(" y2=\""); txt->add_num(s->y2); txt->add("\"");
+                s->paintAttrs(txt);
+                txt->add("/>\n");
+            } else if (s->kind == SK_TEXT) {
+                txt->add("text id=\""); txt->add_escaped(nm); txt->add("\"");
+                txt->add(" x=\""); txt->add_num(s->x); txt->add("\"");
+                txt->add(" y=\""); txt->add_num(s->y); txt->add("\"");
+                txt->add(" font-size=\""); txt->add_num(s->font_size); txt->add("\"");
+                if (s->anchor == 1) txt->add(" text-anchor=\"middle\"");
+                if (s->anchor == 2) txt->add(" text-anchor=\"end\"");
+                s->paintAttrs(txt);
+                txt->add(">");
+                txt->add_escaped(s->text);
+                txt->add("</text>\n");
             } else {
-                size_t vs = i;
-                while (i < len && !isspace((unsigned char)src[i]) && src[i] != '>' && !(src[i] == '/' && i + 1 < len && src[i + 1] == '>')) i++;
-                val.start = src + vs;
-                val.len = i - vs;
+                txt->add("path id=\""); txt->add_escaped(nm); txt->add("\" d=\"");
+                s->appendPathD(txt);
+                txt->add("\"");
+                s->paintAttrs(txt);
+                txt->add("/>\n");
             }
         }
-        if (nl > 0 && na < max_attrs) {
-            memcpy(attrs[na].name, aname, nl + 1);
-            attrs[na].val = val;
-            na++;
-        }
+        txt->add("</svg>\n");
     }
-    p->pos = i;
-    return na;
-}
 
-/* Apply transform + presentation attributes of one element to a group state. */
-static int sp_apply_group_attrs(SParser *p, const Attr *attrs, int na, Style *st, Mat *xf) {
-    int it = attr_index(attrs, na, "transform");
-    if (it >= 0) {
-        char buf[512];
-        span_copy(attrs[it].val, buf, sizeof buf);
-        Mat t;
-        if (!svg_parse_transform(buf, &t)) return 0;
-        *xf = mat_mul(*xf, t);
+    int saveFile(const char *path) {
+        Text txt = Text();
+        this->serialize(&txt);
+        FileData fd = FileData();
+        int ok = fd.store(path, txt.data(), txt.len());
+        txt.drop();
+        return ok;
     }
-    for (int i = 0; i < na; i++) {
-        if (strcmp(attrs[i].name, "style") == 0) {
-            char buf[1024];
-            span_copy(attrs[i].val, buf, sizeof buf);
-            if (!style_apply_inline(st, buf)) return 0;
-        } else if (i != it && strcmp(attrs[i].name, "id") != 0 &&
-                   strcmp(attrs[i].name, "class") != 0 && strcmp(attrs[i].name, "xmlns") != 0 &&
-                   strcmp(attrs[i].name, "width") != 0 && strcmp(attrs[i].name, "height") != 0 &&
-                   strcmp(attrs[i].name, "viewBox") != 0 && strcmp(attrs[i].name, "version") != 0 &&
-                   strcmp(attrs[i].name, "x") != 0 && strcmp(attrs[i].name, "y") != 0) {
-            char name[60], val[256];
-            span_copy(attrs[i].val, val, sizeof val);
-            if (!style_apply_prop(st, attrs[i].name, val)) return 0;
-        }
-    }
-    return 1;
-}
 
-static CPLUS_NULLABLE const char *TAG_SKIP_TO_CLOSE(const char *src, size_t len, size_t from, const char *tag) {
-    char pat[64];
-    snprintf(pat, sizeof pat, "</%s", tag);
-    size_t pl = strlen(pat);
-    for (size_t i = from; i + pl <= len; i++) {
-        if (strncmp(src + i, pat, pl) == 0) return src + i + pl;
-    }
-    return NULL;
-}
-
-static int svg_parse(const char *src, size_t len, Doc *doc, CPLUS_NULLABLE char *errbuf, size_t errcap) {
-    SParser p;
-    memset(&p, 0, sizeof p);
-    p.src = src;
-    p.len = len;
-    style_default(&p.style[0]);
-    p.xf[0] = mat_identity();
-    doc->n = 0;
-    doc->vb_x = 0; doc->vb_y = 0; doc->vb_w = 800; doc->vb_h = 600;
-    doc->width = 0; doc->height = 0;
-    doc->has_vb = 0;
-    int saw_svg = 0;
-    int overflow = 0;
-
-    while (p.pos < len && !p.err) {
-        size_t q = p.pos;
-        while (q < len && src[q] != '<') q++;
-        p.pos = q;
-        if (q >= len) break;
-        if (q + 4 <= len && strncmp(src + q, "<!--", 4) == 0) {
-            size_t e = q + 4;
-            int closed = 0;
-            while (e + 3 <= len) {
-                if (strncmp(src + e, "-->", 3) == 0) { e += 3; closed = 1; break; }
-                e++;
-            }
-            if (!closed) { p.pos = len; sp_set_err(&p, "unterminated comment"); break; }
-            p.pos = e;
-            continue;
-        }
-        if (q + 9 <= len && strncmp(src + q, "<![CDATA[", 9) == 0) {
-            size_t e = q + 9;
-            int closed = 0;
-            while (e + 3 <= len) {
-                if (strncmp(src + e, "]]>", 3) == 0) { e += 3; closed = 1; break; }
-                e++;
-            }
-            if (!closed) { p.pos = len; sp_set_err(&p, "unterminated CDATA"); break; }
-            p.pos = e;
-            continue;
-        }
-        if (q + 2 <= len && (src[q + 1] == '?' || src[q + 1] == '!')) {
-            size_t e = q + 2;
-            while (e < len && src[e] != '>') e++;
-            if (e >= len) { p.pos = len; sp_set_err(&p, "unterminated declaration"); break; }
-            p.pos = e + 1;
-            continue;
-        }
-        if (q + 2 <= len && src[q + 1] == '/') {
-            p.pos = q + 2;
-            char tag[40];
-            Attr attrs[4];
-            int sc = 0;
-            sp_read_tag(&p, tag, sizeof tag, attrs, 4, &sc);
-            if (strcmp(tag, "g") == 0 && p.depth > 0) p.depth--;
-            continue;
-        }
-        p.pos = q + 1;
-        char tag[40];
-        Attr attrs[48];
-        int sc = 0;
-        int na = sp_read_tag(&p, tag, sizeof tag, attrs, 48, &sc);
-        if (p.pos >= len) {
-            sp_set_err(&p, "unterminated tag");
-            break;
-        }
-        if (strcmp(tag, "svg") == 0) {
-            saw_svg = 1;
-            int iv = attr_index(attrs, na, "viewBox");
-            if (iv < 0) iv = attr_index(attrs, na, "viewbox");
-            if (iv >= 0) {
-                char buf[128];
-                span_copy(attrs[iv].val, buf, sizeof buf);
-                double v[4];
-                if (parse_number_list(buf, v, 4) == 4 && v[2] > 0 && v[3] > 0) {
-                    doc->vb_x = v[0]; doc->vb_y = v[1]; doc->vb_w = v[2]; doc->vb_h = v[3];
-                    doc->has_vb = 1;
-                } else {
-                    sp_set_err(&p, "bad viewBox");
-                    break;
-                }
-            }
-            int iw = attr_index(attrs, na, "width");
-            int ih = attr_index(attrs, na, "height");
-            if (iw >= 0) doc->width = span_leading_number(attrs[iw].val, 0);
-            if (ih >= 0) doc->height = span_leading_number(attrs[ih].val, 0);
-            Style st = p.style[0];
-            Mat xf = p.xf[0];
-            if (!sp_apply_group_attrs(&p, attrs, na, &st, &xf)) {
-                sp_set_err(&p, "bad svg attribute");
-                break;
-            }
-            if (p.depth == 0) { p.style[0] = st; p.xf[0] = xf; }
-            continue;
-        }
-        if (strcmp(tag, "g") == 0) {
-            Style st = p.style[p.depth];
-            Mat xf = p.xf[p.depth];
-            if (!sp_apply_group_attrs(&p, attrs, na, &st, &xf)) {
-                sp_set_err(&p, "bad group attribute");
-                break;
-            }
-            if (!sc && p.depth + 1 < 24) {
-                p.depth++;
-                p.style[p.depth] = st;
-                p.xf[p.depth] = xf;
-            }
-            continue;
-        }
-        if (strcmp(tag, "defs") == 0 || strcmp(tag, "style") == 0 || strcmp(tag, "script") == 0 ||
-            strcmp(tag, "title") == 0 || strcmp(tag, "desc") == 0 || strcmp(tag, "metadata") == 0) {
-            if (!sc) {
-                const char *after = TAG_SKIP_TO_CLOSE(src, len, p.pos, tag);
-                if (after == NULL) { p.pos = len; sp_set_err(&p, "unterminated element"); break; }
-                p.pos = (size_t)(after - src);
-            }
-            continue;
-        }
-        int is_shape = strcmp(tag, "rect") == 0 || strcmp(tag, "circle") == 0 ||
-                       strcmp(tag, "ellipse") == 0 || strcmp(tag, "line") == 0 ||
-                       strcmp(tag, "polyline") == 0 || strcmp(tag, "polygon") == 0 ||
-                       strcmp(tag, "path") == 0 || strcmp(tag, "text") == 0;
-        if (!is_shape) continue;
-        Style st = p.style[p.depth];
-        Mat xf = p.xf[p.depth];
-        int it = attr_index(attrs, na, "transform");
-        Mat local = mat_identity();
-        int bad = 0;
-        if (it >= 0) {
-            char buf[512];
-            span_copy(attrs[it].val, buf, sizeof buf);
-            if (!svg_parse_transform(buf, &local)) bad = 1;
-        }
-        for (int i = 0; i < na; i++) {
-            if (strcmp(attrs[i].name, "style") == 0) {
-                char buf[1024];
-                span_copy(attrs[i].val, buf, sizeof buf);
-                if (!style_apply_inline(&st, buf)) bad = 1;
-            } else if (strcmp(attrs[i].name, "fill") == 0 || strcmp(attrs[i].name, "stroke") == 0 ||
-                       strcmp(attrs[i].name, "stroke-width") == 0 || strcmp(attrs[i].name, "opacity") == 0 ||
-                       strcmp(attrs[i].name, "fill-opacity") == 0 || strcmp(attrs[i].name, "stroke-opacity") == 0) {
-                char buf[256];
-                span_copy(attrs[i].val, buf, sizeof buf);
-                if (!style_apply_prop(&st, attrs[i].name, buf)) bad = 1;
-            }
-        }
-        Mat world = mat_mul(xf, local);
-        if (bad) { sp_set_err(&p, "bad shape attribute"); break; }
-        Shape *s = doc_add(doc);
-        if (s == NULL) { overflow = 1; continue; }
-        int id = attr_index(attrs, na, "id");
-        if (id >= 0) {
-            char buf[48];
-            span_copy(attrs[id].val, buf, sizeof buf);
-            snprintf(s->name, sizeof s->name, "%s", buf);
-        }
-        apply_style_to_shape(s, &st, world);
-        int ok = 1;
-        if (strcmp(tag, "rect") == 0) {
-            s->kind = SK_RECT;
-            int i1 = attr_index(attrs, na, "x"), i2 = attr_index(attrs, na, "y");
-            int i3 = attr_index(attrs, na, "width"), i4 = attr_index(attrs, na, "height");
-            int i5 = attr_index(attrs, na, "rx"), i6 = attr_index(attrs, na, "ry");
-            s->x = i1 >= 0 ? span_leading_number(attrs[i1].val, 0) : 0;
-            s->y = i2 >= 0 ? span_leading_number(attrs[i2].val, 0) : 0;
-            s->w = i3 >= 0 ? span_leading_number(attrs[i3].val, 0) : 0;
-            s->h = i4 >= 0 ? span_leading_number(attrs[i4].val, 0) : 0;
-            s->rx = i5 >= 0 ? span_leading_number(attrs[i5].val, 0) : 0;
-            s->ry = i6 >= 0 ? span_leading_number(attrs[i6].val, 0) : 0;
-            if (s->w <= 0 || s->h <= 0) ok = 0;
-        } else if (strcmp(tag, "circle") == 0) {
-            s->kind = SK_CIRCLE;
-            int i1 = attr_index(attrs, na, "cx"), i2 = attr_index(attrs, na, "cy");
-            int i3 = attr_index(attrs, na, "r");
-            s->cx = i1 >= 0 ? span_leading_number(attrs[i1].val, 0) : 0;
-            s->cy = i2 >= 0 ? span_leading_number(attrs[i2].val, 0) : 0;
-            s->r = i3 >= 0 ? span_leading_number(attrs[i3].val, 0) : 0;
-            if (s->r <= 0) ok = 0;
-        } else if (strcmp(tag, "ellipse") == 0) {
-            s->kind = SK_ELLIPSE;
-            int i1 = attr_index(attrs, na, "cx"), i2 = attr_index(attrs, na, "cy");
-            int i3 = attr_index(attrs, na, "rx"), i4 = attr_index(attrs, na, "ry");
-            s->cx = i1 >= 0 ? span_leading_number(attrs[i1].val, 0) : 0;
-            s->cy = i2 >= 0 ? span_leading_number(attrs[i2].val, 0) : 0;
-            s->erx = i3 >= 0 ? span_leading_number(attrs[i3].val, 0) : 0;
-            s->ery = i4 >= 0 ? span_leading_number(attrs[i4].val, 0) : 0;
-            if (s->erx <= 0 || s->ery <= 0) ok = 0;
-        } else if (strcmp(tag, "line") == 0) {
-            s->kind = SK_LINE;
-            s->has_fill = 0;
-            int i1 = attr_index(attrs, na, "x1"), i2 = attr_index(attrs, na, "y1");
-            int i3 = attr_index(attrs, na, "x2"), i4 = attr_index(attrs, na, "y2");
-            s->x1 = i1 >= 0 ? span_leading_number(attrs[i1].val, 0) : 0;
-            s->y1 = i2 >= 0 ? span_leading_number(attrs[i2].val, 0) : 0;
-            s->x2 = i3 >= 0 ? span_leading_number(attrs[i3].val, 0) : 0;
-            s->y2 = i4 >= 0 ? span_leading_number(attrs[i4].val, 0) : 0;
-        } else if (strcmp(tag, "polyline") == 0 || strcmp(tag, "polygon") == 0) {
-            int ip = attr_index(attrs, na, "points");
-            if (ip < 0) { ok = 0; }
+    int bbox(Box *doc_res) {
+        int any = 0;
+        for (int i = 0; i < this->n; i++) {
+            Box b = Box();
+            if (!this->shapes[i].bbox(&b)) continue;
+            if (!any) { *doc_res = b; any = 1; }
             else {
-                char buf[4096];
-                span_copy(attrs[ip].val, buf, sizeof buf);
-                double v[2 * CINK_MAX_NODES];
-                int n = parse_number_list(buf, v, 2 * CINK_MAX_NODES);
-                s->kind = SK_PATH;
-                s->n_nodes = 0;
-                s->n_sub = 0;
-                if (n < 4) { ok = 0; }
-                for (int k = 0; k + 1 < n; k += 2) {
-                    if (shape_add_node(s, v[k], v[k + 1], k == 0) < 0) { ok = 0; break; }
-                }
-                if (ok && strcmp(tag, "polygon") == 0 && s->n_sub > 0) s->sub_closed[0] = 1;
-            }
-        } else if (strcmp(tag, "path") == 0) {
-            s->kind = SK_PATH;
-            int ip = attr_index(attrs, na, "d");
-            if (ip < 0) { ok = 0; }
-            else {
-                size_t dcap = attrs[ip].val.len + 1;
-                char *dbuf = (char *)malloc(dcap);
-                if (dbuf == NULL) { ok = 0; }
-                else {
-                    span_copy(attrs[ip].val, dbuf, dcap);
-                    ok = path_parse_d(s, dbuf, strlen(dbuf));
-                    free(dbuf);
-                }
-            }
-        } else if (strcmp(tag, "text") == 0) {
-            s->kind = SK_TEXT;
-            int i1 = attr_index(attrs, na, "x"), i2 = attr_index(attrs, na, "y");
-            int i3 = attr_index(attrs, 48, "font-size"), i4 = attr_index(attrs, 48, "text-anchor");
-            s->x = i1 >= 0 ? span_leading_number(attrs[i1].val, 0) : 0;
-            s->y = i2 >= 0 ? span_leading_number(attrs[i2].val, 0) : 0;
-            s->font_size = i3 >= 0 ? span_leading_number(attrs[i3].val, 16) : 16;
-            if (s->font_size <= 0) s->font_size = 16;
-            if (i4 >= 0) {
-                char ab[24];
-                span_copy(attrs[i4].val, ab, sizeof ab);
-                if (strcmp(ab, "middle") == 0) s->anchor = 1;
-                else if (strcmp(ab, "end") == 0) s->anchor = 2;
-            }
-            /* collect text content up to </text> */
-            if (!sc) {
-                size_t cs = p.pos;
-                size_t ce = cs;
-                size_t after = len;
-                CPLUS_NULLABLE const char *close = TAG_SKIP_TO_CLOSE(src, len, cs, "text");
-                if (close != NULL) {
-                    after = (size_t)(close - src);
-                    ce = cs;
-                    int found = 0;
-                    for (size_t k = cs; k + 6 <= len; k++) {
-                        if (src[k] == '<' && src[k + 1] == '/' && strncmp(src + k + 2, "text", 4) == 0) {
-                            ce = k;
-                            found = 1;
-                            break;
-                        }
-                    }
-                    if (!found) ce = after;
-                    while (after < len && src[after] != '>') after++;
-                    if (after < len) after++;
-                } else {
-                    ce = len;
-                }
-                Span sp = {src + cs, ce - cs};
-                char stripped[1024];
-                size_t so = 0;
-                int intag = 0;
-                for (size_t i = 0; i < sp.len && so + 1 < sizeof stripped; i++) {
-                    char ch = sp.start[i];
-                    if (ch == '<') { intag = 1; continue; }
-                    if (ch == '>') { intag = 0; continue; }
-                    if (!intag) stripped[so++] = ch;
-                }
-                stripped[so] = '\0';
-                Span sp2 = {stripped, so};
-                char raw[1024];
-                decode_span(sp2, raw, sizeof raw);
-                size_t o = 0;
-                for (size_t i = 0; raw[i] != '\0' && o + 1 < sizeof s->text; i++) s->text[o++] = raw[i];
-                s->text[o] = '\0';
-                size_t a = 0, b = o;
-                while (a < b && isspace((unsigned char)s->text[a])) a++;
-                while (b > a && isspace((unsigned char)s->text[b - 1])) b--;
-                memmove(s->text, s->text + a, b - a);
-                s->text[b - a] = '\0';
-                p.pos = after;
-            }
-            if (s->name[0] == '\0') snprintf(s->name, sizeof s->name, "text");
-        }
-        if (!ok) {
-            doc->n--;
-            sp_set_err(&p, "invalid shape geometry");
-            break;
-        }
-    }
-    if (!p.err && !saw_svg) sp_set_err(&p, "no <svg> element");
-    if (p.err) {
-        if (errbuf != NULL && errcap > 0) snprintf(errbuf, errcap, "%s", p.errmsg);
-        return 0;
-    }
-    if (overflow && errbuf != NULL && errcap > 0) {
-        snprintf(errbuf, errcap, "document exceeds %d shapes", CINK_MAX_SHAPES);
-        return 0;
-    }
-    if (doc->width <= 0) doc->width = doc->has_vb ? doc->vb_w : 800;
-    if (doc->height <= 0) doc->height = doc->has_vb ? doc->vb_h : 600;
-    if (!doc->has_vb) { doc->vb_x = 0; doc->vb_y = 0; doc->vb_w = doc->width; doc->vb_h = doc->height; }
-    return 1;
-}
-
-/* ---- serialiser -------------------------------------------------------- */
-static inline const char *shape_kind_name(int k) {
-    switch (k) {
-        case SK_RECT: return "rect";
-        case SK_CIRCLE: return "circle";
-        case SK_ELLIPSE: return "ellipse";
-        case SK_LINE: return "line";
-        case SK_TEXT: return "text";
-        default: return "path";
-    }
-}
-
-static void path_append_d(const Shape *s, Str *out) {
-    int sub = 0;
-    for (int i = 0; i < s->n_nodes; i++) {
-        int first = (sub < s->n_sub) ? s->sub_first[sub] : 0;
-        if (i == first) {
-            char a[32], b[32];
-            fmt_num(a, sizeof a, s->nx[i]); fmt_num(b, sizeof b, s->ny[i]);
-            str_addf(out, "M %s %s", a, b);
-            sub++;
-        } else {
-            int prev = i - 1;
-            int has_c1 = dabs(s->ox[prev] - s->nx[prev]) > 1e-9 || dabs(s->oy[prev] - s->ny[prev]) > 1e-9;
-            int has_c2 = dabs(s->ix[i] - s->nx[i]) > 1e-9 || dabs(s->iy[i] - s->ny[i]) > 1e-9;
-            if (has_c1 || has_c2) {
-                char v[6][32];
-                fmt_num(v[0], 32, s->ox[prev]); fmt_num(v[1], 32, s->oy[prev]);
-                fmt_num(v[2], 32, s->ix[i]); fmt_num(v[3], 32, s->iy[i]);
-                fmt_num(v[4], 32, s->nx[i]); fmt_num(v[5], 32, s->ny[i]);
-                str_addf(out, " C %s %s %s %s %s %s", v[0], v[1], v[2], v[3], v[4], v[5]);
-            } else {
-                char a[32], b[32];
-                fmt_num(a, sizeof a, s->nx[i]); fmt_num(b, sizeof b, s->ny[i]);
-                str_addf(out, " L %s %s", a, b);
+                if (b.x0 < doc_res->x0) doc_res->x0 = b.x0;
+                if (b.y0 < doc_res->y0) doc_res->y0 = b.y0;
+                if (b.x1 > doc_res->x1) doc_res->x1 = b.x1;
+                if (b.y1 > doc_res->y1) doc_res->y1 = b.y1;
             }
         }
-        /* close subpath once its last node has been written */
-        if (sub > 0 && sub <= s->n_sub && i == s->sub_end[sub - 1] - 1 && s->sub_closed[sub - 1]) {
-            int f = s->sub_first[sub - 1];
-            int has_c1 = dabs(s->ox[i] - s->nx[i]) > 1e-9 || dabs(s->oy[i] - s->ny[i]) > 1e-9;
-            int has_c2 = dabs(s->ix[f] - s->nx[f]) > 1e-9 || dabs(s->iy[f] - s->ny[f]) > 1e-9;
-            if ((has_c1 || has_c2) && i != f) {
-                char v[6][32];
-                fmt_num(v[0], 32, s->ox[i]); fmt_num(v[1], 32, s->oy[i]);
-                fmt_num(v[2], 32, s->ix[f]); fmt_num(v[3], 32, s->iy[f]);
-                fmt_num(v[4], 32, s->nx[f]); fmt_num(v[5], 32, s->ny[f]);
-                str_addf(out, " C %s %s %s %s %s %s", v[0], v[1], v[2], v[3], v[4], v[5]);
-            }
-            str_add(out, " Z");
+        return any;
+    }
+
+    void deleteShape(int idx) {
+        if (idx < 0 || idx >= this->n) return;
+        for (int i = idx; i + 1 < this->n; i++) this->shapes[i] = this->shapes[i + 1];
+        this->n--;
+    }
+
+    int raiseShape(int idx) {
+        if (idx < 0 || idx + 1 >= this->n) return 0;
+        Shape tmp = this->shapes[idx];
+        this->shapes[idx] = this->shapes[idx + 1];
+        this->shapes[idx + 1] = tmp;
+        return 1;
+    }
+
+    int lowerShape(int idx) {
+        if (idx <= 0 || idx >= this->n) return 0;
+        Shape tmp = this->shapes[idx];
+        this->shapes[idx] = this->shapes[idx - 1];
+        this->shapes[idx - 1] = tmp;
+        return 1;
+    }
+
+    int hitTop(double wx, double wy, double tol) {
+        for (int i = this->n - 1; i >= 0; i--) {
+            if (this->shapes[i].hit(wx, wy, tol)) return i;
         }
+        return -1;
     }
-}
 
-static void svg_escape(Str *out, const char *t) {
-    for (size_t i = 0; t[i] != '\0'; i++) {
-        char c = t[i];
-        if (c == '&') str_add(out, "&amp;");
-        else if (c == '<') str_add(out, "&lt;");
-        else if (c == '>') str_add(out, "&gt;");
-        else if (c == '"') str_add(out, "&quot;");
-        else str_addc(out, c);
+    int addRect(double rx0, double ry0, double rw, double rh) {
+        if (this->n >= CINK_MAX_SHAPES) return -1;
+        Shape *s = this->add();
+        s->kind = SK_RECT;
+        s->x = rx0; s->y = ry0; s->w = rw; s->h = rh;
+        s->setFillDefault();
+        return this->n - 1;
     }
-}
 
-static void shape_paint_attrs(const Shape *s, Str *out) {
-    char hx[16], num[32];
-    if (s->has_fill) {
-        hex_color(hx, sizeof hx, s->fr, s->fg, s->fb);
-        str_addf(out, " fill=\"%s\"", hx);
-    } else {
-        str_add(out, " fill=\"none\"");
+    int addEllipse(double ecx, double ecy, double erx0, double ery0) {
+        if (this->n >= CINK_MAX_SHAPES) return -1;
+        Shape *s = this->add();
+        if (dabs(erx0 - ery0) < 1e-9) { s->kind = SK_CIRCLE; s->r = erx0; }
+        else { s->kind = SK_ELLIPSE; s->erx = erx0; s->ery = ery0; }
+        s->cx = ecx; s->cy = ecy;
+        s->setFillDefault();
+        return this->n - 1;
     }
-    if (s->has_stroke) {
-        hex_color(hx, sizeof hx, s->sr, s->sg, s->sb);
-        str_addf(out, " stroke=\"%s\"", hx);
-        fmt_num(num, sizeof num, s->stroke_width);
-        str_addf(out, " stroke-width=\"%s\"", num);
-    }
-    if (dabs(s->opacity - 1.0) > 1e-9) {
-        snprintf(num, sizeof num, "%.4g", s->opacity);
-        str_addf(out, " opacity=\"%s\"", num);
-    }
-    if (dabs(s->fill_op - 1.0) > 1e-9) {
-        snprintf(num, sizeof num, "%.4g", s->fill_op);
-        str_addf(out, " fill-opacity=\"%s\"", num);
-    }
-    if (dabs(s->stroke_op - 1.0) > 1e-9) {
-        snprintf(num, sizeof num, "%.4g", s->stroke_op);
-        str_addf(out, " stroke-opacity=\"%s\"", num);
-    }
-    if (!mat_is_identity(&(Mat){s->xf[0], s->xf[1], s->xf[2], s->xf[3], s->xf[4], s->xf[5]})) {
-        char m[6][24];
-        snprintf(m[0], 24, "%.6g", s->xf[0]); snprintf(m[1], 24, "%.6g", s->xf[1]);
-        snprintf(m[2], 24, "%.6g", s->xf[2]); snprintf(m[3], 24, "%.6g", s->xf[3]);
-        snprintf(m[4], 24, "%.6g", s->xf[4]); snprintf(m[5], 24, "%.6g", s->xf[5]);
-        str_addf(out, " transform=\"matrix(%s %s %s %s %s %s)\"", m[0], m[1], m[2], m[3], m[4], m[5]);
-    }
-}
 
-static void shape_default_name(const Shape *s, int idx, char *out, size_t cap) {
-    const char *kind = s->kind == SK_RECT ? "rect" : s->kind == SK_CIRCLE ? "circle" :
-                       s->kind == SK_ELLIPSE ? "ellipse" : s->kind == SK_LINE ? "line" :
-                       s->kind == SK_TEXT ? "text" : "path";
-    snprintf(out, cap, "%s-%d", kind, idx + 1);
-}
+    int addLine(double lx1, double ly1, double lx2, double ly2) {
+        if (this->n >= CINK_MAX_SHAPES) return -1;
+        Shape *s = this->add();
+        s->kind = SK_LINE;
+        s->x1 = lx1; s->y1 = ly1; s->x2 = lx2; s->y2 = ly2;
+        s->has_fill = 0;
+        s->has_stroke = 1;
+        s->sr = 40; s->sg = 40; s->sb = 40;
+        s->stroke_width = 2.0;
+        return this->n - 1;
+    }
 
-static CPLUS_NULLABLE char *svg_serialize(const Doc *d, CPLUS_NULLABLE size_t *out_len) {
-    Str out;
-    str_init(&out);
-    str_addf(&out, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%g\" height=\"%g\" viewBox=\"%g %g %g %g\">\n",
-             d->width, d->height, d->vb_x, d->vb_y, d->vb_w, d->vb_h);
-    for (int i = 0; i < d->n; i++) {
-        const Shape *s = &d->shapes[i];
-        char nm[64];
-        if (s->name[0] != '\0') snprintf(nm, sizeof nm, "%s", s->name);
-        else shape_default_name(s, i, nm, sizeof nm);
-        char num[32];
-        str_add(&out, "  <");
-        if (s->kind == SK_RECT) {
-            str_addf(&out, "rect id=\""); svg_escape(&out, nm); str_add(&out, "\"");
-            fmt_num(num, sizeof num, s->x); str_addf(&out, " x=\"%s\"", num);
-            fmt_num(num, sizeof num, s->y); str_addf(&out, " y=\"%s\"", num);
-            fmt_num(num, sizeof num, s->w); str_addf(&out, " width=\"%s\"", num);
-            fmt_num(num, sizeof num, s->h); str_addf(&out, " height=\"%s\"", num);
-            if (s->rx > 0) { fmt_num(num, sizeof num, s->rx); str_addf(&out, " rx=\"%s\"", num); }
-            if (s->ry > 0) { fmt_num(num, sizeof num, s->ry); str_addf(&out, " ry=\"%s\"", num); }
-            shape_paint_attrs(s, &out);
-            str_add(&out, "/>\n");
-        } else if (s->kind == SK_CIRCLE) {
-            str_addf(&out, "circle id=\""); svg_escape(&out, nm); str_add(&out, "\"");
-            fmt_num(num, sizeof num, s->cx); str_addf(&out, " cx=\"%s\"", num);
-            fmt_num(num, sizeof num, s->cy); str_addf(&out, " cy=\"%s\"", num);
-            fmt_num(num, sizeof num, s->r); str_addf(&out, " r=\"%s\"", num);
-            shape_paint_attrs(s, &out);
-            str_add(&out, "/>\n");
-        } else if (s->kind == SK_ELLIPSE) {
-            str_addf(&out, "ellipse id=\""); svg_escape(&out, nm); str_add(&out, "\"");
-            fmt_num(num, sizeof num, s->cx); str_addf(&out, " cx=\"%s\"", num);
-            fmt_num(num, sizeof num, s->cy); str_addf(&out, " cy=\"%s\"", num);
-            fmt_num(num, sizeof num, s->erx); str_addf(&out, " rx=\"%s\"", num);
-            fmt_num(num, sizeof num, s->ery); str_addf(&out, " ry=\"%s\"", num);
-            shape_paint_attrs(s, &out);
-            str_add(&out, "/>\n");
-        } else if (s->kind == SK_LINE) {
-            str_addf(&out, "line id=\""); svg_escape(&out, nm); str_add(&out, "\"");
-            fmt_num(num, sizeof num, s->x1); str_addf(&out, " x1=\"%s\"", num);
-            fmt_num(num, sizeof num, s->y1); str_addf(&out, " y1=\"%s\"", num);
-            fmt_num(num, sizeof num, s->x2); str_addf(&out, " x2=\"%s\"", num);
-            fmt_num(num, sizeof num, s->y2); str_addf(&out, " y2=\"%s\"", num);
-            shape_paint_attrs(s, &out);
-            str_add(&out, "/>\n");
-        } else if (s->kind == SK_TEXT) {
-            str_addf(&out, "text id=\""); svg_escape(&out, nm); str_add(&out, "\"");
-            fmt_num(num, sizeof num, s->x); str_addf(&out, " x=\"%s\"", num);
-            fmt_num(num, sizeof num, s->y); str_addf(&out, " y=\"%s\"", num);
-            fmt_num(num, sizeof num, s->font_size); str_addf(&out, " font-size=\"%s\"", num);
-            if (s->anchor == 1) str_add(&out, " text-anchor=\"middle\"");
-            if (s->anchor == 2) str_add(&out, " text-anchor=\"end\"");
-            shape_paint_attrs(s, &out);
-            str_add(&out, ">");
-            svg_escape(&out, s->text);
-            str_add(&out, "</text>\n");
-        } else {
-            str_addf(&out, "path id=\""); svg_escape(&out, nm); str_add(&out, "\" d=\"");
-            path_append_d(s, &out);
-            str_add(&out, "\"");
-            shape_paint_attrs(s, &out);
-            str_add(&out, "/>\n");
-        }
+    int addText(double tx, double ty, const char *txt, double size) {
+        if (this->n >= CINK_MAX_SHAPES) return -1;
+        Shape *s = this->add();
+        s->kind = SK_TEXT;
+        s->x = tx; s->y = ty;
+        s->font_size = size > 0 ? size : 16.0;
+        snprintf(s->text, sizeof s->text, "%s", txt);
+        s->has_fill = 1;
+        s->fr = 20; s->fg = 20; s->fb = 25;
+        return this->n - 1;
     }
-    str_add(&out, "</svg>\n");
-    if (out.data == NULL) {
-        str_init(&out);
-        str_add(&out, "");
-    }
-    if (out_len != NULL) *out_len = out.len;
-    {
-        size_t n = out.len;
-        char *res = (char *)malloc(n + 1);
-        if (res == NULL) { str_free(&out); return NULL; }
-        if (n > 0) memcpy(res, out.data, n);
-        res[n] = '\0';
-        str_free(&out);
-        return res;
-    }
-}
 
-static CPLUS_NULLABLE char *read_whole_file(const char *path, CPLUS_NULLABLE size_t *out_len) {
-    FILE *f = fopen(path, "rb");
-    if (f == NULL) return NULL;
-    CPLUS_NULLABLE char *buf = NULL;
-    long sz = -1;
-    if (fseek(f, 0, SEEK_END) == 0) sz = ftell(f);
-    if (sz >= 0 && sz <= 32 * 1024 * 1024 && fseek(f, 0, SEEK_SET) == 0) {
-        buf = (CPLUS_NULLABLE char *)malloc((size_t)sz + 1);
-        if (buf != NULL) {
-            size_t got = fread(buf, 1, (size_t)sz, f);
-            buf[got] = '\0';
-            if (out_len != NULL) *out_len = got;
-        }
+    int addPath(void) {
+        if (this->n >= CINK_MAX_SHAPES) return -1;
+        Shape *s = this->add();
+        s->kind = SK_PATH;
+        s->has_fill = 0;
+        s->has_stroke = 1;
+        s->sr = 20; s->sg = 20; s->sb = 25;
+        s->stroke_width = 2.0;
+        return this->n - 1;
     }
-    fclose(f);
-    return buf;
-}
-
-static int write_whole_file(const char *path, const char *data, size_t len) {
-    FILE *f = fopen(path, "wb");
-    if (f == NULL) return 0;
-    size_t wrote = fwrite(data, 1, len, f);
-    int ok = wrote == len;
-    if (fclose(f) != 0) ok = 0;
-    return ok;
-}
+};
 
 static CPLUS_NULLABLE Doc *doc_new(void) {
     Doc *d = (Doc *)calloc(1, sizeof(Doc));
@@ -1298,25 +1619,566 @@ static CPLUS_NULLABLE Doc *doc_new(void) {
     return d;
 }
 
-static int doc_load_file(Doc *d, const char *path, CPLUS_NULLABLE char *errbuf, size_t errcap) {
-    size_t len = 0;
-    char *src = read_whole_file(path, &len);
-    if (src == NULL) {
+static void (*doc_free_fn)(void *) = free;
+
+static void doc_free(Doc *d) {
+    if (d != NULL) doc_free_fn(d);
+}
+
+/* ---- SVG parser -------------------------------------------------------- */
+class SvgParser {
+    const char *src;
+    size_t len;
+    size_t pos;
+    Style style[24];
+    Mat xf[24];
+    int depth;
+    int err;
+    char errmsg[200];
+
+    SvgParser(void) {
+        this->src = NULL;
+        this->len = 0;
+        this->pos = 0;
+        this->depth = 0;
+        this->err = 0;
+        this->errmsg[0] = '\0';
+    }
+
+    void setErr(const char *msg) {
+        if (!this->err) {
+            this->err = 1;
+            snprintf(this->errmsg, sizeof this->errmsg, "%s (at byte %lu)", msg, (unsigned long)this->pos);
+        }
+    }
+
+    int attrIndex(Attr *attrs, int na, const char *name) {
+        for (int i = 0; i < na; i++) {
+            if (strcmp(attrs[i].name, name) == 0) return i;
+        }
+        return -1;
+    }
+
+    int parseTransform(const char *s, Mat *mat_res) {
+        Mat m = mat_identity();
+        size_t slen = strlen(s), sp = 0;
+        while (1) {
+            while (sp < slen && (s[sp] == ' ' || s[sp] == '\t' || s[sp] == '\n' ||
+                   s[sp] == '\r' || s[sp] == ',')) sp++;
+            if (sp >= slen) break;
+            size_t ns = sp;
+            while (sp < slen && (isalpha((unsigned char)s[sp]))) sp++;
+            if (sp == ns) return 0;
+            char fname[24];
+            size_t nl = sp - ns;
+            if (nl >= sizeof fname) nl = sizeof(fname) - 1;
+            memcpy(fname, s + ns, nl);
+            fname[nl] = '\0';
+            while (sp < slen && s[sp] == ' ') sp++;
+            if (sp >= slen || s[sp] != '(') return 0;
+            sp++;
+            size_t vs = sp;
+            while (sp < slen && s[sp] != ')') sp++;
+            if (sp >= slen) return 0;
+            char args[256];
+            size_t al = sp - vs;
+            if (al >= sizeof args) al = sizeof(args) - 1;
+            memcpy(args, s + vs, al);
+            args[al] = '\0';
+            sp++;
+            double v[6];
+            NumberScanner sc = NumberScanner();
+            sc.begin(args, strlen(args));
+            int cnt = sc.list(v, 6);
+            Mat t = Mat();
+            if (strcmp(fname, "translate") == 0) {
+                if (cnt < 1) return 0;
+                t = t.translated(v[0], cnt > 1 ? v[1] : 0.0);
+            } else if (strcmp(fname, "scale") == 0) {
+                if (cnt < 1) return 0;
+                t = t.scaled(v[0], cnt > 1 ? v[1] : v[0]);
+            } else if (strcmp(fname, "rotate") == 0) {
+                if (cnt < 1) return 0;
+                if (cnt >= 3) {
+                    Mat tr1 = t.translated(v[1], v[2]);
+                    Mat rot = t.rotatedDeg(v[0]);
+                    t = tr1.mul(rot);
+                    Mat tr2 = t.translated(-v[1], -v[2]);
+                    t = t.mul(tr2);
+                } else {
+                    t = t.rotatedDeg(v[0]);
+                }
+            } else if (strcmp(fname, "skewX") == 0) {
+                if (cnt < 1) return 0;
+                t.set(1, 0, tan(v[0] * M_PI / 180.0), 1, 0, 0);
+            } else if (strcmp(fname, "skewY") == 0) {
+                if (cnt < 1) return 0;
+                t.set(1, tan(v[0] * M_PI / 180.0), 0, 1, 0, 0);
+            } else if (strcmp(fname, "matrix") == 0) {
+                if (cnt != 6) return 0;
+                t.set(v[0], v[1], v[2], v[3], v[4], v[5]);
+            } else {
+                return 0;
+            }
+            m = m.mul(t);
+        }
+        *mat_res = m;
+        return 1;
+    }
+
+    /* Reads attributes up to the closing '>' / '/>' (self_closing set). */
+    int readTag(char *tag, size_t tagcap, Attr *attrs, int max_attrs, int *self_closing) {
+        const char *s = this->src;
+        size_t slen = this->len;
+        size_t i = this->pos;
+        size_t ts = i;
+        while (i < slen && (isalnum((unsigned char)s[i]) || s[i] == '-' || s[i] == '_' || s[i] == ':')) i++;
+        size_t tl = i - ts;
+        if (tl >= tagcap) tl = tagcap - 1;
+        memcpy(tag, s + ts, tl);
+        tag[tl] = '\0';
+        int na = 0;
+        *self_closing = 0;
+        while (i < slen) {
+            while (i < slen && (isspace((unsigned char)s[i]))) i++;
+            if (i >= slen) { this->pos = i; return 0; }
+            if (s[i] == '>') { i++; break; }
+            if (s[i] == '/' && i + 1 < slen && s[i + 1] == '>') { *self_closing = 1; i += 2; break; }
+            if (s[i] == '/') { i++; continue; }
+            size_t ns = i;
+            while (i < slen && s[i] != '=' && s[i] != '>' && !isspace((unsigned char)s[i]) && s[i] != '/') i++;
+            size_t nl = i - ns;
+            char aname[28];
+            if (nl >= sizeof aname) nl = sizeof(aname) - 1;
+            memcpy(aname, s + ns, nl);
+            aname[nl] = '\0';
+            while (i < slen && isspace((unsigned char)s[i])) i++;
+            Span val = Span();
+            if (i < slen && s[i] == '=') {
+                i++;
+                while (i < slen && isspace((unsigned char)s[i])) i++;
+                if (i < slen && (s[i] == '"' || s[i] == '\'')) {
+                    char q = s[i++];
+                    size_t vs = i;
+                    while (i < slen && s[i] != q) i++;
+                    if (i >= slen) { this->pos = i; return 0; }
+                    val = Span(s + vs, i - vs);
+                    i++;
+                } else {
+                    size_t vs = i;
+                    while (i < slen && !isspace((unsigned char)s[i]) && s[i] != '>' &&
+                           !(s[i] == '/' && i + 1 < slen && s[i + 1] == '>')) i++;
+                    val = Span(s + vs, i - vs);
+                }
+            }
+            if (nl > 0 && na < max_attrs) {
+                memcpy(attrs[na].name, aname, nl + 1);
+                attrs[na].val = val;
+                na++;
+            }
+        }
+        this->pos = i;
+        return na;
+    }
+
+    /* Apply transform + presentation attributes of one element to a group state. */
+    int applyGroupAttrs(Attr *attrs, int na, Style *st, Mat *xfm) {
+        int it = this->attrIndex(attrs, na, "transform");
+        if (it >= 0) {
+            char buf[512];
+            attrs[it].val.copy(buf, sizeof buf);
+            Mat t = Mat();
+            if (!this->parseTransform(buf, &t)) return 0;
+            *xfm = xfm->mul(t);
+        }
+        for (int i = 0; i < na; i++) {
+            if (strcmp(attrs[i].name, "style") == 0) {
+                char buf[1024];
+                attrs[i].val.copy(buf, sizeof buf);
+                if (!st->applyInline(buf)) return 0;
+            } else if (i != it && strcmp(attrs[i].name, "id") != 0 &&
+                       strcmp(attrs[i].name, "class") != 0 && strcmp(attrs[i].name, "xmlns") != 0 &&
+                       strcmp(attrs[i].name, "width") != 0 && strcmp(attrs[i].name, "height") != 0 &&
+                       strcmp(attrs[i].name, "viewBox") != 0 && strcmp(attrs[i].name, "version") != 0 &&
+                       strcmp(attrs[i].name, "x") != 0 && strcmp(attrs[i].name, "y") != 0) {
+                char val[256];
+                attrs[i].val.copy(val, sizeof val);
+                if (!st->applyProp(attrs[i].name, val)) return 0;
+            }
+        }
+        return 1;
+    }
+
+    CPLUS_NULLABLE const char *skipToClose(size_t from, const char *tag) {
+        char pat[64];
+        snprintf(pat, sizeof pat, "</%s", tag);
+        size_t pl = strlen(pat);
+        for (size_t i = from; i + pl <= this->len; i++) {
+            if (strncmp(this->src + i, pat, pl) == 0) return this->src + i + pl;
+        }
+        return NULL;
+    }
+
+    int parse(const char *s, size_t slen, Doc *doc, char *errbuf, size_t errcap) {
+        this->src = s;
+        this->len = slen;
+        this->pos = 0;
+        this->depth = 0;
+        this->err = 0;
+        this->errmsg[0] = '\0';
+        this->style[0] = Style();
+        Mat idm = mat_identity();
+        this->xf[0] = idm;
+        doc->resetForParse();
+        int saw_svg = 0;
+        int overflow = 0;
+
+        while (this->pos < slen && !this->err) {
+            size_t q = this->pos;
+            while (q < slen && s[q] != '<') q++;
+            this->pos = q;
+            if (q >= slen) break;
+            if (q + 4 <= slen && strncmp(s + q, "<!--", 4) == 0) {
+                size_t e = q + 4;
+                int closed = 0;
+                while (e + 3 <= slen) {
+                    if (strncmp(s + e, "-->", 3) == 0) { e += 3; closed = 1; break; }
+                    e++;
+                }
+                if (!closed) { this->pos = slen; this->setErr("unterminated comment"); break; }
+                this->pos = e;
+                continue;
+            }
+            if (q + 9 <= slen && strncmp(s + q, "<![CDATA[", 9) == 0) {
+                size_t e = q + 9;
+                int closed = 0;
+                while (e + 3 <= slen) {
+                    if (strncmp(s + e, "]]>", 3) == 0) { e += 3; closed = 1; break; }
+                    e++;
+                }
+                if (!closed) { this->pos = slen; this->setErr("unterminated CDATA"); break; }
+                this->pos = e;
+                continue;
+            }
+            if (q + 2 <= slen && (s[q + 1] == '?' || s[q + 1] == '!')) {
+                size_t e = q + 2;
+                while (e < slen && s[e] != '>') e++;
+                if (e >= slen) { this->pos = slen; this->setErr("unterminated declaration"); break; }
+                this->pos = e + 1;
+                continue;
+            }
+            if (q + 2 <= slen && s[q + 1] == '/') {
+                this->pos = q + 2;
+                char ctag[40];
+                Attr cattrs[4];
+                int csc = 0;
+                this->readTag(ctag, sizeof ctag, cattrs, 4, &csc);
+                if (strcmp(ctag, "g") == 0 && this->depth > 0) this->depth--;
+                continue;
+            }
+            this->pos = q + 1;
+            char tag[40];
+            Attr attrs[48];
+            int sc = 0;
+            int na = this->readTag(tag, sizeof tag, attrs, 48, &sc);
+            if (this->pos >= slen) {
+                this->setErr("unterminated tag");
+                break;
+            }
+            if (strcmp(tag, "svg") == 0) {
+                saw_svg = 1;
+                int iv = this->attrIndex(attrs, na, "viewBox");
+                if (iv < 0) iv = this->attrIndex(attrs, na, "viewbox");
+                if (iv >= 0) {
+                    char buf[128];
+                    attrs[iv].val.copy(buf, sizeof buf);
+                    double v[4];
+                    NumberScanner vsc = NumberScanner();
+                    vsc.begin(buf, strlen(buf));
+                    if (vsc.list(v, 4) == 4 && v[2] > 0 && v[3] > 0) {
+                        doc->vb_x = v[0]; doc->vb_y = v[1]; doc->vb_w = v[2]; doc->vb_h = v[3];
+                        doc->has_vb = 1;
+                    } else {
+                        this->setErr("bad viewBox");
+                        break;
+                    }
+                }
+                int iw = this->attrIndex(attrs, na, "width");
+                int ih = this->attrIndex(attrs, na, "height");
+                if (iw >= 0) doc->width = attrs[iw].val.leadingNumber(0);
+                if (ih >= 0) doc->height = attrs[ih].val.leadingNumber(0);
+                Style st = this->style[0];
+                Mat xfm = this->xf[0];
+                if (!this->applyGroupAttrs(attrs, na, &st, &xfm)) {
+                    this->setErr("bad svg attribute");
+                    break;
+                }
+                if (this->depth == 0) { this->style[0] = st; this->xf[0] = xfm; }
+                continue;
+            }
+            if (strcmp(tag, "g") == 0) {
+                Style st = this->style[this->depth];
+                Mat xfm = this->xf[this->depth];
+                if (!this->applyGroupAttrs(attrs, na, &st, &xfm)) {
+                    this->setErr("bad group attribute");
+                    break;
+                }
+                if (!sc && this->depth + 1 < 24) {
+                    this->depth++;
+                    this->style[this->depth] = st;
+                    this->xf[this->depth] = xfm;
+                }
+                continue;
+            }
+            if (strcmp(tag, "defs") == 0 || strcmp(tag, "style") == 0 || strcmp(tag, "script") == 0 ||
+                strcmp(tag, "title") == 0 || strcmp(tag, "desc") == 0 || strcmp(tag, "metadata") == 0) {
+                if (!sc) {
+                    const char *after = this->skipToClose(this->pos, tag);
+                    if (after == NULL) { this->pos = slen; this->setErr("unterminated element"); break; }
+                    this->pos = (size_t)(after - s);
+                }
+                continue;
+            }
+            int is_shape = strcmp(tag, "rect") == 0 || strcmp(tag, "circle") == 0 ||
+                           strcmp(tag, "ellipse") == 0 || strcmp(tag, "line") == 0 ||
+                           strcmp(tag, "polyline") == 0 || strcmp(tag, "polygon") == 0 ||
+                           strcmp(tag, "path") == 0 || strcmp(tag, "text") == 0;
+            if (!is_shape) continue;
+            Style st = this->style[this->depth];
+            Mat xfm = this->xf[this->depth];
+            int it = this->attrIndex(attrs, na, "transform");
+            Mat local = mat_identity();
+            int bad = 0;
+            if (it >= 0) {
+                char buf[512];
+                attrs[it].val.copy(buf, sizeof buf);
+                if (!this->parseTransform(buf, &local)) bad = 1;
+            }
+            for (int i = 0; i < na; i++) {
+                if (strcmp(attrs[i].name, "style") == 0) {
+                    char buf[1024];
+                    attrs[i].val.copy(buf, sizeof buf);
+                    if (!st.applyInline(buf)) bad = 1;
+                } else if (strcmp(attrs[i].name, "fill") == 0 || strcmp(attrs[i].name, "stroke") == 0 ||
+                           strcmp(attrs[i].name, "stroke-width") == 0 || strcmp(attrs[i].name, "opacity") == 0 ||
+                           strcmp(attrs[i].name, "fill-opacity") == 0 || strcmp(attrs[i].name, "stroke-opacity") == 0) {
+                    char buf[256];
+                    attrs[i].val.copy(buf, sizeof buf);
+                    if (!st.applyProp(attrs[i].name, buf)) bad = 1;
+                }
+            }
+            Mat world = xfm.mul(local);
+            if (bad) { this->setErr("bad shape attribute"); break; }
+            Shape *shape = doc->add();
+            if (shape == NULL) { overflow = 1; continue; }
+            int id = this->attrIndex(attrs, na, "id");
+            if (id >= 0) {
+                char buf[48];
+                attrs[id].val.copy(buf, sizeof buf);
+                snprintf(shape->name, sizeof shape->name, "%s", buf);
+            }
+            shape->applyStyle(st, world);
+            int ok = 1;
+            if (strcmp(tag, "rect") == 0) {
+                shape->kind = SK_RECT;
+                int i1 = this->attrIndex(attrs, na, "x"), i2 = this->attrIndex(attrs, na, "y");
+                int i3 = this->attrIndex(attrs, na, "width"), i4 = this->attrIndex(attrs, na, "height");
+                int i5 = this->attrIndex(attrs, na, "rx"), i6 = this->attrIndex(attrs, na, "ry");
+                shape->x = i1 >= 0 ? attrs[i1].val.leadingNumber(0) : 0;
+                shape->y = i2 >= 0 ? attrs[i2].val.leadingNumber(0) : 0;
+                shape->w = i3 >= 0 ? attrs[i3].val.leadingNumber(0) : 0;
+                shape->h = i4 >= 0 ? attrs[i4].val.leadingNumber(0) : 0;
+                shape->rx = i5 >= 0 ? attrs[i5].val.leadingNumber(0) : 0;
+                shape->ry = i6 >= 0 ? attrs[i6].val.leadingNumber(0) : 0;
+                if (shape->w <= 0 || shape->h <= 0) ok = 0;
+            } else if (strcmp(tag, "circle") == 0) {
+                shape->kind = SK_CIRCLE;
+                int i1 = this->attrIndex(attrs, na, "cx"), i2 = this->attrIndex(attrs, na, "cy");
+                int i3 = this->attrIndex(attrs, na, "r");
+                shape->cx = i1 >= 0 ? attrs[i1].val.leadingNumber(0) : 0;
+                shape->cy = i2 >= 0 ? attrs[i2].val.leadingNumber(0) : 0;
+                shape->r = i3 >= 0 ? attrs[i3].val.leadingNumber(0) : 0;
+                if (shape->r <= 0) ok = 0;
+            } else if (strcmp(tag, "ellipse") == 0) {
+                shape->kind = SK_ELLIPSE;
+                int i1 = this->attrIndex(attrs, na, "cx"), i2 = this->attrIndex(attrs, na, "cy");
+                int i3 = this->attrIndex(attrs, na, "rx"), i4 = this->attrIndex(attrs, na, "ry");
+                shape->cx = i1 >= 0 ? attrs[i1].val.leadingNumber(0) : 0;
+                shape->cy = i2 >= 0 ? attrs[i2].val.leadingNumber(0) : 0;
+                shape->erx = i3 >= 0 ? attrs[i3].val.leadingNumber(0) : 0;
+                shape->ery = i4 >= 0 ? attrs[i4].val.leadingNumber(0) : 0;
+                if (shape->erx <= 0 || shape->ery <= 0) ok = 0;
+            } else if (strcmp(tag, "line") == 0) {
+                shape->kind = SK_LINE;
+                shape->has_fill = 0;
+                int i1 = this->attrIndex(attrs, na, "x1"), i2 = this->attrIndex(attrs, na, "y1");
+                int i3 = this->attrIndex(attrs, na, "x2"), i4 = this->attrIndex(attrs, na, "y2");
+                shape->x1 = i1 >= 0 ? attrs[i1].val.leadingNumber(0) : 0;
+                shape->y1 = i2 >= 0 ? attrs[i2].val.leadingNumber(0) : 0;
+                shape->x2 = i3 >= 0 ? attrs[i3].val.leadingNumber(0) : 0;
+                shape->y2 = i4 >= 0 ? attrs[i4].val.leadingNumber(0) : 0;
+            } else if (strcmp(tag, "polyline") == 0 || strcmp(tag, "polygon") == 0) {
+                int ip = this->attrIndex(attrs, na, "points");
+                if (ip < 0) { ok = 0; }
+                else {
+                    char buf[4096];
+                    attrs[ip].val.copy(buf, sizeof buf);
+                    double v[2 * CINK_MAX_NODES];
+                    NumberScanner psc = NumberScanner();
+                    psc.begin(buf, strlen(buf));
+                    int cnt = psc.list(v, 2 * CINK_MAX_NODES);
+                    shape->kind = SK_PATH;
+                    shape->n_nodes = 0;
+                    shape->n_sub = 0;
+                    if (cnt < 4) { ok = 0; }
+                    for (int k = 0; k + 1 < cnt; k += 2) {
+                        if (shape->addNode(v[k], v[k + 1], k == 0) < 0) { ok = 0; break; }
+                    }
+                    if (ok && strcmp(tag, "polygon") == 0 && shape->n_sub > 0) shape->sub_closed[0] = 1;
+                }
+            } else if (strcmp(tag, "path") == 0) {
+                shape->kind = SK_PATH;
+                int ip = this->attrIndex(attrs, na, "d");
+                if (ip < 0) { ok = 0; }
+                else {
+                    Text dtmp = Text();
+                    dtmp.addn(attrs[ip].val.start, attrs[ip].val.len);
+                    ok = shape->parsePathD(dtmp.data(), dtmp.len());
+                    dtmp.drop();
+                }
+            } else if (strcmp(tag, "text") == 0) {
+                shape->kind = SK_TEXT;
+                int i1 = this->attrIndex(attrs, na, "x"), i2 = this->attrIndex(attrs, na, "y");
+                int i3 = this->attrIndex(attrs, 48, "font-size"), i4 = this->attrIndex(attrs, 48, "text-anchor");
+                shape->x = i1 >= 0 ? attrs[i1].val.leadingNumber(0) : 0;
+                shape->y = i2 >= 0 ? attrs[i2].val.leadingNumber(0) : 0;
+                shape->font_size = i3 >= 0 ? attrs[i3].val.leadingNumber(16) : 16;
+                if (shape->font_size <= 0) shape->font_size = 16;
+                if (i4 >= 0) {
+                    char ab[24];
+                    attrs[i4].val.copy(ab, sizeof ab);
+                    if (strcmp(ab, "middle") == 0) shape->anchor = 1;
+                    else if (strcmp(ab, "end") == 0) shape->anchor = 2;
+                }
+                /* collect text content up to </text> */
+                if (!sc) {
+                    size_t cs = this->pos;
+                    size_t ce = cs;
+                    size_t after = slen;
+                    CPLUS_NULLABLE const char *close = this->skipToClose(cs, "text");
+                    if (close != NULL) {
+                        after = (size_t)(close - s);
+                        ce = cs;
+                        int found = 0;
+                        for (size_t k = cs; k + 6 <= slen; k++) {
+                            if (s[k] == '<' && s[k + 1] == '/' && strncmp(s + k + 2, "text", 4) == 0) {
+                                ce = k;
+                                found = 1;
+                                break;
+                            }
+                        }
+                        if (!found) ce = after;
+                        while (after < slen && s[after] != '>') after++;
+                        if (after < slen) after++;
+                    } else {
+                        ce = slen;
+                    }
+                    Span sp = Span(s + cs, ce - cs);
+                    char stripped[1024];
+                    size_t so = 0;
+                    int intag = 0;
+                    for (size_t i = 0; i < sp.len && so + 1 < sizeof stripped; i++) {
+                        char ch = sp.start[i];
+                        if (ch == '<') { intag = 1; continue; }
+                        if (ch == '>') { intag = 0; continue; }
+                        if (!intag) stripped[so++] = ch;
+                    }
+                    stripped[so] = '\0';
+                    Span sp2 = Span(stripped, so);
+                    char raw[1024];
+                    sp2.decode(raw, sizeof raw);
+                    size_t o = 0;
+                    for (size_t i = 0; raw[i] != '\0' && o + 1 < sizeof shape->text; i++) shape->text[o++] = raw[i];
+                    shape->text[o] = '\0';
+                    size_t a = 0, b = o;
+                    while (a < b && isspace((unsigned char)shape->text[a])) a++;
+                    while (b > a && isspace((unsigned char)shape->text[b - 1])) b--;
+                    memmove(shape->text, shape->text + a, b - a);
+                    shape->text[b - a] = '\0';
+                    this->pos = after;
+                }
+                if (shape->name[0] == '\0') snprintf(shape->name, sizeof shape->name, "text");
+            }
+            if (!ok) {
+                doc->n--;
+                this->setErr("invalid shape geometry");
+                break;
+            }
+        }
+        if (!this->err && !saw_svg) this->setErr("no <svg> element");
+        if (this->err) {
+            if (errbuf != NULL && errcap > 0) snprintf(errbuf, errcap, "%s", this->errmsg);
+            return 0;
+        }
+        if (overflow && errbuf != NULL && errcap > 0) {
+            snprintf(errbuf, errcap, "document exceeds %d shapes", CINK_MAX_SHAPES);
+            return 0;
+        }
+        if (doc->width <= 0) doc->width = doc->has_vb ? doc->vb_w : 800;
+        if (doc->height <= 0) doc->height = doc->has_vb ? doc->vb_h : 600;
+        if (!doc->has_vb) { doc->vb_x = 0; doc->vb_y = 0; doc->vb_w = doc->width; doc->vb_h = doc->height; }
+        return 1;
+    }
+};
+
+static int svg_parse_text(const char *src, size_t len, Doc *doc,
+                          CPLUS_NULLABLE char *errbuf, size_t errcap) {
+    SvgParser parser = SvgParser();
+    return parser.parse(src, len, doc, errbuf, errcap);
+}
+
+static int doc_load_file(Doc *doc, const char *path,
+                         CPLUS_NULLABLE char *errbuf, size_t errcap) {
+    FileData fd = FileData();
+    if (!fd.load(path)) {
         if (errbuf != NULL) snprintf(errbuf, errcap, "cannot read %s", path);
         return 0;
     }
-    int ok = svg_parse(src, len, d, errbuf, errcap);
-    free(src);
+    int ok = svg_parse_text(fd.data, fd.len, doc, errbuf, errcap);
+    fd.drop();
     return ok;
 }
 
-static int doc_save_file(const Doc *d, const char *path) {
-    size_t len = 0;
-    char *data = svg_serialize(d, &len);
-    if (data == NULL) return 0;
-    int ok = write_whole_file(path, data, len);
-    free(data);
-    return ok;
+
+static inline int shape_bbox_g(Shape *s, Box *b) { return s->bbox(b); }
+static inline const char *shape_kindName_g(Shape *s) { return s->kindName(); }
+static inline int shape_deleteNode_g(Shape *s, int idx) { return s->deleteNode(idx); }
+static inline void shape_translate_g(Shape *s, double dx, double dy) { s->translate(dx, dy); }
+static inline void shape_defaultName_g(Shape *s, int idx, char *buf, size_t n) { s->defaultName(idx, buf, n); }
+static inline int shape_applyKv(Shape *s, char **t, int n) { return s->applyKv(t, n); }
+static inline int shape_nearest_g(Shape *s, double wx, double wy, double *rx, double *ry, double *rd, int *rs) {
+    return s->nearest(wx, wy, rx, ry, rd, rs);
 }
+static inline void doc_serialize_g(Doc *d, Text *t) { d->serialize(t); }
+static inline const char *text_data_g(Text *t) { return t->data(); }
+static inline void text_drop_g(Text *t) { t->drop(); }
+static inline int doc_hitTop_g(Doc *d, double wx, double wy, double tol) { return d->hitTop(wx, wy, tol); }
+static inline int doc_addRect_g(Doc *d, double x, double y, double w, double h) { return d->addRect(x, y, w, h); }
+static inline int doc_addText_g(Doc *d, double x, double y, const char *t, double sz) { return d->addText(x, y, t, sz); }
+static inline int filedata_load_g(FileData *fd, const char *path) { return fd->load(path); }
+static inline void filedata_drop_g(FileData *fd) { fd->drop(); }
+static inline int doc_saveFile_g(Doc *d, const char *path) { return d->saveFile(path); }
+static inline int shape_insertNodeAt_g(Shape *s, int p, double x, double y) { return s->insertNodeAt(p, x, y, x, y, x, y); }
+static inline int shape_splitSegment_g(Shape *s, int a, double t) { return s->splitSegment(a, t); }
+static inline void shape_scaleAbout_g(Shape *s, double sx, double sy, double cx, double cy) { s->scaleAbout(sx, sy, cx, cy); }
+static inline int doc_addEllipse_g(Doc *d, double cx, double cy, double rx, double ry) { return d->addEllipse(cx, cy, rx, ry); }
+static inline int doc_addLine_g(Doc *d, double x1, double y1, double x2, double y2) { return d->addLine(x1, y1, x2, y2); }
+static inline int doc_addPath_g(Doc *d) { return d->addPath(); }
+static inline void doc_deleteShape_g(Doc *d, int idx) { d->deleteShape(idx); }
+static inline int doc_raiseShape_g(Doc *d, int idx) { return d->raiseShape(idx); }
+static inline int doc_lowerShape_g(Doc *d, int idx) { return d->lowerShape(idx); }
+
+static inline void shape_bake_g(Shape *s) { s->bake(); }
+static inline void shape_applyStyle_g(Shape *s, Style *st, Mat *xfm) { s->applyStyle(*st, *xfm); }
 
 #endif

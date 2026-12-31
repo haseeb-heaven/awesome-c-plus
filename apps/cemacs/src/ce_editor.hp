@@ -543,7 +543,7 @@ static Buffer *ed_find_buffer_name(Editor *ed, const char *name) {
 
 static void dired_rebuild_text(Buffer *b) {
     Str s;
-    str_init(&s);
+    s.init();
     for (int i = 0; i < b->nentries; i++) {
         DiredEntry *e = &b->entries[i];
         char date[32];
@@ -553,15 +553,15 @@ static void dired_rebuild_text(Buffer *b) {
         else snprintf(date, sizeof date, "(no date)");
         char mark = e->marked ? '*' : ' ';
         char kind = e->is_dir ? 'd' : '-';
-        str_addf(&s, "  %c%c  %8ld  %s  %s%s\n", mark, kind, e->size, date, e->name, e->is_dir ? "/" : "");
+        s.addf("  %c%c  %8ld  %s  %s%s\n", mark, kind, e->size, date, e->name, e->is_dir ? "/" : "");
     }
-    if (s.len == 0) str_add(&s, "  (empty directory)\n");
+    if (s.len == 0) s.add("  (empty directory)\n");
     b->len = 0;
     buf_reserve(b, s.len);
     memcpy(b->text, s.data, s.len);
     b->text[s.len] = 0;
     b->len = s.len;
-    str_free(&s);
+    s.drop();
 }
 
 static int dired_cmp(const void *pa, const void *pb) {

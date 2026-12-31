@@ -48,9 +48,10 @@ CSV/JSON, and keep a searchable query history — plus a scriptable CLI for the 
 - C+ safe mode catches the nullable-pointer and unchecked-`fwrite` mistakes at compile time
   (both were real diagnostics while building this app), and `nullability` annotations make
   ownership explicit (`CPLUS_NULLABLE` on every pointer that can be NULL).
-- The engine is a plain-text header pair (`cdbstudio.h` + `cdb_core.hp`) and the UI a second
-  header (`cdb_gui.hp`) included into one translation unit, so there are no build-system
-  layers between the C+ source and the binary.
+- The engine is one Modern C+ header (`cdb_core.hp`, which declares the `CdbConn`,
+  `CdbResult`, `CdbBuf`, `CdbTableList`, `CdbColumnList` and `CdbHistList` classes with
+  their methods) and the UI a second header (`cdb_gui.hp`) included into one translation
+  unit, so there are no build-system layers between the C+ source and the binary.
 
 ## Compatibility matrix
 
@@ -271,8 +272,8 @@ python3 benchmarks/cdbstudio/bench.py --rows 50000 --repeat 5
 
 | File | Lines | Role |
 | --- | ---: | --- |
-| `src/cdbstudio.h` | 158 | Public types + engine/GUI API (`CdbConn`, `CdbResult`, `CdbTableList`, history) |
-| `src/cdb_core.hp` | 1558 | Engine: growable buffers, CSV parser/sniffer/type inference, SQLite connection, catalogue, schema/DDL, queries, row edits, CSV/JSON export, CSV write-back, history store |
+| `src/cdb_core.hp` | 1728 | Modern C+ classes (`CdbBuf`, `CdbConn`, `CdbResult`, `CdbTableList`, `CdbColumnList`, `CdbHistList`) and the engine: CSV parser/sniffer/type inference, SQLite connection, catalogue, schema/DDL, queries, row edits, CSV/JSON export, CSV write-back, history store |
+| `src/cdbstudio.hp` | 6 | Thin compatibility include that pulls in `cdb_core.hp` |
 | `src/cdb_gui.hp` | 1390 | SDL3 immediate-mode UI: header tabs, sidebar, toolbar buttons, data grid with inline cell editing, SQL editor, schema view, history list, status bar, headless renderer |
 | `src/cdbstudio.cp` | 794 | `main`: CLI parser, table/JSON/CSV printers, export/import/history/render commands, `--selftest` |
 

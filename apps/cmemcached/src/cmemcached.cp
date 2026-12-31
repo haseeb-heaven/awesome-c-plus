@@ -16,6 +16,7 @@
  * input and output buffer. No third-party libraries — POSIX sockets only.
  */
 #include <cplus/cplus.h>
+#include "stdlib/error.hp"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -494,7 +495,8 @@ static int g_verbose = 0;
 static uint32_t g_tcp_port = DEFAULT_PORT;
 static uint32_t g_max_conns = DEFAULT_MAX_CONNS;
 
-typedef struct Conn {
+class Conn {
+public:
     int fd;
     CPLUS_NULLABLE char *in;
     size_t in_cap, in_len, in_pos;
@@ -514,35 +516,42 @@ typedef struct Conn {
     uint64_t pcas;
     size_t discard;    /* bytes still to swallow (oversize value) */
     char pkey[MAX_KEY_LEN + 8];
-} Conn;
+
+    void out_append(const char *data, size_t len);
+    void out(const char *s);
+    void outf(const char *fmt, ...);
+    void input_compact(void);
+    int input_reserve(size_t need);
+    void flush(Cache *cache);
+};
 
 enum { ST_SET = 1, ST_ADD, ST_REPLACE, ST_APPEND, ST_PREPEND, ST_CAS };
 
-static void conn_out_append(Conn *c, const char *data, size_t len) {
-    if (len == 0 || c->closing) return;
-    if (c->out_len + len > c->out_cap) {
-        if (c->out_pos > 0) {
-            memmove(c->out, c->out + c->out_pos, c->out_len - c->out_pos);
-            c->out_len -= c->out_pos;
-            c->out_pos = 0;
+void Conn::out_append(const char *data, size_t len) {
+    if (len == 0 || this->closing) return;
+    if (this->out_len + len > this->out_cap) {
+        if (this->out_pos > 0) {
+            memmove(this->out, this->out + this->out_pos, this->out_len - this->out_pos);
+            this->out_len -= this->out_pos;
+            this->out_pos = 0;
         }
-        if (c->out_len + len > c->out_cap) {
-            size_t cap = c->out_cap ? c->out_cap : OUTBUF_INIT;
-            while (cap < c->out_len + len) cap *= 2;
-            if (cap > OUTBUF_MAX) { c->closing = 1; return; }
-            CPLUS_NULLABLE char *nb = (char *)realloc(c->out, cap);
-            if (!nb) { c->closing = 1; return; }
-            c->out = nb;
-            c->out_cap = cap;
+        if (this->out_len + len > this->out_cap) {
+            size_t cap = this->out_cap ? this->out_cap : OUTBUF_INIT;
+            while (cap < this->out_len + len) cap *= 2;
+            if (cap > OUTBUF_MAX) { this->closing = 1; return; }
+            CPLUS_NULLABLE char *nb = (char *)stdlib_realloc(this->out, cap);
+            if (!nb) { this->closing = 1; return; }
+            this->out = nb;
+            this->out_cap = cap;
         }
     }
-    memcpy(c->out + c->out_len, data, len);
-    c->out_len += len;
+    memcpy(this->out + this->out_len, data, len);
+    this->out_len += len;
 }
 
-static void conn_out(Conn *c, const char *s) { conn_out_append(c, s, strlen(s)); }
+void Conn::out(const char *s) { this->out_append(s, strlen(s)); }
 
-static void conn_outf(Conn *c, const char *fmt, ...) {
+void Conn::outf(const char *fmt, ...) {
     char buf[1024];
     va_list ap;
     va_start(ap, fmt);
@@ -551,52 +560,52 @@ static void conn_outf(Conn *c, const char *fmt, ...) {
     if (n <= 0) return;
     size_t len = (size_t)n;
     if (len >= sizeof(buf)) len = sizeof(buf) - 1;
-    conn_out_append(c, buf, len);
+    this->out_append(buf, len);
 }
 
-static void conn_input_compact(Conn *c) {
-    if (c->in_pos == 0) return;
-    if (c->in_pos < c->in_len) {
-        memmove(c->in, c->in + c->in_pos, c->in_len - c->in_pos);
-        c->in_len -= c->in_pos;
+void Conn::input_compact(void) {
+    if (this->in_pos == 0) return;
+    if (this->in_pos < this->in_len) {
+        memmove(this->in, this->in + this->in_pos, this->in_len - this->in_pos);
+        this->in_len -= this->in_pos;
     } else {
-        c->in_len = 0;
+        this->in_len = 0;
     }
-    c->in_pos = 0;
+    this->in_pos = 0;
 }
 
-static int conn_input_reserve(Conn *c, size_t need) {
-    if (c->in_cap - c->in_pos >= need) return 1;
-    conn_input_compact(c);
-    if (c->in_cap >= need) return 1;
-    size_t cap = c->in_cap ? c->in_cap : INBUF_INIT;
+int Conn::input_reserve(size_t need) {
+    if (this->in_cap - this->in_pos >= need) return 1;
+    this->input_compact();
+    if (this->in_cap >= need) return 1;
+    size_t cap = this->in_cap ? this->in_cap : INBUF_INIT;
     while (cap < need) cap *= 2;
-    CPLUS_NULLABLE char *nb = (char *)realloc(c->in, cap);
+    CPLUS_NULLABLE char *nb = (char *)stdlib_realloc(this->in, cap);
     if (!nb) return 0;
-    c->in = nb;
-    c->in_cap = cap;
+    this->in = nb;
+    this->in_cap = cap;
     return 1;
 }
 
-static void conn_flush(Conn *c, Cache *cache) {
-    if (c->fd < 0) return;
-    while (c->out_pos < c->out_len) {
-        ssize_t n = send(c->fd, c->out + c->out_pos, c->out_len - c->out_pos, 0);
+void Conn::flush(Cache *cache) {
+    if (this->fd < 0) return;
+    while (this->out_pos < this->out_len) {
+        ssize_t n = send(this->fd, this->out + this->out_pos, this->out_len - this->out_pos, 0);
         if (n > 0) {
-            c->out_pos += (size_t)n;
+            this->out_pos += (size_t)n;
             if (cache) cache->bytes_written += (uint64_t)n;
         } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             break;
         } else if (n < 0 && errno == EINTR) {
             continue;
         } else {
-            c->closing = 1;
+            this->closing = 1;
             break;
         }
     }
-    if (c->out_pos >= c->out_len) {
-        c->out_pos = 0;
-        c->out_len = 0;
+    if (this->out_pos >= this->out_len) {
+        this->out_pos = 0;
+        this->out_len = 0;
     }
 }
 
@@ -707,7 +716,7 @@ static void do_get(Conn *c, Cache *cache, char *p, int with_cas, int has_touch) 
     if (has_touch) {
         char *et = next_tok(&p);
         if (!et || !parse_i64(et, &touch_exp)) {
-            conn_out(c, "CLIENT_ERROR bad command line format\r\n");
+            c->out("CLIENT_ERROR bad command line format\r\n");
             return;
         }
     }
@@ -720,7 +729,7 @@ static void do_get(Conn *c, Cache *cache, char *p, int with_cas, int has_touch) 
         nkeys++;
         if (!valid_key(tok, nk)) {
             c->out_len = start;
-            conn_out(c, "CLIENT_ERROR bad command line format\r\n");
+            c->out("CLIENT_ERROR bad command line format\r\n");
             return;
         }
         int reason = 0;
@@ -736,11 +745,11 @@ static void do_get(Conn *c, Cache *cache, char *p, int with_cas, int has_touch) 
         cache->slabs[it->cls].get_hits++;
         lru_touch(cache, it, now);
         if (with_cas)
-            conn_outf(c, "VALUE %s %u %u %" PRIu64 "\r\n", tok, it->flags, it->nbytes, it->cas);
+            c->outf("VALUE %s %u %u %" PRIu64 "\r\n", tok, it->flags, it->nbytes, it->cas);
         else
-            conn_outf(c, "VALUE %s %u %u\r\n", tok, it->flags, it->nbytes);
-        conn_out_append(c, item_val(it), it->nbytes);
-        conn_out_append(c, "\r\n", 2);
+            c->outf("VALUE %s %u %u\r\n", tok, it->flags, it->nbytes);
+        c->out_append(item_val(it), it->nbytes);
+        c->out_append("\r\n", 2);
         if (has_touch) {
             it->exptime = exptime_to_abs(touch_exp, now);
             cache->cmd_touch++;
@@ -750,10 +759,10 @@ static void do_get(Conn *c, Cache *cache, char *p, int with_cas, int has_touch) 
     }
     if (nkeys == 0) {
         c->out_len = start;
-        conn_out(c, "ERROR\r\n");
+        c->out("ERROR\r\n");
         return;
     }
-    conn_out_append(c, "END\r\n", 5);
+    c->out_append("END\r\n", 5);
 }
 
 /* ================================================================== */
@@ -776,12 +785,12 @@ static void parse_storage(Conn *c, Cache *cache, int kind, char *p) {
             nt = next_tok(&p);
         }
         if (nt) {
-            conn_out(c, "CLIENT_ERROR bad command line format\r\n");
+            c->out("CLIENT_ERROR bad command line format\r\n");
             return;
         }
     }
     if (!kt || !ft || !et || !bt || (kind == ST_CAS && !ct)) {
-        conn_out(c, "CLIENT_ERROR bad command line format\r\n");
+        c->out("CLIENT_ERROR bad command line format\r\n");
         return;
     }
     uint32_t flags = 0;
@@ -790,12 +799,12 @@ static void parse_storage(Conn *c, Cache *cache, int kind, char *p) {
     uint64_t reqcas = 0;
     if (!parse_u32(ft, &flags) || !parse_i64(et, &expt) || !parse_u64(bt, &nbytes) ||
         nbytes > (uint64_t)INT32_MAX || (kind == ST_CAS && !parse_u64(ct, &reqcas))) {
-        conn_out(c, "CLIENT_ERROR bad command line format\r\n");
+        c->out("CLIENT_ERROR bad command line format\r\n");
         return;
     }
     size_t nkey = strlen(kt);
     if (!valid_key(kt, nkey)) {
-        conn_out(c, "CLIENT_ERROR bad command line format\r\n");
+        c->out("CLIENT_ERROR bad command line format\r\n");
         return;
     }
     c->pending = 1;
@@ -812,8 +821,8 @@ static void parse_storage(Conn *c, Cache *cache, int kind, char *p) {
     if (c->poversize) {
         /* memcached answers immediately and swallows the data block */
         c->discard = (size_t)nbytes + 2;
-        if (!noreply) conn_out(c, "SERVER_ERROR object too large for cache\r\n");
-    } else if (!conn_input_reserve(c, (size_t)nbytes + 2 + 256)) {
+        if (!noreply) c->out("SERVER_ERROR object too large for cache\r\n");
+    } else if (!c->input_reserve((size_t)nbytes + 2 + 256)) {
         c->closing = 1;
     }
 }
@@ -830,47 +839,47 @@ static void execute_store(Conn *c, Cache *cache, const char *val) {
 
     if (c->pkind == ST_ADD) {
         if (old) {
-            if (!c->pnoreply) conn_out(c, "NOT_STORED\r\n");
+            if (!c->pnoreply) c->out("NOT_STORED\r\n");
             return;
         }
     } else if (c->pkind == ST_REPLACE) {
         if (!old) {
-            if (!c->pnoreply) conn_out(c, "NOT_STORED\r\n");
+            if (!c->pnoreply) c->out("NOT_STORED\r\n");
             return;
         }
     } else if (c->pkind == ST_CAS) {
         if (!old) {
             cache->cas_misses++;
-            if (!c->pnoreply) conn_out(c, "NOT_FOUND\r\n");
+            if (!c->pnoreply) c->out("NOT_FOUND\r\n");
             return;
         }
         if (old->cas != c->pcas) {
             cache->cas_badval++;
             cache->slabs[old->cls].cas_badval++;
-            if (!c->pnoreply) conn_out(c, "EXISTS\r\n");
+            if (!c->pnoreply) c->out("EXISTS\r\n");
             return;
         }
     }
 
     if (c->pkind == ST_APPEND || c->pkind == ST_PREPEND) {
         if (!old) {
-            if (!c->pnoreply) conn_out(c, "NOT_STORED\r\n");
+            if (!c->pnoreply) c->out("NOT_STORED\r\n");
             return;
         }
         size_t total = (size_t)old->nbytes + (size_t)c->pnbytes;
         if (total > cache->max_item_size) {
-            if (!c->pnoreply) conn_out(c, "SERVER_ERROR object too large for cache\r\n");
+            if (!c->pnoreply) c->out("SERVER_ERROR object too large for cache\r\n");
             return;
         }
         CPLUS_NULLABLE Item *it = item_create_concat(cache, old, val, c->pnbytes, c->pkind == ST_PREPEND, now);
         if (!it) {
-            if (!c->pnoreply) conn_out(c, "SERVER_ERROR out of memory storing object\r\n");
+            if (!c->pnoreply) c->out("SERVER_ERROR out of memory storing object\r\n");
             return;
         }
         item_unlink(cache, old);
         item_link(cache, it);
         cache->slabs[it->cls].cmd_set++;
-        if (!c->pnoreply) conn_out(c, "STORED\r\n");
+        if (!c->pnoreply) c->out("STORED\r\n");
         return;
     }
 
@@ -879,7 +888,7 @@ static void execute_store(Conn *c, Cache *cache, const char *val) {
     CPLUS_NULLABLE Item *it = item_create(cache, key, nkey, c->pflags, exp, val, c->pnbytes, now, &too_big);
     if (!it) {
         if (!c->pnoreply)
-            conn_out(c, too_big ? "SERVER_ERROR object too large for cache\r\n"
+            c->out(too_big ? "SERVER_ERROR object too large for cache\r\n"
                                 : "SERVER_ERROR out of memory storing object\r\n");
         return;
     }
@@ -889,7 +898,7 @@ static void execute_store(Conn *c, Cache *cache, const char *val) {
         cache->cas_hits++;
         cache->slabs[it->cls].cas_hits++;
     }
-    if (!c->pnoreply) conn_out(c, "STORED\r\n");
+    if (!c->pnoreply) c->out("STORED\r\n");
 }
 
 /* ================================================================== */
@@ -906,21 +915,21 @@ static void cmd_delete(Conn *c, Cache *cache, char *p) {
         } else {
             uint32_t hold = 0;
             if (!parse_u32(t2, &hold)) {
-                conn_out(c, "CLIENT_ERROR bad command line format\r\n");
+                c->out("CLIENT_ERROR bad command line format\r\n");
                 return;
             }
             CPLUS_NULLABLE char *t3 = next_tok(&p);
             if (t3) {
                 if (strcmp(t3, "noreply") == 0) noreply = 1;
                 else {
-                    conn_out(c, "CLIENT_ERROR bad command line format\r\n");
+                    c->out("CLIENT_ERROR bad command line format\r\n");
                     return;
                 }
             }
         }
     }
     if (!kt || !valid_key(kt, strlen(kt))) {
-        conn_out(c, "CLIENT_ERROR bad command line format\r\n");
+        c->out("CLIENT_ERROR bad command line format\r\n");
         return;
     }
     int64_t now = now_sec();
@@ -928,14 +937,14 @@ static void cmd_delete(Conn *c, Cache *cache, char *p) {
     CPLUS_NULLABLE Item *it = cache_find(cache, kt, (uint32_t)strlen(kt), now, &reason);
     if (!it) {
         cache->delete_misses++;
-        if (!noreply) conn_out(c, "NOT_FOUND\r\n");
+        if (!noreply) c->out("NOT_FOUND\r\n");
         return;
     }
     it->fetched = 1;
     cache->delete_hits++;
     cache->slabs[it->cls].delete_hits++;
     item_unlink(cache, it);
-    if (!noreply) conn_out(c, "DELETED\r\n");
+    if (!noreply) c->out("DELETED\r\n");
 }
 
 static void cmd_incr(Conn *c, Cache *cache, char *p, int decr) {
@@ -946,22 +955,22 @@ static void cmd_incr(Conn *c, Cache *cache, char *p, int decr) {
     if (nt) {
         if (strcmp(nt, "noreply") == 0) noreply = 1;
         else {
-            conn_out(c, "CLIENT_ERROR bad command line format\r\n");
+            c->out("CLIENT_ERROR bad command line format\r\n");
             return;
         }
     }
     if (!kt || !dt) {
-        conn_out(c, "CLIENT_ERROR bad command line format\r\n");
+        c->out("CLIENT_ERROR bad command line format\r\n");
         return;
     }
     size_t nk = strlen(kt);
     if (!valid_key(kt, nk)) {
-        conn_out(c, "CLIENT_ERROR bad command line format\r\n");
+        c->out("CLIENT_ERROR bad command line format\r\n");
         return;
     }
     uint64_t delta = 0;
     if (!parse_u64(dt, &delta)) {
-        conn_out(c, "CLIENT_ERROR invalid numeric delta argument\r\n");
+        c->out("CLIENT_ERROR invalid numeric delta argument\r\n");
         return;
     }
     int64_t now = now_sec();
@@ -970,13 +979,13 @@ static void cmd_incr(Conn *c, Cache *cache, char *p, int decr) {
     if (!it) {
         if (decr) cache->decr_misses++;
         else cache->incr_misses++;
-        if (!noreply) conn_out(c, "NOT_FOUND\r\n");
+        if (!noreply) c->out("NOT_FOUND\r\n");
         return;
     }
     it->fetched = 1;
     uint64_t cur = 0;
     if (!parse_value_u64(item_val(it), it->nbytes, &cur)) {
-        conn_out(c, "CLIENT_ERROR cannot increment or decrement non-numeric value\r\n");
+        c->out("CLIENT_ERROR cannot increment or decrement non-numeric value\r\n");
         return;
     }
     uint64_t nv = decr ? (cur > delta ? cur - delta : 0) : (uint64_t)(cur + delta);
@@ -998,15 +1007,15 @@ static void cmd_incr(Conn *c, Cache *cache, char *p, int decr) {
         int too_big = 0;
         CPLUS_NULLABLE Item *ni = item_create(cache, kt, (uint32_t)nk, it->flags, it->exptime, num, (uint32_t)len, now, &too_big);
         if (!ni) {
-            if (!noreply) conn_out(c, "SERVER_ERROR out of memory storing object\r\n");
+            if (!noreply) c->out("SERVER_ERROR out of memory storing object\r\n");
             return;
         }
         item_unlink(cache, it);
         item_link(cache, ni);
     }
     if (!noreply) {
-        conn_out_append(c, num, (size_t)len);
-        conn_out_append(c, "\r\n", 2);
+        c->out_append(num, (size_t)len);
+        c->out_append("\r\n", 2);
     }
 }
 
@@ -1018,13 +1027,13 @@ static void cmd_touch(Conn *c, Cache *cache, char *p) {
     if (nt) {
         if (strcmp(nt, "noreply") == 0) noreply = 1;
         else {
-            conn_out(c, "CLIENT_ERROR bad command line format\r\n");
+            c->out("CLIENT_ERROR bad command line format\r\n");
             return;
         }
     }
     int64_t expt = 0;
     if (!kt || !et || !parse_i64(et, &expt) || !valid_key(kt, strlen(kt))) {
-        conn_out(c, "CLIENT_ERROR bad command line format\r\n");
+        c->out("CLIENT_ERROR bad command line format\r\n");
         return;
     }
     cache->cmd_touch++;
@@ -1033,7 +1042,7 @@ static void cmd_touch(Conn *c, Cache *cache, char *p) {
     CPLUS_NULLABLE Item *it = cache_find(cache, kt, (uint32_t)strlen(kt), now, &reason);
     if (!it) {
         cache->touch_misses++;
-        if (!noreply) conn_out(c, "NOT_FOUND\r\n");
+        if (!noreply) c->out("NOT_FOUND\r\n");
         return;
     }
     it->fetched = 1;
@@ -1041,7 +1050,7 @@ static void cmd_touch(Conn *c, Cache *cache, char *p) {
     it->lru_time = now;
     cache->touch_hits++;
     cache->slabs[it->cls].touch_hits++;
-    if (!noreply) conn_out(c, "TOUCHED\r\n");
+    if (!noreply) c->out("TOUCHED\r\n");
 }
 
 static void cmd_flush_all(Conn *c, Cache *cache, char *p) {
@@ -1052,18 +1061,18 @@ static void cmd_flush_all(Conn *c, Cache *cache, char *p) {
     if (a && strcmp(a, "noreply") == 0) {
         noreply = 1;
         if (b) {
-            conn_out(c, "CLIENT_ERROR bad command line format\r\n");
+            c->out("CLIENT_ERROR bad command line format\r\n");
             return;
         }
     } else if (a) {
         if (!parse_i64(a, &delay) || delay < 0) {
-            conn_out(c, "CLIENT_ERROR bad command line format\r\n");
+            c->out("CLIENT_ERROR bad command line format\r\n");
             return;
         }
         if (b) {
             if (strcmp(b, "noreply") == 0) noreply = 1;
             else {
-                conn_out(c, "CLIENT_ERROR bad command line format\r\n");
+                c->out("CLIENT_ERROR bad command line format\r\n");
                 return;
             }
         }
@@ -1073,7 +1082,7 @@ static void cmd_flush_all(Conn *c, Cache *cache, char *p) {
     cache->has_flush = 1;
     cache->flush_seq = cache->seq;
     cache->flush_at = now + delay;
-    if (!noreply) conn_out(c, "OK\r\n");
+    if (!noreply) c->out("OK\r\n");
 }
 
 static void cmd_verbosity(Conn *c, Cache *cache, char *p) {
@@ -1083,18 +1092,18 @@ static void cmd_verbosity(Conn *c, Cache *cache, char *p) {
     int noreply = 0;
     uint32_t level = 0;
     if (!lt || !parse_u32(lt, &level)) {
-        conn_out(c, "CLIENT_ERROR bad command line format\r\n");
+        c->out("CLIENT_ERROR bad command line format\r\n");
         return;
     }
     if (nt) {
         if (strcmp(nt, "noreply") == 0) noreply = 1;
         else {
-            conn_out(c, "CLIENT_ERROR bad command line format\r\n");
+            c->out("CLIENT_ERROR bad command line format\r\n");
             return;
         }
     }
     g_verbose = (int)level;
-    if (!noreply) conn_out(c, "OK\r\n");
+    if (!noreply) c->out("OK\r\n");
 }
 
 /* ================================================================== */
@@ -1103,52 +1112,52 @@ static void cmd_verbosity(Conn *c, Cache *cache, char *p) {
 
 static void stats_general(Conn *c, Cache *cache) {
     int64_t now = now_sec();
-    conn_outf(c, "STAT pid %ld\r\n", (long)getpid());
-    conn_outf(c, "STAT uptime %" PRId64 "\r\n", now - cache->start_time);
-    conn_outf(c, "STAT time %" PRId64 "\r\n", now);
-    conn_outf(c, "STAT version %s\r\n", CMEMCACHED_VERSION);
-    conn_outf(c, "STAT pointer_size 64\r\n");
-    conn_outf(c, "STAT curr_connections %" PRIu64 "\r\n", cache->curr_connections);
-    conn_outf(c, "STAT total_connections %" PRIu64 "\r\n", cache->total_connections);
-    conn_outf(c, "STAT rejected_connections %" PRIu64 "\r\n", cache->rejected_connections);
-    conn_outf(c, "STAT connection_structures %" PRIu64 "\r\n", cache->curr_connections);
-    conn_outf(c, "STAT cmd_get %" PRIu64 "\r\n", cache->cmd_get);
-    conn_outf(c, "STAT cmd_set %" PRIu64 "\r\n", cache->cmd_set);
-    conn_outf(c, "STAT cmd_flush %" PRIu64 "\r\n", cache->cmd_flush);
-    conn_outf(c, "STAT cmd_touch %" PRIu64 "\r\n", cache->cmd_touch);
-    conn_outf(c, "STAT get_hits %" PRIu64 "\r\n", cache->get_hits);
-    conn_outf(c, "STAT get_misses %" PRIu64 "\r\n", cache->get_misses);
-    conn_outf(c, "STAT get_expired %" PRIu64 "\r\n", cache->get_expired);
-    conn_outf(c, "STAT get_flushed %" PRIu64 "\r\n", cache->get_flushed);
-    conn_outf(c, "STAT delete_misses %" PRIu64 "\r\n", cache->delete_misses);
-    conn_outf(c, "STAT delete_hits %" PRIu64 "\r\n", cache->delete_hits);
-    conn_outf(c, "STAT incr_misses %" PRIu64 "\r\n", cache->incr_misses);
-    conn_outf(c, "STAT incr_hits %" PRIu64 "\r\n", cache->incr_hits);
-    conn_outf(c, "STAT decr_misses %" PRIu64 "\r\n", cache->decr_misses);
-    conn_outf(c, "STAT decr_hits %" PRIu64 "\r\n", cache->decr_hits);
-    conn_outf(c, "STAT cas_misses %" PRIu64 "\r\n", cache->cas_misses);
-    conn_outf(c, "STAT cas_hits %" PRIu64 "\r\n", cache->cas_hits);
-    conn_outf(c, "STAT cas_badval %" PRIu64 "\r\n", cache->cas_badval);
-    conn_outf(c, "STAT touch_hits %" PRIu64 "\r\n", cache->touch_hits);
-    conn_outf(c, "STAT touch_misses %" PRIu64 "\r\n", cache->touch_misses);
-    conn_outf(c, "STAT auth_cmds 0\r\n");
-    conn_outf(c, "STAT auth_errors 0\r\n");
-    conn_outf(c, "STAT bytes_read %" PRIu64 "\r\n", cache->bytes_read);
-    conn_outf(c, "STAT bytes_written %" PRIu64 "\r\n", cache->bytes_written);
-    conn_outf(c, "STAT limit_maxbytes %" PRIu64 "\r\n", cache->max_bytes);
-    conn_outf(c, "STAT threads 1\r\n");
-    conn_outf(c, "STAT conn_yields 0\r\n");
-    conn_outf(c, "STAT bytes %" PRIu64 "\r\n", cache->curr_bytes);
-    conn_outf(c, "STAT curr_items %" PRIu64 "\r\n", cache->curr_items);
-    conn_outf(c, "STAT total_items %" PRIu64 "\r\n", cache->total_items);
-    conn_outf(c, "STAT evictions %" PRIu64 "\r\n", cache->evictions);
-    conn_outf(c, "STAT reclaimed %" PRIu64 "\r\n", cache->reclaimed);
-    conn_outf(c, "STAT expired_unfetched %" PRIu64 "\r\n", cache->expired_unfetched);
-    conn_outf(c, "STAT evicted_unfetched %" PRIu64 "\r\n", cache->evicted_unfetched);
-    conn_outf(c, "STAT crawler_reclaimed 0\r\n");
-    conn_outf(c, "STAT lrutail_reflocked 0\r\n");
-    conn_outf(c, "STAT listen_disabled_num 0\r\n");
-    conn_out(c, "END\r\n");
+    c->outf("STAT pid %ld\r\n", (long)getpid());
+    c->outf("STAT uptime %" PRId64 "\r\n", now - cache->start_time);
+    c->outf("STAT time %" PRId64 "\r\n", now);
+    c->outf("STAT version %s\r\n", CMEMCACHED_VERSION);
+    c->outf("STAT pointer_size 64\r\n");
+    c->outf("STAT curr_connections %" PRIu64 "\r\n", cache->curr_connections);
+    c->outf("STAT total_connections %" PRIu64 "\r\n", cache->total_connections);
+    c->outf("STAT rejected_connections %" PRIu64 "\r\n", cache->rejected_connections);
+    c->outf("STAT connection_structures %" PRIu64 "\r\n", cache->curr_connections);
+    c->outf("STAT cmd_get %" PRIu64 "\r\n", cache->cmd_get);
+    c->outf("STAT cmd_set %" PRIu64 "\r\n", cache->cmd_set);
+    c->outf("STAT cmd_flush %" PRIu64 "\r\n", cache->cmd_flush);
+    c->outf("STAT cmd_touch %" PRIu64 "\r\n", cache->cmd_touch);
+    c->outf("STAT get_hits %" PRIu64 "\r\n", cache->get_hits);
+    c->outf("STAT get_misses %" PRIu64 "\r\n", cache->get_misses);
+    c->outf("STAT get_expired %" PRIu64 "\r\n", cache->get_expired);
+    c->outf("STAT get_flushed %" PRIu64 "\r\n", cache->get_flushed);
+    c->outf("STAT delete_misses %" PRIu64 "\r\n", cache->delete_misses);
+    c->outf("STAT delete_hits %" PRIu64 "\r\n", cache->delete_hits);
+    c->outf("STAT incr_misses %" PRIu64 "\r\n", cache->incr_misses);
+    c->outf("STAT incr_hits %" PRIu64 "\r\n", cache->incr_hits);
+    c->outf("STAT decr_misses %" PRIu64 "\r\n", cache->decr_misses);
+    c->outf("STAT decr_hits %" PRIu64 "\r\n", cache->decr_hits);
+    c->outf("STAT cas_misses %" PRIu64 "\r\n", cache->cas_misses);
+    c->outf("STAT cas_hits %" PRIu64 "\r\n", cache->cas_hits);
+    c->outf("STAT cas_badval %" PRIu64 "\r\n", cache->cas_badval);
+    c->outf("STAT touch_hits %" PRIu64 "\r\n", cache->touch_hits);
+    c->outf("STAT touch_misses %" PRIu64 "\r\n", cache->touch_misses);
+    c->outf("STAT auth_cmds 0\r\n");
+    c->outf("STAT auth_errors 0\r\n");
+    c->outf("STAT bytes_read %" PRIu64 "\r\n", cache->bytes_read);
+    c->outf("STAT bytes_written %" PRIu64 "\r\n", cache->bytes_written);
+    c->outf("STAT limit_maxbytes %" PRIu64 "\r\n", cache->max_bytes);
+    c->outf("STAT threads 1\r\n");
+    c->outf("STAT conn_yields 0\r\n");
+    c->outf("STAT bytes %" PRIu64 "\r\n", cache->curr_bytes);
+    c->outf("STAT curr_items %" PRIu64 "\r\n", cache->curr_items);
+    c->outf("STAT total_items %" PRIu64 "\r\n", cache->total_items);
+    c->outf("STAT evictions %" PRIu64 "\r\n", cache->evictions);
+    c->outf("STAT reclaimed %" PRIu64 "\r\n", cache->reclaimed);
+    c->outf("STAT expired_unfetched %" PRIu64 "\r\n", cache->expired_unfetched);
+    c->outf("STAT evicted_unfetched %" PRIu64 "\r\n", cache->evicted_unfetched);
+    c->outf("STAT crawler_reclaimed 0\r\n");
+    c->outf("STAT lrutail_reflocked 0\r\n");
+    c->outf("STAT listen_disabled_num 0\r\n");
+    c->out("END\r\n");
 }
 
 static void stats_items(Conn *c, Cache *cache) {
@@ -1159,21 +1168,21 @@ static void stats_items(Conn *c, Cache *cache) {
         int id = i + 1;
         int64_t age = 0;
         if (s->lru_tail) age = now - s->lru_tail->lru_time;
-        conn_outf(c, "STAT items:%d:number %" PRIu64 "\r\n", id, s->count);
-        conn_outf(c, "STAT items:%d:number_hot 0\r\n", id);
-        conn_outf(c, "STAT items:%d:number_warm 0\r\n", id);
-        conn_outf(c, "STAT items:%d:number_cold %" PRIu64 "\r\n", id, s->count);
-        conn_outf(c, "STAT items:%d:age %" PRId64 "\r\n", id, age);
-        conn_outf(c, "STAT items:%d:evicted %" PRIu64 "\r\n", id, s->evictions);
-        conn_outf(c, "STAT items:%d:evicted_time 0\r\n", id);
-        conn_outf(c, "STAT items:%d:outofmemory 0\r\n", id);
-        conn_outf(c, "STAT items:%d:tailrepairs 0\r\n", id);
-        conn_outf(c, "STAT items:%d:reclaimed 0\r\n", id);
-        conn_outf(c, "STAT items:%d:expired_unfetched 0\r\n", id);
-        conn_outf(c, "STAT items:%d:evicted_unfetched 0\r\n", id);
-        conn_outf(c, "STAT items:%d:crawler_reclaimed 0\r\n", id);
+        c->outf("STAT items:%d:number %" PRIu64 "\r\n", id, s->count);
+        c->outf("STAT items:%d:number_hot 0\r\n", id);
+        c->outf("STAT items:%d:number_warm 0\r\n", id);
+        c->outf("STAT items:%d:number_cold %" PRIu64 "\r\n", id, s->count);
+        c->outf("STAT items:%d:age %" PRId64 "\r\n", id, age);
+        c->outf("STAT items:%d:evicted %" PRIu64 "\r\n", id, s->evictions);
+        c->outf("STAT items:%d:evicted_time 0\r\n", id);
+        c->outf("STAT items:%d:outofmemory 0\r\n", id);
+        c->outf("STAT items:%d:tailrepairs 0\r\n", id);
+        c->outf("STAT items:%d:reclaimed 0\r\n", id);
+        c->outf("STAT items:%d:expired_unfetched 0\r\n", id);
+        c->outf("STAT items:%d:evicted_unfetched 0\r\n", id);
+        c->outf("STAT items:%d:crawler_reclaimed 0\r\n", id);
     }
-    conn_out(c, "END\r\n");
+    c->out("END\r\n");
 }
 
 static void stats_slabs(Conn *c, Cache *cache) {
@@ -1183,26 +1192,26 @@ static void stats_slabs(Conn *c, Cache *cache) {
         if (s->pages == 0) continue;
         active++;
         int id = i + 1;
-        conn_outf(c, "STAT %d:chunk_size %u\r\n", id, s->chunk_size);
-        conn_outf(c, "STAT %d:chunks_per_page %u\r\n", id, s->chunks_per_page);
-        conn_outf(c, "STAT %d:total_pages %u\r\n", id, s->pages);
-        conn_outf(c, "STAT %d:total_chunks %" PRIu64 "\r\n", id, s->total_chunks);
-        conn_outf(c, "STAT %d:used_chunks %" PRIu64 "\r\n", id, s->used_chunks);
-        conn_outf(c, "STAT %d:free_chunks %" PRIu64 "\r\n", id, s->total_chunks - s->used_chunks);
-        conn_outf(c, "STAT %d:free_chunks_end %" PRIu64 "\r\n", id, s->chunks_per_page - (s->used_chunks % s->chunks_per_page));
-        conn_outf(c, "STAT %d:mem_requested %" PRIu64 "\r\n", id, s->mem_requested);
-        conn_outf(c, "STAT %d:get_hits %" PRIu64 "\r\n", id, s->get_hits);
-        conn_outf(c, "STAT %d:cmd_set %" PRIu64 "\r\n", id, s->cmd_set);
-        conn_outf(c, "STAT %d:delete_hits %" PRIu64 "\r\n", id, s->delete_hits);
-        conn_outf(c, "STAT %d:incr_hits %" PRIu64 "\r\n", id, s->incr_hits);
-        conn_outf(c, "STAT %d:decr_hits %" PRIu64 "\r\n", id, s->decr_hits);
-        conn_outf(c, "STAT %d:cas_hits %" PRIu64 "\r\n", id, s->cas_hits);
-        conn_outf(c, "STAT %d:cas_badval %" PRIu64 "\r\n", id, s->cas_badval);
-        conn_outf(c, "STAT %d:touch_hits %" PRIu64 "\r\n", id, s->touch_hits);
+        c->outf("STAT %d:chunk_size %u\r\n", id, s->chunk_size);
+        c->outf("STAT %d:chunks_per_page %u\r\n", id, s->chunks_per_page);
+        c->outf("STAT %d:total_pages %u\r\n", id, s->pages);
+        c->outf("STAT %d:total_chunks %" PRIu64 "\r\n", id, s->total_chunks);
+        c->outf("STAT %d:used_chunks %" PRIu64 "\r\n", id, s->used_chunks);
+        c->outf("STAT %d:free_chunks %" PRIu64 "\r\n", id, s->total_chunks - s->used_chunks);
+        c->outf("STAT %d:free_chunks_end %" PRIu64 "\r\n", id, s->chunks_per_page - (s->used_chunks % s->chunks_per_page));
+        c->outf("STAT %d:mem_requested %" PRIu64 "\r\n", id, s->mem_requested);
+        c->outf("STAT %d:get_hits %" PRIu64 "\r\n", id, s->get_hits);
+        c->outf("STAT %d:cmd_set %" PRIu64 "\r\n", id, s->cmd_set);
+        c->outf("STAT %d:delete_hits %" PRIu64 "\r\n", id, s->delete_hits);
+        c->outf("STAT %d:incr_hits %" PRIu64 "\r\n", id, s->incr_hits);
+        c->outf("STAT %d:decr_hits %" PRIu64 "\r\n", id, s->decr_hits);
+        c->outf("STAT %d:cas_hits %" PRIu64 "\r\n", id, s->cas_hits);
+        c->outf("STAT %d:cas_badval %" PRIu64 "\r\n", id, s->cas_badval);
+        c->outf("STAT %d:touch_hits %" PRIu64 "\r\n", id, s->touch_hits);
     }
-    conn_outf(c, "STAT active_slabs %d\r\n", active);
-    conn_outf(c, "STAT total_malloced %" PRIu64 "\r\n", cache->mem_malloced);
-    conn_out(c, "END\r\n");
+    c->outf("STAT active_slabs %d\r\n", active);
+    c->outf("STAT total_malloced %" PRIu64 "\r\n", cache->mem_malloced);
+    c->out("END\r\n");
 }
 
 static int sizecmp(const void *a, const void *b) {
@@ -1217,23 +1226,23 @@ static void stats_sizes(Conn *c, Cache *cache) {
     if (cache->nsizes > 1) qsort(cache->sizes, cache->nsizes, sizeof(SizeCount), sizecmp);
     for (size_t i = 0; i < cache->nsizes; i++) {
         if (cache->sizes[i].count == 0) continue;
-        conn_outf(c, "STAT %u %" PRIu64 "\r\n", cache->sizes[i].size, cache->sizes[i].count);
+        c->outf("STAT %u %" PRIu64 "\r\n", cache->sizes[i].size, cache->sizes[i].count);
     }
-    conn_out(c, "END\r\n");
+    c->out("END\r\n");
 }
 
 static void stats_settings(Conn *c, Cache *cache) {
-    conn_outf(c, "STAT maxbytes %" PRIu64 "\r\n", cache->max_bytes);
-    conn_outf(c, "STAT maxconns %u\r\n", g_max_conns);
-    conn_outf(c, "STAT tcpport %u\r\n", g_tcp_port);
-    conn_outf(c, "STAT max_item_size %zu\r\n", cache->max_item_size);
-    conn_outf(c, "STAT evictions %s\r\n", cache->use_eviction ? "on" : "off");
-    conn_outf(c, "STAT slab_factor %.4g\r\n", cache->factor);
-    conn_outf(c, "STAT slab_min_chunk %u\r\n", cache->min_chunk);
-    conn_outf(c, "STAT num_threads 1\r\n");
-    conn_outf(c, "STAT verbosity %d\r\n", g_verbose);
-    conn_outf(c, "STAT version %s\r\n", CMEMCACHED_VERSION);
-    conn_out(c, "END\r\n");
+    c->outf("STAT maxbytes %" PRIu64 "\r\n", cache->max_bytes);
+    c->outf("STAT maxconns %u\r\n", g_max_conns);
+    c->outf("STAT tcpport %u\r\n", g_tcp_port);
+    c->outf("STAT max_item_size %zu\r\n", cache->max_item_size);
+    c->outf("STAT evictions %s\r\n", cache->use_eviction ? "on" : "off");
+    c->outf("STAT slab_factor %.4g\r\n", cache->factor);
+    c->outf("STAT slab_min_chunk %u\r\n", cache->min_chunk);
+    c->outf("STAT num_threads 1\r\n");
+    c->outf("STAT verbosity %d\r\n", g_verbose);
+    c->outf("STAT version %s\r\n", CMEMCACHED_VERSION);
+    c->out("END\r\n");
 }
 
 static void stats_reset(Cache *cache) {
@@ -1261,14 +1270,14 @@ static void cmd_stats(Conn *c, Cache *cache, char *p) {
     }
     if (strcmp(sub, "reset") == 0) {
         stats_reset(cache);
-        conn_out(c, "RESET\r\n");
+        c->out("RESET\r\n");
         return;
     }
     if (strcmp(sub, "items") == 0) { stats_items(c, cache); return; }
     if (strcmp(sub, "slabs") == 0) { stats_slabs(c, cache); return; }
     if (strcmp(sub, "sizes") == 0) { stats_sizes(c, cache); return; }
     if (strcmp(sub, "settings") == 0) { stats_settings(c, cache); return; }
-    conn_out(c, "ERROR\r\n");
+    c->out("ERROR\r\n");
 }
 
 /* ================================================================== */
@@ -1279,7 +1288,7 @@ static void handle_command(Conn *c, Cache *cache, char *line) {
     char *p = line;
     CPLUS_NULLABLE char *cmd = next_tok(&p);
     if (!cmd || !*cmd) {
-        conn_out(c, "ERROR\r\n");
+        c->out("ERROR\r\n");
         return;
     }
     if (strcmp(cmd, "get") == 0) do_get(c, cache, p, 0, 0);
@@ -1298,10 +1307,10 @@ static void handle_command(Conn *c, Cache *cache, char *line) {
     else if (strcmp(cmd, "touch") == 0) cmd_touch(c, cache, p);
     else if (strcmp(cmd, "flush_all") == 0) cmd_flush_all(c, cache, p);
     else if (strcmp(cmd, "stats") == 0) cmd_stats(c, cache, p);
-    else if (strcmp(cmd, "version") == 0) conn_out(c, "VERSION " CMEMCACHED_VERSION "\r\n");
+    else if (strcmp(cmd, "version") == 0) c->out("VERSION " CMEMCACHED_VERSION "\r\n");
     else if (strcmp(cmd, "verbosity") == 0) cmd_verbosity(c, cache, p);
     else if (strcmp(cmd, "quit") == 0) c->finish = 1;
-    else conn_out(c, "ERROR\r\n");
+    else c->out("ERROR\r\n");
 }
 
 /* Consume as much of the input buffer as possible: command lines first, then
@@ -1326,7 +1335,7 @@ static void conn_process(Conn *c, Cache *cache) {
             c->in_pos += need;
             c->pending = 0;
             if (!crlf_ok) {
-                if (!c->pnoreply) conn_out(c, "CLIENT_ERROR bad data chunk\r\n");
+                if (!c->pnoreply) c->out("CLIENT_ERROR bad data chunk\r\n");
                 continue;
             }
             execute_store(c, cache, vp);
@@ -1337,7 +1346,7 @@ static void conn_process(Conn *c, Cache *cache) {
         CPLUS_NULLABLE char *nl = (char *)memchr(base, '\n', avail);
         if (!nl) {
             if (avail > MAX_LINE_LEN) {
-                conn_out(c, "CLIENT_ERROR line too long\r\n");
+                c->out("CLIENT_ERROR line too long\r\n");
                 c->finish = 1;
                 c->in_pos = c->in_len;
             }
@@ -1345,7 +1354,7 @@ static void conn_process(Conn *c, Cache *cache) {
         }
         size_t linelen = (size_t)(nl - base);
         if (linelen > MAX_LINE_LEN) {
-            conn_out(c, "CLIENT_ERROR line too long\r\n");
+            c->out("CLIENT_ERROR line too long\r\n");
             c->finish = 1;
             c->in_pos = c->in_len;
             break;
@@ -1356,7 +1365,7 @@ static void conn_process(Conn *c, Cache *cache) {
         if (g_verbose >= 2) fprintf(stderr, "cmemcached: fd=%d cmd: %s\n", c->fd, base);
         handle_command(c, cache, base);
     }
-    conn_input_compact(c);
+    c->input_compact();
 }
 
 /* ================================================================== */
@@ -1408,13 +1417,14 @@ static void st_contains(const char *name, const char *got, const char *needle) {
 }
 
 static CPLUS_NULLABLE Conn *conn_alloc(int fd) {
-    char *inbuf = (char *)malloc(INBUF_INIT);
+    char *inbuf = (char *)stdlib_alloc(INBUF_INIT);
     if (!inbuf) return NULL;
-    Conn *c = (Conn *)calloc(1, sizeof(Conn));
+    Conn *c = (Conn *)stdlib_alloc(sizeof(Conn));
     if (!c) {
-        free(inbuf);
+        stdlib_release(inbuf);
         return NULL;
     }
+    memset(c, 0, sizeof(Conn));
     c->fd = fd;
     c->in_cap = INBUF_INIT;
     c->in = inbuf;
@@ -1423,9 +1433,9 @@ static CPLUS_NULLABLE Conn *conn_alloc(int fd) {
 
 static void conn_free(Conn *c) {
     if (!c) return;
-    free(c->in);
-    free(c->out);
-    free(c);
+    if (c->in) stdlib_release(c->in);
+    if (c->out) stdlib_release(c->out);
+    stdlib_release(c);
 }
 
 static const char *st_send(Conn *c, Cache *cache, const char *data) {
@@ -1887,7 +1897,7 @@ static int run_server(Cache *cache, const char *host, int port) {
             short rev = fds[i + 1].revents;
             if ((rev & (POLLIN | POLLHUP | POLLERR)) && !c->finish) {
                 for (;;) {
-                    if (!conn_input_reserve(c, 4096)) {
+                    if (!c->input_reserve(4096)) {
                         c->closing = 1;
                         break;
                     }
@@ -1913,7 +1923,7 @@ static int run_server(Cache *cache, const char *host, int port) {
                 size_t avail_before = c->in_len - c->in_pos;
                 if (!c->finish) conn_process(c, cache);
                 if (c->closing) break;
-                conn_flush(c, cache);
+                c->flush(cache);
                 if (c->closing) break;
                 if (c->finish) {
                     if (c->out_pos >= c->out_len) c->closing = 1;

@@ -11,7 +11,7 @@ static char *normalize_path_url(const char *url) {
     return cg_abs_path(p);
 }
 
-static char *remote_url_get(struct Repo *r, const char *remote) {
+static char *remote_url_get(Repo *r, const char *remote) {
     char key[300];
     char *url = (char *)0;
     snprintf(key, sizeof(key), "remote.%s.url", remote);
@@ -20,20 +20,20 @@ static char *remote_url_get(struct Repo *r, const char *remote) {
     return (char *)0;
 }
 
-static int copy_tree_objects(struct Repo *dst, struct Repo *src, const struct Oid *tree, int *copied) {
-    struct Tree t;
+static int copy_tree_objects(Repo *dst, Repo *src, const Oid *tree, int *copied) {
+    Tree t;
     size_t i;
     if (obj_exists(dst, tree))
         return 0;
     {
         int type = CGIT_OBJ_NONE;
-        struct Buf raw;
+        Buf raw;
         int rc;
-        buf_init(&raw);
+        raw.init();
         rc = obj_read(src, tree, &type, &raw);
         if (rc == 0)
-            rc = obj_write(dst, type, raw.data, raw.len, (struct Oid *)tree);
-        buf_free(&raw);
+            rc = obj_write(dst, type, raw.data, raw.len, (Oid *)tree);
+        raw.drop();
         if (rc != 0)
             return -1;
         (*copied)++;
@@ -41,50 +41,50 @@ static int copy_tree_objects(struct Repo *dst, struct Repo *src, const struct Oi
     if (obj_read_tree(src, tree, &t) != 0)
         return -1;
     for (i = 0; i < t.count; i++) {
-        const struct TreeEnt *e = &t.ents[i];
-        if (tree_entry_is_dir(e)) {
+        const TreeEnt *e = &t.ents[i];
+        if (e->is_dir()) {
             if (copy_tree_objects(dst, src, &e->oid, copied) != 0) {
-                tree_free(&t);
+                t.drop();
                 return -1;
             }
         } else if ((e->mode & 0170000u) != 0160000u && !obj_exists(dst, &e->oid)) {
             int type = CGIT_OBJ_NONE;
-            struct Buf raw;
+            Buf raw;
             int rc;
-            buf_init(&raw);
+            raw.init();
             rc = obj_read(src, &e->oid, &type, &raw);
             if (rc == 0)
-                rc = obj_write(dst, type, raw.data, raw.len, (struct Oid *)&e->oid);
-            buf_free(&raw);
+                rc = obj_write(dst, type, raw.data, raw.len, (Oid *)&e->oid);
+            raw.drop();
             if (rc != 0) {
-                tree_free(&t);
+                t.drop();
                 return -1;
             }
             (*copied)++;
         }
     }
-    tree_free(&t);
+    t.drop();
     return 0;
 }
 
 /* Copies every object reachable from `tip` from src into dst. */
-static int copy_commit_closure(struct Repo *dst, struct Repo *src, const struct Oid *tip, int *copied) {
-    struct StrVec seen;
-    struct Oid *queue = (struct Oid *)cg_alloc(32768u * sizeof(struct Oid));
+static int copy_commit_closure(Repo *dst, Repo *src, const Oid *tip, int *copied) {
+    StrVec seen;
+    Oid *queue = (Oid *)cg_alloc(32768u * sizeof(Oid));
     size_t qn = 0u;
     size_t qi = 0u;
     int rc = 0;
-    sv_init(&seen);
+    seen.init();
     queue[qn++] = *tip;
     while (qi < qn && qn < 32768u && rc == 0) {
-        struct Oid cur = queue[qi++];
-        char *hx = oid_hex_dup(&cur);
-        struct Commit c;
-        if (sv_find(&seen, hx) >= 0) {
+        Oid cur = queue[qi++];
+        char *hx = cur.hex_dup();
+        Commit c;
+        if (seen.find(hx) >= 0) {
             cg_free(hx);
             continue;
         }
-        sv_push(&seen, hx);
+        seen.push(hx);
         cg_free(hx);
         if (obj_exists(dst, &cur))
             continue;
@@ -94,13 +94,13 @@ static int copy_commit_closure(struct Repo *dst, struct Repo *src, const struct 
         }
         {
             int type = CGIT_OBJ_NONE;
-            struct Buf raw;
-            buf_init(&raw);
+            Buf raw;
+            raw.init();
             if (obj_read(src, &cur, &type, &raw) == 0 && obj_write(dst, type, raw.data, raw.len, &cur) == 0)
                 (*copied)++;
             else
                 rc = -1;
-            buf_free(&raw);
+            raw.drop();
         }
         if (rc == 0)
             rc = copy_tree_objects(dst, src, &c.tree, copied);
@@ -109,37 +109,37 @@ static int copy_commit_closure(struct Repo *dst, struct Repo *src, const struct 
             for (k = 0; k < c.nparents && qn < 32768u; k++)
                 queue[qn++] = c.parents[k];
         }
-        commit_free(&c);
+        c.drop();
     }
     cg_free(queue);
-    sv_free(&seen);
+    seen.drop();
     return rc;
 }
 
-static int fetch_local(struct Repo *dst, const char *url, const char *remote_name, const char *only_branch) {
-    struct Repo src;
+static int fetch_local(Repo *dst, const char *url, const char *remote_name, const char *only_branch) {
+    Repo src;
     char *path = normalize_path_url(url);
-    struct StrVec heads;
-    struct StrVec tags;
+    StrVec heads;
+    StrVec tags;
     size_t i;
     int copied = 0;
     int rc = 0;
-    if (repo_open_at(&src, path, 1) != 0) {
+    if (src.open_at(path, 1) != 0) {
         fprintf(stderr, "fatal: '%s' does not appear to be a git repository\n", url);
         cg_free(path);
         return 128;
     }
-    sv_init(&heads);
-    sv_init(&tags);
+    heads.init();
+    tags.init();
     ref_list(&src, "refs/heads/", &heads);
     ref_list(&src, "refs/tags/", &tags);
     printf("From %s\n", url);
     for (i = 0; i < heads.count; i++) {
         const char *rn = heads.items[i];
         const char *shortn = rn + 11;
-        struct Oid tip;
+        Oid tip;
         char *tracking;
-        struct Oid old;
+        Oid old;
         int had_old;
         if (only_branch != (const char *)0 && !cg_streq(shortn, only_branch))
             continue;
@@ -147,7 +147,7 @@ static int fetch_local(struct Repo *dst, const char *url, const char *remote_nam
             continue;
         tracking = cg_fmt("refs/remotes/%s/%s", remote_name, shortn);
         had_old = ref_resolve_exact(dst, tracking, &old) == 0 ? 1 : 0;
-        if (had_old && oid_eq(&old, &tip)) {
+        if (had_old && old.eq(&tip)) {
             cg_free(tracking);
             continue;
         }
@@ -173,23 +173,23 @@ static int fetch_local(struct Repo *dst, const char *url, const char *remote_nam
     }
     for (i = 0; i < tags.count; i++) {
         const char *rn = tags.items[i];
-        struct Oid tip;
-        struct Oid peeled;
+        Oid tip;
+        Oid peeled;
         int type = CGIT_OBJ_NONE;
-        struct Oid existing;
+        Oid existing;
         if (ref_resolve_exact(&src, rn, &tip) != 0)
             continue;
         if (ref_resolve_exact(dst, rn, &existing) == 0)
             continue;
         /* copy tag object (if annotated) and its target closure */
         {
-            struct Buf raw;
+            Buf raw;
             int t = CGIT_OBJ_NONE;
-            buf_init(&raw);
+            raw.init();
             if (obj_read(&src, &tip, &t, &raw) == 0 && t == CGIT_OBJ_TAG) {
                 obj_write(dst, CGIT_OBJ_TAG, raw.data, raw.len, &tip);
             }
-            buf_free(&raw);
+            raw.drop();
         }
         if (obj_peel(&src, &tip, &type, &peeled) == 0 && type == CGIT_OBJ_COMMIT) {
             if (copy_commit_closure(dst, &src, &peeled, &copied) != 0)
@@ -198,50 +198,54 @@ static int fetch_local(struct Repo *dst, const char *url, const char *remote_nam
         ref_update(dst, rn, &tip, "fetch tag");
         printf(" * [new tag]         %s -> %s\n", rn + 10, rn + 10);
     }
-    sv_free(&heads);
-    sv_free(&tags);
-    repo_close(&src);
+    heads.drop();
+    tags.drop();
+    src.close();
     cg_free(path);
     return rc;
 }
 
-static int fetch_http(struct Repo *dst, const char *url, const char *remote_name, const char *only_branch,
-                      struct StrVec *updated_refs) {
-    struct HttpRefs hr;
-    struct Oid *wants = (struct Oid *)0;
+static int fetch_http(Repo *dst, const char *url, const char *remote_name, const char *only_branch,
+                      StrVec *updated_refs) {
+    HttpRefs hr;
+    Oid *wants = (Oid *)0;
     size_t nwants = 0u;
     size_t i;
     int rc = 0;
-    struct Buf pack;
-    buf_init(&pack);
-    if (http_discover(url, &hr) != 0)
+    Buf pack;
+    pack.init();
+    if (hr.discover(url) != 0)
         return 128;
     for (i = 0; i < hr.count; i++) {
         const char *rn = hr.names.items[i];
         char *tracking;
-        struct Oid old;
+        Oid old;
         if (!cg_startswith(rn, "refs/heads/"))
             continue;
         if (only_branch != (const char *)0 && !cg_streq(rn + 11, only_branch))
             continue;
         tracking = cg_fmt("refs/remotes/%s/%s", remote_name, rn + 11);
-        if (ref_resolve_exact(dst, tracking, &old) == 0 && oid_eq(&old, &hr.oids[i])) {
+        if (ref_resolve_exact(dst, tracking, &old) == 0 && old.eq(&hr.oids[i])) {
             cg_free(tracking);
             continue;
         }
         cg_free(tracking);
-        wants = (struct Oid *)cg_realloc(wants, (nwants + 1u) * sizeof(struct Oid));
-        wants[nwants++] = hr.oids[i];
+        {
+            Oid *grown = (Oid *)cg_realloc(wants, (nwants + 1u) * sizeof(Oid));
+            wants = grown;
+            grown[nwants] = hr.oids[i];
+        }
+        nwants += 1u;
     }
     if (nwants == 0u) {
         printf("Already up to date.\n");
-        http_refs_free(&hr);
+        hr.drop();
         return 0;
     }
     if (http_fetch_pack(url, wants, nwants, &pack) != 0) {
         cg_free(wants);
-        http_refs_free(&hr);
-        buf_free(&pack);
+        hr.drop();
+        pack.drop();
         return 128;
     }
     {
@@ -249,12 +253,12 @@ static int fetch_http(struct Repo *dst, const char *url, const char *remote_name
         if (pack_unpack(dst, pack.data, pack.len, &nobj) != 0) {
             fprintf(stderr, "fatal: failed to unpack objects from %s\n", url);
             cg_free(wants);
-            http_refs_free(&hr);
-            buf_free(&pack);
+            hr.drop();
+            pack.drop();
             return 128;
         }
     }
-    buf_free(&pack);
+    pack.drop();
     printf("From %s\n", url);
     for (i = 0; i < hr.count; i++) {
         const char *rn = hr.names.items[i];
@@ -262,9 +266,9 @@ static int fetch_http(struct Repo *dst, const char *url, const char *remote_name
             continue;
         if (cg_startswith(rn, "refs/heads/")) {
             char *tracking = cg_fmt("refs/remotes/%s/%s", remote_name, rn + 11);
-            struct Oid old;
+            Oid old;
             int had_old = ref_resolve_exact(dst, tracking, &old) == 0 ? 1 : 0;
-            if (had_old && oid_eq(&old, &hr.oids[i])) {
+            if (had_old && old.eq(&hr.oids[i])) {
                 cg_free(tracking);
                 continue;
             }
@@ -273,8 +277,8 @@ static int fetch_http(struct Repo *dst, const char *url, const char *remote_name
                 continue;
             }
             ref_update(dst, tracking, &hr.oids[i], "fetch");
-            if (updated_refs != (struct StrVec *)0)
-                sv_push(updated_refs, rn + 11);
+            if (updated_refs != (StrVec *)0)
+                updated_refs->push(rn + 11);
             {
                 char *sh = oid_short(&hr.oids[i]);
                 if (had_old) {
@@ -288,7 +292,7 @@ static int fetch_http(struct Repo *dst, const char *url, const char *remote_name
             }
             cg_free(tracking);
         } else if (cg_startswith(rn, "refs/tags/")) {
-            struct Oid existing;
+            Oid existing;
             if (ref_resolve_exact(dst, rn, &existing) == 0)
                 continue;
             ref_update(dst, rn, &hr.oids[i], "fetch tag");
@@ -296,25 +300,25 @@ static int fetch_http(struct Repo *dst, const char *url, const char *remote_name
         }
     }
     cg_free(wants);
-    http_refs_free(&hr);
+    hr.drop();
     return rc;
 }
 
 /* --------------------------------------------------------------- fetch --- */
 
 static int cmd_fetch(int argc, char **argv) {
-    struct Repo r;
+    Repo r;
     const char *remote = "origin";
     const char *branch = (const char *)0;
     int i;
     char *url;
     int rc;
-    if (repo_open(&r, 1) != 0)
+    if (r.open(1) != 0)
         return 128;
     for (i = 0; i < argc; i++) {
         if (argv[i][0] == '-' && argv[i][1] != '\0') {
             fprintf(stderr, "fatal: unknown option: %s\n", argv[i]);
-            repo_close(&r);
+            r.close();
             return 129;
         }
         if (cg_streq(argv[i], "origin")) {
@@ -330,34 +334,34 @@ static int cmd_fetch(int argc, char **argv) {
     url = remote_url_get(&r, remote);
     if (url == (char *)0) {
         fprintf(stderr, "fatal: '%s' does not appear to be a git repository\n", remote);
-        repo_close(&r);
+        r.close();
         return 128;
     }
     if (http_is_url(url))
-        rc = fetch_http(&r, url, remote, branch, (struct StrVec *)0);
+        rc = fetch_http(&r, url, remote, branch, (StrVec *)0);
     else
         rc = fetch_local(&r, url, remote, branch);
     cg_free(url);
-    repo_close(&r);
+    r.close();
     return rc;
 }
 
 /* ---------------------------------------------------------------- pull --- */
 
 static int cmd_pull(int argc, char **argv) {
-    struct Repo r;
+    Repo r;
     const char *remote = "origin";
     const char *branch = (const char *)0;
     int i;
     char *url;
     char *cur;
     int rc;
-    if (repo_open(&r, 1) != 0)
+    if (r.open(1) != 0)
         return 128;
     for (i = 0; i < argc; i++) {
         if (argv[i][0] == '-' && argv[i][1] != '\0') {
             fprintf(stderr, "fatal: unknown option: %s\n", argv[i]);
-            repo_close(&r);
+            r.close();
             return 129;
         }
         if (i == 0)
@@ -368,24 +372,24 @@ static int cmd_pull(int argc, char **argv) {
     cur = head_branch_short(&r);
     if (cur == (char *)0) {
         fprintf(stderr, "fatal: You are not currently on a branch.\n");
-        repo_close(&r);
+        r.close();
         return 128;
     }
     url = remote_url_get(&r, remote);
     if (url == (char *)0) {
         fprintf(stderr, "fatal: '%s' does not appear to be a git repository\n", remote);
         cg_free(cur);
-        repo_close(&r);
+        r.close();
         return 128;
     }
     if (http_is_url(url))
-        rc = fetch_http(&r, url, remote, branch != (const char *)0 ? branch : cur, (struct StrVec *)0);
+        rc = fetch_http(&r, url, remote, branch != (const char *)0 ? branch : cur, (StrVec *)0);
     else
         rc = fetch_local(&r, url, remote, branch != (const char *)0 ? branch : cur);
     if (rc == 0) {
         const char *want = branch != (const char *)0 ? branch : cur;
         char *tracking = cg_fmt("refs/remotes/%s/%s", remote, want);
-        struct Oid tip;
+        Oid tip;
         if (ref_resolve_exact(&r, tracking, &tip) == 0) {
             char *label = cg_fmt("%s/%s", remote, want);
             rc = do_merge(&r, label, &tip, (const char *)0);
@@ -398,23 +402,23 @@ static int cmd_pull(int argc, char **argv) {
     }
     cg_free(url);
     cg_free(cur);
-    repo_close(&r);
+    r.close();
     return rc;
 }
 
 /* ---------------------------------------------------------------- push --- */
 
-static int push_local(struct Repo *src, const char *url, const char *remote_name, const char *branch, int force) {
+static int push_local(Repo *src, const char *url, const char *remote_name, const char *branch, int force) {
     char *path = normalize_path_url(url);
-    struct Repo dst;
-    struct Oid tip;
-    struct Oid remote_tip;
+    Repo dst;
+    Oid tip;
+    Oid remote_tip;
     char *dstref;
     char *srcref;
     int has_remote;
     int copied = 0;
     int rc = 0;
-    if (repo_open_at(&dst, path, 1) != 0) {
+    if (dst.open_at(path, 1) != 0) {
         fprintf(stderr, "fatal: '%s' does not appear to be a git repository\n", url);
         cg_free(path);
         return 128;
@@ -424,17 +428,17 @@ static int push_local(struct Repo *src, const char *url, const char *remote_name
         fprintf(stderr, "error: src refspec %s does not match any\n", branch);
         cg_free(srcref);
         cg_free(path);
-        repo_close(&dst);
+        dst.close();
         return 1;
     }
     cg_free(srcref);
     dstref = cg_fmt("refs/heads/%s", branch);
     has_remote = ref_resolve_exact(&dst, dstref, &remote_tip) == 0 ? 1 : 0;
-    if (has_remote && oid_eq(&remote_tip, &tip)) {
+    if (has_remote && remote_tip.eq(&tip)) {
         printf("Everything up-to-date\n");
         cg_free(dstref);
         cg_free(path);
-        repo_close(&dst);
+        dst.close();
         return 0;
     }
     if (has_remote && !force && (!obj_exists(src, &remote_tip) || !is_ancestor_commit(src, &remote_tip, &tip))) {
@@ -443,7 +447,7 @@ static int push_local(struct Repo *src, const char *url, const char *remote_name
         fprintf(stderr, "hint: use --force to overwrite the remote branch.\n");
         cg_free(dstref);
         cg_free(path);
-        repo_close(&dst);
+        dst.close();
         return 1;
     }
     if (!dst.bare) {
@@ -453,7 +457,7 @@ static int push_local(struct Repo *src, const char *url, const char *remote_name
             cg_free(hd);
             cg_free(dstref);
             cg_free(path);
-            repo_close(&dst);
+            dst.close();
             return 1;
         }
         cg_free(hd);
@@ -483,12 +487,12 @@ static int push_local(struct Repo *src, const char *url, const char *remote_name
     }
     cg_free(dstref);
     cg_free(path);
-    repo_close(&dst);
+    dst.close();
     return rc;
 }
 
 static int cmd_push(int argc, char **argv) {
-    struct Repo r;
+    Repo r;
     const char *remote = "origin";
     const char *branch = (const char *)0;
     int force = 0;
@@ -496,7 +500,7 @@ static int cmd_push(int argc, char **argv) {
     char *url;
     char *cur = (char *)0;
     int rc;
-    if (repo_open(&r, 1) != 0)
+    if (r.open(1) != 0)
         return 128;
     for (i = 0; i < argc; i++) {
         if (cg_streq(argv[i], "-f") || cg_streq(argv[i], "--force")) {
@@ -505,7 +509,7 @@ static int cmd_push(int argc, char **argv) {
             continue;
         } else if (argv[i][0] == '-' && argv[i][1] != '\0') {
             fprintf(stderr, "fatal: unknown option: %s\n", argv[i]);
-            repo_close(&r);
+            r.close();
             return 129;
         } else if (i == 0 || (i == 1 && remote != (const char *)0 && cg_streq(argv[0], "origin"))) {
             if (i == 0)
@@ -520,7 +524,7 @@ static int cmd_push(int argc, char **argv) {
         cur = head_branch_short(&r);
         if (cur == (char *)0) {
             fprintf(stderr, "fatal: You are not currently on a branch.\n");
-            repo_close(&r);
+            r.close();
             return 128;
         }
         branch = cur;
@@ -529,7 +533,7 @@ static int cmd_push(int argc, char **argv) {
     if (url == (char *)0) {
         fprintf(stderr, "fatal: '%s' does not appear to be a git repository\n", remote);
         cg_free(cur);
-        repo_close(&r);
+        r.close();
         return 128;
     }
     if (http_is_url(url)) {
@@ -540,16 +544,16 @@ static int cmd_push(int argc, char **argv) {
     }
     cg_free(url);
     cg_free(cur);
-    repo_close(&r);
+    r.close();
     return rc;
 }
 
 /* --------------------------------------------------------------- clone --- */
 
-static int clone_finish_checkout(struct Repo *dst, const char *branch, const struct Oid *tip, int bare) {
+static int clone_finish_checkout(Repo *dst, const char *branch, const Oid *tip, int bare) {
     char section[300];
     char *mergeval;
-    struct Commit tc;
+    Commit tc;
     if (obj_read_commit(dst, tip, &tc) != 0)
         return 128;
     snprintf(section, sizeof(section), "branch \"%s\"", branch);
@@ -563,25 +567,25 @@ static int clone_finish_checkout(struct Repo *dst, const char *branch, const str
         cg_free(bref);
     }
     if (!bare) {
-        struct Index ix;
+        Index ix;
         index_from_tree(dst, &tc.tree, &ix);
         index_write(dst, &ix);
         worktree_checkout_index(dst, &ix);
-        index_free(&ix);
+        ix.drop();
     }
-    commit_free(&tc);
+    tc.drop();
     return 0;
 }
 
 static int clone_local(const char *url, const char *dir, const char *branch_opt, int bare) {
-    struct Repo src;
-    struct Repo dst;
+    Repo src;
+    Repo dst;
     char *path = normalize_path_url(url);
     char *branch = (char *)0;
-    struct Oid tip;
+    Oid tip;
     char *refpath;
     int rc = 0;
-    if (repo_open_at(&src, path, 1) != 0) {
+    if (src.open_at(path, 1) != 0) {
         fprintf(stderr, "fatal: repository '%s' does not exist\n", url);
         cg_free(path);
         return 128;
@@ -593,46 +597,46 @@ static int clone_local(const char *url, const char *dir, const char *branch_opt,
         if (hb != (char *)0)
             branch = hb;
         else {
-            struct StrVec heads;
-            sv_init(&heads);
+            StrVec heads;
+            heads.init();
             ref_list(&src, "refs/heads/", &heads);
             if (heads.count > 0u)
                 branch = cg_strdup(heads.items[0] + 11);
             else
                 branch = cg_strdup("main");
-            sv_free(&heads);
+            heads.drop();
         }
     }
     refpath = cg_fmt("refs/heads/%s", branch);
     if (ref_resolve_exact(&src, refpath, &tip) != 0) {
-        struct StrVec existing_heads;
-        sv_init(&existing_heads);
+        StrVec existing_heads;
+        existing_heads.init();
         ref_list(&src, "refs/heads/", &existing_heads);
         if (existing_heads.count == 0u && branch_opt == (const char *)0) {
             int rc_empty;
-            sv_free(&existing_heads);
+            existing_heads.drop();
             cg_free(refpath);
             printf("Cloning into '%s'...\n", dir);
             rc_empty = repo_create_at(dir, branch, bare);
-            if (rc_empty == 0 && repo_open_at(&dst, dir, 1) == 0) {
+            if (rc_empty == 0 && dst.open_at(dir, 1) == 0) {
                 conf_set(&dst, "remote \"origin\"", "url", url);
                 conf_set(&dst, "remote \"origin\"", "fetch", "+refs/heads/*:refs/remotes/origin/*");
                 fprintf(stderr, "warning: You appear to have cloned an empty repository.\n");
-                repo_close(&dst);
+                dst.close();
             } else {
                 rc_empty = 128;
             }
             cg_free(branch);
             cg_free(path);
-            repo_close(&src);
+            src.close();
             return rc_empty;
         }
-        sv_free(&existing_heads);
+        existing_heads.drop();
         fprintf(stderr, "fatal: Remote branch %s not found in upstream origin\n", branch ? branch : "");
         cg_free(refpath);
         cg_free(branch);
         cg_free(path);
-        repo_close(&src);
+        src.close();
         return 128;
     }
     cg_free(refpath);
@@ -640,28 +644,28 @@ static int clone_local(const char *url, const char *dir, const char *branch_opt,
     if (repo_create_at(dir, branch, bare) != 0) {
         cg_free(branch);
         cg_free(path);
-        repo_close(&src);
+        src.close();
         return 128;
     }
-    if (repo_open_at(&dst, dir, 1) != 0) {
+    if (dst.open_at(dir, 1) != 0) {
         cg_free(branch);
         cg_free(path);
-        repo_close(&src);
+        src.close();
         return 128;
     }
     conf_set(&dst, "remote \"origin\"", "url", url);
     conf_set(&dst, "remote \"origin\"", "fetch", "+refs/heads/*:refs/remotes/origin/*");
     {
-        struct StrVec heads;
-        struct StrVec tags;
+        StrVec heads;
+        StrVec tags;
         size_t i;
         int copied = 0;
-        sv_init(&heads);
-        sv_init(&tags);
+        heads.init();
+        tags.init();
         ref_list(&src, "refs/heads/", &heads);
         ref_list(&src, "refs/tags/", &tags);
         for (i = 0; i < heads.count; i++) {
-            struct Oid oid;
+            Oid oid;
             if (ref_resolve_exact(&src, heads.items[i], &oid) != 0)
                 continue;
             if (copy_commit_closure(&dst, &src, &oid, &copied) != 0) {
@@ -675,18 +679,18 @@ static int clone_local(const char *url, const char *dir, const char *branch_opt,
             }
         }
         for (i = 0; rc == 0 && i < tags.count; i++) {
-            struct Oid oid;
-            struct Oid peeled;
+            Oid oid;
+            Oid peeled;
             int type = CGIT_OBJ_NONE;
             if (ref_resolve_exact(&src, tags.items[i], &oid) != 0)
                 continue;
             {
                 int t = CGIT_OBJ_NONE;
-                struct Buf raw;
-                buf_init(&raw);
+                Buf raw;
+                raw.init();
                 if (obj_read(&src, &oid, &t, &raw) == 0 && t == CGIT_OBJ_TAG)
                     obj_write(&dst, CGIT_OBJ_TAG, raw.data, raw.len, &oid);
-                buf_free(&raw);
+                raw.drop();
             }
             if (obj_peel(&src, &oid, &type, &peeled) == 0 && type == CGIT_OBJ_COMMIT) {
                 if (copy_commit_closure(&dst, &src, &peeled, &copied) != 0) {
@@ -696,28 +700,28 @@ static int clone_local(const char *url, const char *dir, const char *branch_opt,
             }
             ref_update(&dst, tags.items[i], &oid, "clone");
         }
-        sv_free(&heads);
-        sv_free(&tags);
+        heads.drop();
+        tags.drop();
     }
     if (rc == 0)
         rc = clone_finish_checkout(&dst, branch, &tip, bare);
-    repo_close(&dst);
-    repo_close(&src);
+    dst.close();
+    src.close();
     cg_free(branch);
     cg_free(path);
     return rc;
 }
 
 static int clone_http(const char *url, const char *dir, const char *branch_opt, int bare) {
-    struct HttpRefs hr;
+    HttpRefs hr;
     char *branch = (char *)0;
-    struct Oid tip;
+    Oid tip;
     int found = 0;
     size_t i;
-    struct Repo dst;
+    Repo dst;
     int rc = 0;
-    struct Buf pack;
-    if (http_discover(url, &hr) != 0)
+    Buf pack;
+    if (hr.discover(url) != 0)
         return 128;
     if (branch_opt != (const char *)0) {
         branch = cg_strdup(branch_opt);
@@ -747,23 +751,23 @@ static int clone_http(const char *url, const char *dir, const char *branch_opt, 
     if (!found) {
         fprintf(stderr, "fatal: Remote branch %s not found in upstream origin\n", branch ? branch : "");
         cg_free(branch);
-        http_refs_free(&hr);
+        hr.drop();
         return 128;
     }
     printf("Cloning into '%s'...\n", dir);
     if (repo_create_at(dir, branch, bare) != 0) {
         cg_free(branch);
-        http_refs_free(&hr);
+        hr.drop();
         return 128;
     }
-    if (repo_open_at(&dst, dir, 1) != 0) {
+    if (dst.open_at(dir, 1) != 0) {
         cg_free(branch);
-        http_refs_free(&hr);
+        hr.drop();
         return 128;
     }
     conf_set(&dst, "remote \"origin\"", "url", url);
     conf_set(&dst, "remote \"origin\"", "fetch", "+refs/heads/*:refs/remotes/origin/*");
-    buf_init(&pack);
+    pack.init();
     if (http_fetch_pack(url, &tip, 1u, &pack) != 0) {
         rc = 128;
     } else {
@@ -773,7 +777,7 @@ static int clone_http(const char *url, const char *dir, const char *branch_opt, 
             rc = 128;
         }
     }
-    buf_free(&pack);
+    pack.drop();
     if (rc == 0) {
         for (i = 0; i < hr.count; i++) {
             const char *rn = hr.names.items[i];
@@ -789,9 +793,9 @@ static int clone_http(const char *url, const char *dir, const char *branch_opt, 
         }
         rc = clone_finish_checkout(&dst, branch, &tip, bare);
     }
-    repo_close(&dst);
+    dst.close();
     cg_free(branch);
-    http_refs_free(&hr);
+    hr.drop();
     return rc;
 }
 

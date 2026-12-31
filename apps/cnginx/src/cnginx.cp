@@ -241,7 +241,8 @@ typedef struct FileStream {
     long long end;
 } FileStream;
 
-typedef struct Conn {
+class Conn {
+public:
     int fd;
     SSL *ssl;
     int is_tls;
@@ -272,7 +273,11 @@ typedef struct Conn {
     int log_pending;
     int has_range;
     int is_head;
-} Conn;
+
+    int out_append(const void *data, size_t n);
+    int out_puts(const char *s);
+    int out_printf(const char *fmt, ...);
+};
 
 /* global config + stats */
 static Config g_cfg;
@@ -429,33 +434,33 @@ static int buf_reserve(char **buf, size_t *cap, size_t need) {
     return 1;
 }
 
-static int out_append(Conn *c, const void *data, size_t n) {
+int Conn::out_append(const void *data, size_t n) {
     if (n == 0) return 1;
-    if (!buf_reserve(&c->out, &c->out_cap, c->out_len + n + 1)) return 0;
-    memcpy(c->out + c->out_len, data, n);
-    c->out_len += n;
-    c->out[c->out_len] = '\0';
+    if (!buf_reserve(&this->out, &this->out_cap, this->out_len + n + 1)) return 0;
+    memcpy(this->out + this->out_len, data, n);
+    this->out_len += n;
+    this->out[this->out_len] = '\0';
     return 1;
 }
 
-static int out_puts(Conn *c, const char *s) {
-    return out_append(c, s, strlen(s));
+int Conn::out_puts(const char *s) {
+    return this->out_append(s, strlen(s));
 }
 
-static int out_printf(Conn *c, const char *fmt, ...) {
+int Conn::out_printf(const char *fmt, ...) {
     char tmp[2048];
     va_list ap;
     va_start(ap, fmt);
     int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
     va_end(ap);
     if (n < 0) return 0;
-    if ((size_t)n < sizeof(tmp)) return out_append(c, tmp, (size_t)n);
+    if ((size_t)n < sizeof(tmp)) return this->out_append(tmp, (size_t)n);
     char *big = (char *)malloc((size_t)n + 1);
     if (!big) return 0;
     va_start(ap, fmt);
     vsnprintf(big, (size_t)n + 1, fmt, ap);
     va_end(ap);
-    int ok = out_append(c, big, (size_t)n);
+    int ok = this->out_append(big, (size_t)n);
     free(big);
     return ok;
 }
@@ -1617,17 +1622,17 @@ static const char *status_text(int code) {
 
 static void add_conn_headers(Conn *c, ServerCfg *srv, int keepalive) {
     if (keepalive) {
-        out_puts(c, "Connection: keep-alive\r\n");
-        out_printf(c, "Keep-Alive: timeout=%d\r\n", (int)(srv->keepalive_ms / 1000));
+        c->out_puts("Connection: keep-alive\r\n");
+        c->out_printf("Keep-Alive: timeout=%d\r\n", (int)(srv->keepalive_ms / 1000));
     } else {
-        out_puts(c, "Connection: close\r\n");
+        c->out_puts("Connection: close\r\n");
     }
 }
 
 static void apply_add_headers(Conn *c, Location *loc) {
     if (!loc) return;
     for (int i = 0; i < loc->n_add_headers; i++)
-        out_printf(c, "%s: %s\r\n", loc->add_headers[i].name, loc->add_headers[i].value);
+        c->out_printf("%s: %s\r\n", loc->add_headers[i].name, loc->add_headers[i].value);
 }
 
 
@@ -1640,16 +1645,16 @@ static void send_error(Conn *c, ServerCfg *srv, Location *loc, int status, int k
                      status, reason, status, reason, SERVER_TOKEN);
     char date[64];
     http_date_now(date, sizeof(date));
-    out_printf(c, "HTTP/1.1 %d %s\r\n", status, reason);
-    out_printf(c, "Server: %s\r\n", SERVER_TOKEN);
-    out_printf(c, "Date: %s\r\n", date);
-    out_printf(c, "Content-Type: text/html\r\n");
-    out_printf(c, "Content-Length: %d\r\n", n);
-    if (status == 405) out_puts(c, "Allow: GET, HEAD\r\n");
+    c->out_printf("HTTP/1.1 %d %s\r\n", status, reason);
+    c->out_printf("Server: %s\r\n", SERVER_TOKEN);
+    c->out_printf("Date: %s\r\n", date);
+    c->out_printf("Content-Type: text/html\r\n");
+    c->out_printf("Content-Length: %d\r\n", n);
+    if (status == 405) c->out_puts("Allow: GET, HEAD\r\n");
     add_conn_headers(c, srv, keepalive);
     if (loc) apply_add_headers(c, loc);
-    out_puts(c, "\r\n");
-    if (!c->is_head) out_append(c, body, (size_t)n);
+    c->out_puts("\r\n");
+    if (!c->is_head) c->out_append(body, (size_t)n);
     c->pending_gz_len = (size_t)n;
     if (status >= 400 && status < 500) __sync_fetch_and_add(&g_stat_errors_4xx, 1);
     if (status >= 500) __sync_fetch_and_add(&g_stat_errors_5xx, 1);
@@ -1918,16 +1923,16 @@ static void send_body_response(Conn *c, ServerCfg *srv, Location *loc, int statu
                                int keepalive, const char *extra_hdrs) {
     char date[64];
     http_date_now(date, sizeof(date));
-    out_printf(c, "HTTP/1.1 %d %s\r\n", status, status_text(status));
-    out_printf(c, "Server: %s\r\n", SERVER_TOKEN);
-    out_printf(c, "Date: %s\r\n", date);
-    out_printf(c, "Content-Type: %s\r\n", ctype);
-    out_printf(c, "Content-Length: %zu\r\n", blen);
-    if (extra_hdrs && extra_hdrs[0]) out_puts(c, extra_hdrs);
+    c->out_printf("HTTP/1.1 %d %s\r\n", status, status_text(status));
+    c->out_printf("Server: %s\r\n", SERVER_TOKEN);
+    c->out_printf("Date: %s\r\n", date);
+    c->out_printf("Content-Type: %s\r\n", ctype);
+    c->out_printf("Content-Length: %zu\r\n", blen);
+    if (extra_hdrs && extra_hdrs[0]) c->out_puts(extra_hdrs);
     add_conn_headers(c, srv, keepalive);
     apply_add_headers(c, loc);
-    out_puts(c, "\r\n");
-    if (!c->is_head) out_append(c, body, blen);
+    c->out_puts("\r\n");
+    if (!c->is_head) c->out_append(body, blen);
     c->status_sent = status;
     c->body_bytes_sent = (long long)blen;
     if (status >= 400 && status < 500) __sync_fetch_and_add(&g_stat_errors_4xx, 1);
@@ -1959,14 +1964,14 @@ static int serve_file_headers_and_body(Conn *c, ServerCfg *srv, Location *loc, R
     if (not_modified) {
         char date[64];
         http_date_now(date, sizeof(date));
-        out_printf(c, "HTTP/1.1 304 Not Modified\r\n");
-        out_printf(c, "Server: %s\r\n", SERVER_TOKEN);
-        out_printf(c, "Date: %s\r\n", date);
-        out_printf(c, "ETag: %s\r\n", etag);
-        out_printf(c, "Last-Modified: %s\r\n", lmod);
+        c->out_printf("HTTP/1.1 304 Not Modified\r\n");
+        c->out_printf("Server: %s\r\n", SERVER_TOKEN);
+        c->out_printf("Date: %s\r\n", date);
+        c->out_printf("ETag: %s\r\n", etag);
+        c->out_printf("Last-Modified: %s\r\n", lmod);
         add_conn_headers(c, srv, keepalive);
         apply_add_headers(c, loc);
-        out_puts(c, "\r\n");
+        c->out_puts("\r\n");
         close(fd);
         c->status_sent = 304;
         c->body_bytes_sent = 0;
@@ -2003,19 +2008,19 @@ static int serve_file_headers_and_body(Conn *c, ServerCfg *srv, Location *loc, R
         if (gzip_compress(raw, (size_t)size, srv->gzip_level, &gz, &gzn)) {
             char date[64];
             http_date_now(date, sizeof(date));
-            out_printf(c, "HTTP/1.1 200 OK\r\n");
-            out_printf(c, "Server: %s\r\n", SERVER_TOKEN);
-            out_printf(c, "Date: %s\r\n", date);
-            out_printf(c, "Content-Type: %s\r\n", ctype);
-            out_printf(c, "Content-Length: %zu\r\n", gzn);
-            out_puts(c, "Content-Encoding: gzip\r\n");
-            out_puts(c, "Vary: Accept-Encoding\r\n");
-            out_printf(c, "Last-Modified: %s\r\n", lmod);
-            out_puts(c, "Accept-Ranges: bytes\r\n");
+            c->out_printf("HTTP/1.1 200 OK\r\n");
+            c->out_printf("Server: %s\r\n", SERVER_TOKEN);
+            c->out_printf("Date: %s\r\n", date);
+            c->out_printf("Content-Type: %s\r\n", ctype);
+            c->out_printf("Content-Length: %zu\r\n", gzn);
+            c->out_puts("Content-Encoding: gzip\r\n");
+            c->out_puts("Vary: Accept-Encoding\r\n");
+            c->out_printf("Last-Modified: %s\r\n", lmod);
+            c->out_puts("Accept-Ranges: bytes\r\n");
             add_conn_headers(c, srv, keepalive);
             apply_add_headers(c, loc);
-            out_puts(c, "\r\n");
-            if (!c->is_head) out_append(c, gz, gzn);
+            c->out_puts("\r\n");
+            if (!c->is_head) c->out_append(gz, gzn);
             c->status_sent = 200;
             c->body_bytes_sent = (long long)gzn;
             __sync_fetch_and_add(&g_stat_gzip, 1);
@@ -2034,25 +2039,25 @@ static int serve_file_headers_and_body(Conn *c, ServerCfg *srv, Location *loc, R
     if (has_range) {
         char cr[128];
         snprintf(cr, sizeof(cr), "Content-Range: bytes %lld-%lld/%lld\r\n", rstart, rend, size);
-        out_printf(c, "HTTP/1.1 206 Partial Content\r\n");
-        out_printf(c, "Server: %s\r\n", SERVER_TOKEN);
-        out_printf(c, "Date: %s\r\n", date);
-        out_printf(c, "Content-Type: %s\r\n", ctype);
-        out_printf(c, "Content-Length: %lld\r\n", clen);
-        out_puts(c, cr);
+        c->out_printf("HTTP/1.1 206 Partial Content\r\n");
+        c->out_printf("Server: %s\r\n", SERVER_TOKEN);
+        c->out_printf("Date: %s\r\n", date);
+        c->out_printf("Content-Type: %s\r\n", ctype);
+        c->out_printf("Content-Length: %lld\r\n", clen);
+        c->out_puts(cr);
     } else {
-        out_printf(c, "HTTP/1.1 200 OK\r\n");
-        out_printf(c, "Server: %s\r\n", SERVER_TOKEN);
-        out_printf(c, "Date: %s\r\n", date);
-        out_printf(c, "Content-Type: %s\r\n", ctype);
-        out_printf(c, "Content-Length: %lld\r\n", clen);
+        c->out_printf("HTTP/1.1 200 OK\r\n");
+        c->out_printf("Server: %s\r\n", SERVER_TOKEN);
+        c->out_printf("Date: %s\r\n", date);
+        c->out_printf("Content-Type: %s\r\n", ctype);
+        c->out_printf("Content-Length: %lld\r\n", clen);
     }
-    out_printf(c, "Last-Modified: %s\r\n", lmod);
-    out_printf(c, "ETag: %s\r\n", etag);
-    out_puts(c, "Accept-Ranges: bytes\r\n");
+    c->out_printf("Last-Modified: %s\r\n", lmod);
+    c->out_printf("ETag: %s\r\n", etag);
+    c->out_puts("Accept-Ranges: bytes\r\n");
     add_conn_headers(c, srv, keepalive);
     apply_add_headers(c, loc);
-    out_puts(c, "\r\n");
+    c->out_puts("\r\n");
     c->status_sent = has_range ? 206 : 200;
     c->body_bytes_sent = clen;
     log_access(c, srv, has_range ? 206 : 200, clen);
@@ -2222,37 +2227,43 @@ static void handle_stub_status(Conn *c, ServerCfg *srv, Location *loc, Req *r, i
 /* reverse proxy                                                       */
 /* ------------------------------------------------------------------ */
 
-typedef struct Dbuf {
+class Dbuf {
+public:
     char *p;
     size_t len;
     size_t cap;
-} Dbuf;
 
-static int db_add(Dbuf *d, const void *data, size_t n) {
-    if (!buf_reserve(&d->p, &d->cap, d->len + n + 1)) return 0;
-    memcpy(d->p + d->len, data, n);
-    d->len += n;
-    d->p[d->len] = '\0';
+    int add(const void *data, size_t n);
+    int puts(const char *s);
+    int printf(const char *fmt, ...);
+    void free(void);
+};
+
+int Dbuf::add(const void *data, size_t n) {
+    if (!buf_reserve(&this->p, &this->cap, this->len + n + 1)) return 0;
+    memcpy(this->p + this->len, data, n);
+    this->len += n;
+    this->p[this->len] = '\0';
     return 1;
 }
 
-static int db_puts(Dbuf *d, const char *s) { return db_add(d, s, strlen(s)); }
+int Dbuf::puts(const char *s) { return this->add(s, strlen(s)); }
 
-static int db_printf(Dbuf *d, const char *fmt, ...) {
+int Dbuf::printf(const char *fmt, ...) {
     char tmp[2048];
     va_list ap;
     va_start(ap, fmt);
     int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
     va_end(ap);
     if (n < 0) return 0;
-    return db_add(d, tmp, (size_t)n < sizeof(tmp) ? (size_t)n : sizeof(tmp) - 1);
+    return this->add(tmp, (size_t)n < sizeof(tmp) ? (size_t)n : sizeof(tmp) - 1);
 }
 
-static void db_free(Dbuf *d) {
-    free(d->p);
-    d->p = nullptr;
-    d->len = 0;
-    d->cap = 0;
+void Dbuf::free(void) {
+    free(this->p);
+    this->p = nullptr;
+    this->len = 0;
+    this->cap = 0;
 }
 
 /* strip the port from "ip:port" peer strings */
@@ -2382,15 +2393,15 @@ static void proxy_build_request(Conn *c, ServerCfg *srv, Location *loc, Req *r,
         target[tl] = '?';
         snprintf(target + tl + 1, sizeof(target) - tl - 1, "%s", r->query);
     }
-    db_printf(req, "%s %s HTTP/1.1\r\n", r->method, target);
+    req->printf("%s %s HTTP/1.1\r\n", r->method, target);
 
     /* Host header */
     const char *host_override = nullptr;
     for (int i = 0; i < loc->n_pset_headers; i++)
         if (ci_eq(loc->pset_headers[i].name, "Host")) host_override = loc->pset_headers[i].value;
-    if (host_override) db_printf(req, "Host: %s\r\n", host_override);
-    else if (uport == 80) db_printf(req, "Host: %s\r\n", uhost);
-    else db_printf(req, "Host: %s:%d\r\n", uhost, uport);
+    if (host_override) req->printf("Host: %s\r\n", host_override);
+    else if (uport == 80) req->printf("Host: %s\r\n", uhost);
+    else req->printf("Host: %s:%d\r\n", uhost, uport);
 
     int sent_xff = 0;
     for (int i = 0; i < r->n_headers; i++) {
@@ -2405,11 +2416,11 @@ static void proxy_build_request(Conn *c, ServerCfg *srv, Location *loc, Req *r,
             if (ci_eq(loc->pset_headers[j].name, h->name)) overridden = 1;
         if (overridden) continue;
         if (ci_eq(h->name, "X-Forwarded-For")) {
-            db_printf(req, "X-Forwarded-For: %s, %s\r\n", h->value, c->peer);
+            req->printf("X-Forwarded-For: %s, %s\r\n", h->value, c->peer);
             sent_xff = 1;
             continue;
         }
-        db_printf(req, "%s: %s\r\n", h->name, h->value);
+        req->printf("%s: %s\r\n", h->name, h->value);
     }
     int has_xff_override = 0, has_xrp_override = 0, has_xfp_override = 0, has_xfh_override = 0;
     for (int j = 0; j < loc->n_pset_headers; j++) {
@@ -2419,19 +2430,19 @@ static void proxy_build_request(Conn *c, ServerCfg *srv, Location *loc, Req *r,
         if (ci_eq(h->name, "X-Forwarded-Proto")) has_xfp_override = 1;
         if (ci_eq(h->name, "X-Forwarded-Host")) has_xfh_override = 1;
     }
-    if (!sent_xff && !has_xff_override) db_printf(req, "X-Forwarded-For: %s\r\n", c->peer);
-    if (!has_xrp_override) db_printf(req, "X-Real-IP: %s\r\n", c->peer);
-    if (!has_xfp_override) db_printf(req, "X-Forwarded-Proto: %s\r\n", c->is_tls ? "https" : "http");
-    if (!has_xfh_override && r->host[0]) db_printf(req, "X-Forwarded-Host: %s\r\n", r->host);
+    if (!sent_xff && !has_xff_override) req->printf("X-Forwarded-For: %s\r\n", c->peer);
+    if (!has_xrp_override) req->printf("X-Real-IP: %s\r\n", c->peer);
+    if (!has_xfp_override) req->printf("X-Forwarded-Proto: %s\r\n", c->is_tls ? "https" : "http");
+    if (!has_xfh_override && r->host[0]) req->printf("X-Forwarded-Host: %s\r\n", r->host);
     for (int j = 0; j < loc->n_pset_headers; j++) {
         AddHeader *h = &loc->pset_headers[j];
         if (ci_eq(h->name, "Host")) continue;
-        db_printf(req, "%s: %s\r\n", h->name, h->value);
+        req->printf("%s: %s\r\n", h->name, h->value);
     }
     if (r->has_content_length || r->chunked || r->body_len > 0)
-        db_printf(req, "Content-Length: %zu\r\n", r->body_len);
-    db_puts(req, "Connection: close\r\n\r\n");
-    if (r->body_len > 0 && r->body) db_add(req, r->body, r->body_len);
+        req->printf("Content-Length: %zu\r\n", r->body_len);
+    req->puts("Connection: close\r\n\r\n");
+    if (r->body_len > 0 && r->body) req->add(r->body, r->body_len);
 }
 
 /* perform one upstream exchange; returns HTTP status (0 on failure), fills resp/body */
@@ -2456,7 +2467,7 @@ static int proxy_exchange(const char *uhost, int uport, Dbuf *req, long long con
             close(fd);
             return 0;
         }
-        if (!db_add(resp, tmp, (size_t)r)) { close(fd); return 0; }
+        if (!resp->add(tmp, (size_t)r)) { close(fd); return 0; }
         int found = 0;
         for (size_t i = 0; i + 3 < resp->len; i++) {
             if (resp->p[i] == '\r' && resp->p[i + 1] == '\n' && resp->p[i + 2] == '\r' && resp->p[i + 3] == '\n') {
@@ -2511,7 +2522,7 @@ static int proxy_exchange(const char *uhost, int uport, Dbuf *req, long long con
             while (*val == ' ' || *val == '\t') val++;
             if (ci_eq(hp, "Content-Length")) clen = atoll(val);
             else if (ci_eq(hp, "Transfer-Encoding") && ci_starts(val, "chunked")) chunked = 1;
-            db_printf(&hdrs, "%s: %s\r\n", hp, val);
+            hdrs.printf("%s: %s\r\n", hp, val);
         }
         hp = next + 2;
     }
@@ -2523,47 +2534,47 @@ static int proxy_exchange(const char *uhost, int uport, Dbuf *req, long long con
             size_t consumed = 0;
             int dr = dechunk(resp->p, resp->len, hend, &tmp_req, &consumed, 512LL * 1024 * 1024);
             if (dr == 1) {
-                if (tmp_req.body_len > 0 && tmp_req.body) db_add(body, tmp_req.body, tmp_req.body_len);
+                if (tmp_req.body_len > 0 && tmp_req.body) body->add(tmp_req.body, tmp_req.body_len);
                 free(tmp_req.body);
                 break;
             }
             free(tmp_req.body);
-            if (dr < 0) { db_free(&hdrs); close(fd); return 0; }
+            if (dr < 0) { hdrs.free(); close(fd); return 0; }
         } else if (clen >= 0) {
             if ((long long)resp->len >= (long long)hend + clen) {
-                if (clen > 0) db_add(body, resp->p + hend, (size_t)clen);
+                if (clen > 0) body->add(resp->p + hend, (size_t)clen);
                 break;
             }
         } else {
             /* read until EOF */
             if (resp->len > hend) {
-                db_add(body, resp->p + hend, resp->len - hend);
+                body->add(resp->p + hend, resp->len - hend);
                 resp->len = hend;
                 resp->p[hend] = '\0';
             }
             ssize_t r = sock_recv_to(fd, tmp, sizeof(tmp), read_ms);
-            if (r > 0) { db_add(body, tmp, (size_t)r); continue; }
+            if (r > 0) { body->add(tmp, (size_t)r); continue; }
             if (r == 0) break;
             if (timed_out) *timed_out = 1;
-            db_free(&hdrs);
+            hdrs.free();
             close(fd);
             return 0;
         }
         ssize_t r = sock_recv_to(fd, tmp, sizeof(tmp), read_ms);
         if (r <= 0) {
             if (timed_out) *timed_out = 1;
-            db_free(&hdrs);
+            hdrs.free();
             close(fd);
             return 0;
         }
-        db_add(resp, tmp, (size_t)r);
+        resp->add(tmp, (size_t)r);
     }
     close(fd);
     /* stash header block in resp (reusing it) */
     resp->len = 0;
     if (resp->p) resp->p[0] = '\0';
-    if (hdrs.len > 0) db_add(resp, hdrs.p, hdrs.len);
-    db_free(&hdrs);
+    if (hdrs.len > 0) resp->add(hdrs.p, hdrs.len);
+    hdrs.free();
     *status_out = status;
     return status;
 }
@@ -2579,7 +2590,9 @@ static void handle_proxy(Conn *c, ServerCfg *srv, Location *loc, Req *r, int kee
     if (max_attempts < 1) max_attempts = 1;
     if (max_attempts > 3) max_attempts = 3;
     unsigned long long rr_base = __sync_fetch_and_add(&g_stat_upstream_rr[0], 1);
-    Dbuf resp, body, hdrs;
+    Dbuf resp;
+    Dbuf body;
+    Dbuf hdrs;
     memset(&resp, 0, sizeof(resp));
     memset(&body, 0, sizeof(body));
     memset(&hdrs, 0, sizeof(hdrs));
@@ -2618,9 +2631,9 @@ static void handle_proxy(Conn *c, ServerCfg *srv, Location *loc, Req *r, int kee
             char upstream_reason[128];
             snprintf(upstream_reason, sizeof(upstream_reason), "%s", reason);
             if (!upstream_reason[0]) snprintf(upstream_reason, sizeof(upstream_reason), "%s", status_text(status));
-            out_printf(c, "HTTP/1.1 %d %s\r\n", status, upstream_reason);
-            out_printf(c, "Server: %s\r\n", SERVER_TOKEN);
-            out_printf(c, "Date: %s\r\n", date);
+            c->out_printf("HTTP/1.1 %d %s\r\n", status, upstream_reason);
+            c->out_printf("Server: %s\r\n", SERVER_TOKEN);
+            c->out_printf("Date: %s\r\n", date);
             /* forward upstream headers minus hop-by-hop and framing */
             char *hp = resp.p;
             while (hp && *hp) {
@@ -2634,30 +2647,30 @@ static void handle_proxy(Conn *c, ServerCfg *srv, Location *loc, Req *r, int kee
                         !ci_eq(hp, "Connection") && !ci_eq(hp, "Keep-Alive") &&
                         !ci_eq(hp, "Server") && !ci_eq(hp, "Date") && !ci_eq(hp, "Trailer") &&
                         !ci_eq(hp, "Upgrade")) {
-                        out_printf(c, "%s:%s\r\n", hp, colon + 1);
+                        c->out_printf("%s:%s\r\n", hp, colon + 1);
                     }
                 }
                 hp = nl + 2;
             }
-            out_printf(c, "Content-Length: %zu\r\n", body.len);
+            c->out_printf("Content-Length: %zu\r\n", body.len);
             add_conn_headers(c, srv, keepalive);
             apply_add_headers(c, loc);
-            out_puts(c, "\r\n");
-            if (!c->is_head && body.len > 0) out_append(c, body.p, body.len);
+            c->out_puts("\r\n");
+            if (!c->is_head && body.len > 0) c->out_append(body.p, body.len);
             c->status_sent = status;
             c->body_bytes_sent = (long long)body.len;
             if (status >= 400 && status < 500) __sync_fetch_and_add(&g_stat_errors_4xx, 1);
             if (status >= 500) __sync_fetch_and_add(&g_stat_errors_5xx, 1);
             log_access(c, srv, status, (long long)body.len);
-            db_free(&req);
+            req.free();
             break;
         }
         fail_status = timed_out ? 504 : 502;
-        db_free(&req);
+        req.free();
     }
-    db_free(&resp);
-    db_free(&body);
-    db_free(&hdrs);
+    resp.free();
+    body.free();
+    hdrs.free();
     if (status == 0) send_error(c, srv, loc, fail_status, keepalive);
 }
 

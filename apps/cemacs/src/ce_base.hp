@@ -54,60 +54,60 @@ static char *xstrdup(const char *s) {
 }
 
 /* Growable byte string (always NUL-terminated once data is non-NULL). */
-typedef struct {
+class Str {
     char *data;
     size_t len;
     size_t cap;
-} Str;
 
-static void str_init(Str *s) {
-    s->data = NULL;
-    s->len = 0;
-    s->cap = 0;
-}
-
-static void str_free(Str *s) {
-    free(s->data);
-    s->data = NULL;
-    s->len = 0;
-    s->cap = 0;
-}
-
-static void str_reserve(Str *s, size_t need) {
-    if (s->cap > need) return;
-    size_t nc = s->cap ? s->cap : 32;
-    while (nc <= need) nc *= 2;
-    s->data = (char *)xrealloc(s->data, nc);
-    s->cap = nc;
-}
-
-static void str_addn(Str *s, const char *p, size_t n) {
-    str_reserve(s, s->len + n);
-    if (n) memcpy(s->data + s->len, p, n);
-    s->len += n;
-    s->data[s->len] = 0;
-}
-
-static void str_add(Str *s, const char *p) {
-    str_addn(s, p, strlen(p));
-}
-
-static void str_addc(Str *s, char c) {
-    str_addn(s, &c, 1);
-}
-
-static void str_addf(Str *s, const char *fmt, ...) {
-    char tmp[1024];
-    va_list ap;
-    va_start(ap, fmt);
-    int n = vsnprintf(tmp, sizeof tmp, fmt, ap);
-    va_end(ap);
-    if (n > 0) {
-        size_t k = (size_t)n;
-        if (k >= sizeof tmp) k = sizeof tmp - 1;
-        str_addn(s, tmp, k);
+    void init(void) {
+        this->data = NULL;
+        this->len = 0;
+        this->cap = 0;
     }
-}
+
+    void drop(void) {
+        free(this->data);
+        this->data = NULL;
+        this->len = 0;
+        this->cap = 0;
+    }
+
+    void reserve(size_t need) {
+        if (this->cap > need) return;
+        size_t nc = this->cap ? this->cap : 32;
+        while (nc <= need) nc *= 2;
+        this->data = (char *)xrealloc(this->data, nc);
+        this->cap = nc;
+    }
+
+    void addn(const char *p, size_t n) {
+        this->reserve(this->len + n);
+        if (n) memcpy(this->data + this->len, p, n);
+        this->len += n;
+        this->data[this->len] = 0;
+    }
+
+    void add(const char *p) {
+        this->addn(p, strlen(p));
+    }
+
+    void addc(char c) {
+        this->addn(&c, 1);
+    }
+
+    void addf(const char *fmt, ...) {
+        char tmp[1024];
+        va_list ap;
+        va_start(ap, fmt);
+        int n = vsnprintf(tmp, sizeof tmp, fmt, ap);
+        va_end(ap);
+        if (n > 0) {
+            size_t k = (size_t)n;
+            if (k >= sizeof tmp) k = sizeof tmp - 1;
+            this->addn(tmp, k);
+        }
+    }
+};
 
 /* Read a whole file into a freshly allocated buffer. 0 ok, -1 missing/unreadable, -2 directory. */
 static int file_read_all(const char *path, char **out, size_t *out_len, bool *is_dir) {
@@ -221,15 +221,15 @@ static void path_normalize(const char *in, char *out, size_t outsz) {
         tok = strtok_r(NULL, "/", &save);
     }
     Str s;
-    str_init(&s);
-    if (abs) str_addc(&s, '/');
+    s.init();
+    if (abs) s.addc('/');
     for (int i = 0; i < nparts; i++) {
-        if (i) str_addc(&s, '/');
-        str_add(&s, parts[i]);
+        if (i) s.addc('/');
+        s.add(parts[i]);
     }
-    if (s.len == 0) str_addc(&s, '.');
+    if (s.len == 0) s.addc('.');
     snprintf(out, outsz, "%s", s.data);
-    str_free(&s);
+    s.drop();
 }
 
 /* Split text into lines: the i-th element spans [starts[i], ends[i]). */
