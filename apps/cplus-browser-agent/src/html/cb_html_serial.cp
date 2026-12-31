@@ -82,7 +82,10 @@ static void esc_common(CbBuf *out, const char *s, size_t len, int attr, int xml)
             skip = 2;
         }
         if (rep) {
-            if (i > start) out->append(s + start, i - start);
+            if (i > start) {
+                size_t k;
+                for (k = start; k < i; k++) out->putc(s[k]);
+            }
             out->puts(rep);
             i += skip;
             start = i;
@@ -90,7 +93,10 @@ static void esc_common(CbBuf *out, const char *s, size_t len, int attr, int xml)
             i++;
         }
     }
-    if (start < len) out->append(s + start, len - start);
+    while (start < len) {
+        out->putc(s[start]);
+        start++;
+    }
 }
 
 void cb_html_escape_text(CbBuf *out, const char *s, size_t len) {
