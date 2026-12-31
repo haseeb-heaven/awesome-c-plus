@@ -4,15 +4,24 @@
  * Owner: src/extract/ — Wave 1, stream W1-8 (extract).
  * Inputs: CbDom, optional CbStyleTable (visibility/display affect text and
  * markdown), options. No layout, paint, JS or network needed.
+ *
+ * The extractor and its state records are classes with their methods inline
+ * in this header; the string/JSON/URL algorithms stay in the extract .cp
+ * units as helpers. Allocation helpers (cb_alloc/cb_free_mem) are used in
+ * header-resident methods because the C+ 0.4.0-alpha lowering does not
+ * instrument allocations outside .cp units.
  */
 #ifndef CB_EXTRACT_HP
 #define CB_EXTRACT_HP
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <math.h>
 #include "cb_base.hp"
 #include "cb_dom.hp"
 #include "cb_css.hp"
+#include "cb_html.hp"
 
 /* Sentinel selecting the whole document. */
 #define CB_EXTRACT_ALL CB_NODE_NONE
@@ -58,5 +67,3133 @@ uint32_t cb_extract_main_node(const CbDom *dom, const CbStyleTable *styles);
 /* Resolves `href` against `base_url` into `out` (cleared first); returns 0 on
  * success. Relative hrefs with no base are copied unchanged. */
 int cb_extract_resolve_url(const char *base_url, const char *href, CbBuf *out);
+
+/* ------------------------------------------------------------------ */
+/* Module-private types and helper algorithms                          */
+/* ------------------------------------------------------------------ */
+
+typedef struct CbxBase CbxBase;
+typedef struct CbxGrid CbxGrid;
+typedef struct CbxJson CbxJson;
+typedef struct CbxMetaLink CbxMetaLink;
+typedef struct CbxMetaPair CbxMetaPair;
+typedef struct MicroProp MicroProp;
+
+typedef enum CbxTag {
+    CBX_TAG_INLINE = 0,
+    CBX_TAG_BLOCK,
+    CBX_TAG_P,
+    CBX_TAG_HEADING,
+    CBX_TAG_HR,
+    CBX_TAG_BR,
+    CBX_TAG_PRE,
+    CBX_TAG_QUOTE,
+    CBX_TAG_OL,
+    CBX_TAG_UL,
+    CBX_TAG_LI,
+    CBX_TAG_DL,
+    CBX_TAG_DT,
+    CBX_TAG_DD,
+    CBX_TAG_FIGCAPTION,
+    CBX_TAG_A,
+    CBX_TAG_EM,
+    CBX_TAG_STRONG,
+    CBX_TAG_DEL,
+    CBX_TAG_CODE,
+    CBX_TAG_SUB,
+    CBX_TAG_SUP,
+    CBX_TAG_KBD,
+    CBX_TAG_Q,
+    CBX_TAG_ABBR,
+    CBX_TAG_RUBY,
+    CBX_TAG_RT,
+    CBX_TAG_RP,
+    CBX_TAG_IMG,
+    CBX_TAG_MEDIA,
+    CBX_TAG_TABLE,
+    CBX_TAG_CAPTION,
+    CBX_TAG_ROWGROUP,
+    CBX_TAG_TR,
+    CBX_TAG_CELL,
+    CBX_TAG_SUMMARY,
+    CBX_TAG_DIALOG,
+    CBX_TAG_INPUT,
+    CBX_TAG_BUTTON,
+    CBX_TAG_LABEL,
+    CBX_TAG_SCRIPT,
+    CBX_TAG_SVG,
+    CBX_TAG_MATH,
+    CBX_TAG_MJX,
+    CBX_TAG_SKIP
+} CbxTag;
+
+#define CBX_VIS_NO 0
+#define CBX_VIS_YES 1
+#define CBX_VIS_INVISIBLE 2
+#define CBX_VIS_MARK 3
+
+#define CBX_HREF_EMPTY 0
+#define CBX_HREF_FRAGMENT 1
+#define CBX_HREF_WEB 2
+#define CBX_HREF_OTHER 3
+#define CBX_HREF_INERT 4
+
+#define CBX_NO_CELL 0xFFFFFFFFu
+#define CBX_BY_COL 0x80000000u
+#define CBX_BY_ROW 0x40000000u
+#define CBX_CELL_BITS 0x3FFFFFFFu
+
+typedef enum CbxJsonType {
+    CBX_JSON_NULL = 0,
+    CBX_JSON_BOOL,
+    CBX_JSON_NUM,
+    CBX_JSON_STR,
+    CBX_JSON_ARR,
+    CBX_JSON_OBJ
+} CbxJsonType;
+
+typedef struct CbxCell {
+    size_t from;
+    size_t to;
+    uint32_t row;
+    uint32_t cols;
+    uint32_t rows;
+    int head;
+    unsigned char align;
+} CbxCell;
+
+typedef struct CbxJsonSlot { CbxJson *v; } CbxJsonSlot;
+
+typedef struct CbxMdTableCell {
+    CbxCell cell;
+    char *text;
+} CbxMdTableCell;
+
+/* ---- element classification and text helpers (cb_extract_*.cp) ---- */
+
+CbxTag cbx_tag_of(const CbDom *dom, uint32_t node);
+const char *cbx_tag_name(const CbDom *dom, uint32_t node);
+int cbx_breaks_line(CbxTag t);
+int cbx_breaks_any(CbxTag t);
+int cbx_is_ws(unsigned char c);
+int cbx_is_block_tag(CbxTag t);
+int cbx_streq(const char *a, const char *b);
+int cbx_streq_ci(const char *a, const char *b);
+int cbx_prefix_ci(const char *s, const char *prefix);
+const char *cbx_attr(const CbDom *dom, uint32_t node, const char *name);
+void cbx_collapse(const char *s, size_t len, CbBuf *out);
+int cbx_has_visible_text(const CbDom *dom, uint32_t node);
+int cbx_node_shows(const CbDom *dom, const CbStyleTable *styles, uint32_t node, CbxTag tag);
+int cbx_noise(const CbDom *dom, uint32_t node);
+int cbx_text_of_node(const CbDom *dom, uint32_t node, CbBuf *out);
+void cbx_json_append(CbBuf *buf_dst, const char *s);
+int cbx_is_word_byte(unsigned char c);
+uint32_t cbx_num_attr(const CbDom *dom, uint32_t node, const char *name, uint32_t def);
+CPLUS_NULLABLE char *cbx_dup_str(const char *s);
+CPLUS_NULLABLE char *cbx_dup_trimmed(const char *s);
+CPLUS_NULLABLE char *cbx_dup_lower(const char *s);
+CPLUS_NULLABLE char *cbx_str_replace(char *slot, const char *val);
+void cbx_str_append(char **slot, const char *val, const char *sep);
+int cbx_token_is(const char *s, size_t at, size_t len, const char *lit);
+void cbx_append_span(CbBuf *out, const char *data, size_t from, size_t len);
+void cbx_buf_set_span(CbBuf *buf_slot, const char *s, size_t from, size_t len);
+int cbx_node_excluded(const CbDom *dom, const CbStyleTable *styles, uint32_t root, CbxTag tag);
+int cbx_node_excluded_md(const CbDom *dom, const CbStyleTable *styles, uint32_t root, CbxTag tag);
+int cbx_node_flow_block(const CbDom *dom, const CbStyleTable *styles, uint32_t node, CbxTag tag);
+int cbx_visible_text(const CbDom *dom, const CbStyleTable *styles, uint32_t top, int prune, int alt,
+                     CbBuf *out);
+int cbx_markdown_at(const CbDom *dom, const CbStyleTable *styles, const CbExtractOpts *opts,
+                    uint32_t root, CbBuf *out);
+void cbx_md_trim_buf(CbBuf *buf_trim, size_t *start, size_t *len);
+void cbx_collect_raw_text(const CbDom *dom, uint32_t node, CbBuf *out, int depth);
+int cbx_parse_number(const char *s, double *out, int *is_int, long long *iv);
+int cbx_json_ld_type(const char *s);
+void cbx_title_collapse(const CbDom *dom, uint32_t node, CbBuf *out);
+
+/* ---- URL resolution helpers (cb_extract_url.cp) ---- */
+
+unsigned char cbx_url_lower(unsigned char c);
+int cbx_url_special_scheme(const char *s, size_t len);
+size_t cbx_url_scheme_len(const char *s, size_t n);
+size_t cbx_url_find_any(const char *s, size_t from, size_t len, const char *set);
+int cbx_url_unsafe_byte(unsigned char c, int how);
+void cbx_url_encode(CbBuf *out, const char *s, size_t len, int how);
+size_t cbx_url_dots_count(const char *seg, size_t len);
+void cbx_url_push_path(CbBuf *out, size_t root, const char *s, size_t len, int back);
+void cbx_url_push_query(CbBuf *out, const char *s, size_t len);
+void cbx_url_push_doc(CbBuf *out, const CbxBase *b);
+void cbx_url_push_rest(CbBuf *out, const char *s, size_t len, const char *scheme, size_t scheme_len_v);
+int cbx_url_resolve_impl(CbBuf *out, const CbxBase *b, const char *s, size_t len);
+int cbx_url_resolve_rel(CbBuf *out, const CbxBase *b, const char *s, size_t len);
+int cbx_url_resolve_string(CbBuf *out, const CbxBase *base, const char *href);
+
+/* ---- URL base (document base URL decomposition) ---- */
+
+class CbxBase {
+    CbBuf scheme;
+    CbBuf host;
+    CbBuf dir;
+    CbBuf path;
+    CbBuf query;
+    int ok;
+
+    void init() {
+        CbBuf *bx_scheme;
+        CbBuf *bx_host;
+        CbBuf *bx_dir;
+        CbBuf *bx_path;
+        CbBuf *bx_query;
+        if (!self) return;
+        memset(self, 0, sizeof(*self));
+        bx_scheme = &self->scheme;
+        bx_host = &self->host;
+        bx_dir = &self->dir;
+        bx_path = &self->path;
+        bx_query = &self->query;
+        bx_scheme->init();
+        bx_host->init();
+        bx_dir->init();
+        bx_path->init();
+        bx_query->init();
+        self->ok = 0;
+    }
+
+    void drop() {
+        if (!self) return;
+        {
+            CbBuf *bx_scheme = &self->scheme;
+            CbBuf *bx_host = &self->host;
+            CbBuf *bx_dir = &self->dir;
+            CbBuf *bx_path = &self->path;
+            CbBuf *bx_query = &self->query;
+            bx_scheme->drop();
+            bx_host->drop();
+            bx_dir->drop();
+            bx_path->drop();
+            bx_query->drop();
+        }
+        memset(self, 0, sizeof(*self));
+    }
+
+    void take(CbxBase *src) {
+        if (!self || !src) return;
+        {
+            CbBuf *bx_scheme = &self->scheme;
+            CbBuf *bx_host = &self->host;
+            CbBuf *bx_dir = &self->dir;
+            CbBuf *bx_path = &self->path;
+            CbBuf *bx_query = &self->query;
+            bx_scheme->drop();
+            bx_host->drop();
+            bx_dir->drop();
+            bx_path->drop();
+            bx_query->drop();
+        }
+        self->scheme.data = src->scheme.data;
+        self->scheme.len = src->scheme.len;
+        self->scheme.cap = src->scheme.cap;
+        self->host.data = src->host.data;
+        self->host.len = src->host.len;
+        self->host.cap = src->host.cap;
+        self->dir.data = src->dir.data;
+        self->dir.len = src->dir.len;
+        self->dir.cap = src->dir.cap;
+        self->path.data = src->path.data;
+        self->path.len = src->path.len;
+        self->path.cap = src->path.cap;
+        self->query.data = src->query.data;
+        self->query.len = src->query.len;
+        self->query.cap = src->query.cap;
+        self->ok = src->ok;
+        src->scheme.data = NULL;
+        src->scheme.len = 0;
+        src->scheme.cap = 0;
+        src->host.data = NULL;
+        src->host.len = 0;
+        src->host.cap = 0;
+        src->dir.data = NULL;
+        src->dir.len = 0;
+        src->dir.cap = 0;
+        src->path.data = NULL;
+        src->path.len = 0;
+        src->path.cap = 0;
+        src->query.data = NULL;
+        src->query.len = 0;
+        src->query.cap = 0;
+        src->ok = 0;
+    }
+
+    int parse(const char *url) {
+        CbBuf out;
+        CbxBase none;
+        int kind;
+        size_t sl, host, path, q, end, cut;
+        const char *u;
+        size_t ulen;
+        self->init();
+        out.init();
+        none.init();
+        kind = cbx_url_resolve_string(&out, &none, url ? url : "");
+        if (kind != CBX_HREF_WEB) return 0;
+        u = out.data ? out.data : "";
+        ulen = out.len;
+        sl = cbx_url_scheme_len(u, ulen);
+        if (sl == 0 || sl + 3 > ulen) return 0;
+        host = sl + 3;
+        path = cbx_url_find_any(u, host, ulen, "/?#");
+        q = cbx_url_find_any(u, path, ulen, "?#");
+        end = cbx_url_find_any(u, q, ulen, "#");
+        cbx_buf_set_span(&self->scheme, u, 0, sl);
+        cbx_buf_set_span(&self->host, u, host, path - host);
+        if (q > path) {
+            cbx_buf_set_span(&self->path, u, path, q - path);
+        } else {
+            cbx_buf_set_span(&self->path, "/", 0, 1);
+        }
+        cbx_buf_set_span(&self->query, u, q, end - q);
+        cut = self->path.len;
+        while (cut > 0 && self->path.data[cut - 1] != '/') cut--;
+        cbx_buf_set_span(&self->dir, self->path.data ? self->path.data : "", 0, cut);
+        self->ok = 1;
+        return 1;
+    }
+
+    int resolve(const char *href, CbBuf *out) {
+        return cbx_url_resolve_string(out, self, href);
+    }
+
+    void value(const char *href, CbBuf *out) {
+        CbBuf bx_tmp;
+        CbBuf *buf_tmp = &bx_tmp;
+        int kind;
+        out->clear();
+        buf_tmp->init();
+        kind = self->resolve(href, &bx_tmp);
+        if (kind != CBX_HREF_INERT && kind != CBX_HREF_EMPTY && bx_tmp.data) {
+            out->append(bx_tmp.data, bx_tmp.len);
+        }
+    }
+
+    int base_of(const CbDom *dom, const char *given) {
+        if (given && given[0]) return self->parse(given);
+        if (dom && dom->source_url && dom->source_url[0]) {
+            uint32_t head, base, html;
+            if (self->parse(dom->source_url)) {
+                html = dom->root;
+                head = dom->find_first_tag(html, "head");
+                if (head != CB_NODE_NONE) {
+                    base = dom->find_first_tag(head, "base");
+                    if (base != CB_NODE_NONE && dom->has_attr(base, "href")) {
+                        CbBuf resolved;
+                        const char *href;
+                        resolved.init();
+                        href = cbx_attr(dom, base, "href");
+                        if (self->resolve(href, &resolved) == CBX_HREF_WEB && resolved.data) {
+                            CbxBase nb;
+                            nb.init();
+                            if (nb.parse(resolved.data)) self->take(&nb);
+                        }
+                    }
+                }
+                return 1;
+            }
+        }
+        return self->parse("");
+    }
+};
+
+/* ---- table cell grid layout ---- */
+
+class CbxGrid {
+    uint32_t *at;
+    size_t at_count;
+    size_t at_cap;
+    size_t *row_start;
+    size_t *row_end;
+    size_t row_count;
+    size_t row_cap;
+    size_t width;
+
+    void init() {
+        if (!self) return;
+        memset(self, 0, sizeof(*self));
+    }
+
+    void drop() {
+        if (!self) return;
+        if (self->at) cb_free_mem(self->at);
+        if (self->row_start) cb_free_mem(self->row_start);
+        if (self->row_end) cb_free_mem(self->row_end);
+        memset(self, 0, sizeof(*self));
+    }
+
+    uint32_t entry(uint32_t row, size_t col) {
+        size_t s, e;
+        if (!self || !self->at || !self->row_start || !self->row_end) return CBX_NO_CELL;
+        if (row >= self->row_count) return CBX_NO_CELL;
+        s = self->row_start[row];
+        e = self->row_end[row];
+        if (e - s <= col) return CBX_NO_CELL;
+        return self->at[s + col];
+    }
+
+    int lay_out(const CbxCell *cells, size_t cell_count, uint32_t rows) {
+        uint32_t *hold_cell;
+        uint32_t *hold_left;
+        uint32_t *atp;
+        size_t *rs;
+        size_t *re;
+        size_t at_count = 0;
+        size_t row_count = 0;
+        size_t hold_len = 0, hold_cap;
+        size_t i = 0, budget, at_cap;
+        uint32_t r;
+        int fail = 0;
+        if (!self) return -1;
+        memset(self, 0, sizeof(*self));
+        budget = cell_count * 8 + 20000;
+        at_cap = budget + rows + 64;
+        hold_cap = budget + 64;
+        hold_cell = (uint32_t *)cb_alloc0(hold_cap, sizeof(uint32_t));
+        hold_left = (uint32_t *)cb_alloc0(hold_cap, sizeof(uint32_t));
+        atp = (uint32_t *)cb_alloc0(at_cap, sizeof(uint32_t));
+        rs = (size_t *)cb_alloc0((size_t)rows + 1, sizeof(size_t));
+        re = (size_t *)cb_alloc0((size_t)rows + 1, sizeof(size_t));
+        if (!hold_cell || !hold_left || !atp || !rs || !re) fail = 1;
+        for (r = 0; r < rows && !fail; r++) {
+            size_t from = at_count;
+            size_t col = 0;
+            size_t busy;
+            if (from > budget) hold_len = 0;
+            busy = hold_len;
+            while (!fail && ((i < cell_count && cells[i].row == r) || col < busy)) {
+                if (col < hold_len && hold_left[col] > 0) {
+                    if (at_count >= at_cap) {
+                        fail = 1;
+                        break;
+                    }
+                    atp[at_count++] = hold_cell[col] | CBX_BY_ROW;
+                    hold_left[col] -= 1;
+                    col++;
+                    continue;
+                }
+                if (i >= cell_count || cells[i].row != r) {
+                    if (at_count >= at_cap) {
+                        fail = 1;
+                        break;
+                    }
+                    atp[at_count++] = CBX_NO_CELL;
+                    col++;
+                    continue;
+                }
+                {
+                    uint32_t span = (at_count > budget) ? 1 : cells[i].cols;
+                    uint32_t k;
+                    for (k = 0; k < span; k++) {
+                        uint32_t e;
+                        if (k > 0 && col < hold_len && hold_left[col] > 0) break;
+                        if (at_count >= at_cap) {
+                            fail = 1;
+                            break;
+                        }
+                        e = (uint32_t)i | (k > 0 ? CBX_BY_COL : 0);
+                        atp[at_count++] = e;
+                        if (cells[i].rows > 1 && at_count <= budget && col < hold_cap) {
+                            while (hold_len <= col && hold_len < hold_cap) {
+                                hold_cell[hold_len] = 0;
+                                hold_left[hold_len] = 0;
+                                hold_len++;
+                            }
+                            if (col < hold_cap) {
+                                hold_cell[col] = e;
+                                hold_left[col] = cells[i].rows - 1;
+                            }
+                        }
+                        col++;
+                    }
+                    if (!fail) i++;
+                }
+            }
+            if (fail) break;
+            while (at_count > from && atp[at_count - 1] == CBX_NO_CELL) at_count--;
+            while (hold_len > 0 && hold_left[hold_len - 1] == 0) hold_len--;
+            if (at_count - from > self->width) self->width = at_count - from;
+            rs[row_count] = from;
+            re[row_count] = at_count;
+            row_count++;
+        }
+        if (hold_cell) cb_free_mem(hold_cell);
+        if (hold_left) cb_free_mem(hold_left);
+        if (fail) {
+            if (atp) cb_free_mem(atp);
+            if (rs) cb_free_mem(rs);
+            if (re) cb_free_mem(re);
+            return -1;
+        }
+        self->at = atp;
+        self->at_count = at_count;
+        self->at_cap = at_cap;
+        self->row_start = rs;
+        self->row_end = re;
+        self->row_count = row_count;
+        self->row_cap = (size_t)rows + 1;
+        return 0;
+    }
+};
+
+/* ---- JSON value tree ---- */
+
+int cbx_json_encode_tree(const CbxJson *json_v, CbBuf *out);
+
+class CbxJson {
+    CbxJsonType type;
+    int boolean;
+    double number;
+    char *str;
+    size_t slen;
+    CbxJson **items;
+    char **keys;
+    size_t *key_lens;
+    size_t count;
+    size_t cap;
+
+    void free_tree() {
+        size_t i;
+        if (!self) return;
+        if (self->str) cb_free_mem(self->str);
+        for (i = 0; i < self->count; i++) {
+            CbxJson *json_item = self->items[i];
+            if (json_item) {
+                json_item->free_tree();
+                cb_free_mem(json_item);
+            }
+            if (self->keys && self->keys[i]) cb_free_mem(self->keys[i]);
+        }
+        if (self->items) cb_free_mem(self->items);
+        if (self->keys) cb_free_mem(self->keys);
+        if (self->key_lens) cb_free_mem(self->key_lens);
+        self->str = NULL;
+        self->items = NULL;
+        self->keys = NULL;
+        self->key_lens = NULL;
+        self->count = 0;
+        self->cap = 0;
+    }
+
+    int push(char *key, size_t klen, CbxJson *item) {
+        if (self->count == self->cap) {
+            size_t nc = self->cap ? self->cap * 2 : 8;
+            CbxJson **ni = (CbxJson **)cb_realloc_mem(self->items, nc * sizeof(CbxJson *));
+            if (!ni) return -1;
+            self->items = ni;
+            if (self->type == CBX_JSON_OBJ) {
+                char **nk = (char **)cb_realloc_mem(self->keys, nc * sizeof(char *));
+                size_t *nl;
+                if (!nk) return -1;
+                self->keys = nk;
+                nl = (size_t *)cb_realloc_mem(self->key_lens, nc * sizeof(size_t));
+                if (!nl) return -1;
+                self->key_lens = nl;
+            }
+            self->cap = nc;
+        }
+        if (self->type == CBX_JSON_OBJ) {
+            self->keys[self->count] = key;
+            self->key_lens[self->count] = klen;
+        }
+        self->items[self->count] = item;
+        self->count++;
+        return 0;
+    }
+
+    CPLUS_NULLABLE CbxJson *lookup(const char *key) {
+        size_t i, klen;
+        if (!self || self->type != CBX_JSON_OBJ || !key) return NULL;
+        klen = strlen(key);
+        for (i = 0; i < self->count; i++) {
+            if (self->key_lens[i] == klen && strncmp(self->keys[i], key, klen) == 0) {
+                CbxJson *json_item = self->items[i];
+                return json_item;
+            }
+        }
+        return NULL;
+    }
+
+    CPLUS_NULLABLE const char *opt_str(const char *key) {
+        CbxJson *json_x;
+        if (!self || self->type != CBX_JSON_OBJ) return NULL;
+        json_x = self->lookup(key);
+        if (json_x && json_x->type == CBX_JSON_STR) return json_x->str ? json_x->str : "";
+        return NULL;
+    }
+
+    int opt_bool(const char *key) {
+        CbxJson *json_x;
+        if (!self || self->type != CBX_JSON_OBJ) return 0;
+        json_x = self->lookup(key);
+        if (json_x && json_x->type == CBX_JSON_BOOL) return json_x->boolean;
+        return 0;
+    }
+
+    int opt_uint(const char *key, unsigned long *out) {
+        CbxJson *json_x;
+        if (!self || self->type != CBX_JSON_OBJ) return 0;
+        json_x = self->lookup(key);
+        if (json_x && json_x->type == CBX_JSON_NUM && json_x->number >= 0) {
+            *out = (unsigned long)json_x->number;
+            return 1;
+        }
+        return 0;
+    }
+
+    int write_json(CbBuf *out) {
+        return cbx_json_encode_tree(self, out);
+    }
+};
+
+CPLUS_NULLABLE CbxJson *cbx_json_new(CbxJsonType t);
+CPLUS_NULLABLE CbxJson *cbx_json_parse(const char *s, size_t len);
+CPLUS_NULLABLE CbxJson *cbx_json_clone(const CbxJson *v);
+void cbx_json_free(CbxJson *v);
+void cbx_json_array_append(CbxJson *arr, CbxJson *v);
+CPLUS_NULLABLE const CbxJson *cbx_json_get(const CbxJson *obj, const char *key);
+int cbx_json_encode(const CbxJson *v, CbBuf *out);
+void cbx_clean_field(const char *value, const char *pattern, const CbxJson *v, CbBuf *out, int *ok);
+
+/* ---- unique string set ---- */
+
+class CbxStrSet {
+    char **items;
+    size_t count;
+    size_t cap;
+
+    void init() {
+        if (!self) return;
+        memset(self, 0, sizeof(*self));
+    }
+
+    void drop() {
+        size_t i;
+        if (!self) return;
+        for (i = 0; i < self->count; i++) {
+            if (self->items[i]) cb_free_mem(self->items[i]);
+        }
+        if (self->items) cb_free_mem(self->items);
+        memset(self, 0, sizeof(*self));
+    }
+
+    /* Returns 1 when newly inserted, 0 when already present, -1 on OOM. */
+    int insert(const char *v) {
+        size_t i, n = strlen(v);
+        for (i = 0; i < self->count; i++) {
+            if (strlen(self->items[i]) == n && memcmp(self->items[i], v, n) == 0) return 0;
+        }
+        if (self->count == self->cap) {
+            size_t nc = self->cap ? self->cap * 2 : 16;
+            char **ni = (char **)cb_realloc_mem(self->items, nc * sizeof(char *));
+            if (!ni) return -1;
+            self->items = ni;
+            self->cap = nc;
+        }
+        {
+            char *copy = (char *)cb_alloc(n + 1);
+            if (!copy) return -1;
+            memcpy(copy, v, n + 1);
+            self->items[self->count++] = copy;
+        }
+        return 1;
+    }
+};
+
+/* ---- visible text writer ---- */
+
+class CbxPlain {
+    CbBuf *out;
+    int gap;
+    size_t lines;
+    int tab;
+
+    void init(CbBuf *o) {
+        memset(self, 0, sizeof(*self));
+        self->out = o;
+    }
+
+    void flush() {
+        CbBuf *out = self->out;
+        size_t i;
+        if (self->lines > 0) {
+            for (i = 0; i < self->lines; i++) out->putc('\n');
+        } else if (self->tab) {
+            out->putc('\t');
+        } else if (self->gap && out->len > 0 && out->data[out->len - 1] != '\n') {
+            out->putc(' ');
+        }
+        self->lines = 0;
+        self->tab = 0;
+        self->gap = 0;
+    }
+
+    void run(const char *s, size_t len, int pre) {
+        CbBuf *out = self->out;
+        size_t i = 0;
+        if (!s || len == 0) return;
+        if (pre) {
+            self->flush();
+            out->append(s, len);
+            return;
+        }
+        while (i < len) {
+            if (cbx_is_ws((unsigned char)s[i])) {
+                self->gap = 1;
+                i++;
+            } else {
+                size_t a;
+                self->flush();
+                a = i;
+                while (i < len && !cbx_is_ws((unsigned char)s[i])) i++;
+                cbx_append_span(out, s, a, i - a);
+            }
+        }
+    }
+
+    void break_pending(CbxTag tag) {
+        size_t count = (tag == CBX_TAG_P) ? 2 : 1;
+        if (self->out->len > 0 && count > self->lines) self->lines = count;
+    }
+
+    void walk(const CbDom *dom, const CbStyleTable *styles, uint32_t node, int prune, int alt,
+              int depth) {
+        CbBuf *out = self->out;
+        uint32_t child;
+        if (depth > 400) return;
+        child = dom->first_child(node);
+        while (child != CB_NODE_NONE) {
+            const CbNode *n = dom->node_const(child);
+            if (!n) break;
+            if (n->type == CB_NT_TEXT || n->type == CB_NT_CDATA) {
+                const char *t = dom->text(child);
+                if (t) self->run(t, strlen(t), 0);
+            } else if (n->type == CB_NT_ELEMENT) {
+                CbxTag tag = cbx_tag_of(dom, child);
+                if (tag == CBX_TAG_SKIP || tag == CBX_TAG_SCRIPT || tag == CBX_TAG_RP) {
+                    /* skipped */
+                } else if (prune && cbx_noise(dom, child) && tag != CBX_TAG_P && tag != CBX_TAG_CELL) {
+                    /* boilerplate pruned */
+                } else {
+                    int vis = cbx_node_shows(dom, styles, child, tag);
+                    if (vis == CBX_VIS_NO) {
+                        /* hidden */
+                    } else if (vis == CBX_VIS_MARK) {
+                        if (cbx_has_visible_text(dom, child)) self->gap = 1;
+                    } else {
+                        int muted = (vis == CBX_VIS_INVISIBLE);
+                        if (cbx_node_flow_block(dom, styles, child, tag)) self->break_pending(tag);
+                        if (tag == CBX_TAG_BR && !muted) {
+                            self->gap = 0;
+                            self->flush();
+                            out->putc('\n');
+                        }
+                        if (alt && tag == CBX_TAG_IMG && !muted) {
+                            const char *a = cbx_attr(dom, child, "alt");
+                            self->run(a, strlen(a), 0);
+                        }
+                        if (!muted) self->walk(dom, styles, child, prune, alt, depth + 1);
+                        if (tag == CBX_TAG_CELL) {
+                            self->tab = 1;
+                        } else if (cbx_node_flow_block(dom, styles, child, tag)) {
+                            self->break_pending(tag);
+                        }
+                    }
+                }
+            }
+            child = dom->next_sibling(child);
+        }
+    }
+};
+
+/* ---- readability scoring ---- */
+
+class CbxScore {
+    uint64_t len;
+    uint64_t anchors;
+    uint64_t nodes;
+    uint64_t paras;
+    uint64_t position;
+
+    void init() {
+        if (!self) return;
+        self->len = 0;
+        self->anchors = 0;
+        self->nodes = 0;
+        self->paras = 0;
+        self->position = 0;
+    }
+
+    void add_text(const char *t) {
+        size_t i, len = strlen(t);
+        uint64_t trimmed = 0;
+        for (i = 0; i < len; i++) {
+            if (!cbx_is_ws((unsigned char)t[i])) trimmed = i + 1;
+        }
+        if (trimmed > 0) self->len += trimmed;
+    }
+};
+
+/* ---- link extraction walker ---- */
+
+class CbxLinkCtx {
+    const CbDom *dom;
+    const CbStyleTable *styles;
+    const CbxBase *base;
+    const CbxBase *page;
+    int prune;
+    CbxStrSet *seen;
+    CbBuf *out;
+    size_t count;
+
+    void init(const CbDom *d, const CbStyleTable *st, const CbxBase *b, const CbxBase *p,
+              CbxStrSet *s, CbBuf *o) {
+        self->dom = d;
+        self->styles = st;
+        self->base = b;
+        self->page = p;
+        self->prune = 0;
+        self->seen = s;
+        self->out = o;
+        self->count = 0;
+    }
+
+    int walk(uint32_t node, int depth) {
+        const CbDom *dom = self->dom;
+        const CbStyleTable *styles = self->styles;
+        const CbxBase *base_src = self->base;
+        CbxBase *base_mut = (CbxBase *)base_src;
+        CbxStrSet *seen_set = self->seen;
+        CbBuf *out = self->out;
+        uint32_t child;
+        if (depth > 400) return 0;
+        child = dom->first_child(node);
+        while (child != CB_NODE_NONE) {
+            const CbNode *n = dom->node_const(child);
+            if (!n) break;
+            if (n->type == CB_NT_ELEMENT) {
+                CbxTag tag = cbx_tag_of(dom, child);
+                const char *nm = cbx_tag_name(dom, child);
+                if (tag != CBX_TAG_SKIP && tag != CBX_TAG_SCRIPT && tag != CBX_TAG_RP) {
+                    if (!(self->prune && cbx_noise(dom, child))) {
+                        int vis = cbx_node_shows(dom, styles, child, tag);
+                        if (vis != CBX_VIS_NO && vis != CBX_VIS_MARK) {
+                            if (tag == CBX_TAG_A || strcmp(nm, "area") == 0) {
+                                const char *href = cbx_attr(dom, child, "href");
+                                CbBuf url;
+                                int kind;
+                                url.init();
+                                kind = base_mut->resolve(href, &url);
+                                if (kind != CBX_HREF_INERT && kind != CBX_HREF_EMPTY && url.data) {
+                                    int fresh = seen_set->insert(url.data);
+                                    if (fresh == 1) {
+                                        CbBuf label;
+                                        CbBuf collapsed;
+                                        CbxBase dest;
+                                        int internal = 0;
+                                        label.init();
+                                        collapsed.init();
+                                        cbx_visible_text(dom, styles, child, 0, 1, &label);
+                                        cbx_collapse(label.data ? label.data : "", label.len, &collapsed);
+                                        if (collapsed.len == 0) {
+                                            static const char *const fallback[] = {"alt", "aria-label", "title", NULL};
+                                            int k;
+                                            for (k = 0; fallback[k] && collapsed.len == 0; k++) {
+                                                const char *v = cbx_attr(dom, child, fallback[k]);
+                                                cbx_collapse(v, strlen(v), &collapsed);
+                                            }
+                                        }
+                                        dest.init();
+                                        if (dest.parse(url.data)) {
+                                            const CbxBase *cmp = self->page->ok ? self->page : self->base;
+                                            if (cmp->ok && dest.host.len == cmp->host.len &&
+                                                dest.scheme.len == cmp->scheme.len &&
+                                                strncmp(dest.host.data, cmp->host.data, dest.host.len) == 0 &&
+                                                strncmp(dest.scheme.data, cmp->scheme.data, dest.scheme.len) == 0) {
+                                                internal = 1;
+                                            }
+                                        }
+                                        if (self->count > 0) out->putc(',');
+                                        out->append("{\"url\":", 7);
+                                        cbx_json_append(out, url.data);
+                                        out->append(",\"text\":", 8);
+                                        cbx_json_append(out, collapsed.data ? collapsed.data : "");
+                                        out->append(",\"rel\":", 7);
+                                        cbx_json_append(out, cbx_attr(dom, child, "rel"));
+                                        out->append(",\"internal\":", 12);
+                                        out->append(internal ? "true" : "false", internal ? 4 : 5);
+                                        out->putc('}');
+                                        self->count++;
+                                    } else if (fresh < 0) {
+                                        return -1;
+                                    }
+                                }
+                            } else {
+                                if (self->walk(child, depth + 1) != 0) return -1;
+                            }
+                        }
+                    }
+                }
+            }
+            child = dom->next_sibling(child);
+        }
+        return 0;
+    }
+};
+
+/* ---- string / cell containers used by table extraction ---- */
+
+class CbxTableValues {
+    char **items;
+    size_t count;
+    size_t cap;
+
+    void init() {
+        if (!self) return;
+        memset(self, 0, sizeof(*self));
+    }
+
+    void drop() {
+        size_t i;
+        if (!self) return;
+        for (i = 0; i < self->count; i++) {
+            if (self->items[i]) cb_free_mem(self->items[i]);
+        }
+        if (self->items) cb_free_mem(self->items);
+        memset(self, 0, sizeof(*self));
+    }
+
+    int push(const char *s) {
+        if (self->count == self->cap) {
+            size_t nc = self->cap ? self->cap * 2 : 16;
+            char **ni = (char **)cb_realloc_mem(self->items, nc * sizeof(char *));
+            if (!ni) return -1;
+            self->items = ni;
+            self->cap = nc;
+        }
+        {
+            size_t n = strlen(s);
+            char *copy = (char *)cb_alloc(n + 1);
+            if (!copy) return -1;
+            memcpy(copy, s, n + 1);
+            self->items[self->count++] = copy;
+        }
+        return 0;
+    }
+};
+
+class CbxCellList {
+    CbxCell *items;
+    size_t count;
+    size_t cap;
+
+    void init() {
+        if (!self) return;
+        memset(self, 0, sizeof(*self));
+    }
+
+    void drop() {
+        if (!self) return;
+        if (self->items) cb_free_mem(self->items);
+        memset(self, 0, sizeof(*self));
+    }
+
+    int push(CbxCell c) {
+        if (self->count == self->cap) {
+            size_t nc = self->cap ? self->cap * 2 : 16;
+            CbxCell *ni = (CbxCell *)cb_realloc_mem(self->items, nc * sizeof(CbxCell));
+            if (!ni) return -1;
+            self->items = ni;
+            self->cap = nc;
+        }
+        self->items[self->count++] = c;
+        return 0;
+    }
+};
+
+/* ---- markdown writer ---- */
+
+class CbxMd {
+    CbBuf *out;
+    const CbDom *dom;
+    const CbStyleTable *styles;
+    const CbExtractOpts *opts;
+    const CbxBase *base;
+    int pending;
+    int space;
+    int links;
+    int images;
+    int indent;
+    int in_item;
+
+    void init(CbBuf *o, const CbDom *d, const CbStyleTable *st, const CbExtractOpts *op,
+              const CbxBase *b) {
+        memset(self, 0, sizeof(*self));
+        self->out = o;
+        self->dom = d;
+        self->styles = st;
+        self->opts = op;
+        self->base = b;
+        self->links = op ? op->links : 1;
+        self->images = op ? op->images : 1;
+    }
+
+    void ready() {
+        CbBuf *out = self->out;
+        if (self->pending > 0) {
+            if (out->len > 0) {
+                size_t trailing = 0;
+                size_t want = (size_t)self->pending;
+                size_t newlen = out->len;
+                while (newlen > 0 && out->data[newlen - 1] == ' ') newlen--;
+                out->len = newlen;
+                if (out->data) out->data[newlen] = 0;
+                while (trailing < out->len && out->data[out->len - 1 - trailing] == '\n') trailing++;
+                while (trailing < want) {
+                    out->putc('\n');
+                    trailing++;
+                }
+            }
+            self->pending = 0;
+            self->space = 0;
+        }
+    }
+
+    void br(int n) {
+        if (n > self->pending) self->pending = n;
+        self->space = 0;
+    }
+
+    void flush_space() {
+        CbBuf *out = self->out;
+        if (self->space) {
+            if (out->len > 0) {
+                char last = out->data[out->len - 1];
+                if (last != ' ' && last != '\n') out->putc(' ');
+            }
+            self->space = 0;
+        }
+    }
+
+    void mark(const char *s) {
+        self->ready();
+        self->flush_space();
+        self->out->puts(s);
+        self->space = 0;
+    }
+
+    void emit_text(const char *s, size_t len) {
+        CbBuf *out = self->out;
+        size_t i = 0;
+        if (!s) return;
+        while (i < len) {
+            if (cbx_is_ws((unsigned char)s[i])) {
+                self->space = 1;
+                i++;
+                continue;
+            }
+            {
+                size_t a = i;
+                size_t j;
+                self->ready();
+                self->flush_space();
+                while (i < len && !cbx_is_ws((unsigned char)s[i])) i++;
+                for (j = a; j < i; j++) {
+                    if (s[j] == '<') out->putc('\\');
+                    out->putc(s[j]);
+                }
+                self->space = 0;
+            }
+        }
+    }
+
+    void capture_children(uint32_t node, CbBuf *dst, int depth) {
+        CbxMd md_sub;
+        CbxMd *md_sub_mut = &md_sub;
+        md_sub_mut->init(dst, self->dom, self->styles, self->opts, self->base);
+        md_sub.indent = self->indent;
+        md_sub.in_item = self->in_item;
+        md_sub_mut->walk_children(node, depth + 1);
+    }
+
+    void wrapped(const char *open, CbBuf *inner, const char *close) {
+        CbBuf *out = self->out;
+        size_t start = 0, len = 0;
+        if (!inner) return;
+        cbx_md_trim_buf(inner, &start, &len);
+        if (len == 0) return;
+        self->ready();
+        self->flush_space();
+        out->puts(open);
+        cbx_append_span(out, inner->data, start, len);
+        out->puts(close);
+        self->space = 0;
+    }
+
+    void pre(uint32_t node, int depth) {
+        const CbDom *dom = self->dom;
+        CbBuf *out = self->out;
+        CbBuf raw;
+        char lang[64];
+        size_t start = 0, len = 0;
+        const char *cls;
+        lang[0] = 0;
+        raw.init();
+        cbx_collect_raw_text(dom, node, &raw, 0);
+        cls = cbx_attr(dom, node, "class");
+        if (!cls[0]) {
+            uint32_t first = dom->first_child(node);
+            while (first != CB_NODE_NONE) {
+                const CbNode *fn = dom->node_const(first);
+                if (fn && fn->type == CB_NT_ELEMENT) {
+                    cls = cbx_attr(dom, first, "class");
+                    break;
+                }
+                first = dom->next_sibling(first);
+            }
+        }
+        if (cls && cls[0]) {
+            const char *p = cls;
+            while (*p && !lang[0]) {
+                while (*p && cbx_is_ws((unsigned char)*p)) p++;
+                if (strncmp(p, "language-", 9) == 0 || (strncmp(p, "lang-", 5) == 0)) {
+                    size_t off = (strncmp(p, "language-", 9) == 0) ? 9 : 5;
+                    size_t k = 0;
+                    while (p[off + k] && !cbx_is_ws((unsigned char)p[off + k]) && k + 1 < sizeof(lang)) {
+                        lang[k] = p[off + k];
+                        k++;
+                    }
+                    lang[k] = 0;
+                }
+                while (*p && !cbx_is_ws((unsigned char)*p)) p++;
+            }
+        }
+        self->br(2);
+        self->ready();
+        out->puts("```");
+        out->puts(lang);
+        out->putc('\n');
+        cbx_md_trim_buf(&raw, &start, &len);
+        if (len > 0) {
+            cbx_append_span(out, raw.data, start, len);
+            if (out->data[out->len - 1] != '\n') out->putc('\n');
+        }
+        out->puts("```");
+        self->space = 0;
+        self->pending = 0;
+        self->br(2);
+        (void)depth;
+    }
+
+    void inline_code(uint32_t node) {
+        const CbDom *dom = self->dom;
+        CbBuf *out = self->out;
+        CbBuf raw;
+        CbBuf collapsed;
+        size_t start = 0, len = 0;
+        int backticks = 0;
+        size_t i;
+        raw.init();
+        collapsed.init();
+        cbx_collect_raw_text(dom, node, &raw, 0);
+        cbx_collapse(raw.data ? raw.data : "", raw.len, &collapsed);
+        cbx_md_trim_buf(&collapsed, &start, &len);
+        if (len == 0) return;
+        for (i = 0; i < len; i++) {
+            if (collapsed.data[start + i] == '`') backticks++;
+        }
+        self->ready();
+        self->flush_space();
+        out->putc('`');
+        if (backticks) out->putc('`');
+        cbx_append_span(out, collapsed.data, start, len);
+        if (backticks) out->putc('`');
+        out->putc('`');
+        self->space = 0;
+    }
+
+    void link(uint32_t node, int depth) {
+        const CbDom *dom = self->dom;
+        const CbxBase *base_src = self->base;
+        CbxBase *base_mut = (CbxBase *)base_src;
+        CbBuf *out = self->out;
+        const char *href = cbx_attr(dom, node, "href");
+        CbBuf url;
+        CbBuf inner;
+        size_t start = 0, len = 0;
+        int kind;
+        url.init();
+        inner.init();
+        if (self->links && href && href[0]) {
+            kind = base_mut->resolve(href, &url);
+            if (kind == CBX_HREF_WEB || kind == CBX_HREF_OTHER || kind == CBX_HREF_FRAGMENT) {
+                self->capture_children(node, &inner, depth);
+                cbx_md_trim_buf(&inner, &start, &len);
+                if (len > 0 && url.data) {
+                    self->ready();
+                    self->flush_space();
+                    out->putc('[');
+                    cbx_append_span(out, inner.data, start, len);
+                    out->puts("](");
+                    out->puts(url.data);
+                    out->putc(')');
+                    self->space = 0;
+                    return;
+                }
+            }
+        }
+        self->capture_children(node, &inner, depth);
+        cbx_md_trim_buf(&inner, &start, &len);
+        if (len > 0) {
+            self->ready();
+            self->flush_space();
+            cbx_append_span(out, inner.data, start, len);
+            self->space = 0;
+        }
+    }
+
+    void image(uint32_t node) {
+        const CbDom *dom = self->dom;
+        const CbxBase *base_src = self->base;
+        CbxBase *base_mut = (CbxBase *)base_src;
+        CbBuf *out = self->out;
+        const char *src;
+        CbBuf url;
+        CbBuf alt;
+        int kind;
+        size_t start = 0, len = 0;
+        if (!self->images) return;
+        src = cbx_attr(dom, node, "src");
+        if (!src[0]) return;
+        url.init();
+        alt.init();
+        kind = base_mut->resolve(src, &url);
+        if (kind == CBX_HREF_INERT || kind == CBX_HREF_EMPTY || !url.data) return;
+        cbx_collapse(cbx_attr(dom, node, "alt"), strlen(cbx_attr(dom, node, "alt")), &alt);
+        cbx_md_trim_buf(&alt, &start, &len);
+        self->ready();
+        self->flush_space();
+        out->puts("![");
+        if (len > 0) cbx_append_span(out, alt.data, start, len);
+        out->puts("](");
+        out->puts(url.data);
+        out->putc(')');
+        self->space = 0;
+    }
+
+    void li_children(uint32_t li, int depth) {
+        const CbDom *dom = self->dom;
+        uint32_t child = dom->first_child(li);
+        int saved_item = self->in_item;
+        self->in_item = 1;
+        while (child != CB_NODE_NONE && depth < 400) {
+            const CbNode *n = dom->node_const(child);
+            if (!n) break;
+            if (n->type == CB_NT_TEXT || n->type == CB_NT_CDATA) {
+                const char *t = dom->text(child);
+                if (t) self->emit_text(t, strlen(t));
+            } else if (n->type == CB_NT_ELEMENT) {
+                CbxTag tag = cbx_tag_of(dom, child);
+                if (tag == CBX_TAG_UL || tag == CBX_TAG_OL) {
+                    int saved_indent = self->indent;
+                    self->indent = saved_indent + 2;
+                    self->br(1);
+                    self->list(child, tag == CBX_TAG_OL, depth + 1);
+                    self->indent = saved_indent;
+                } else {
+                    self->node(child, depth + 1);
+                }
+            }
+            child = dom->next_sibling(child);
+        }
+        self->in_item = saved_item;
+    }
+
+    void list(uint32_t node, int ordered, int depth) {
+        const CbDom *dom = self->dom;
+        CbBuf *out = self->out;
+        uint32_t child;
+        long num = 1;
+        int ind = self->indent;
+        if (depth > 400) return;
+        if (ind == 0) self->br(2);
+        else self->br(1);
+        if (ordered) {
+            const char *st = cbx_attr(dom, node, "start");
+            if (st[0]) {
+                long v = 0;
+                int any = 0;
+                for (; *st; st++) {
+                    if (*st >= '0' && *st <= '9') {
+                        v = v * 10 + (*st - '0');
+                        any = 1;
+                    } else if (any) {
+                        break;
+                    }
+                }
+                if (any && v > -999999999L && v < 999999999L) num = v;
+            }
+        }
+        child = dom->first_child(node);
+        while (child != CB_NODE_NONE) {
+            const CbNode *n = dom->node_const(child);
+            if (!n) break;
+            if (n->type == CB_NT_ELEMENT && cbx_tag_of(dom, child) == CBX_TAG_LI) {
+                const char *val = cbx_attr(dom, child, "value");
+                if (ordered && val[0]) {
+                    long v = 0;
+                    int any = 0;
+                    for (; *val; val++) {
+                        if (*val >= '0' && *val <= '9') {
+                            v = v * 10 + (*val - '0');
+                            any = 1;
+                        } else if (any) {
+                            break;
+                        }
+                    }
+                    if (any) num = v;
+                }
+                self->ready();
+                self->flush_space();
+                if (out->len > 0 && out->data[out->len - 1] != '\n') out->putc('\n');
+                for (int sp = 0; sp < ind; sp++) out->putc(' ');
+                if (ordered) {
+                    char numbuf[32];
+                    snprintf(numbuf, sizeof(numbuf), "%ld. ", num);
+                    out->puts(numbuf);
+                    num++;
+                } else {
+                    out->puts("- ");
+                }
+                self->space = 0;
+                self->li_children(child, depth + 1);
+                self->br(1);
+            }
+            child = dom->next_sibling(child);
+        }
+        if (ind == 0) self->br(2);
+        else self->br(1);
+    }
+
+    void table(uint32_t node, int depth) {
+        const CbDom *dom = self->dom;
+        CbBuf *out = self->out;
+        CbxMdTableCell *md_cells = NULL;
+        size_t cell_count = 0;
+        uint32_t rows = 0;
+        char *row_head = NULL;
+        size_t cell_cap;
+        size_t row_head_cap;
+        CbxGrid md_grid;
+        uint32_t cur;
+        size_t i, j;
+        int nested = 0;
+        uint32_t visited = 0, limit;
+        int heads = 0;
+        int ok_to_emit = 0;
+
+        md_grid.init();
+        if (depth > 400) return;
+        limit = dom->node_count + 16;
+        cell_cap = (size_t)dom->node_count + 2;
+        row_head_cap = cell_cap;
+        md_cells = (CbxMdTableCell *)cb_alloc0(cell_cap, sizeof(CbxMdTableCell));
+        row_head = (char *)cb_alloc0(row_head_cap, 1);
+        if (!md_cells || !row_head) {
+            if (md_cells) cb_free_mem(md_cells);
+            if (row_head) cb_free_mem(row_head);
+            return;
+        }
+        cur = dom->first_child(node);
+        while (cur != CB_NODE_NONE && visited < limit) {
+            const CbNode *n = dom->node_const(cur);
+            if (!n) break;
+            visited++;
+            if (n->type == CB_NT_ELEMENT) {
+                const char *nm = cbx_tag_name(dom, cur);
+                if (strcmp(nm, "table") == 0 && cur != node) {
+                    nested++;
+                } else if (nested == 0 && strcmp(nm, "tr") == 0) {
+                    int in_head = 0;
+                    uint32_t p = dom->parent(cur);
+                    if (rows >= row_head_cap) break;
+                    while (p != CB_NODE_NONE) {
+                        const CbNode *pn = dom->node_const(p);
+                        if (!pn) break;
+                        if (pn->type == CB_NT_ELEMENT && cbx_tag_of(dom, p) == CBX_TAG_ROWGROUP &&
+                            strcmp(cbx_tag_name(dom, p), "thead") == 0) {
+                            in_head = 1;
+                            break;
+                        }
+                        if (pn->type == CB_NT_ELEMENT && strcmp(cbx_tag_name(dom, p), "table") == 0) break;
+                        p = pn->parent;
+                    }
+                    row_head[rows] = (char)(in_head ? 4 : 0);
+                    rows++;
+                } else if (nested == 0 && rows > 0 && (strcmp(nm, "td") == 0 || strcmp(nm, "th") == 0)) {
+                    CbxMdTableCell t;
+                    CbBuf content;
+                    size_t st = 0, ln = 0;
+                    uint32_t cols = cbx_num_attr(dom, cur, "colspan", 1);
+                    uint32_t rspan = cbx_num_attr(dom, cur, "rowspan", 1);
+                    if (cols == 0 || cols > 1000) cols = 1;
+                    if (rspan == 0 || rspan > 65534) rspan = 65534;
+                    t.cell.from = 0;
+                    t.cell.to = 0;
+                    t.cell.row = rows - 1;
+                    t.cell.cols = cols;
+                    t.cell.rows = rspan;
+                    t.cell.head = strcmp(nm, "th") == 0;
+                    t.cell.align = 0;
+                    if (rows >= 1 && rows <= row_head_cap) {
+                        char *rh = &row_head[rows - 1];
+                        if (t.cell.head) {
+                            if (*rh == 0) *rh = 1;
+                        } else {
+                            *rh = 5;
+                        }
+                    }
+                    content.init();
+                    self->capture_children(cur, &content, depth);
+                    cbx_md_trim_buf(&content, &st, &ln);
+                    t.text = (char *)cb_alloc(ln + 1);
+                    if (t.text) {
+                        size_t k;
+                        for (k = 0; k < ln; k++) t.text[k] = content.data[st + k];
+                        t.text[ln] = 0;
+                    }
+                    if (cell_count >= cell_cap) {
+                        if (t.text) cb_free_mem(t.text);
+                        break;
+                    }
+                    md_cells[cell_count++] = t;
+                }
+            }
+            if (n->first_child != CB_NODE_NONE && depth < 400) {
+                cur = n->first_child;
+                continue;
+            }
+            while (cur != node) {
+                const CbNode *c = dom->node_const(cur);
+                if (c && strcmp(cbx_tag_name(dom, cur), "table") == 0 && cur != node) nested--;
+                if (c && c->next != CB_NODE_NONE) {
+                    cur = c->next;
+                    break;
+                }
+                cur = c ? c->parent : CB_NODE_NONE;
+            }
+            if (cur == node) break;
+        }
+        if (rows > 0) {
+            uint32_t r;
+            for (r = 0; r < rows; r++) {
+                if (row_head[r] == 5) row_head[r] = 3;
+                if (row_head[r] == 3) row_head[r] = 0;
+            }
+        }
+        if (cell_count > 0 && rows > 0) {
+            CbxCell *cell_plain = (CbxCell *)cb_alloc(cell_count * sizeof(CbxCell));
+            if (cell_plain) {
+                int lay_rc;
+                for (i = 0; i < cell_count; i++) cell_plain[i] = md_cells[i].cell;
+                lay_rc = md_grid.lay_out(cell_plain, cell_count, rows);
+                cb_free_mem(cell_plain);
+                if (lay_rc == 0) ok_to_emit = 1;
+            }
+        }
+        if (ok_to_emit) {
+            while (heads < (int)md_grid.row_count && heads < 3 && row_head[heads] > 0 && row_head[heads] != 3) heads++;
+            if (heads == (int)md_grid.row_count) heads = 1;
+            if (heads == 0 && md_grid.row_count > 1) heads = 1;
+            self->br(2);
+            self->ready();
+            out->putc('|');
+            for (j = 0; j < md_grid.width; j++) {
+                CbBuf buf_merged;
+                int any = 0;
+                int h;
+                buf_merged.init();
+                for (h = 0; h < heads; h++) {
+                    uint32_t e = md_grid.entry((uint32_t)h, j);
+                    uint32_t idx;
+                    const char *v;
+                    if (e == CBX_NO_CELL || (e & CBX_BY_COL) || (e & CBX_BY_ROW)) continue;
+                    idx = e & CBX_CELL_BITS;
+                    if (idx >= cell_count) continue;
+                    v = md_cells[idx].text ? md_cells[idx].text : "";
+                    if (!v[0]) continue;
+                    if (any) buf_merged.putc(' ');
+                    buf_merged.puts(v);
+                    any = 1;
+                }
+                out->putc(' ');
+                if (buf_merged.len > 0) {
+                    out->append(buf_merged.data, buf_merged.len);
+                    out->puts(" |");
+                } else {
+                    out->putc('|');
+                }
+            }
+            out->putc('\n');
+            out->putc('|');
+            for (j = 0; j < md_grid.width; j++) out->puts(" --- |");
+            for (i = (size_t)heads; i < md_grid.row_count; i++) {
+                out->putc('\n');
+                out->putc('|');
+                for (j = 0; j < md_grid.width; j++) {
+                    uint32_t e = md_grid.entry((uint32_t)i, j);
+                    const char *v = "";
+                    if (e != CBX_NO_CELL && !(e & CBX_BY_COL) && !(e & CBX_BY_ROW)) {
+                        uint32_t idx = e & CBX_CELL_BITS;
+                        if (idx < cell_count && md_cells[idx].text) v = md_cells[idx].text;
+                    }
+                    out->putc(' ');
+                    if (v[0]) {
+                        out->puts(v);
+                        out->puts(" |");
+                    } else {
+                        out->putc('|');
+                    }
+                }
+            }
+            self->space = 0;
+            self->pending = 0;
+            self->br(2);
+        }
+        for (i = 0; i < cell_count; i++) {
+            if (md_cells[i].text) cb_free_mem(md_cells[i].text);
+        }
+        cb_free_mem(md_cells);
+        cb_free_mem(row_head);
+    }
+
+    void node(uint32_t node, int depth) {
+        const CbDom *dom = self->dom;
+        const CbStyleTable *styles = self->styles;
+        CbBuf *out = self->out;
+        const CbNode *n;
+        CbxTag tag;
+        if (depth > 400) return;
+        n = dom->node_const(node);
+        if (!n) return;
+        if (n->type == CB_NT_TEXT || n->type == CB_NT_CDATA) {
+            const char *t = dom->text(node);
+            if (t) self->emit_text(t, strlen(t));
+            return;
+        }
+        if (n->type != CB_NT_ELEMENT) {
+            self->walk_children(node, depth);
+            return;
+        }
+        tag = cbx_tag_of(dom, node);
+        if (tag == CBX_TAG_SKIP || tag == CBX_TAG_SCRIPT || tag == CBX_TAG_RP) return;
+        {
+            int vis = cbx_node_shows(dom, styles, node, tag);
+            if (vis == CBX_VIS_NO) return;
+            if (vis == CBX_VIS_MARK) {
+                if (cbx_has_visible_text(dom, node)) self->space = 1;
+                return;
+            }
+            if (vis == CBX_VIS_INVISIBLE) return;
+        }
+        if (tag == CBX_TAG_HEADING) {
+            const char *nm = cbx_tag_name(dom, node);
+            int level = nm[1] - '0';
+            CbBuf inner;
+            size_t st = 0, ln = 0;
+            if (level < 1) level = 1;
+            if (level > 6) level = 6;
+            self->br(2);
+            self->ready();
+            for (int k = 0; k < level; k++) out->putc('#');
+            out->putc(' ');
+            self->space = 0;
+            inner.init();
+            self->capture_children(node, &inner, depth);
+            cbx_md_trim_buf(&inner, &st, &ln);
+            if (ln > 0) cbx_append_span(out, inner.data, st, ln);
+            self->space = 0;
+            self->br(2);
+            return;
+        }
+        if (tag == CBX_TAG_P || tag == CBX_TAG_BLOCK || tag == CBX_TAG_FIGCAPTION ||
+            tag == CBX_TAG_SUMMARY || tag == CBX_TAG_DIALOG) {
+            if (tag == CBX_TAG_DIALOG && !styles && !dom->has_attr(node, "open")) return;
+            if (self->in_item) {
+                self->br(1);
+                self->walk_children(node, depth);
+                self->br(1);
+            } else {
+                self->br(2);
+                self->walk_children(node, depth);
+                self->br(2);
+            }
+            return;
+        }
+        if (tag == CBX_TAG_PRE) {
+            self->pre(node, depth);
+            return;
+        }
+        if (tag == CBX_TAG_HR) {
+            self->br(2);
+            self->ready();
+            out->puts("---");
+            self->space = 0;
+            self->br(2);
+            return;
+        }
+        if (tag == CBX_TAG_BR) {
+            size_t nl;
+            self->ready();
+            nl = out->len;
+            while (nl > 0 && out->data[nl - 1] == ' ') nl--;
+            out->len = nl;
+            if (out->data) out->data[nl] = 0;
+            out->puts("  \n");
+            self->space = 0;
+            self->pending = 0;
+            return;
+        }
+        if (tag == CBX_TAG_UL) {
+            self->list(node, 0, depth);
+            return;
+        }
+        if (tag == CBX_TAG_OL) {
+            self->list(node, 1, depth);
+            return;
+        }
+        if (tag == CBX_TAG_LI) {
+            self->br(1);
+            self->ready();
+            out->puts("- ");
+            self->walk_children(node, depth);
+            self->br(1);
+            return;
+        }
+        if (tag == CBX_TAG_QUOTE) {
+            CbBuf inner;
+            size_t i, line_start = 1;
+            self->br(2);
+            inner.init();
+            self->capture_children(node, &inner, depth);
+            self->ready();
+            for (i = 0; i < inner.len; i++) {
+                if (line_start) {
+                    out->puts("> ");
+                    line_start = 0;
+                }
+                out->putc(inner.data[i]);
+                if (inner.data[i] == '\n') line_start = 1;
+            }
+            self->space = 0;
+            self->br(2);
+            return;
+        }
+        if (tag == CBX_TAG_A) {
+            self->link(node, depth);
+            return;
+        }
+        if (tag == CBX_TAG_IMG) {
+            self->image(node);
+            return;
+        }
+        if (tag == CBX_TAG_STRONG) {
+            CbBuf inner;
+            inner.init();
+            self->capture_children(node, &inner, depth);
+            self->wrapped("**", &inner, "**");
+            return;
+        }
+        if (tag == CBX_TAG_EM) {
+            CbBuf inner;
+            inner.init();
+            self->capture_children(node, &inner, depth);
+            self->wrapped("*", &inner, "*");
+            return;
+        }
+        if (tag == CBX_TAG_DEL) {
+            CbBuf inner;
+            inner.init();
+            self->capture_children(node, &inner, depth);
+            self->wrapped("~~", &inner, "~~");
+            return;
+        }
+        if (tag == CBX_TAG_CODE) {
+            self->inline_code(node);
+            return;
+        }
+        if (tag == CBX_TAG_Q) {
+            CbBuf inner;
+            inner.init();
+            self->capture_children(node, &inner, depth);
+            self->wrapped("\xe2\x80\x9c", &inner, "\xe2\x80\x9d");
+            return;
+        }
+        if (tag == CBX_TAG_RT) {
+            CbBuf inner;
+            inner.init();
+            self->capture_children(node, &inner, depth);
+            self->wrapped("(", &inner, ")");
+            return;
+        }
+        if (tag == CBX_TAG_TABLE) {
+            self->table(node, depth);
+            return;
+        }
+        if (tag == CBX_TAG_DL) {
+            self->br(2);
+            self->walk_children(node, depth);
+            self->br(2);
+            return;
+        }
+        if (tag == CBX_TAG_DT) {
+            CbBuf inner;
+            self->br(2);
+            inner.init();
+            self->capture_children(node, &inner, depth);
+            self->wrapped("**", &inner, "**");
+            self->br(2);
+            return;
+        }
+        if (tag == CBX_TAG_DD) {
+            self->br(1);
+            out->puts(": ");
+            self->walk_children(node, depth);
+            self->br(1);
+            return;
+        }
+        if (tag == CBX_TAG_MEDIA || tag == CBX_TAG_INPUT || tag == CBX_TAG_SVG) return;
+        if (tag == CBX_TAG_MATH || tag == CBX_TAG_MJX) {
+            self->walk_children(node, depth);
+            return;
+        }
+        self->walk_children(node, depth);
+    }
+
+    void walk_children(uint32_t node, int depth) {
+        const CbDom *dom = self->dom;
+        uint32_t child;
+        if (depth > 400) return;
+        child = dom->first_child(node);
+        while (child != CB_NODE_NONE) {
+            const CbNode *n = dom->node_const(child);
+            if (!n) break;
+            if (n->type == CB_NT_TEXT || n->type == CB_NT_CDATA) {
+                const char *t = dom->text(child);
+                if (t) self->emit_text(t, strlen(t));
+            } else if (n->type == CB_NT_ELEMENT) {
+                self->node(child, depth + 1);
+            }
+            child = dom->next_sibling(child);
+        }
+    }
+};
+
+/* ---- metadata records ---- */
+
+class CbxMetaLink {
+    char *url;
+    char *rel;
+    char *mime;
+    char *lang;
+    char *title;
+    char *sizes;
+
+    void init() {
+        if (!self) return;
+        self->url = NULL;
+        self->rel = NULL;
+        self->mime = NULL;
+        self->lang = NULL;
+        self->title = NULL;
+        self->sizes = NULL;
+    }
+
+    void drop() {
+        if (!self) return;
+        if (self->url) cb_free_mem(self->url);
+        if (self->rel) cb_free_mem(self->rel);
+        if (self->mime) cb_free_mem(self->mime);
+        if (self->lang) cb_free_mem(self->lang);
+        if (self->title) cb_free_mem(self->title);
+        if (self->sizes) cb_free_mem(self->sizes);
+        self->url = NULL;
+        self->rel = NULL;
+        self->mime = NULL;
+        self->lang = NULL;
+        self->title = NULL;
+        self->sizes = NULL;
+    }
+
+    void set(const char *u, const char *r, const char *mi, const char *la, const char *ti,
+             const char *si) {
+        self->url = cbx_dup_str(u);
+        self->rel = cbx_dup_str(r);
+        self->mime = cbx_dup_str(mi);
+        self->lang = cbx_dup_str(la);
+        self->title = cbx_dup_str(ti);
+        self->sizes = cbx_dup_str(si);
+    }
+
+    void copy_from(const CbxMetaLink *l) {
+        self->url = cbx_dup_str(l->url);
+        self->rel = cbx_dup_str(l->rel);
+        self->mime = cbx_dup_str(l->mime);
+        self->lang = cbx_dup_str(l->lang);
+        self->title = cbx_dup_str(l->title);
+        self->sizes = cbx_dup_str(l->sizes);
+    }
+};
+
+class CbxMetaPair {
+    char *key;
+    char **values;
+    size_t count;
+    size_t cap;
+
+    void init() {
+        if (!self) return;
+        self->key = NULL;
+        self->values = NULL;
+        self->count = 0;
+        self->cap = 0;
+    }
+
+    void drop() {
+        size_t i;
+        if (!self) return;
+        if (self->key) cb_free_mem(self->key);
+        for (i = 0; i < self->count; i++) {
+            if (self->values[i]) cb_free_mem(self->values[i]);
+        }
+        if (self->values) cb_free_mem(self->values);
+        self->key = NULL;
+        self->values = NULL;
+        self->count = 0;
+        self->cap = 0;
+    }
+
+    void add_value(const char *val) {
+        if (!self) return;
+        if (self->count == self->cap) {
+            size_t nc = self->cap ? self->cap * 2 : 2;
+            char **nv;
+            if (self->count > 0 && self->values) {
+                size_t i;
+                nv = (char **)cb_alloc(nc * sizeof(char *));
+                if (!nv) return;
+                for (i = 0; i < self->count; i++) nv[i] = self->values[i];
+                cb_free_mem(self->values);
+            } else {
+                nv = (char **)cb_alloc(nc * sizeof(char *));
+                if (!nv) return;
+            }
+            self->values = nv;
+            self->cap = nc;
+        }
+        self->values[self->count++] = cbx_dup_str(val);
+    }
+};
+
+class CbxMetaPairList {
+    CbxMetaPair *items;
+    size_t count;
+    size_t cap;
+
+    void init() {
+        if (!self) return;
+        self->items = NULL;
+        self->count = 0;
+        self->cap = 0;
+    }
+
+    void drop() {
+        size_t i;
+        if (!self) return;
+        for (i = 0; i < self->count; i++) {
+            CbxMetaPair *meta_pair = &self->items[i];
+            meta_pair->drop();
+        }
+        if (self->items) cb_free_mem(self->items);
+        self->items = NULL;
+        self->count = 0;
+        self->cap = 0;
+    }
+
+    CPLUS_NULLABLE CbxMetaPair *get(const char *key) {
+        size_t i;
+        if (!self) return NULL;
+        for (i = 0; i < self->count; i++) {
+            CbxMetaPair *meta_pair = &self->items[i];
+            if (meta_pair->key && strcmp(meta_pair->key, key) == 0) return meta_pair;
+        }
+        if (self->count == self->cap) {
+            size_t nc = self->cap ? self->cap * 2 : 4;
+            CbxMetaPair *ni = (CbxMetaPair *)cb_alloc0(nc, sizeof(CbxMetaPair));
+            size_t k;
+            if (!ni) return NULL;
+            for (k = 0; k < self->count; k++) {
+                CbxMetaPair *meta_pair_dst = &ni[k];
+                CbxMetaPair *meta_pair_src = &self->items[k];
+                meta_pair_dst->init();
+                meta_pair_dst->key = meta_pair_src->key;
+                meta_pair_dst->values = meta_pair_src->values;
+                meta_pair_dst->count = meta_pair_src->count;
+                meta_pair_dst->cap = meta_pair_src->cap;
+                meta_pair_src->key = NULL;
+                meta_pair_src->values = NULL;
+                meta_pair_src->count = 0;
+                meta_pair_src->cap = 0;
+            }
+            if (self->items) cb_free_mem(self->items);
+            self->items = ni;
+            self->cap = nc;
+        }
+        {
+            CbxMetaPair *meta_pair = &self->items[self->count++];
+            meta_pair->init();
+            meta_pair->key = cbx_dup_str(key);
+            return meta_pair;
+        }
+    }
+
+    void push_prefix(const char *key, size_t from, const char *val) {
+        char sub[256];
+        size_t n = strlen(key);
+        size_t k = 0;
+        while (from + k < n && k + 1 < sizeof(sub)) {
+            sub[k] = key[from + k];
+            k++;
+        }
+        sub[k] = 0;
+        {
+            CbxMetaPair *meta_pair = self->get(sub);
+            if (meta_pair) meta_pair->add_value(val);
+        }
+    }
+
+    CPLUS_NULLABLE const char *first(const char *key) {
+        size_t i;
+        if (!self) return NULL;
+        for (i = 0; i < self->count; i++) {
+            CbxMetaPair *meta_pair = &self->items[i];
+            if (meta_pair->key && strcmp(meta_pair->key, key) == 0 && meta_pair->count > 0) {
+                return meta_pair->values[0];
+            }
+        }
+        return NULL;
+    }
+
+    void emit_map(CbBuf *out) {
+        size_t i, j;
+        out->putc('{');
+        for (i = 0; i < self->count; i++) {
+            CbxMetaPair *meta_pair = &self->items[i];
+            if (i > 0) out->putc(',');
+            cbx_json_append(out, meta_pair->key);
+            out->putc(':');
+            out->putc('[');
+            for (j = 0; j < meta_pair->count; j++) {
+                if (j > 0) out->putc(',');
+                cbx_json_append(out, meta_pair->values[j]);
+            }
+            out->putc(']');
+        }
+        out->putc('}');
+    }
+};
+
+class CbxMetaLinkList {
+    CbxMetaLink *items;
+    size_t count;
+    size_t cap;
+
+    void init() {
+        if (!self) return;
+        self->items = NULL;
+        self->count = 0;
+        self->cap = 0;
+    }
+
+    void drop() {
+        size_t i;
+        if (!self) return;
+        for (i = 0; i < self->count; i++) {
+            CbxMetaLink *meta_link = &self->items[i];
+            meta_link->drop();
+        }
+        if (self->items) cb_free_mem(self->items);
+        self->items = NULL;
+        self->count = 0;
+        self->cap = 0;
+    }
+
+    void push(const CbxMetaLink *l) {
+        if (!self) return;
+        if (self->count == self->cap) {
+            size_t nc = self->cap ? self->cap * 2 : 4;
+            CbxMetaLink *ni = (CbxMetaLink *)cb_alloc0(nc, sizeof(CbxMetaLink));
+            size_t i;
+            if (!ni) return;
+            for (i = 0; i < self->count; i++) {
+                CbxMetaLink *meta_link_dst = &ni[i];
+                CbxMetaLink *meta_link_src = &self->items[i];
+                meta_link_dst->init();
+                meta_link_dst->copy_from(meta_link_src);
+            }
+            if (self->items) {
+                for (i = 0; i < self->count; i++) {
+                    CbxMetaLink *meta_link_old = &self->items[i];
+                    meta_link_old->drop();
+                }
+                cb_free_mem(self->items);
+            }
+            self->items = ni;
+            self->cap = nc;
+        }
+        {
+            CbxMetaLink *meta_link_new = &self->items[self->count++];
+            meta_link_new->init();
+            meta_link_new->copy_from(l);
+        }
+    }
+
+    void emit_links(CbBuf *out) {
+        size_t i;
+        for (i = 0; i < self->count; i++) {
+            CbxMetaLink *meta_link = &self->items[i];
+            if (i > 0) out->putc(',');
+            out->putc('{');
+            out->puts("\"url\":");
+            cbx_json_append(out, meta_link->url);
+            out->puts(",\"rel\":");
+            cbx_json_append(out, meta_link->rel);
+            out->puts(",\"mime\":");
+            cbx_json_append(out, meta_link->mime);
+            out->puts(",\"lang\":");
+            cbx_json_append(out, meta_link->lang);
+            out->puts(",\"title\":");
+            cbx_json_append(out, meta_link->title);
+            out->puts(",\"sizes\":");
+            cbx_json_append(out, meta_link->sizes);
+            out->putc('}');
+        }
+    }
+};
+
+class MicroProp {
+    char *key;
+    CbxJson *arr;
+    MicroProp *next;
+
+    void init() {
+        if (!self) return;
+        self->key = NULL;
+        self->arr = NULL;
+        self->next = NULL;
+    }
+
+    void drop() {
+        MicroProp *p;
+        if (!self) return;
+        p = self->next;
+        while (p) {
+            MicroProp *nxt = p->next;
+            if (p->key) cb_free_mem(p->key);
+            if (p->arr) cbx_json_free(p->arr);
+            cb_free_mem(p);
+            p = nxt;
+        }
+        self->next = NULL;
+    }
+
+    void add(const char *key, const CbxJson *json_val) {
+        MicroProp *mp = self->next;
+        CbxJson *json_copy;
+        while (mp) {
+            if (mp->key && strcmp(mp->key, key) == 0) {
+                json_copy = cbx_json_clone(json_val);
+                if (json_copy && mp->arr) cbx_json_array_append(mp->arr, json_copy);
+                return;
+            }
+            mp = mp->next;
+        }
+        {
+            MicroProp *n = (MicroProp *)cb_alloc0(1, sizeof(MicroProp));
+            if (!n) return;
+            n->key = cbx_dup_str(key);
+            n->arr = cbx_json_new(CBX_JSON_ARR);
+            json_copy = cbx_json_clone(json_val);
+            if (n->arr && json_copy) cbx_json_array_append(n->arr, json_copy);
+            n->next = NULL;
+            mp = self;
+            while (mp->next) mp = mp->next;
+            mp->next = n;
+        }
+    }
+};
+
+CPLUS_NULLABLE CbxJson *cbx_micro_value(const CbDom *dom, uint32_t node, const CbxBase *b);
+CPLUS_NULLABLE CbxJson *cbx_micro_build(const CbDom *dom, uint32_t scope, const CbxBase *b, int depth);
+void cbx_micro_props_walk(const CbDom *dom, uint32_t node, const CbxBase *b, int depth, MicroProp *props);
+
+/* ---- metadata collector ---- */
+
+class CbxMeta {
+    char *title;
+    char *description;
+    char *canonical;
+    char *language;
+    char *author;
+    char *published;
+    char *modified;
+    char *robots;
+    CbxMetaPairList og;
+    CbxMetaPairList tw;
+    CbxMetaLinkList icons;
+    CbxMetaLinkList feeds;
+    CbxMetaLinkList alternates;
+    CbxJsonSlot *json_ld;
+    size_t json_ld_count, json_ld_cap;
+    CbxJsonSlot *micro;
+    size_t micro_count, micro_cap;
+    int has_refs;
+
+    void init() {
+        memset(self, 0, sizeof(*self));
+        self->title = cbx_dup_str("");
+        self->description = cbx_dup_str("");
+        self->canonical = cbx_dup_str("");
+        self->language = cbx_dup_str("");
+        self->author = cbx_dup_str("");
+        self->published = cbx_dup_str("");
+        self->modified = cbx_dup_str("");
+        self->robots = cbx_dup_str("");
+        {
+            CbxMetaPairList *og_list = &self->og;
+            CbxMetaPairList *tw_list = &self->tw;
+            CbxMetaLinkList *icon_list = &self->icons;
+            CbxMetaLinkList *feed_list = &self->feeds;
+            CbxMetaLinkList *alt_list = &self->alternates;
+            og_list->init();
+            tw_list->init();
+            icon_list->init();
+            feed_list->init();
+            alt_list->init();
+        }
+    }
+
+    void drop() {
+        size_t i;
+        if (!self) return;
+        if (self->title) cb_free_mem(self->title);
+        if (self->description) cb_free_mem(self->description);
+        if (self->canonical) cb_free_mem(self->canonical);
+        if (self->language) cb_free_mem(self->language);
+        if (self->author) cb_free_mem(self->author);
+        if (self->published) cb_free_mem(self->published);
+        if (self->modified) cb_free_mem(self->modified);
+        if (self->robots) cb_free_mem(self->robots);
+        {
+            CbxMetaPairList *og_list = &self->og;
+            CbxMetaPairList *tw_list = &self->tw;
+            CbxMetaLinkList *icon_list = &self->icons;
+            CbxMetaLinkList *feed_list = &self->feeds;
+            CbxMetaLinkList *alt_list = &self->alternates;
+            og_list->drop();
+            tw_list->drop();
+            icon_list->drop();
+            feed_list->drop();
+            alt_list->drop();
+        }
+        for (i = 0; i < self->json_ld_count; i++) {
+            if (self->json_ld[i].v) cbx_json_free(self->json_ld[i].v);
+        }
+        if (self->json_ld) cb_free_mem(self->json_ld);
+        for (i = 0; i < self->micro_count; i++) {
+            if (self->micro[i].v) cbx_json_free(self->micro[i].v);
+        }
+        if (self->micro) cb_free_mem(self->micro);
+        memset(self, 0, sizeof(*self));
+    }
+
+    void field(const CbDom *dom, uint32_t node) {
+        char *v = cbx_dup_trimmed(cbx_attr(dom, node, "content"));
+        const char *raw = cbx_attr(dom, node, "property");
+        char *key;
+        if (!v) return;
+        if (!v[0]) {
+            cb_free_mem(v);
+            return;
+        }
+        if (!raw[0]) raw = cbx_attr(dom, node, "name");
+        if (!raw[0]) raw = cbx_attr(dom, node, "itemprop");
+        key = cbx_dup_trimmed(raw);
+        if (!key) {
+            cb_free_mem(v);
+            return;
+        }
+        for (char *p = key; *p; p++) {
+            if (*p >= 'A' && *p <= 'Z') *p = (char)(*p + 32);
+        }
+        if (strcmp(key, "og:updated_time") == 0) self->modified = cbx_str_replace(self->modified, v);
+        if (cbx_prefix_ci(key, "og:")) {
+            CbxMetaPairList *og_list = &self->og;
+            og_list->push_prefix(key, 3, v);
+            cb_free_mem(key);
+            cb_free_mem(v);
+            return;
+        }
+        if (cbx_prefix_ci(key, "twitter:")) {
+            CbxMetaPairList *tw_list = &self->tw;
+            tw_list->push_prefix(key, 8, v);
+            cb_free_mem(key);
+            cb_free_mem(v);
+            return;
+        }
+        if (strcmp(key, "description") == 0 && !self->description[0]) {
+            self->description = cbx_str_replace(self->description, v);
+        } else if (strcmp(key, "robots") == 0) {
+            cbx_str_append(&self->robots, v, ", ");
+        } else if (strcmp(key, "author") == 0 || strcmp(key, "article:author") == 0) {
+            self->author = cbx_str_replace(self->author, v);
+        } else if (strcmp(key, "language") == 0 && !self->language[0]) {
+            self->language = cbx_str_replace(self->language, v);
+        } else if (strcmp(key, "article:published_time") == 0 || strcmp(key, "datepublished") == 0 ||
+                   strcmp(key, "date") == 0 || strcmp(key, "pubdate") == 0 || strcmp(key, "dc.date") == 0) {
+            self->published = cbx_str_replace(self->published, v);
+        } else if (strcmp(key, "article:modified_time") == 0 || strcmp(key, "datemodified") == 0 ||
+                   strcmp(key, "last-modified") == 0) {
+            self->modified = cbx_str_replace(self->modified, v);
+        }
+        cb_free_mem(key);
+        cb_free_mem(v);
+    }
+
+    void link_tag(const CbDom *dom, uint32_t node, const CbxBase *base_src) {
+        CbBuf url;
+        char *rel;
+        CbxMetaLink info;
+        CbxBase *base_mut = (CbxBase *)base_src;
+        size_t i = 0, n;
+        int push_icon = 0, push_feed = 0, push_alt = 0;
+        url.init();
+        base_mut->value(cbx_attr(dom, node, "href"), &url);
+        if (url.len == 0) return;
+        rel = cbx_dup_lower(cbx_attr(dom, node, "rel"));
+        info.init();
+        info.set(url.data, rel, cbx_attr(dom, node, "type"), cbx_attr(dom, node, "hreflang"),
+                 cbx_attr(dom, node, "title"), cbx_attr(dom, node, "sizes"));
+        n = strlen(rel);
+        while (i < n) {
+            size_t start, len;
+            while (i < n && cbx_is_ws((unsigned char)rel[i])) i++;
+            start = i;
+            while (i < n && !cbx_is_ws((unsigned char)rel[i])) i++;
+            len = i - start;
+            if (len == 0) continue;
+            if (len == 9 && cbx_token_is(rel, start, len, "canonical") && !self->canonical[0]) {
+                self->canonical = cbx_str_replace(self->canonical, info.url);
+            }
+            if (cbx_token_is(rel, start, len, "icon") ||
+                cbx_token_is(rel, start, len, "apple-touch-icon") ||
+                cbx_token_is(rel, start, len, "mask-icon") ||
+                cbx_token_is(rel, start, len, "apple-touch-icon-precomposed")) {
+                push_icon = 1;
+            }
+            if (cbx_token_is(rel, start, len, "alternate")) push_alt = 1;
+        }
+        if (push_icon) {
+            CbxMetaLinkList *icon_list = &self->icons;
+            icon_list->push(&info);
+        }
+        if (push_alt) {
+            if (strcmp(info.mime, "application/rss+xml") == 0 ||
+                strcmp(info.mime, "application/atom+xml") == 0 ||
+                strcmp(info.mime, "application/feed+json") == 0) {
+                push_feed = 1;
+            } else {
+                push_alt = 2;
+            }
+            if (push_feed) {
+                CbxMetaLinkList *feed_list = &self->feeds;
+                feed_list->push(&info);
+            } else if (push_alt == 2) {
+                CbxMetaLinkList *alt_list = &self->alternates;
+                alt_list->push(&info);
+            }
+        }
+        cb_free_mem(rel);
+    }
+
+    void json_ld_push(const char *text) {
+        size_t len = strlen(text);
+        CbxJson *json_v = cbx_json_parse(text, len);
+        if (!json_v) return;
+        if (self->json_ld_count == self->json_ld_cap) {
+            size_t nc = self->json_ld_cap ? self->json_ld_cap * 2 : 4;
+            CbxJsonSlot *nv = (CbxJsonSlot *)cb_realloc_mem(self->json_ld, nc * sizeof(CbxJsonSlot));
+            if (!nv) {
+                cbx_json_free(json_v);
+                return;
+            }
+            self->json_ld = nv;
+            self->json_ld_cap = nc;
+        }
+        self->json_ld[self->json_ld_count++].v = json_v;
+    }
+
+    void micro_push(CbxJson *json_v) {
+        if (!json_v) return;
+        if (self->micro_count == self->micro_cap) {
+            size_t nc = self->micro_cap ? self->micro_cap * 2 : 4;
+            CbxJsonSlot *nv = (CbxJsonSlot *)cb_realloc_mem(self->micro, nc * sizeof(CbxJsonSlot));
+            if (!nv) {
+                cbx_json_free(json_v);
+                return;
+            }
+            self->micro = nv;
+            self->micro_cap = nc;
+        }
+        self->micro[self->micro_count++].v = json_v;
+    }
+
+    void walk(const CbDom *dom, uint32_t node, const CbxBase *b, int depth) {
+        uint32_t child;
+        if (depth > 400) return;
+        child = dom->first_child(node);
+        while (child != CB_NODE_NONE) {
+            const CbNode *n = dom->node_const(child);
+            if (!n) break;
+            if (n->type == CB_NT_ELEMENT) {
+                const char *name = cbx_tag_name(dom, child);
+                if (strcmp(name, "template") == 0) {
+                    child = dom->next_sibling(child);
+                    continue;
+                }
+                if (dom->has_attr(child, "itemref")) self->has_refs = 1;
+                if (dom->has_attr(child, "itemscope") && !dom->has_attr(child, "itemprop")) {
+                    self->micro_push(cbx_micro_build(dom, child, b, 0));
+                }
+                if (strcmp(name, "html") == 0) {
+                    self->language = cbx_str_replace(self->language, cbx_attr(dom, child, "lang"));
+                } else if (strcmp(name, "title") == 0 && !self->title[0]) {
+                    CbBuf t;
+                    t.init();
+                    cbx_title_collapse(dom, child, &t);
+                    self->title = cbx_str_replace(self->title, t.data ? t.data : "");
+                } else if (strcmp(name, "meta") == 0) {
+                    self->field(dom, child);
+                } else if (strcmp(name, "link") == 0) {
+                    self->link_tag(dom, child, b);
+                } else if (strcmp(name, "script") == 0 && cbx_json_ld_type(cbx_attr(dom, child, "type"))) {
+                    CbBuf raw;
+                    raw.init();
+                    dom->text_content(child, &raw);
+                    self->json_ld_push(raw.data ? raw.data : "");
+                } else if (strcmp(name, "time") == 0) {
+                    if (strcmp(cbx_attr(dom, child, "itemprop"), "dateModified") == 0) {
+                        CbxJson *json_v = cbx_micro_value(dom, child, b);
+                        if (json_v && json_v->type == CBX_JSON_STR) {
+                            self->modified = cbx_str_replace(self->modified, json_v->str ? json_v->str : "");
+                        }
+                        if (json_v) cbx_json_free(json_v);
+                    } else if (!self->published[0]) {
+                        CbxJson *json_v = cbx_micro_value(dom, child, b);
+                        if (json_v && json_v->type == CBX_JSON_STR) {
+                            self->published = cbx_str_replace(self->published, json_v->str ? json_v->str : "");
+                        }
+                        if (json_v) cbx_json_free(json_v);
+                    }
+                }
+                self->walk(dom, child, b, depth + 1);
+            }
+            child = dom->next_sibling(child);
+        }
+    }
+
+    CPLUS_NULLABLE const char *fallback(const char *key) {
+        CbxMetaPairList *og_list = &self->og;
+        CbxMetaPairList *tw_list = &self->tw;
+        const char *v = og_list->first(key);
+        if (v) return v;
+        v = tw_list->first(key);
+        if (v) return v;
+        return NULL;
+    }
+
+};
+
+/* ---- the extractor ---- */
+
+class CbExtractor {
+    const CbDom *dom;
+    const CbStyleTable *styles;
+    CbExtractOpts opts;
+    CbBuf *out;
+
+    void bind(const CbDom *d, const CbStyleTable *st, const CbExtractOpts *o, CbBuf *o2) {
+        self->dom = d;
+        self->styles = st;
+        cb_extract_opts_init(&self->opts);
+        if (o) self->opts = *o;
+        self->out = o2;
+    }
+
+    void main_visit(uint32_t node, uint64_t *pos, uint32_t *best, double *high, uint64_t *coverage,
+                    CbxScore *out_score, int root, int depth) {
+        const CbDom *dom = self->dom;
+        const CbStyleTable *styles = self->styles;
+        uint32_t child;
+        out_score->init();
+        out_score->nodes = 1;
+        out_score->position = *pos;
+        if (depth > 300) return;
+        child = dom->first_child(node);
+        while (child != CB_NODE_NONE) {
+            const CbNode *n = dom->node_const(child);
+            if (!n) break;
+            if (n->type == CB_NT_TEXT || n->type == CB_NT_CDATA) {
+                const char *t = dom->text(child);
+                if (t) out_score->add_text(t);
+            } else if (n->type == CB_NT_ELEMENT) {
+                CbxTag tag = cbx_tag_of(dom, child);
+                if (tag != CBX_TAG_SKIP && tag != CBX_TAG_SCRIPT && tag != CBX_TAG_RP) {
+                    if (!cbx_noise(dom, child)) {
+                        int vis = cbx_node_shows(dom, styles, child, tag);
+                        if (vis != CBX_VIS_NO) {
+                            CbxScore score_sub;
+                            uint32_t cpos = (uint32_t)(*pos);
+                            (*pos)++;
+                            self->main_visit(child, pos, best, high, coverage, &score_sub, 0, depth + 1);
+                            score_sub.position = cpos;
+                            if (tag == CBX_TAG_A) score_sub.anchors = score_sub.len;
+                            if (tag == CBX_TAG_P && score_sub.len >= 40) score_sub.paras += 1;
+                            if (tag == CBX_TAG_BLOCK || tag == CBX_TAG_P) {
+                                const char *nm = cbx_tag_name(dom, child);
+                                if (!(strcmp(nm, "html") == 0 || strcmp(nm, "body") == 0)) {
+                                    uint64_t prose = score_sub.len > score_sub.anchors ? score_sub.len - score_sub.anchors : 0;
+                                    if (prose > 0) {
+                                        int semantic = strcmp(nm, "main") == 0 || strcmp(nm, "article") == 0 ||
+                                                       strcmp(cbx_attr(dom, child, "role"), "main") == 0;
+                                        uint64_t prose_lim = semantic ? prose * 3 : prose;
+                                        if (!(score_sub.anchors > prose_lim)) {
+                                            int hint = 0, k;
+                                            for (k = 0; k < 2; k++) {
+                                                const char *v = cbx_attr(dom, child, k == 0 ? "class" : "id");
+                                                char low[512];
+                                                size_t j, vl = strlen(v);
+                                                if (vl >= sizeof(low)) vl = sizeof(low) - 1;
+                                                for (j = 0; j < vl; j++) {
+                                                    unsigned char c = (unsigned char)v[j];
+                                                    low[j] = (char)((c >= 'A' && c <= 'Z') ? c + 32 : c);
+                                                }
+                                                low[vl] = 0;
+                                                if (strstr(low, "article") || strstr(low, "content") ||
+                                                    strstr(low, "post-body") || strstr(low, "story") ||
+                                                    strcmp(low, "main") == 0) {
+                                                    hint = 1;
+                                                }
+                                            }
+                                            if (semantic || prose >= (uint64_t)(hint ? 60 : 200)) {
+                                                double density = (double)prose / (double)(score_sub.len + 8 * score_sub.nodes);
+                                                double score = ((double)prose + (double)score_sub.paras * 50.0) * density;
+                                                if (semantic) score *= 2.2;
+                                                else if (hint) score *= 1.5;
+                                                if (score_sub.position > dom->node_count / 3) score *= 0.9;
+                                                if (score > *high) {
+                                                    *high = score;
+                                                    *best = child;
+                                                    *coverage = prose;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            out_score->len += score_sub.len;
+                            out_score->nodes += score_sub.nodes;
+                            out_score->anchors += score_sub.anchors;
+                            out_score->paras += score_sub.paras;
+                        }
+                    }
+                }
+            }
+            child = dom->next_sibling(child);
+        }
+        (void)root;
+    }
+
+    uint32_t main_node() {
+        const CbDom *dom = self->dom;
+        uint64_t pos = 0, coverage = 0;
+        uint32_t best;
+        double high = 0.0;
+        CbxScore score_total;
+        uint64_t prose_total;
+        if (!dom || dom->root == CB_NODE_NONE || dom->root >= dom->node_count) return CB_NODE_NONE;
+        best = dom->root;
+        score_total.init();
+        self->main_visit(dom->root, &pos, &best, &high, &coverage, &score_total, 1, 0);
+        prose_total = score_total.len > score_total.anchors ? score_total.len - score_total.anchors : 0;
+        if (coverage < 120 && coverage * 4 < prose_total) return dom->root;
+        return best;
+    }
+
+    int text() {
+        const CbDom *dom = self->dom;
+        const CbStyleTable *styles = self->styles;
+        CbBuf *out = self->out;
+        uint32_t root;
+        if (!dom || !out) return -1;
+        out->clear();
+        root = self->opts.root;
+        if (root == CB_NODE_NONE) root = dom->root;
+        if (root == CB_NODE_NONE || root >= dom->node_count) return 0;
+        if (root != dom->root) {
+            CbxTag rt = cbx_tag_of(dom, root);
+            if (cbx_node_excluded(dom, styles, root, rt)) return 0;
+        }
+        if (self->opts.main_only) {
+            uint32_t top = self->main_node();
+            if (top != CB_NODE_NONE) root = top;
+        }
+        return cbx_visible_text(dom, styles, root, root != dom->root, 0, out);
+    }
+
+    int markdown() {
+        const CbDom *dom = self->dom;
+        const CbStyleTable *styles = self->styles;
+        CbBuf *out = self->out;
+        uint32_t root, top;
+        CbxTag rt;
+        if (!dom || !out) return -1;
+        out->clear();
+        root = self->opts.root;
+        if (root == CB_NODE_NONE) root = dom->root;
+        if (root == CB_NODE_NONE || root >= dom->node_count) return 0;
+        if (root != dom->root) {
+            rt = cbx_tag_of(dom, root);
+            if (cbx_node_excluded_md(dom, styles, root, rt)) return 0;
+        }
+        top = root;
+        if (self->opts.main_only) {
+            uint32_t main = self->main_node();
+            if (main != CB_NODE_NONE) top = main;
+        }
+        {
+            CbxMd md_writer;
+            CbxBase base;
+            base.init();
+            base.base_of(dom, self->opts.base_url);
+            md_writer.init(out, dom, styles, &self->opts, &base);
+            md_writer.node(top, 0);
+            md_writer.pending = 0;
+        }
+        if (out->len > 0) out->putc('\n');
+        return 0;
+    }
+
+    int links() {
+        const CbDom *dom = self->dom;
+        const CbStyleTable *styles = self->styles;
+        CbBuf *out = self->out;
+        uint32_t root;
+        CbxBase base, page;
+        CbxStrSet str_set;
+        CbxLinkCtx link_ctx;
+        int rc;
+        if (!dom || !out) return -1;
+        out->clear();
+        root = self->opts.root;
+        if (root == CB_NODE_NONE) root = dom->root;
+        if (root == CB_NODE_NONE || root >= dom->node_count) {
+            out->append("[]", 2);
+            return 0;
+        }
+        base.init();
+        page.init();
+        base.base_of(dom, self->opts.base_url);
+        if (dom->source_url) page.parse(dom->source_url);
+        str_set.init();
+        link_ctx.init(dom, styles, &base, &page, &str_set, out);
+        out->putc('[');
+        rc = link_ctx.walk(root, 0);
+        out->putc(']');
+        return rc;
+    }
+
+    int metadata() {
+        const CbDom *dom = self->dom;
+        CbBuf *out = self->out;
+        CbxMeta meta_m;
+        CbxBase base;
+        size_t i;
+        if (!dom || !out) return -1;
+        out->clear();
+        meta_m.init();
+        base.init();
+        base.base_of(dom, "");
+        meta_m.walk(dom, dom->root, &base, 0);
+        if (!meta_m.title[0]) {
+            const char *f = meta_m.fallback("title");
+            if (f) meta_m.title = cbx_str_replace(meta_m.title, f);
+        }
+        if (!meta_m.description[0]) {
+            const char *f = meta_m.fallback("description");
+            if (f) meta_m.description = cbx_str_replace(meta_m.description, f);
+        }
+        if (!meta_m.canonical[0]) {
+            const char *f = meta_m.fallback("url");
+            if (f) {
+                CbBuf buf_res;
+                buf_res.init();
+                base.value(f, &buf_res);
+                meta_m.canonical = cbx_str_replace(meta_m.canonical, buf_res.data ? buf_res.data : "");
+            }
+        }
+        out->putc('{');
+        out->puts("\"title\":");
+        cbx_json_append(out, meta_m.title);
+        out->puts(",\"description\":");
+        cbx_json_append(out, meta_m.description);
+        out->puts(",\"canonical\":");
+        cbx_json_append(out, meta_m.canonical);
+        out->puts(",\"language\":");
+        cbx_json_append(out, meta_m.language);
+        out->puts(",\"author\":");
+        cbx_json_append(out, meta_m.author);
+        out->puts(",\"published\":");
+        cbx_json_append(out, meta_m.published);
+        out->puts(",\"modified\":");
+        cbx_json_append(out, meta_m.modified);
+        out->puts(",\"robots\":");
+        cbx_json_append(out, meta_m.robots);
+        out->puts(",\"open_graph\":");
+        {
+            CbxMetaPairList *og_list = &meta_m.og;
+            CbxMetaPairList *tw_list = &meta_m.tw;
+            CbxMetaLinkList *icon_list = &meta_m.icons;
+            CbxMetaLinkList *feed_list = &meta_m.feeds;
+            CbxMetaLinkList *alt_list = &meta_m.alternates;
+            og_list->emit_map(out);
+            out->puts(",\"twitter\":");
+            tw_list->emit_map(out);
+            out->puts(",\"icons\":[");
+            icon_list->emit_links(out);
+            out->puts("],\"feeds\":[");
+            feed_list->emit_links(out);
+            out->puts("],\"alternates\":[");
+            alt_list->emit_links(out);
+        }
+        out->puts("],\"json_ld\":[");
+        for (i = 0; i < meta_m.json_ld_count; i++) {
+            CbxJson *json_v = meta_m.json_ld[i].v;
+            if (i > 0) out->putc(',');
+            if (json_v) json_v->write_json(out);
+        }
+        out->puts("],\"microdata\":[");
+        for (i = 0; i < meta_m.micro_count; i++) {
+            CbxJson *json_v = meta_m.micro[i].v;
+            if (i > 0) out->putc(',');
+            if (json_v) json_v->write_json(out);
+        }
+        out->puts("]}");
+        return 0;
+    }
+
+    int table_has_th(uint32_t table) {
+        const CbDom *dom = self->dom;
+        uint32_t at = dom->first_child(table);
+        while (at != CB_NODE_NONE) {
+            const CbNode *n = dom->node_const(at);
+            if (!n) break;
+            if (n->type == CB_NT_ELEMENT) {
+                const char *nm = cbx_tag_name(dom, at);
+                if (strcmp(nm, "th") == 0 || strcmp(nm, "thead") == 0 || strcmp(nm, "caption") == 0) return 1;
+                if (strcmp(nm, "table") == 0) {
+                    at = n->next;
+                    continue;
+                }
+            }
+            at = dom->next_sibling(at);
+        }
+        return 0;
+    }
+
+    int table_two_columns(uint32_t table) {
+        const CbDom *dom = self->dom;
+        uint32_t at = dom->first_child(table);
+        int cells = 0;
+        int depth = 0;
+        uint32_t cur = at;
+        while (cur != CB_NODE_NONE && depth < 64) {
+            const CbNode *n = dom->node_const(cur);
+            if (!n) break;
+            if (n->type == CB_NT_ELEMENT) {
+                const char *nm = cbx_tag_name(dom, cur);
+                if (strcmp(nm, "table") == 0) {
+                    /* skip */
+                } else if (strcmp(nm, "tr") == 0) {
+                    cells = 0;
+                } else if (strcmp(nm, "td") == 0 || strcmp(nm, "th") == 0) {
+                    cells++;
+                    if (cells >= 2) return 1;
+                }
+            }
+            if (n->first_child != CB_NODE_NONE && depth < 64) {
+                cur = n->first_child;
+                depth++;
+                continue;
+            }
+            while (cur != table) {
+                const CbNode *c = dom->node_const(cur);
+                if (c && c->next != CB_NODE_NONE) {
+                    cur = c->next;
+                    break;
+                }
+                cur = c ? c->parent : CB_NODE_NONE;
+                depth--;
+            }
+            if (cur == table) break;
+        }
+        return 0;
+    }
+
+    int table_is_data(uint32_t table) {
+        const CbDom *dom = self->dom;
+        const char *role = cbx_attr(dom, table, "role");
+        if (strcmp(role, "presentation") == 0 || strcmp(role, "none") == 0) return 0;
+        if (strcmp(role, "table") == 0 || strcmp(role, "grid") == 0 || strcmp(role, "treegrid") == 0) return 1;
+        if (self->table_has_th(table)) return 1;
+        if (!self->table_two_columns(table)) return 0;
+        {
+            uint32_t cur = dom->first_child(table);
+            int rows = 0, nested = 0, titled = 0;
+            while (cur != CB_NODE_NONE) {
+                const CbNode *n = dom->node_const(cur);
+                if (!n) break;
+                if (n->type == CB_NT_ELEMENT) {
+                    const char *nm = cbx_tag_name(dom, cur);
+                    if (strcmp(nm, "table") == 0 && cur != table) {
+                        nested = 1;
+                        cur = dom->next_sibling(cur);
+                        continue;
+                    }
+                    if (strcmp(nm, "tr") == 0) rows++;
+                    if (strcmp(nm, "h1") == 0 || strcmp(nm, "h2") == 0 || strcmp(nm, "h3") == 0 ||
+                        strcmp(nm, "h4") == 0 || strcmp(nm, "h5") == 0 || strcmp(nm, "h6") == 0 ||
+                        strcmp(nm, "hr") == 0) {
+                        titled = 1;
+                    }
+                }
+                cur = dom->next_sibling(cur);
+            }
+            if (nested || titled) return 0;
+            return rows >= 2;
+        }
+    }
+
+    int collect_cells(uint32_t table, CbxCellList *cell_list, CbxTableValues *tbl_values, uint32_t *out_rows) {
+        const CbDom *dom = self->dom;
+        const CbStyleTable *styles = self->styles;
+        uint32_t rows = 0;
+        int nested = 0;
+        uint32_t cur = dom->first_child(table);
+        int depth = 0;
+        uint32_t limit = dom->node_count + 16;
+        uint32_t visited = 0;
+        while (cur != CB_NODE_NONE && visited < limit) {
+            const CbNode *n = dom->node_const(cur);
+            if (!n) break;
+            visited++;
+            if (n->type == CB_NT_ELEMENT) {
+                const char *nm = cbx_tag_name(dom, cur);
+                if (strcmp(nm, "table") == 0 && cur != table) {
+                    nested++;
+                } else if (nested == 0 && strcmp(nm, "tr") == 0) {
+                    rows++;
+                } else if (nested == 0 && rows > 0 && (strcmp(nm, "td") == 0 || strcmp(nm, "th") == 0)) {
+                    CbxCell c;
+                    CbBuf text;
+                    uint32_t cols = cbx_num_attr(dom, cur, "colspan", 1);
+                    uint32_t rspan = cbx_num_attr(dom, cur, "rowspan", 1);
+                    if (cols == 0 || cols > 1000) cols = 1;
+                    if (rspan == 0 || rspan > 65534) rspan = 65534;
+                    c.from = 0;
+                    c.to = 0;
+                    c.row = rows - 1;
+                    c.cols = cols;
+                    c.rows = rspan;
+                    c.head = strcmp(nm, "th") == 0;
+                    c.align = 0;
+                    text.init();
+                    cbx_visible_text(dom, styles, cur, 0, 1, &text);
+                    if (tbl_values->push(text.data ? text.data : "") != 0) return -1;
+                    if (cell_list->push(c) != 0) return -1;
+                }
+            }
+            if (n->first_child != CB_NODE_NONE && depth < 400) {
+                cur = n->first_child;
+                depth++;
+                continue;
+            }
+            while (cur != table) {
+                const CbNode *c = dom->node_const(cur);
+                if (c && c->next != CB_NODE_NONE) {
+                    cur = c->next;
+                    break;
+                }
+                if (c && strcmp(cbx_tag_name(dom, cur), "table") == 0 && cur != table) nested--;
+                cur = c ? c->parent : CB_NODE_NONE;
+                depth--;
+            }
+            if (cur == table) break;
+        }
+        *out_rows = rows;
+        return 0;
+    }
+
+    void csv_value(CbBuf *dst, const char *v) {
+        if (strchr(v, ',') || strchr(v, '\n') || strchr(v, '\r') || strchr(v, '"')) {
+            dst->putc('"');
+            for (; *v; v++) {
+                if (*v == '"') dst->putc('"');
+                dst->putc(*v);
+            }
+            dst->putc('"');
+        } else {
+            dst->puts(v);
+        }
+    }
+
+    void write_matrix(CbxGrid *grid_mut, const CbxTableValues *tbl_values, int json) {
+        CbBuf *dst = self->out;
+        size_t i, j;
+        size_t total_entries = grid_mut->width * grid_mut->row_count;
+        int fill = total_entries <= tbl_values->count * 8 + 20000;
+        if (json) dst->putc('[');
+        for (i = 0; i < grid_mut->row_count; i++) {
+            size_t width;
+            if (json) {
+                if (i > 0) dst->putc(',');
+                dst->putc('[');
+            }
+            width = fill ? grid_mut->width : (grid_mut->row_end[i] - grid_mut->row_start[i]);
+            for (j = 0; j < width; j++) {
+                uint32_t e;
+                const char *v = "";
+                if (j > 0) dst->putc(',');
+                e = grid_mut->entry((uint32_t)i, j);
+                if (e != CBX_NO_CELL && !(e & CBX_BY_COL)) {
+                    uint32_t idx = e & CBX_CELL_BITS;
+                    if (idx < tbl_values->count) v = tbl_values->items[idx];
+                }
+                if (json) {
+                    cbx_json_append(dst, v);
+                } else {
+                    self->csv_value(dst, v);
+                }
+            }
+            if (json) {
+                dst->putc(']');
+            } else {
+                dst->append("\r\n", 2);
+            }
+        }
+        if (json) dst->putc(']');
+    }
+
+    int tables_walk(uint32_t node, int json, size_t *count, int depth) {
+        const CbDom *dom = self->dom;
+        const CbStyleTable *styles = self->styles;
+        CbBuf *dst = self->out;
+        uint32_t child;
+        if (depth > 400) return -1;
+        child = dom->first_child(node);
+        while (child != CB_NODE_NONE) {
+            const CbNode *n = dom->node_const(child);
+            if (!n) break;
+            if (n->type == CB_NT_ELEMENT) {
+                CbxTag tag = cbx_tag_of(dom, child);
+                if (tag != CBX_TAG_SKIP && tag != CBX_TAG_SCRIPT) {
+                    int vis = cbx_node_shows(dom, styles, child, tag);
+                    if (vis != CBX_VIS_NO) {
+                        if (tag == CBX_TAG_TABLE) {
+                            if (self->table_is_data(child)) {
+                                CbxCellList cell_list;
+                                CbxTableValues tbl_values;
+                                CbxGrid tbl_grid;
+                                uint32_t rows = 0;
+                                cell_list.init();
+                                tbl_values.init();
+                                tbl_grid.init();
+                                if (self->collect_cells(child, &cell_list, &tbl_values, &rows) != 0) return -1;
+                                if (cell_list.count > 0) {
+                                    if (tbl_grid.lay_out(cell_list.items, cell_list.count, rows) != 0) return -1;
+                                    if (*count > 0) dst->append(json ? "," : "\r\n", json ? 1 : 2);
+                                    (*count)++;
+                                    self->write_matrix(&tbl_grid, &tbl_values, json);
+                                }
+                            }
+                        } else {
+                            if (self->tables_walk(child, json, count, depth + 1) != 0) return -1;
+                        }
+                    }
+                }
+            }
+            child = dom->next_sibling(child);
+        }
+        return 0;
+    }
+
+    int tables(const char *format) {
+        const CbDom *dom = self->dom;
+        CbBuf *dst = self->out;
+        uint32_t root;
+        int json;
+        size_t count = 0;
+        int rc;
+        if (!dom || !dst) return -1;
+        dst->clear();
+        json = !(format && strcmp(format, "csv") == 0);
+        root = self->opts.root;
+        if (root == CB_NODE_NONE) root = dom->root;
+        if (root == CB_NODE_NONE || root >= dom->node_count) {
+            dst->append(json ? "[]" : "", json ? 2 : 0);
+            return 0;
+        }
+        if (json) dst->putc('[');
+        rc = self->tables_walk(root, json, &count, 0);
+        if (json) dst->putc(']');
+        return rc;
+    }
+
+    void field_value(uint32_t node, const CbxJson *json_src, CbBuf *dst) {
+        const CbDom *dom = self->dom;
+        const CbStyleTable *styles = self->styles;
+        CbxJson *json_mut = (CbxJson *)json_src;
+        const char *kind = json_mut->opt_str("type");
+        const char *attr = json_mut->opt_str("attr");
+        const char *pattern;
+        CbBuf buf_val;
+        int have = 0;
+        int rc = 0;
+        buf_val.init();
+        if (!kind) kind = "";
+        if (attr && attr[0]) {
+            const char *val;
+            if (!dom->has_attr(node, attr)) {
+                dst->append("null", 4);
+                return;
+            }
+            val = dom->attr(node, attr);
+            if (json_mut->opt_bool("absolute")) {
+                CbxBase base;
+                base.init();
+                base.base_of(dom, "");
+                base.value(val, &buf_val);
+            } else {
+                buf_val.puts(val);
+            }
+            have = 1;
+        } else if (strcmp(kind, "html") == 0 || strcmp(kind, "outer_html") == 0) {
+            if (strcmp(kind, "outer_html") == 0) cb_html_serialize(dom, node, &buf_val);
+            else cb_html_serialize_children(dom, node, &buf_val);
+            have = 1;
+        } else if (strcmp(kind, "markdown") == 0) {
+            rc = cbx_markdown_at(dom, styles, NULL, node, &buf_val);
+            have = rc == 0;
+        } else if (strcmp(kind, "text") == 0 || strcmp(kind, "number") == 0 || kind[0] == 0) {
+            const char *nm = cbx_tag_name(dom, node);
+            if (strcmp(nm, "title") == 0) {
+                CbBuf buf_raw;
+                buf_raw.init();
+                dom->text_content(node, &buf_raw);
+                cbx_collapse(buf_raw.data ? buf_raw.data : "", buf_raw.len, &buf_val);
+                have = 1;
+            } else {
+                have = cbx_visible_text(dom, styles, node, 0, 0, &buf_val) == 0;
+            }
+        } else {
+            dst->append("null", 4);
+            return;
+        }
+        (void)rc;
+        if (!have) {
+            dst->append("null", 4);
+            return;
+        }
+        pattern = json_mut->opt_str("regex");
+        if (pattern && pattern[0]) {
+            CbBuf buf_cleaned;
+            int ok = 0;
+            buf_cleaned.init();
+            cbx_clean_field(buf_val.data ? buf_val.data : "", pattern, json_src, &buf_cleaned, &ok);
+            if (!ok) {
+                dst->append("null", 4);
+                return;
+            }
+            buf_val.clear();
+            buf_val.append(buf_cleaned.data ? buf_cleaned.data : "", buf_cleaned.len);
+        }
+        if (strcmp(kind, "number") == 0) {
+            double d = 0;
+            int is_int = 0;
+            long long iv = 0;
+            if (cbx_parse_number(buf_val.data ? buf_val.data : "", &d, &is_int, &iv)) {
+                char num[64];
+                if (is_int) snprintf(num, sizeof(num), "%lld", iv);
+                else snprintf(num, sizeof(num), "%.15g", d);
+                dst->puts(num);
+            } else {
+                dst->append("null", 4);
+            }
+            return;
+        }
+        cbx_json_append(dst, buf_val.data ? buf_val.data : "");
+    }
+
+    void emit_field_entries(uint32_t root, const CbxJson *json_fields, CbBuf *dst, int depth, int *budget) {
+        size_t i;
+        if (depth > 24 || *budget <= 0 || !json_fields || json_fields->type != CBX_JSON_OBJ) {
+            dst->append("null", 4);
+            return;
+        }
+        dst->putc('{');
+        for (i = 0; i < json_fields->count; i++) {
+            CbxJson *json_v = json_fields->items[i];
+            CPLUS_NULLABLE const char *sel_opt = NULL;
+            CPLUS_NULLABLE const char *sel = NULL;
+            int all, hits_ok = 0;
+            CbNodeList list;
+            uint32_t single = CB_NODE_NONE;
+            if (i > 0) dst->putc(',');
+            cbx_json_append(dst, json_fields->keys[i]);
+            dst->putc(':');
+            if (!json_v) {
+                dst->append("null", 4);
+                continue;
+            }
+            if (json_v->type == CBX_JSON_STR) {
+                sel = json_v->str ? json_v->str : "";
+            } else if (json_v->type == CBX_JSON_OBJ) {
+                sel_opt = json_v->opt_str("selector");
+                sel = sel_opt ? sel_opt : "";
+            } else {
+                dst->append("null", 4);
+                continue;
+            }
+            all = json_v->opt_bool("all") || json_v->opt_bool("list");
+            {
+                const char *sel_safe = sel ? sel : "";
+                list.init();
+                if (*budget > 0) {
+                    (*budget)--;
+                    if (strcmp(sel_safe, ":scope") == 0 || (sel_safe[0] == 0 && json_v->type == CBX_JSON_OBJ)) {
+                        hits_ok = 1;
+                        single = root;
+                    } else {
+                        int n = cb_css_select_all(self->dom, root, sel_safe, &list);
+                        if (n >= 0) {
+                            hits_ok = 1;
+                            if (all) {
+                                /* keep all */
+                            } else if (list.count > 0) {
+                                single = list.items[0];
+                            } else {
+                                single = CB_NODE_NONE;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!hits_ok) {
+                dst->append("null", 4);
+                continue;
+            }
+            {
+                const CbxJson *json_sub = NULL;
+                size_t count;
+                size_t j;
+                if (json_v->type == CBX_JSON_OBJ) {
+                    json_sub = cbx_json_get(json_v, "fields");
+                }
+                count = (all && single == CB_NODE_NONE) ? list.count
+                      : (all ? (size_t)(list.count ? list.count : 1) : (single != CB_NODE_NONE ? 1 : 0));
+                if (all && single != CB_NODE_NONE && list.count == 0) count = 1;
+                if (all) dst->putc('[');
+                if (!all && count == 0) dst->append("null", 4);
+                for (j = 0; j < count; j++) {
+                    uint32_t hit;
+                    if (all) {
+                        hit = (list.count > 0) ? list.items[j] : single;
+                    } else {
+                        hit = single;
+                    }
+                    if (j > 0) dst->putc(',');
+                    if (*budget <= 0) {
+                        dst->append("null", 4);
+                        continue;
+                    }
+                    (*budget)--;
+                    if (json_sub) {
+                        self->emit_fields(hit, json_sub, dst, depth + 1, budget);
+                    } else {
+                        self->field_value(hit, json_v, dst);
+                    }
+                }
+                if (all) dst->putc(']');
+            }
+        }
+        dst->putc('}');
+    }
+
+    void emit_fields(uint32_t root, const CbxJson *json_obj, CbBuf *dst, int depth, int *budget) {
+        self->emit_field_entries(root, json_obj, dst, depth, budget);
+    }
+
+    int spec(const char *spec_json) {
+        const CbDom *dom = self->dom;
+        CbBuf *dst = self->out;
+        CbxJson *json_spec;
+        size_t len;
+        int budget = 100000;
+        uint32_t root;
+        if (!dom || !dst) return -1;
+        dst->clear();
+        if (!spec_json) {
+            dst->append("null", 4);
+            return 0;
+        }
+        len = strlen(spec_json);
+        json_spec = cbx_json_parse(spec_json, len);
+        if (!json_spec || json_spec->type != CBX_JSON_OBJ) {
+            if (json_spec) cbx_json_free(json_spec);
+            dst->append("null", 4);
+            return 0;
+        }
+        root = dom->root;
+        self->emit_fields(root, json_spec, dst, 0, &budget);
+        cbx_json_free(json_spec);
+        return 0;
+    }
+
+    int url(const char *base_url, const char *href, CbBuf *dst) {
+        CbxBase b;
+        CbxBase *base_mut = &b;
+        if (!dst) return -1;
+        dst->clear();
+        base_mut->init();
+        base_mut->parse(base_url ? base_url : "");
+        base_mut->resolve(href ? href : "", dst);
+        return 0;
+    }
+};
 
 #endif /* CB_EXTRACT_HP */

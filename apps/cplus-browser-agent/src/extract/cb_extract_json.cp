@@ -1,4 +1,6 @@
-/* cb_extract_json.cp — small JSON value tree for --spec and json_ld. */
+/* cb_extract_json.cp — small JSON value tree for --spec and json_ld.
+ * The tree is the CbxJson class in cb_extract.hp; parsing stays here.
+ */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -7,52 +9,105 @@
 #include "../include/cb_extract.hp"
 #include "cb_extract_int.h"
 
-static CPLUS_NULLABLE CbxJson *json_new(CbxJsonType t) {
-    CbxJson *v = (CbxJson *)calloc(1, sizeof(CbxJson));
-    if (v) v->type = t;
-    return v;
+CbxJson *cbx_json_new(CbxJsonType t) {
+    CbxJson *json_v = (CbxJson *)cb_alloc0(1, sizeof(CbxJson));
+    if (json_v) json_v->type = t;
+    return json_v;
 }
 
-void cbx_json_free(CbxJson *v) {
+void cbx_json_free(CbxJson *json_v) {
+    if (!json_v) return;
+    json_v->free_tree();
+    cb_free_mem(json_v);
+}
+
+CPLUS_NULLABLE const CbxJson *cbx_json_get(const CbxJson *obj, const char *key) {
+    CbxJson *json_mut = (CbxJson *)obj;
+    if (!json_mut) return NULL;
+    return json_mut->lookup(key);
+}
+
+int cbx_json_encode_tree(const CbxJson *v, CbBuf *out) {
     size_t i;
-    if (!v) return;
-    free(v->str);
-    for (i = 0; i < v->count; i++) {
-        cbx_json_free(v->items[i]);
-        if (v->keys) free(v->keys[i]);
+    char num[64];
+    if (!v) {
+        out->append("null", 4);
+        return 0;
     }
-    free(v->items);
-    free(v->keys);
-    free(v->key_lens);
-    free(v);
-}
-
-static int json_push(CbxJson *v, CPLUS_NULLABLE char *key, size_t klen, CbxJson *item) {
-    if (v->count == v->cap) {
-        size_t nc = v->cap ? v->cap * 2 : 8;
-        CbxJson **ni = (CbxJson **)realloc(v->items, nc * sizeof(CbxJson *));
-        if (!ni) return -1;
-        v->items = ni;
-        if (v->type == CBX_JSON_OBJ) {
-            char **nk = (char **)realloc(v->keys, nc * sizeof(char *));
-            size_t *nl = (size_t *)realloc(v->key_lens, nc * sizeof(size_t));
-            if (!nk || !nl) {
-                free(nk);
-                free(nl);
-                return -1;
-            }
-            v->keys = nk;
-            v->key_lens = nl;
+    if (v->type == CBX_JSON_NULL) {
+        out->append("null", 4);
+        return 0;
+    }
+    if (v->type == CBX_JSON_BOOL) {
+        out->append(v->boolean ? "true" : "false", v->boolean ? 4 : 5);
+        return 0;
+    }
+    if (v->type == CBX_JSON_NUM) {
+        double d = v->number;
+        if (d == floor(d) && d >= -9007199254740992.0 && d <= 9007199254740992.0) {
+            snprintf(num, sizeof(num), "%.0f", d);
+        } else {
+            snprintf(num, sizeof(num), "%.15g", d);
         }
-        v->cap = nc;
+        out->puts(num);
+        return 0;
+    }
+    if (v->type == CBX_JSON_STR) {
+        return out->append_json_string(v->str ? v->str : "", v->slen);
+    }
+    if (v->type == CBX_JSON_ARR) {
+        out->putc('[');
+        for (i = 0; i < v->count; i++) {
+            if (i > 0) out->putc(',');
+            if (cbx_json_encode_tree(v->items[i], out) != 0) return -1;
+        }
+        out->putc(']');
+        return 0;
     }
     if (v->type == CBX_JSON_OBJ) {
-        v->keys[v->count] = key;
-        v->key_lens[v->count] = klen;
+        out->putc('{');
+        for (i = 0; i < v->count; i++) {
+            if (i > 0) out->putc(',');
+            if (out->append_json_string(v->keys[i], v->key_lens[i]) != 0) return -1;
+            out->putc(':');
+            if (cbx_json_encode_tree(v->items[i], out) != 0) return -1;
+        }
+        out->putc('}');
+        return 0;
     }
-    v->items[v->count] = item;
-    v->count++;
     return 0;
+}
+
+int cbx_json_encode(const CbxJson *v, CbBuf *out) {
+    CbxJson *json_mut = (CbxJson *)v;
+    if (!json_mut) {
+        out->append("null", 4);
+        return 0;
+    }
+    return json_mut->write_json(out);
+}
+
+CbxJson *cbx_json_clone(const CbxJson *json_src) {
+    CbBuf buf_clone;
+    CbxJson *copy;
+    if (!json_src) return NULL;
+    buf_clone.init();
+    cbx_json_encode(json_src, &buf_clone);
+    copy = cbx_json_parse(buf_clone.data ? buf_clone.data : "", buf_clone.len);
+    return copy;
+}
+
+void cbx_json_array_append(CbxJson *json_arr, CbxJson *json_v) {
+    size_t c = json_arr->count;
+    CbxJson **items = (CbxJson **)cb_alloc((c + 1) * sizeof(CbxJson *));
+    size_t k;
+    if (!items) return;
+    for (k = 0; k < c; k++) items[k] = json_arr->items[k];
+    items[c] = json_v;
+    if (json_arr->items) cb_free_mem(json_arr->items);
+    json_arr->items = items;
+    json_arr->count = c + 1;
+    json_arr->cap = c + 1;
 }
 
 static void json_skip_ws(const char *s, size_t len, size_t *i) {
@@ -100,11 +155,9 @@ static CPLUS_NULLABLE char *json_parse_string(const char *s, size_t len, size_t 
         unsigned char c = (unsigned char)s[*i];
         if (c == '"') {
             (*i)++;
-            char *res = (char *)malloc(b.len + 1);
+            char *res = (char *)cb_alloc(b.len + 1);
             size_t rl = b.len;
-            if (!res) {
-                return NULL;
-            }
+            if (!res) return NULL;
             if (rl > 0) memcpy(res, b.data, rl);
             res[rl] = 0;
             *out_len = rl;
@@ -127,14 +180,10 @@ static CPLUS_NULLABLE char *json_parse_string(const char *s, size_t len, size_t 
                 case 'u': {
                     uint32_t cp = 0;
                     int k;
-                    if (*i + 4 > len) {
-                        return NULL;
-                    }
+                    if (*i + 4 > len) return NULL;
                     for (k = 0; k < 4; k++) {
                         int h = hex_val(s[*i + k]);
-                        if (h < 0) {
-                            return NULL;
-                        }
+                        if (h < 0) return NULL;
                         cp = (cp << 4) | (uint32_t)h;
                     }
                     *i += 4;
@@ -172,30 +221,30 @@ static CPLUS_NULLABLE char *json_parse_string(const char *s, size_t len, size_t 
 static CPLUS_NULLABLE CbxJson *json_parse_value(const char *s, size_t len, size_t *i, int depth);
 
 static CPLUS_NULLABLE CbxJson *json_parse_array(const char *s, size_t len, size_t *i, int depth) {
-    CbxJson *arr = json_new(CBX_JSON_ARR);
-    if (!arr) return NULL;
+    CbxJson *json_arr = cbx_json_new(CBX_JSON_ARR);
+    if (!json_arr) return NULL;
     (*i)++;
     json_skip_ws(s, len, i);
     if (*i < len && s[*i] == ']') {
         (*i)++;
-        return arr;
+        return json_arr;
     }
     for (;;) {
-        CbxJson *item;
+        CbxJson *json_item;
         json_skip_ws(s, len, i);
-        item = json_parse_value(s, len, i, depth + 1);
-        if (!item) {
-            cbx_json_free(arr);
+        json_item = json_parse_value(s, len, i, depth + 1);
+        if (!json_item) {
+            cbx_json_free(json_arr);
             return NULL;
         }
-        if (json_push(arr, NULL, 0, item) != 0) {
-            cbx_json_free(item);
-            cbx_json_free(arr);
+        if (json_arr->push(NULL, 0, json_item) != 0) {
+            cbx_json_free(json_item);
+            cbx_json_free(json_arr);
             return NULL;
         }
         json_skip_ws(s, len, i);
         if (*i >= len) {
-            cbx_json_free(arr);
+            cbx_json_free(json_arr);
             return NULL;
         }
         if (s[*i] == ',') {
@@ -204,55 +253,55 @@ static CPLUS_NULLABLE CbxJson *json_parse_array(const char *s, size_t len, size_
         }
         if (s[*i] == ']') {
             (*i)++;
-            return arr;
+            return json_arr;
         }
-        cbx_json_free(arr);
+        cbx_json_free(json_arr);
         return NULL;
     }
 }
 
 static CPLUS_NULLABLE CbxJson *json_parse_object(const char *s, size_t len, size_t *i, int depth) {
-    CbxJson *obj = json_new(CBX_JSON_OBJ);
-    if (!obj) return NULL;
+    CbxJson *json_obj = cbx_json_new(CBX_JSON_OBJ);
+    if (!json_obj) return NULL;
     (*i)++;
     json_skip_ws(s, len, i);
     if (*i < len && s[*i] == '}') {
         (*i)++;
-        return obj;
+        return json_obj;
     }
     for (;;) {
         char *key;
         size_t klen = 0;
-        CbxJson *val;
+        CbxJson *json_val;
         json_skip_ws(s, len, i);
         key = json_parse_string(s, len, i, &klen);
         if (!key) {
-            cbx_json_free(obj);
+            cbx_json_free(json_obj);
             return NULL;
         }
         json_skip_ws(s, len, i);
         if (*i >= len || s[*i] != ':') {
-            free(key);
-            cbx_json_free(obj);
+            cb_free_mem(key);
+            cbx_json_free(json_obj);
             return NULL;
         }
         (*i)++;
         json_skip_ws(s, len, i);
-        val = json_parse_value(s, len, i, depth + 1);
-        if (!val) {
-            free(key);
-            cbx_json_free(obj);
+        json_val = json_parse_value(s, len, i, depth + 1);
+        if (!json_val) {
+            cb_free_mem(key);
+            cbx_json_free(json_obj);
             return NULL;
         }
-        if (json_push(obj, key, klen, val) != 0) {
-            free(key);
-            cbx_json_free(val);
-            cbx_json_free(obj);
+        if (json_obj->push(key, klen, json_val) != 0) {
+            cb_free_mem(key);
+            cbx_json_free(json_val);
+            cbx_json_free(json_obj);
             return NULL;
         }
         json_skip_ws(s, len, i);
         if (*i >= len) {
-            cbx_json_free(obj);
+            cbx_json_free(json_obj);
             return NULL;
         }
         if (s[*i] == ',') {
@@ -261,15 +310,15 @@ static CPLUS_NULLABLE CbxJson *json_parse_object(const char *s, size_t len, size
         }
         if (s[*i] == '}') {
             (*i)++;
-            return obj;
+            return json_obj;
         }
-        cbx_json_free(obj);
+        cbx_json_free(json_obj);
         return NULL;
     }
 }
 
 static CPLUS_NULLABLE CbxJson *json_parse_value(const char *s, size_t len, size_t *i, int depth) {
-    CbxJson *v;
+    CbxJson *json_v;
     if (depth > 64) return NULL;
     json_skip_ws(s, len, i);
     if (*i >= len) return NULL;
@@ -277,31 +326,31 @@ static CPLUS_NULLABLE CbxJson *json_parse_value(const char *s, size_t len, size_
         size_t slen = 0;
         char *str = json_parse_string(s, len, i, &slen);
         if (!str) return NULL;
-        v = json_new(CBX_JSON_STR);
-        if (!v) {
-            free(str);
+        json_v = cbx_json_new(CBX_JSON_STR);
+        if (!json_v) {
+            cb_free_mem(str);
             return NULL;
         }
-        v->str = str;
-        v->slen = slen;
-        return v;
+        json_v->str = str;
+        json_v->slen = slen;
+        return json_v;
     }
     if (s[*i] == '{') return json_parse_object(s, len, i, depth);
     if (s[*i] == '[') return json_parse_array(s, len, i, depth);
     if (*i + 4 <= len && strncmp(s + *i, "true", 4) == 0) {
         *i += 4;
-        v = json_new(CBX_JSON_BOOL);
-        if (v) v->boolean = 1;
-        return v;
+        json_v = cbx_json_new(CBX_JSON_BOOL);
+        if (json_v) json_v->boolean = 1;
+        return json_v;
     }
     if (*i + 5 <= len && strncmp(s + *i, "false", 5) == 0) {
         *i += 5;
-        v = json_new(CBX_JSON_BOOL);
-        return v;
+        json_v = cbx_json_new(CBX_JSON_BOOL);
+        return json_v;
     }
     if (*i + 4 <= len && strncmp(s + *i, "null", 4) == 0) {
         *i += 4;
-        return json_new(CBX_JSON_NULL);
+        return cbx_json_new(CBX_JSON_NULL);
     }
     if (s[*i] == '-' || (s[*i] >= '0' && s[*i] <= '9')) {
         char *end = (char *)(s + *i);
@@ -310,81 +359,23 @@ static CPLUS_NULLABLE CbxJson *json_parse_value(const char *s, size_t len, size_
         if (!end || end == s + *i) return NULL;
         consumed = (size_t)(end - (s + *i));
         *i += consumed;
-        v = json_new(CBX_JSON_NUM);
-        if (v) v->number = d;
-        return v;
+        json_v = cbx_json_new(CBX_JSON_NUM);
+        if (json_v) json_v->number = d;
+        return json_v;
     }
     return NULL;
 }
 
-CPLUS_NULLABLE CbxJson *cbx_json_parse(const char *s, size_t len) {
+CbxJson *cbx_json_parse(const char *s, size_t len) {
     size_t i = 0;
-    CbxJson *v;
+    CbxJson *json_v;
     if (!s) return NULL;
-    v = json_parse_value(s, len, &i, 0);
-    if (!v) return NULL;
+    json_v = json_parse_value(s, len, &i, 0);
+    if (!json_v) return NULL;
     json_skip_ws(s, len, &i);
     if (i != len) {
-        cbx_json_free(v);
+        cbx_json_free(json_v);
         return NULL;
     }
-    return v;
-}
-
-CPLUS_NULLABLE const CbxJson *cbx_json_get(const CbxJson *obj, const char *key) {
-    size_t i, klen;
-    if (!obj || obj->type != CBX_JSON_OBJ || !key) return NULL;
-    klen = strlen(key);
-    for (i = 0; i < obj->count; i++) {
-        if (obj->key_lens[i] == klen && strncmp(obj->keys[i], key, klen) == 0) return obj->items[i];
-    }
-    return NULL;
-}
-
-int cbx_json_encode(const CbxJson *v, CbBuf *out) {
-    size_t i;
-    char num[64];
-    if (!v) {
-        out->append("null", 4);
-        return 0;
-    }
-    switch (v->type) {
-        case CBX_JSON_NULL:
-            out->append("null", 4);
-            return 0;
-        case CBX_JSON_BOOL:
-            out->append(v->boolean ? "true" : "false", v->boolean ? 4 : 5);
-            return 0;
-        case CBX_JSON_NUM: {
-            double d = v->number;
-            if (d == floor(d) && d >= -9007199254740992.0 && d <= 9007199254740992.0) {
-                snprintf(num, sizeof(num), "%.0f", d);
-            } else {
-                snprintf(num, sizeof(num), "%.15g", d);
-            }
-            out->puts(num);
-            return 0;
-        }
-        case CBX_JSON_STR:
-            return out->append_json_string(v->str ? v->str : "", v->slen);
-        case CBX_JSON_ARR:
-            out->putc('[');
-            for (i = 0; i < v->count; i++) {
-                if (i > 0) out->putc(',');
-                if (cbx_json_encode(v->items[i], out) != 0) return -1;
-            }
-            out->putc(']');
-            return 0;
-        case CBX_JSON_OBJ:
-            out->putc('{');
-            for (i = 0; i < v->count; i++) {
-                if (i > 0) out->putc(',');
-                if (out->append_json_string(v->keys[i], v->key_lens[i]) != 0) return -1;
-                out->putc(':');
-                if (cbx_json_encode(v->items[i], out) != 0) return -1;
-            }
-            out->putc('}');
-            return 0;
-    }
-    return 0;
+    return json_v;
 }
