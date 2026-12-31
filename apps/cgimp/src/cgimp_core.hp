@@ -1,0 +1,2072 @@
+/* cgimp - raster image editor in C+.
+ *
+ * Core model used by every cgimp translation unit.  Every owned resource is a
+ * class with methods and a deterministic drop():
+ *   CgColor    straight RGBA colour
+ *   CgMask     per-pixel selection / stroke coverage mask
+ *   CgImage    RGBA8 bitmap plus pixel filters, geometry and painting
+ *   CgStroke   in-flight brush / pencil / eraser stroke
+ *   CgLayer    one layer of a document
+ *   CgDoc      layer stack, selection mask and history-backed document
+ *   CgHistory  snapshot-based undo / redo history
+ */
+#ifndef CGIMP_CORE_HP
+#define CGIMP_CORE_HP
+
+#include <ctype.h>
+#include <stdbool.h>
+#include <errno.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <strings.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "cplus/cplus.h"
+#include "stb_image.h"
+#include "stb_image_write.h"
+
+#define CGIMP_VERSION "1.0.0"
+
+#define CG_FORMAT_UNKNOWN 0
+#define CG_FORMAT_PNG 1
+#define CG_FORMAT_JPEG 2
+#define CG_FORMAT_BMP 3
+
+#define CG_FILTER_NEAREST 0
+#define CG_FILTER_BILINEAR 1
+
+#define CG_BLEND_NORMAL 0
+#define CG_BLEND_MULTIPLY 1
+#define CG_BLEND_SCREEN 2
+
+#define CG_FX_BLUR 0
+#define CG_FX_SHARPEN 1
+#define CG_FX_LEVELS 2
+#define CG_FX_THRESHOLD 3
+#define CG_FX_GRAYSCALE 4
+#define CG_FX_INVERT 5
+#define CG_FX_BRIGHTNESS 6
+#define CG_FX_CONTRAST 7
+
+#define CG_LAYER_MAX 32
+#define CG_HISTORY_MAX 32
+
+/* ---- scalar / path helpers ---- */
+
+static inline double cg_clamp_d(double v, double lo, double hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+static inline unsigned char cg_clamp_u8(double v) {
+    if (v <= 0.0) return 0;
+    if (v >= 255.0) return 255;
+    return (unsigned char)(v + 0.5);
+}
+
+static inline unsigned char cg_clamp_i(int v) {
+    if (v < 0) return 0;
+    if (255 < v) return 255;
+    return (unsigned char)v;
+}
+
+static inline int cg_parse_int(const char *s, int *out) {
+    if (s == (const char *)0 || *s == 0)
+        return -1;
+    CPLUS_NULLABLE char *end = nullptr;
+    errno = 0;
+    long v = strtol(s, &end, 10);
+    if (errno != 0 || end == s || *end != 0 || v < -2147483647L || v > 2147483647L)
+        return -1;
+    *out = (int)v;
+    return 0;
+}
+
+static inline int cg_parse_double(const char *s, double *out) {
+    if (s == (const char *)0 || *s == 0)
+        return -1;
+    CPLUS_NULLABLE char *end = nullptr;
+    errno = 0;
+    double v = strtod(s, &end);
+    if (errno != 0 || end == s || *end != 0 || !isfinite(v))
+        return -1;
+    *out = v;
+    return 0;
+}
+
+static inline int cg_format_from_path(const char *path) {
+    const char *dot = strrchr(path, '.');
+    if (dot == (const char *)0)
+        return CG_FORMAT_UNKNOWN;
+    if (strcasecmp(dot, ".png") == 0)
+        return CG_FORMAT_PNG;
+    if (strcasecmp(dot, ".jpg") == 0 || strcasecmp(dot, ".jpeg") == 0)
+        return CG_FORMAT_JPEG;
+    if (strcasecmp(dot, ".bmp") == 0)
+        return CG_FORMAT_BMP;
+    return CG_FORMAT_UNKNOWN;
+}
+
+static inline const char *cg_format_name(int fmt) {
+    switch (fmt) {
+        case CG_FORMAT_PNG: return "PNG";
+        case CG_FORMAT_JPEG: return "JPEG";
+        case CG_FORMAT_BMP: return "BMP";
+        default: return "unknown";
+    }
+}
+
+/* Sniffs the container magic so `info`/error messages can name the format. */
+static inline int cg_sniff_format(const char *path) {
+    FILE *fp = fopen(path, "rb");
+    unsigned char head[8];
+    size_t n;
+    int fmt = CG_FORMAT_UNKNOWN;
+    if (fp == (FILE *)0)
+        return CG_FORMAT_UNKNOWN;
+    n = fread(head, 1, sizeof(head), fp);
+    fclose(fp);
+    if (n >= 8 && head[0] == 0x89 && head[1] == 'P' && head[2] == 'N' && head[3] == 'G')
+        fmt = CG_FORMAT_PNG;
+    else if (n >= 3 && head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF)
+        fmt = CG_FORMAT_JPEG;
+    else if (n >= 2 && head[0] == 'B' && head[1] == 'M')
+        fmt = CG_FORMAT_BMP;
+    return fmt;
+}
+
+static inline long cg_file_size(const char *path) {
+    struct stat st;
+    if (stat(path, &st) != 0)
+        return -1;
+    return (long)st.st_size;
+}
+
+static inline const char *cg_basename(const char *path) {
+    const char *slash = strrchr(path, '/');
+    if (slash != (const char *)0)
+        return slash + 1;
+    return path;
+}
+
+static inline const char *cg_blend_name(int blend) {
+    switch (blend) {
+        case CG_BLEND_MULTIPLY: return "multiply";
+        case CG_BLEND_SCREEN: return "screen";
+        default: return "normal";
+    }
+}
+
+/* ---- colour ---- */
+
+static int cg_hexval(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* Straight (non-premultiplied) RGBA, 8 bits per channel. */
+class CgColor {
+    unsigned char r;
+    unsigned char g;
+    unsigned char b;
+    unsigned char a;
+
+    CgColor(void) {
+        self->r = 0;
+        self->g = 0;
+        self->b = 0;
+        self->a = 0;
+    }
+
+    void assign(unsigned char rr, unsigned char gg, unsigned char bb, unsigned char aa) {
+        self->r = rr;
+        self->g = gg;
+        self->b = bb;
+        self->a = aa;
+    }
+
+    int is(unsigned char rr, unsigned char gg, unsigned char bb, unsigned char aa) {
+        return self->r == rr && self->g == gg && self->b == bb && self->a == aa;
+    }
+
+    /* Parses "#rgb", "#rgba", "#rrggbb", "#rrggbbaa" (the '#' is optional)
+     * and a handful of named colours.  Returns 0 on success, -1 when
+     * malformed. */
+    int parse(const char *s) {
+        if (s == (const char *)0)
+            return -1;
+        while (*s == ' ' || *s == '\t')
+            s++;
+        if (strcmp(s, "transparent") == 0) { self->assign(0, 0, 0, 0); return 0; }
+        if (strcmp(s, "black") == 0) { self->assign(0, 0, 0, 255); return 0; }
+        if (strcmp(s, "white") == 0) { self->assign(255, 255, 255, 255); return 0; }
+        if (strcmp(s, "red") == 0) { self->assign(255, 0, 0, 255); return 0; }
+        if (strcmp(s, "green") == 0) { self->assign(0, 255, 0, 255); return 0; }
+        if (strcmp(s, "blue") == 0) { self->assign(0, 0, 255, 255); return 0; }
+        if (strcmp(s, "yellow") == 0) { self->assign(255, 255, 0, 255); return 0; }
+        if (strcmp(s, "cyan") == 0) { self->assign(0, 255, 255, 255); return 0; }
+        if (strcmp(s, "magenta") == 0) { self->assign(255, 0, 255, 255); return 0; }
+        if (strcmp(s, "gray") == 0 || strcmp(s, "grey") == 0) { self->assign(128, 128, 128, 255); return 0; }
+        if (*s == '#')
+            s++;
+        size_t n = strlen(s);
+        if (n != 3 && n != 4 && n != 6 && n != 8)
+            return -1;
+        for (size_t i = 0; i < n; i++) {
+            if (cg_hexval(s[i]) < 0)
+                return -1;
+        }
+        int rr, gg, bb, aa = 255;
+        if (n == 3 || n == 4) {
+            rr = cg_hexval(s[0]) * 17;
+            gg = cg_hexval(s[1]) * 17;
+            bb = cg_hexval(s[2]) * 17;
+            if (n == 4)
+                aa = cg_hexval(s[3]) * 17;
+        } else {
+            rr = cg_hexval(s[0]) * 16 + cg_hexval(s[1]);
+            gg = cg_hexval(s[2]) * 16 + cg_hexval(s[3]);
+            bb = cg_hexval(s[4]) * 16 + cg_hexval(s[5]);
+            if (n == 8)
+                aa = cg_hexval(s[6]) * 16 + cg_hexval(s[7]);
+        }
+        self->assign((unsigned char)rr, (unsigned char)gg, (unsigned char)bb, (unsigned char)aa);
+        return 0;
+    }
+
+    void format(char *buf, size_t cap) {
+        snprintf(buf, cap, "#%02x%02x%02x", self->r, self->g, self->b);
+    }
+};
+
+static CgColor cg_make_color(unsigned char r, unsigned char g, unsigned char b, unsigned char a) {
+    CgColor c = CgColor();
+    c.r = r;
+    c.g = g;
+    c.b = b;
+    c.a = a;
+    return c;
+}
+
+/* Straight-alpha source-over composite of `src` with coverage in [0,1] onto
+ * `dst`.  Returns the resulting straight-alpha colour. */
+static void cg_color_over(CgColor *dst, CgColor *src, double coverage) {
+    if (coverage <= 0.0)
+        return;
+    if (coverage > 1.0)
+        coverage = 1.0;
+    double sa = ((double)src->a / 255.0) * coverage;
+    if (sa <= 0.0)
+        return;
+    double da = (double)dst->a / 255.0;
+    double oa = sa + da * (1.0 - sa);
+    if (oa <= 0.0) {
+        dst->assign(0, 0, 0, 0);
+        return;
+    }
+    double rr = ((double)src->r * sa + (double)dst->r * da * (1.0 - sa)) / oa;
+    double gg = ((double)src->g * sa + (double)dst->g * da * (1.0 - sa)) / oa;
+    double bb = ((double)src->b * sa + (double)dst->b * da * (1.0 - sa)) / oa;
+    dst->assign(cg_clamp_u8(rr), cg_clamp_u8(gg), cg_clamp_u8(bb), cg_clamp_u8(oa * 255.0));
+}
+
+/* ---- selection / coverage mask ---- */
+
+/* A per-pixel coverage byte (0 = unselected, 255 = selected).  Rectangles and
+ * freehand lasso polygons are rasterised into the same mask, so every
+ * operation treats them alike.  A null mask means "nothing selected". */
+class CgMask {
+    int w;
+    int h;
+    CPLUS_NULLABLE unsigned char *mask;
+
+    CgMask(void) {
+        self->w = 0;
+        self->h = 0;
+        self->mask = nullptr;
+    }
+
+    void clear_storage(void) {
+        if (self->mask != nullptr)
+            free(self->mask);
+        self->mask = nullptr;
+        self->w = 0;
+        self->h = 0;
+    }
+
+    void drop(void) {
+        self->clear_storage();
+    }
+
+    int active(void) {
+        return self->mask != nullptr;
+    }
+
+    CPLUS_NULLABLE unsigned char *ptr(void) {
+        return self->mask;
+    }
+
+    int ensure(int nw, int nh) {
+        if (self->mask == nullptr) {
+            self->w = nw;
+            self->h = nh;
+            self->mask = (unsigned char *)calloc((size_t)nw * (size_t)nh, 1u);
+            if (self->mask == nullptr)
+                return -1;
+        }
+        return 0;
+    }
+
+    void take_from(CgMask *other) {
+        self->clear_storage();
+        self->w = other->w;
+        self->h = other->h;
+        self->mask = other->mask;
+        other->w = 0;
+        other->h = 0;
+        other->mask = nullptr;
+    }
+
+    size_t count(void) {
+        if (self->mask == nullptr)
+            return 0;
+        size_t n = (size_t)self->w * (size_t)self->h;
+        size_t c = 0;
+        for (size_t i = 0; i < n; i++) {
+            if (self->mask[i] != 0)
+                c++;
+        }
+        return c;
+    }
+
+    void fill_all(void) {
+        if (self->mask == nullptr)
+            return;
+        memset(self->mask, 255, (size_t)self->w * (size_t)self->h);
+    }
+
+    void fill_rect(int x, int y, int rw, int rh, unsigned char v) {
+        if (self->mask == nullptr)
+            return;
+        int x0 = x < 0 ? 0 : x;
+        int y0 = y < 0 ? 0 : y;
+        int x1 = x + rw > self->w ? self->w : x + rw;
+        int y1 = y + rh > self->h ? self->h : y + rh;
+        for (int yy = y0; yy < y1; yy++)
+            for (int xx = x0; xx < x1; xx++)
+                self->mask[(size_t)yy * (size_t)self->w + (size_t)xx] = v;
+    }
+
+    /* Even-odd polygon rasterisation at pixel centres. */
+    void fill_polygon(CPLUS_NULLABLE const double *xs, CPLUS_NULLABLE const double *ys, int n, unsigned char v) {
+        if (self->mask == nullptr || xs == nullptr || ys == nullptr || n < 3)
+            return;
+        int ymin = self->h, ymax = -1;
+        for (int i = 0; i < n; i++) {
+            int pi = (int)floor(ys[i]);
+            if (pi < ymin) ymin = pi;
+            int pj = (int)ceil(ys[i]);
+            if (pj > ymax) ymax = pj;
+        }
+        if (ymin < 0) ymin = 0;
+        if (ymax > self->h - 1) ymax = self->h - 1;
+        if (ymax < ymin)
+            return;
+        double *cross = (double *)malloc((size_t)n * sizeof(double));
+        if (cross == nullptr)
+            return;
+        for (int y = ymin; y <= ymax; y++) {
+            double sy = (double)y + 0.5;
+            int cnt = 0;
+            for (int i = 0, j = n - 1; i < n; j = i++) {
+                double yi = ys[i], yj = ys[j];
+                double xi = xs[i], xj = xs[j];
+                if ((yi > sy) != (yj > sy)) {
+                    double t = (sy - yi) / (yj - yi);
+                    cross[cnt++] = xi + t * (xj - xi);
+                }
+            }
+            for (int a = 1; a < cnt; a++) {
+                double key = cross[a];
+                int b = a - 1;
+                while (b >= 0 && cross[b] > key) {
+                    cross[b + 1] = cross[b];
+                    b--;
+                }
+                cross[b + 1] = key;
+            }
+            for (int a = 0; a + 1 < cnt; a += 2) {
+                int x0 = (int)ceil(cross[a] - 0.5);
+                int x1 = (int)floor(cross[a + 1] - 0.5);
+                if (x0 < 0) x0 = 0;
+                if (x1 > self->w - 1) x1 = self->w - 1;
+                for (int x = x0; x <= x1; x++)
+                    self->mask[(size_t)y * (size_t)self->w + (size_t)x] = v;
+            }
+        }
+        free(cross);
+    }
+
+    void invert(void) {
+        if (self->mask == nullptr)
+            return;
+        size_t n = (size_t)self->w * (size_t)self->h;
+        for (size_t i = 0; i < n; i++)
+            self->mask[i] = (unsigned char)(255 - self->mask[i]);
+    }
+};
+
+static int cg_mask_active(CgMask *m) {
+    return m != nullptr && m->mask != nullptr;
+}
+
+static unsigned char cg_mask_at(CgMask *m, int x, int y) {
+    if (m == nullptr || m->mask == nullptr)
+        return 0;
+    if (x < 0 || y < 0 || x >= m->w || y >= m->h)
+        return 0;
+    return m->mask[(size_t)y * (size_t)m->w + (size_t)x];
+}
+
+/* Returns 1 when the mask holds at least one selected pixel, 0 otherwise and
+ * fills the inclusive bounding box. */
+static int cg_mask_bbox(CgMask *m, int *bx0, int *by0, int *bx1, int *by1) {
+    int x0 = m->w, y0 = m->h, x1 = -1, y1 = -1;
+    if (m == nullptr || m->mask == nullptr)
+        return 0;
+    for (int y = 0; y < m->h; y++) {
+        for (int x = 0; x < m->w; x++) {
+            if (m->mask[(size_t)y * (size_t)m->w + (size_t)x] != 0) {
+                if (x < x0) x0 = x;
+                if (x > x1) x1 = x;
+                if (y < y0) y0 = y;
+                if (y > y1) y1 = y;
+            }
+        }
+    }
+    if (x1 < 0)
+        return 0;
+    *bx0 = x0;
+    *by0 = y0;
+    *bx1 = x1;
+    *by1 = y1;
+    return 1;
+}
+
+/* ---- image ---- */
+
+class CgImage {
+    int w;
+    int h;
+    CPLUS_NULLABLE unsigned char *px;
+
+    CgImage(void) {
+        self->w = 0;
+        self->h = 0;
+        self->px = nullptr;
+    }
+
+    int valid(void) {
+        return self->px != nullptr && self->w > 0 && self->h > 0;
+    }
+
+    void clear_storage(void) {
+        if (self->px != nullptr)
+            free(self->px);
+        self->px = nullptr;
+        self->w = 0;
+        self->h = 0;
+    }
+
+    void drop(void) {
+        self->clear_storage();
+    }
+
+    int alloc(int nw, int nh) {
+        self->clear_storage();
+        if (nw <= 0 || nh <= 0 || nw > 32768 || nh > 32768)
+            return -1;
+        size_t n = (size_t)nw * (size_t)nh * 4u;
+        unsigned char *p = (unsigned char *)calloc(n, 1u);
+        if (p == nullptr)
+            return -1;
+        self->w = nw;
+        self->h = nh;
+        self->px = p;
+        return 0;
+    }
+
+    void fill_color(CgColor c) {
+        if (!self->valid())
+            return;
+        size_t n = (size_t)self->w * (size_t)self->h;
+        for (size_t i = 0; i < n; i++) {
+            self->px[i * 4u + 0u] = c.r;
+            self->px[i * 4u + 1u] = c.g;
+            self->px[i * 4u + 2u] = c.b;
+            self->px[i * 4u + 3u] = c.a;
+        }
+    }
+
+    CgImage copy(void) {
+        CgImage out = CgImage();
+        if (!self->valid())
+            return out;
+        if (out.alloc(self->w, self->h) != 0)
+            return out;
+        memcpy(out.px, self->px, (size_t)self->w * (size_t)self->h * 4u);
+        return out;
+    }
+
+    void take_from(CgImage *other) {
+        self->clear_storage();
+        self->w = other->w;
+        self->h = other->h;
+        self->px = other->px;
+        other->w = 0;
+        other->h = 0;
+        other->px = nullptr;
+    }
+
+    void move_raw_from(unsigned char *p, int nw, int nh) {
+        self->clear_storage();
+        self->w = nw;
+        self->h = nh;
+        self->px = p;
+    }
+
+    int in_bounds(int x, int y) {
+        return x >= 0 && y >= 0 && x < self->w && y < self->h;
+    }
+
+    CgColor get(int x, int y) {
+        if (!self->in_bounds(x, y))
+            return cg_make_color(0, 0, 0, 0);
+        unsigned char *p = self->px + ((size_t)y * (size_t)self->w + (size_t)x) * 4u;
+        return cg_make_color(p[0], p[1], p[2], p[3]);
+    }
+
+    void set(int x, int y, CgColor c) {
+        if (!self->in_bounds(x, y))
+            return;
+        unsigned char *p = self->px + ((size_t)y * (size_t)self->w + (size_t)x) * 4u;
+        p[0] = c.r;
+        p[1] = c.g;
+        p[2] = c.b;
+        p[3] = c.a;
+    }
+
+    void blend_px(int x, int y, CgColor c, double coverage) {
+        if (!self->in_bounds(x, y) || coverage <= 0.0)
+            return;
+        CgColor out = self->get(x, y);
+        cg_color_over(&out, &c, coverage);
+        self->set(x, y, out);
+    }
+
+    /* Eraser: lowers the destination alpha by coverage, leaving colour intact. */
+    void erase_px(int x, int y, double coverage) {
+        if (!self->in_bounds(x, y) || coverage <= 0.0)
+            return;
+        CgColor d = self->get(x, y);
+        double na = (double)d.a * (1.0 - cg_clamp_d(coverage, 0.0, 1.0));
+        d.a = cg_clamp_u8(na);
+        self->set(x, y, d);
+    }
+
+    int load_file(CPLUS_NULLABLE const char *path, char *err, size_t errcap) {
+        int iw = 0, ih = 0, n = 0;
+        self->clear_storage();
+        if (path == nullptr || *path == 0) {
+            snprintf(err, errcap, "no input path given");
+            return -1;
+        }
+        unsigned char *p = stbi_load(path, &iw, &ih, &n, 4);
+        if (p == nullptr) {
+            const char *why = stbi_failure_reason();
+            snprintf(err, errcap, "cannot decode '%s': %s", path,
+                     why != nullptr ? why : "unknown stb_image error");
+            return -1;
+        }
+        if (iw <= 0 || ih <= 0 || iw > 32768 || ih > 32768) {
+            stbi_image_free(p);
+            snprintf(err, errcap, "cannot decode '%s': unsupported dimensions %dx%d", path, iw, ih);
+            return -1;
+        }
+        self->w = iw;
+        self->h = ih;
+        self->px = p;
+        return 0;
+    }
+
+    int save_file(CPLUS_NULLABLE const char *path, int quality, char *err, size_t errcap) {
+        if (!self->valid()) {
+            snprintf(err, errcap, "refusing to save an empty image");
+            return -1;
+        }
+        if (path == nullptr || *path == 0) {
+            snprintf(err, errcap, "no output path given");
+            return -1;
+        }
+        int fmt = cg_format_from_path(path);
+        if (fmt == CG_FORMAT_UNKNOWN) {
+            snprintf(err, errcap, "unsupported output extension for '%s' (use .png, .jpg or .bmp)", path);
+            return -1;
+        }
+        size_t npix = (size_t)self->w * (size_t)self->h;
+        int ok = 0;
+        if (fmt == CG_FORMAT_PNG) {
+            ok = stbi_write_png(path, self->w, self->h, 4, self->px, self->w * 4);
+        } else {
+            /* JPEG and BMP carry no alpha: flatten over white. */
+            if (quality < 1 || quality > 100)
+                quality = 90;
+            unsigned char *rgb = (unsigned char *)malloc(npix * 3u);
+            if (rgb == nullptr) {
+                snprintf(err, errcap, "out of memory flattening alpha");
+                return -1;
+            }
+            for (size_t i = 0; i < npix; i++) {
+                unsigned char r = self->px[i * 4u + 0u];
+                unsigned char g = self->px[i * 4u + 1u];
+                unsigned char b = self->px[i * 4u + 2u];
+                unsigned char a = self->px[i * 4u + 3u];
+                double al = (double)a / 255.0;
+                rgb[i * 3u + 0u] = cg_clamp_u8((double)r * al + 255.0 * (1.0 - al));
+                rgb[i * 3u + 1u] = cg_clamp_u8((double)g * al + 255.0 * (1.0 - al));
+                rgb[i * 3u + 2u] = cg_clamp_u8((double)b * al + 255.0 * (1.0 - al));
+            }
+            if (fmt == CG_FORMAT_JPEG)
+                ok = stbi_write_jpg(path, self->w, self->h, 3, rgb, quality);
+            else
+                ok = stbi_write_bmp(path, self->w, self->h, 3, rgb);
+            free(rgb);
+        }
+        if (ok == 0) {
+            snprintf(err, errcap, "cannot write '%s' (%s encoder failed)", path, cg_format_name(fmt));
+            return -1;
+        }
+        return 0;
+    }
+
+    /* Separable gaussian convolution of all four channels.  Edges replicate. */
+    CgImage blurred(double sigma) {
+        CgImage out = CgImage();
+        if (!self->valid())
+            return out;
+        if (sigma < 0.0)
+            sigma = 0.0;
+        if (sigma > 100.0)
+            sigma = 100.0;
+        int radius = (int)ceil(sigma * 3.0);
+        if (radius < 1)
+            radius = 1;
+        if (radius > 150)
+            radius = 150;
+        int klen = radius * 2 + 1;
+        double *k = (double *)calloc((size_t)klen + 2u, sizeof(double));
+        if (k == nullptr)
+            return out;
+        double sum = 0.0;
+        for (int i = -radius; i <= radius; i++) {
+            double v = exp(-((double)i * (double)i) / (2.0 * sigma * sigma));
+            k[i + radius] = v;
+            sum += v;
+        }
+        for (int i = 0; i < klen; i++)
+            k[i] /= sum;
+
+        int iw = self->w;
+        int ih = self->h;
+        size_t total = (size_t)iw * (size_t)ih;
+        float *tmp = (float *)malloc(total * 4u * sizeof(float));
+        if (tmp == nullptr) {
+            free(k);
+            return out;
+        }
+        /* Horizontal pass. */
+        for (int y = 0; y < ih; y++) {
+            unsigned char *row = self->px + (size_t)y * (size_t)iw * 4u;
+            float *dst = tmp + (size_t)y * (size_t)iw * 4u;
+            for (int x = 0; x < iw; x++) {
+                double acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+                for (int i = -radius; i <= radius; i++) {
+                    int sx = x + i;
+                    if (sx < 0) sx = 0;
+                    if (sx >= iw) sx = iw - 1;
+                    double kv = k[i + radius];
+                    unsigned char *p = row + (size_t)sx * 4u;
+                    acc0 += kv * (double)p[0];
+                    acc1 += kv * (double)p[1];
+                    acc2 += kv * (double)p[2];
+                    acc3 += kv * (double)p[3];
+                }
+                dst[(size_t)x * 4u + 0u] = (float)acc0;
+                dst[(size_t)x * 4u + 1u] = (float)acc1;
+                dst[(size_t)x * 4u + 2u] = (float)acc2;
+                dst[(size_t)x * 4u + 3u] = (float)acc3;
+            }
+        }
+        if (out.alloc(iw, ih) != 0) {
+            free(tmp);
+            free(k);
+            return out;
+        }
+        /* Vertical pass. */
+        for (int y = 0; y < ih; y++) {
+            unsigned char *row = out.px + (size_t)y * (size_t)iw * 4u;
+            for (int x = 0; x < iw; x++) {
+                double acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+                for (int i = -radius; i <= radius; i++) {
+                    int sy = y + i;
+                    if (sy < 0) sy = 0;
+                    if (sy >= ih) sy = ih - 1;
+                    double kv = k[i + radius];
+                    float *p = tmp + ((size_t)sy * (size_t)iw + (size_t)x) * 4u;
+                    acc0 += kv * (double)p[0];
+                    acc1 += kv * (double)p[1];
+                    acc2 += kv * (double)p[2];
+                    acc3 += kv * (double)p[3];
+                }
+                unsigned char *o = row + (size_t)x * 4u;
+                o[0] = cg_clamp_u8(acc0);
+                o[1] = cg_clamp_u8(acc1);
+                o[2] = cg_clamp_u8(acc2);
+                o[3] = cg_clamp_u8(acc3);
+            }
+        }
+        free(tmp);
+        free(k);
+        return out;
+    }
+
+    void blur(double sigma) {
+        if (!self->valid())
+            return;
+        CgImage b = self->blurred(sigma);
+        CgImage *bp = &b;
+        if (!bp->valid())
+            return;
+        self->take_from(&b);
+    }
+
+    /* Unsharp mask: out = src + amount * (src - blur(src, 1.0)), RGB only. */
+    void sharpen(double amount) {
+        if (!self->valid() || amount <= 0.0)
+            return;
+        CgImage b = self->blurred(1.0);
+        CgImage *bp = &b;
+        if (!bp->valid())
+            return;
+        size_t n = (size_t)self->w * (size_t)self->h;
+        for (size_t i = 0; i < n; i++) {
+            for (int c = 0; c < 3; c++) {
+                double s = (double)self->px[i * 4u + (size_t)c];
+                double bv = (double)b.px[i * 4u + (size_t)c];
+                self->px[i * 4u + (size_t)c] = cg_clamp_u8(s + amount * (s - bv));
+            }
+        }
+    }
+
+    /* Levels: out = ((in - black) / (white - black)) ^ (1 / gamma) * 255 on RGB. */
+    void levels(double black, double white, double gamma) {
+        if (!self->valid())
+            return;
+        if (white <= black)
+            white = black + 1.0;
+        if (gamma <= 0.0)
+            gamma = 1.0;
+        size_t n = (size_t)self->w * (size_t)self->h;
+        double inv_gamma = 1.0 / gamma;
+        for (size_t i = 0; i < n; i++) {
+            for (int c = 0; c < 3; c++) {
+                double v = (double)self->px[i * 4u + (size_t)c];
+                double t = (v - black) / (white - black);
+                t = cg_clamp_d(t, 0.0, 1.0);
+                if (inv_gamma != 1.0)
+                    t = pow(t, inv_gamma);
+                self->px[i * 4u + (size_t)c] = cg_clamp_u8(t * 255.0);
+            }
+        }
+    }
+
+    /* Threshold on BT.601 luma: >= level becomes white, the rest black. */
+    void threshold(double level) {
+        if (!self->valid())
+            return;
+        size_t n = (size_t)self->w * (size_t)self->h;
+        for (size_t i = 0; i < n; i++) {
+            double r = (double)self->px[i * 4u + 0u];
+            double g = (double)self->px[i * 4u + 1u];
+            double b = (double)self->px[i * 4u + 2u];
+            double luma = 0.299 * r + 0.587 * g + 0.114 * b;
+            unsigned char v = luma >= level ? 255 : 0;
+            self->px[i * 4u + 0u] = v;
+            self->px[i * 4u + 1u] = v;
+            self->px[i * 4u + 2u] = v;
+        }
+    }
+
+    void grayscale(void) {
+        if (!self->valid())
+            return;
+        size_t n = (size_t)self->w * (size_t)self->h;
+        for (size_t i = 0; i < n; i++) {
+            double r = (double)self->px[i * 4u + 0u];
+            double g = (double)self->px[i * 4u + 1u];
+            double b = (double)self->px[i * 4u + 2u];
+            unsigned char v = cg_clamp_u8(0.299 * r + 0.587 * g + 0.114 * b);
+            self->px[i * 4u + 0u] = v;
+            self->px[i * 4u + 1u] = v;
+            self->px[i * 4u + 2u] = v;
+        }
+    }
+
+    void invert(void) {
+        if (!self->valid())
+            return;
+        size_t n = (size_t)self->w * (size_t)self->h;
+        for (size_t i = 0; i < n; i++) {
+            self->px[i * 4u + 0u] = (unsigned char)(255 - self->px[i * 4u + 0u]);
+            self->px[i * 4u + 1u] = (unsigned char)(255 - self->px[i * 4u + 1u]);
+            self->px[i * 4u + 2u] = (unsigned char)(255 - self->px[i * 4u + 2u]);
+        }
+    }
+
+    /* delta in [-1, 1]. */
+    void brightness(double delta) {
+        if (!self->valid())
+            return;
+        double add = delta * 255.0;
+        size_t n = (size_t)self->w * (size_t)self->h;
+        for (size_t i = 0; i < n; i++) {
+            for (int c = 0; c < 3; c++)
+                self->px[i * 4u + (size_t)c] = cg_clamp_u8((double)self->px[i * 4u + (size_t)c] + add);
+        }
+    }
+
+    /* amount in [-1, 1]: positive steepens contrast around mid-grey. */
+    void contrast(double amount) {
+        if (!self->valid())
+            return;
+        double factor = 1.0 + cg_clamp_d(amount, -1.0, 1.0);
+        size_t n = (size_t)self->w * (size_t)self->h;
+        for (size_t i = 0; i < n; i++) {
+            for (int c = 0; c < 3; c++) {
+                double v = (double)self->px[i * 4u + (size_t)c];
+                self->px[i * 4u + (size_t)c] = cg_clamp_u8((v - 128.0) * factor + 128.0);
+            }
+        }
+    }
+
+    /* Blends a filtered result over the original according to a selection mask
+     * (0 = keep original, 255 = take the filtered pixel). */
+    void blend_masked(CgImage *filtered, CPLUS_NULLABLE const unsigned char *mask) {
+        if (!self->valid() || !filtered->valid())
+            return;
+        if (self->w != filtered->w || self->h != filtered->h)
+            return;
+        size_t n = (size_t)self->w * (size_t)self->h;
+        if (mask == nullptr) {
+            memcpy(self->px, filtered->px, n * 4u);
+            return;
+        }
+        for (size_t i = 0; i < n; i++) {
+            double t = (double)mask[i] / 255.0;
+            if (t <= 0.0)
+                continue;
+            if (t >= 1.0) {
+                memcpy(self->px + i * 4u, filtered->px + i * 4u, 4u);
+                continue;
+            }
+            for (int c = 0; c < 4; c++) {
+                double a = (double)self->px[i * 4u + (size_t)c];
+                double b = (double)filtered->px[i * 4u + (size_t)c];
+                self->px[i * 4u + (size_t)c] = cg_clamp_u8(a + (b - a) * t);
+            }
+        }
+    }
+
+    void apply_fx(int which, double a, double b, double c) {
+        switch (which) {
+            case CG_FX_BLUR: self->blur(a); break;
+            case CG_FX_SHARPEN: self->sharpen(a); break;
+            case CG_FX_LEVELS: self->levels(a, b, c); break;
+            case CG_FX_THRESHOLD: self->threshold(a); break;
+            case CG_FX_GRAYSCALE: self->grayscale(); break;
+            case CG_FX_INVERT: self->invert(); break;
+            case CG_FX_BRIGHTNESS: self->brightness(a); break;
+            case CG_FX_CONTRAST: self->contrast(a); break;
+            default: break;
+        }
+    }
+
+    /* Applies a filter honouring the document selection. */
+    void apply_fx_masked(int which, double a, double b, double c, CPLUS_NULLABLE const unsigned char *sel) {
+        if (!self->valid())
+            return;
+        if (sel == nullptr) {
+            self->apply_fx(which, a, b, c);
+            return;
+        }
+        CgImage copy = self->copy();
+        if (!copy.valid())
+            return;
+        copy.apply_fx(which, a, b, c);
+        self->blend_masked(&copy, sel);
+    }
+
+    /* Fills out[0..3] with premultiplied (r*a, g*a, b*a, a) floats in 0..255.
+     * Samples outside the image take the premultiplied `bg` colour. */
+    void sample_premult(double x, double y, CgColor bg, double *out) {
+        int x0 = (int)floor(x);
+        int y0 = (int)floor(y);
+        double fx = x - (double)x0;
+        double fy = y - (double)y0;
+        double acc[4] = {0.0, 0.0, 0.0, 0.0};
+        for (int j = 0; j < 2; j++) {
+            for (int i = 0; i < 2; i++) {
+                double wgt = (i == 0 ? 1.0 - fx : fx) * (j == 0 ? 1.0 - fy : fy);
+                if (wgt <= 0.0)
+                    continue;
+                int sx = x0 + i;
+                int sy = y0 + j;
+                double pr = 0.0, pg = 0.0, pb = 0.0, pa = 0.0;
+                if (self->in_bounds(sx, sy)) {
+                    unsigned char *p = self->px + ((size_t)sy * (size_t)self->w + (size_t)sx) * 4u;
+                    pa = (double)p[3];
+                    pr = (double)p[0] * pa / 255.0;
+                    pg = (double)p[1] * pa / 255.0;
+                    pb = (double)p[2] * pa / 255.0;
+                } else if (bg.a > 0) {
+                    pa = (double)bg.a;
+                    pr = (double)bg.r * pa / 255.0;
+                    pg = (double)bg.g * pa / 255.0;
+                    pb = (double)bg.b * pa / 255.0;
+                }
+                acc[0] += wgt * pr;
+                acc[1] += wgt * pg;
+                acc[2] += wgt * pb;
+                acc[3] += wgt * pa;
+            }
+        }
+        out[0] = acc[0];
+        out[1] = acc[1];
+        out[2] = acc[2];
+        out[3] = acc[3];
+    }
+
+    CgColor unpremult(const double *p) {
+        double a = p[3];
+        if (a <= 0.0)
+            return cg_make_color(0, 0, 0, 0);
+        double inv = 255.0 / a;
+        return cg_make_color(cg_clamp_u8(p[0] * inv), cg_clamp_u8(p[1] * inv), cg_clamp_u8(p[2] * inv), cg_clamp_u8(a));
+    }
+
+    CgImage resized(int nw, int nh, int filter) {
+        CgImage out = CgImage();
+        if (!self->valid() || nw <= 0 || nh <= 0 || nw > 32768 || nh > 32768)
+            return out;
+        if (out.alloc(nw, nh) != 0)
+            return out;
+        double sx_ratio = (double)self->w / (double)nw;
+        double sy_ratio = (double)self->h / (double)nh;
+        for (int y = 0; y < nh; y++) {
+            double sy = ((double)y + 0.5) * sy_ratio - 0.5;
+            for (int x = 0; x < nw; x++) {
+                double sx = ((double)x + 0.5) * sx_ratio - 0.5;
+                CgColor c = CgColor();
+                if (filter == CG_FILTER_NEAREST) {
+                    int ix = (int)floor(sx + 0.5);
+                    int iy = (int)floor(sy + 0.5);
+                    if (ix < 0) ix = 0;
+                    if (iy < 0) iy = 0;
+                    if (ix >= self->w) ix = self->w - 1;
+                    if (iy >= self->h) iy = self->h - 1;
+                    c = self->get(ix, iy);
+                } else {
+                    double p[4];
+                    self->sample_premult(sx, sy, cg_make_color(0, 0, 0, 0), p);
+                    c = self->unpremult(p);
+                }
+                out.set(x, y, c);
+            }
+        }
+        return out;
+    }
+
+    /* Fractions (sx, sy) scale the image; at least one pixel each way. */
+    CgImage scaled(double sx, double sy, int filter) {
+        if (!self->valid() || sx <= 0.0 || sy <= 0.0)
+            return CgImage();
+        int nw = (int)floor((double)self->w * sx + 0.5);
+        int nh = (int)floor((double)self->h * sy + 0.5);
+        if (nw < 1) nw = 1;
+        if (nh < 1) nh = 1;
+        return self->resized(nw, nh, filter);
+    }
+
+    int crop(int x, int y, int cw, int ch, CgImage *out) {
+        *out = CgImage();
+        if (!self->valid() || cw <= 0 || ch <= 0 || x < 0 || y < 0 || x + cw > self->w || y + ch > self->h)
+            return -1;
+        CgImage dst = CgImage();
+        if (dst.alloc(cw, ch) != 0)
+            return -1;
+        for (int yy = 0; yy < ch; yy++)
+            memcpy(dst.px + (size_t)yy * (size_t)cw * 4u,
+                   self->px + ((size_t)(y + yy) * (size_t)self->w + (size_t)x) * 4u,
+                   (size_t)cw * 4u);
+        out->take_from(&dst);
+        return 0;
+    }
+
+    CgImage flipped(int horizontal) {
+        CgImage out = CgImage();
+        if (!self->valid())
+            return out;
+        if (out.alloc(self->w, self->h) != 0)
+            return out;
+        for (int y = 0; y < self->h; y++) {
+            for (int x = 0; x < self->w; x++) {
+                int dx = horizontal ? self->w - 1 - x : x;
+                int dy = horizontal ? y : self->h - 1 - y;
+                out.set(dx, dy, self->get(x, y));
+            }
+        }
+        return out;
+    }
+
+    /* Exact lossless remap for angle 0/90/180/270 (clockwise). */
+    CgImage rotated_exact(int turns) {
+        CgImage out = CgImage();
+        if (!self->valid())
+            return out;
+        turns = ((turns % 4) + 4) % 4;
+        if (turns == 0)
+            return self->copy();
+        int nw = (turns == 2) ? self->w : self->h;
+        int nh = (turns == 2) ? self->h : self->w;
+        if (out.alloc(nw, nh) != 0)
+            return out;
+        for (int y = 0; y < self->h; y++) {
+            for (int x = 0; x < self->w; x++) {
+                int dx, dy;
+                if (turns == 1) {
+                    dx = self->h - 1 - y;
+                    dy = x;
+                } else if (turns == 2) {
+                    dx = self->w - 1 - x;
+                    dy = self->h - 1 - y;
+                } else {
+                    dx = y;
+                    dy = self->w - 1 - x;
+                }
+                out.set(dx, dy, self->get(x, y));
+            }
+        }
+        return out;
+    }
+
+    /* Rotates clockwise by `degrees` around the centre, expanding the canvas
+     * to fit.  Non-right angles resample with premultiplied bilinear
+     * filtering; out-of-bounds samples take `bg`. */
+    CgImage rotated(double degrees, CgColor bg) {
+        CgImage out = CgImage();
+        if (!self->valid())
+            return out;
+        double quarter = degrees / 90.0;
+        double nearest = floor(quarter + 0.5);
+        if (fabs(quarter - nearest) < 1e-9)
+            return self->rotated_exact((int)nearest);
+        double rad = degrees * 3.14159265358979323846 / 180.0;
+        double c = cos(rad);
+        double s = sin(rad);
+        int nw = (int)ceil(fabs((double)self->w * c) + fabs((double)self->h * s) - 1e-9);
+        int nh = (int)ceil(fabs((double)self->w * s) + fabs((double)self->h * c) - 1e-9);
+        if (nw < 1) nw = 1;
+        if (nh < 1) nh = 1;
+        if (nw > 32768 || nh > 32768)
+            return out;
+        if (out.alloc(nw, nh) != 0)
+            return out;
+        double scx = (double)self->w / 2.0;
+        double scy = (double)self->h / 2.0;
+        double dcx = (double)nw / 2.0;
+        double dcy = (double)nh / 2.0;
+        for (int y = 0; y < nh; y++) {
+            for (int x = 0; x < nw; x++) {
+                double dx = (double)x + 0.5 - dcx;
+                double dy = (double)y + 0.5 - dcy;
+                /* inverse rotation (counter-clockwise in screen space) */
+                double rx = dx * c + dy * s + scx - 0.5;
+                double ry = -dx * s + dy * c + scy - 0.5;
+                double p[4];
+                self->sample_premult(rx, ry, bg, p);
+                CgColor v = self->unpremult(p);
+                out.set(x, y, v);
+            }
+        }
+        return out;
+    }
+
+    /* One channel of the layer compositor: straight-alpha source-over with the
+     * layer opacity folded into `sa` and an optional multiply/screen blend. */
+    double compose_channel(double sc, double dc, double sa, double da, double oa, int blend) {
+        double B = sc;
+        if (blend == CG_BLEND_MULTIPLY)
+            B = dc * sc;
+        else if (blend == CG_BLEND_SCREEN)
+            B = 1.0 - (1.0 - dc) * (1.0 - sc);
+        double prem = (1.0 - sa) * da * dc + sa * ((1.0 - da) * sc + da * B);
+        return prem / oa;
+    }
+
+    /* Composites `layer` (straight alpha) over `this` with an opacity factor
+     * and optional blend mode; both images must share dimensions. */
+    void compose_layer(CgImage *layer, double opacity, int blend) {
+        if (!self->valid() || !layer->valid())
+            return;
+        if (self->w != layer->w || self->h != layer->h)
+            return;
+        opacity = cg_clamp_d(opacity, 0.0, 1.0);
+        if (opacity <= 0.0)
+            return;
+        size_t n = (size_t)self->w * (size_t)self->h;
+        for (size_t i = 0; i < n; i++) {
+            unsigned char *d = self->px + i * 4u;
+            unsigned char *s = layer->px + i * 4u;
+            double sa = ((double)s[3] / 255.0) * opacity;
+            if (sa <= 0.0)
+                continue;
+            double da = (double)d[3] / 255.0;
+            double oa = sa + da * (1.0 - sa);
+            if (oa <= 0.0) {
+                d[0] = d[1] = d[2] = d[3] = 0;
+                continue;
+            }
+            double sr = (double)s[0] / 255.0, sg = (double)s[1] / 255.0, sb = (double)s[2] / 255.0;
+            double dr = (double)d[0] / 255.0, dg = (double)d[1] / 255.0, db = (double)d[2] / 255.0;
+            d[0] = cg_clamp_u8(self->compose_channel(sr, dr, sa, da, oa, blend) * 255.0);
+            d[1] = cg_clamp_u8(self->compose_channel(sg, dg, sa, da, oa, blend) * 255.0);
+            d[2] = cg_clamp_u8(self->compose_channel(sb, db, sa, da, oa, blend) * 255.0);
+            d[3] = cg_clamp_u8(oa * 255.0);
+        }
+    }
+
+    /* Contiguous flood fill with per-channel tolerance; honours the selection
+     * mask when present.  Returns the number of pixels painted, -1 on bad
+     * input. */
+    int flood_fill(int x, int y, CgColor color, int tolerance, CPLUS_NULLABLE const unsigned char *sel) {
+        if (!self->valid() || !self->in_bounds(x, y))
+            return -1;
+        int iw = self->w, ih = self->h;
+        size_t n = (size_t)iw * (size_t)ih;
+        if (sel != nullptr && sel[(size_t)y * (size_t)iw + (size_t)x] == 0)
+            return 0;
+        CgColor target = self->get(x, y);
+        if (tolerance < 0) tolerance = 0;
+        if (tolerance > 255) tolerance = 255;
+        unsigned char *vis = (unsigned char *)calloc(n, 1u);
+        int *stack = (int *)malloc(n * sizeof(int));
+        if (vis == nullptr || stack == nullptr) {
+            free(vis);
+            free(stack);
+            return -1;
+        }
+        int top = 0;
+        stack[top++] = y * iw + x;
+        vis[(size_t)y * (size_t)iw + (size_t)x] = 1;
+        int filled = 0;
+        while (top > 0) {
+            int idx = stack[--top];
+            int cx = idx % iw;
+            int cy = idx / iw;
+            CgColor p = self->get(cx, cy);
+            int dr = abs((int)p.r - (int)target.r);
+            int dg = abs((int)p.g - (int)target.g);
+            int db = abs((int)p.b - (int)target.b);
+            int da = abs((int)p.a - (int)target.a);
+            int diff = dr;
+            if (dg > diff) diff = dg;
+            if (db > diff) diff = db;
+            if (da > diff) diff = da;
+            if (diff > tolerance)
+                continue;
+            self->set(cx, cy, color);
+            filled++;
+            int dxs[4] = {1, -1, 0, 0};
+            int dys[4] = {0, 0, 1, -1};
+            for (int k = 0; k < 4; k++) {
+                int nx = cx + dxs[k];
+                int ny = cy + dys[k];
+                if (nx < 0 || ny < 0 || nx >= iw || ny >= ih)
+                    continue;
+                size_t ni = (size_t)ny * (size_t)iw + (size_t)nx;
+                if (vis[ni] != 0)
+                    continue;
+                if (sel != nullptr && sel[ni] == 0)
+                    continue;
+                vis[ni] = 1;
+                stack[top++] = ny * iw + nx;
+            }
+        }
+        free(vis);
+        free(stack);
+        return filled;
+    }
+
+    /* Fills the current selection (or the whole layer) with a colour. Returns
+     * the number of pixels touched. */
+    int fill_area(CgColor color, CPLUS_NULLABLE const unsigned char *sel) {
+        if (!self->valid())
+            return -1;
+        size_t n = (size_t)self->w * (size_t)self->h;
+        int count = 0;
+        for (size_t i = 0; i < n; i++) {
+            if (sel != nullptr && sel[i] == 0)
+                continue;
+            double cov = sel != nullptr ? (double)sel[i] / 255.0 : 1.0;
+            CgColor out = cg_make_color(self->px[i * 4u], self->px[i * 4u + 1u], self->px[i * 4u + 2u], self->px[i * 4u + 3u]);
+            cg_color_over(&out, &color, cov);
+            self->px[i * 4u + 0u] = out.r;
+            self->px[i * 4u + 1u] = out.g;
+            self->px[i * 4u + 2u] = out.b;
+            self->px[i * 4u + 3u] = out.a;
+            count++;
+        }
+        return count;
+    }
+
+    /* Clears pixels (makes them transparent) inside the selection or overall. */
+    int clear_area(CPLUS_NULLABLE const unsigned char *sel) {
+        if (!self->valid())
+            return -1;
+        size_t n = (size_t)self->w * (size_t)self->h;
+        int count = 0;
+        for (size_t i = 0; i < n; i++) {
+            if (sel != nullptr && sel[i] == 0)
+                continue;
+            if (sel != nullptr) {
+                double cov = (double)sel[i] / 255.0;
+                self->px[i * 4u + 3u] = cg_clamp_u8((double)self->px[i * 4u + 3u] * (1.0 - cov));
+            } else {
+                self->px[i * 4u + 0u] = 0;
+                self->px[i * 4u + 1u] = 0;
+                self->px[i * 4u + 2u] = 0;
+                self->px[i * 4u + 3u] = 0;
+            }
+            count++;
+        }
+        return count;
+    }
+};
+
+/* Allocates a zeroed bitmap with the requested size. */
+static CgImage cg_image_new(int w, int h) {
+    CgImage im = CgImage();
+    if (im.alloc(w, h) != 0)
+        return CgImage();
+    return im;
+}
+
+static CgColor cg_over(CgColor dst, CgColor src, double coverage) {
+    CgColor out = cg_make_color(dst.r, dst.g, dst.b, dst.a);
+    cg_color_over(&out, &src, coverage);
+    return out;
+}
+
+static CgImage cg_image_fill_rgba(int w, int h, unsigned char r, unsigned char g, unsigned char b, unsigned char a) {
+    CgImage im = cg_image_new(w, h);
+    if (!im.valid())
+        return im;
+    im.fill_color(cg_make_color(r, g, b, a));
+    return im;
+}
+
+/* Optional sidecar used by the GUI to persist straight-alpha PNGs from a
+ * framebuffer readback; keeps stbi_write_png in one place. */
+static int cg_write_png_rgb(CPLUS_NULLABLE const char *path, int w, int h, CPLUS_NULLABLE const unsigned char *rgb) {
+    if (!path || w <= 0 || h <= 0 || !rgb)
+        return -1;
+    return stbi_write_png(path, w, h, 3, rgb, w * 3) ? 0 : -1;
+}
+
+class CgStats {
+    int w;
+    int h;
+    double mean_r, mean_g, mean_b, mean_a;
+    int min_r, max_r, min_g, max_g, min_b, max_b, min_a, max_a;
+    int opaque_px, transparent_px;
+    double mean_luma;
+
+    CgStats(void) {
+        self->w = 0;
+        self->h = 0;
+        self->mean_r = 0.0;
+        self->mean_g = 0.0;
+        self->mean_b = 0.0;
+        self->mean_a = 0.0;
+        self->min_r = 0;
+        self->max_r = 0;
+        self->min_g = 0;
+        self->max_g = 0;
+        self->min_b = 0;
+        self->max_b = 0;
+        self->min_a = 0;
+        self->max_a = 0;
+        self->opaque_px = 0;
+        self->transparent_px = 0;
+        self->mean_luma = 0.0;
+    }
+};
+
+static CgStats cg_image_stats(CgImage *im) {
+    CgStats st = CgStats();
+    st.w = im->w;
+    st.h = im->h;
+    st.min_r = st.min_g = st.min_b = st.min_a = 255;
+    st.max_r = st.max_g = st.max_b = st.max_a = 0;
+    if (!im->valid())
+        return st;
+    size_t n = (size_t)im->w * (size_t)im->h;
+    double sr = 0, sg = 0, sb = 0, sa = 0, sl = 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char r = im->px[i * 4u + 0u];
+        unsigned char g = im->px[i * 4u + 1u];
+        unsigned char b = im->px[i * 4u + 2u];
+        unsigned char a = im->px[i * 4u + 3u];
+        if (r < st.min_r) st.min_r = r;
+        if (r > st.max_r) st.max_r = r;
+        if (g < st.min_g) st.min_g = g;
+        if (g > st.max_g) st.max_g = g;
+        if (b < st.min_b) st.min_b = b;
+        if (b > st.max_b) st.max_b = b;
+        if (a < st.min_a) st.min_a = a;
+        if (a > st.max_a) st.max_a = a;
+        if (a == 255) st.opaque_px++;
+        if (a == 0) st.transparent_px++;
+        sr += r;
+        sg += g;
+        sb += b;
+        sa += a;
+        sl += 0.299 * r + 0.587 * g + 0.114 * b;
+    }
+    st.mean_r = sr / (double)n;
+    st.mean_g = sg / (double)n;
+    st.mean_b = sb / (double)n;
+    st.mean_a = sa / (double)n;
+    st.mean_luma = sl / (double)n;
+    return st;
+}
+
+/* ---- strokes ---- */
+
+/* Distance from (px,py) to the segment (ax,ay)-(bx,by). */
+static double cg_dist_segment(double px, double py, double ax, double ay, double bx, double by) {
+    double dx = bx - ax;
+    double dy = by - ay;
+    double len2 = dx * dx + dy * dy;
+    double t = 0.0;
+    if (len2 > 1e-12)
+        t = cg_clamp_d(((px - ax) * dx + (py - ay) * dy) / len2, 0.0, 1.0);
+    double qx = ax + t * dx;
+    double qy = ay + t * dy;
+    return hypot(px - qx, py - qy);
+}
+
+class CgStroke {
+    int w;
+    int h;
+    CPLUS_NULLABLE unsigned char *mask; /* per-pixel stroke coverage 0..255 */
+    CgImage base;        /* the layer as it was before the stroke began */
+    int active;
+
+    CgStroke(void) {
+        self->w = 0;
+        self->h = 0;
+        self->mask = nullptr;
+        self->base = CgImage();
+        self->active = 0;
+    }
+
+    void clear_storage(void) {
+        if (self->mask != nullptr)
+            free(self->mask);
+        self->base.drop();
+        self->mask = nullptr;
+        self->w = 0;
+        self->h = 0;
+        self->active = 0;
+    }
+
+    void drop(void) {
+        self->clear_storage();
+    }
+
+    int begin(CgImage *layer) {
+        if (!layer->valid())
+            return -1;
+        self->clear_storage();
+        self->w = layer->w;
+        self->h = layer->h;
+        self->mask = (unsigned char *)calloc((size_t)layer->w * (size_t)layer->h, 1u);
+        self->base = layer->copy();
+        if (self->mask == nullptr || !self->base.valid()) {
+            self->clear_storage();
+            return -1;
+        }
+        self->active = 1;
+        return 0;
+    }
+
+    /* Adds one stamp segment to the stroke and repaints the touched region
+     * from the stroke's base snapshot, so overlapping stamps never darken an
+     * edge. */
+    void segment(CgImage *layer, double ax, double ay, double bx, double by,
+                 double size, int soft, CgColor color, int erase, CPLUS_NULLABLE const unsigned char *sel) {
+        if (!self->active || !layer->valid())
+            return;
+        if (layer->w != self->w || layer->h != self->h)
+            return;
+        if (size < 1.0) size = 1.0;
+        double r = size / 2.0;
+        int x0 = (int)floor(cg_clamp_d((ax < bx ? ax : bx) - r - 1.0, 0.0, (double)self->w - 1));
+        int x1 = (int)ceil(cg_clamp_d((ax > bx ? ax : bx) + r + 1.0, 0.0, (double)self->w - 1));
+        int y0 = (int)floor(cg_clamp_d((ay < by ? ay : by) - r - 1.0, 0.0, (double)self->h - 1));
+        int y1 = (int)ceil(cg_clamp_d((ay > by ? ay : by) + r + 1.0, 0.0, (double)self->h - 1));
+        if (x1 < x0 || y1 < y0)
+            return;
+        for (int y = y0; y <= y1; y++) {
+            for (int x = x0; x <= x1; x++) {
+                double d = cg_dist_segment((double)x, (double)y, ax, ay, bx, by);
+                double cov;
+                if (soft != 0)
+                    cov = cg_clamp_d(r - d + 0.5, 0.0, 1.0);
+                else
+                    cov = (d <= r + 1e-9) ? 1.0 : 0.0;
+                if (cov <= 0.0)
+                    continue;
+                size_t idx = (size_t)y * (size_t)self->w + (size_t)x;
+                if (sel != nullptr)
+                    cov *= (double)sel[idx] / 255.0;
+                if (cov <= 0.0)
+                    continue;
+                unsigned char cv = (unsigned char)(cov * 255.0 + 0.5);
+                if (cv > self->mask[idx])
+                    self->mask[idx] = cv;
+            }
+        }
+        for (int y = y0; y <= y1; y++) {
+            for (int x = x0; x <= x1; x++) {
+                size_t idx = (size_t)y * (size_t)self->w + (size_t)x;
+                unsigned char m = self->mask[idx];
+                if (m == 0)
+                    continue;
+                double cov = (double)m / 255.0;
+                CgColor b = self->base.get(x, y);
+                if (erase != 0) {
+                    b.a = cg_clamp_u8((double)b.a * (1.0 - cov));
+                    layer->set(x, y, b);
+                } else {
+                    cg_color_over(&b, &color, cov);
+                    layer->set(x, y, b);
+                }
+            }
+        }
+    }
+
+    /* Convenience: paints a single stamp at (x, y). */
+    void dab(CgImage *layer, double x, double y, double size, int soft, CgColor color, int erase, CPLUS_NULLABLE const unsigned char *sel) {
+        self->segment(layer, x, y, x, y, size, soft, color, erase, sel);
+    }
+};
+
+/* ---- layers and documents ---- */
+
+class CgLayer {
+    char name[64];
+    CgImage img;
+    int visible;
+    double opacity; /* 0..1 */
+    int blend;      /* CG_BLEND_* */
+
+    CgLayer(void) {
+        memset(self->name, 0, sizeof(self->name));
+        self->img = CgImage();
+        self->visible = 0;
+        self->opacity = 1.0;
+        self->blend = CG_BLEND_NORMAL;
+    }
+};
+
+class CgDoc {
+    int w;
+    int h;
+    CPLUS_NULLABLE CgLayer *layers;
+    int n;
+    int cap;
+    int active;
+    CgMask sel; /* empty mask when nothing is selected */
+
+    CgDoc(void) {
+        self->w = 0;
+        self->h = 0;
+        self->layers = nullptr;
+        self->n = 0;
+        self->cap = 0;
+        self->active = 0;
+        self->sel = CgMask();
+    }
+
+    void clear_storage(void) {
+        for (int i = 0; i < self->n; i++) {
+            CgLayer *l = &self->layers[i];
+            l->img.drop();
+        }
+        if (self->layers != nullptr)
+            free(self->layers);
+        self->layers = nullptr;
+        self->n = 0;
+        self->cap = 0;
+        self->w = 0;
+        self->h = 0;
+        self->active = 0;
+        self->sel.drop();
+    }
+
+    void drop(void) {
+        self->clear_storage();
+    }
+
+    /* ---- selection helpers ---- */
+
+    CPLUS_NULLABLE unsigned char *sel_ptr(void) {
+        return self->sel.ptr();
+    }
+
+    void sel_none(void) {
+        self->sel.clear_storage();
+    }
+
+    int sel_ensure(void) {
+        return self->sel.ensure(self->w, self->h);
+    }
+
+    void sel_drop_if_empty(void) {
+        CgMask *m = &self->sel;
+        if (cg_mask_active(m) && m->count() == 0)
+            m->clear_storage();
+    }
+
+    void sel_all(void) {
+        if (self->sel_ensure() != 0)
+            return;
+        self->sel.fill_all();
+    }
+
+    void sel_rect(int x, int y, int rw, int rh) {
+        if (self->sel_ensure() != 0)
+            return;
+        memset(self->sel.ptr(), 0, (size_t)self->w * (size_t)self->h);
+        self->sel.fill_rect(x, y, rw, rh, 255);
+        self->sel_drop_if_empty();
+    }
+
+    void sel_lasso(CPLUS_NULLABLE const double *xs, CPLUS_NULLABLE const double *ys, int count) {
+        if (self->sel_ensure() != 0)
+            return;
+        memset(self->sel.ptr(), 0, (size_t)self->w * (size_t)self->h);
+        self->sel.fill_polygon(xs, ys, count, 255);
+        self->sel_drop_if_empty();
+    }
+
+    void sel_invert(void) {
+        if (!cg_mask_active(&self->sel)) {
+            self->sel_all();
+            return;
+        }
+        self->sel.invert();
+        self->sel_drop_if_empty();
+    }
+
+    double sel_coverage(void) {
+        CgMask *m = &self->sel;
+        if (!cg_mask_active(m))
+            return 0.0;
+        return (double)m->count() / ((double)self->w * (double)self->h);
+    }
+
+    int sel_count(void) {
+        CgMask *m = &self->sel;
+        return (int)m->count();
+    }
+
+    int sel_bbox(int *x0, int *y0, int *x1, int *y1) {
+        CgMask *m = &self->sel;
+        return cg_mask_bbox(m, x0, y0, x1, y1);
+    }
+
+    void sel_shift(int dx, int dy) {
+        if (!cg_mask_active(&self->sel))
+            return;
+        CgMask next = CgMask();
+        if (next.ensure(self->w, self->h) != 0)
+            return;
+        unsigned char *src = self->sel.ptr();
+        unsigned char *dst = next.ptr();
+        for (int y = 0; y < self->h; y++) {
+            for (int x = 0; x < self->w; x++) {
+                if (src[(size_t)y * (size_t)self->w + (size_t)x] == 0)
+                    continue;
+                int nx = x + dx;
+                int ny = y + dy;
+                if (nx < 0 || ny < 0 || nx >= self->w || ny >= self->h)
+                    continue;
+                dst[(size_t)ny * (size_t)self->w + (size_t)nx] = src[(size_t)y * (size_t)self->w + (size_t)x];
+            }
+        }
+        self->sel.take_from(&next);
+        self->sel_drop_if_empty();
+    }
+
+    /* ---- layers ---- */
+
+    CPLUS_NULLABLE CgLayer *active_layer(void) {
+        if (self->n <= 0 || self->active < 0 || self->active >= self->n)
+            return nullptr;
+        return &self->layers[self->active];
+    }
+
+    int reserve(int need) {
+        if (need <= self->cap)
+            return 0;
+        int ncap = self->cap == 0 ? 4 : self->cap * 2;
+        while (ncap < need)
+            ncap *= 2;
+        CgLayer *nl = (CgLayer *)realloc(self->layers, (size_t)ncap * sizeof(CgLayer));
+        if (nl == nullptr)
+            return -1;
+        self->layers = nl;
+        self->cap = ncap;
+        return 0;
+    }
+
+    void render(CgImage *out) {
+        if (out == nullptr)
+            return;
+        *out = cg_image_new(self->w, self->h);
+        if (!out->valid())
+            return;
+        for (int i = 0; i < self->n; i++) {
+            CgLayer *l = &self->layers[i];
+            if (!l->visible)
+                continue;
+            out->compose_layer(&l->img, l->opacity, l->blend);
+        }
+    }
+
+    int add_layer(CPLUS_NULLABLE const char *name) {
+        if (self->n >= CG_LAYER_MAX)
+            return -1;
+        if (self->reserve(self->n + 1) != 0)
+            return -1;
+        CgImage im = cg_image_new(self->w, self->h);
+        if (!im.valid())
+            return -1;
+        int at = self->active + 1;
+        if (at < 0) at = 0;
+        if (at > self->n) at = self->n;
+        for (int i = self->n; i > at; i--)
+            self->layers[i] = self->layers[i - 1];
+        CgLayer *l = &self->layers[at];
+        l->img.drop();
+        memset(l, 0, sizeof(*l));
+        if (name != nullptr && *name != 0)
+            snprintf(l->name, sizeof(l->name), "%s", name);
+        else
+            snprintf(l->name, sizeof(l->name), "Layer %d", self->n + 1);
+        l->img.take_from(&im);
+        l->visible = 1;
+        l->opacity = 1.0;
+        l->blend = CG_BLEND_NORMAL;
+        self->n++;
+        self->active = at;
+        return at;
+    }
+
+    int duplicate_layer(void) {
+        if (self->n <= 0 || self->n >= CG_LAYER_MAX)
+            return -1;
+        CgLayer *src = self->active_layer();
+        if (src == nullptr)
+            return -1;
+        if (self->reserve(self->n + 1) != 0)
+            return -1;
+        CgImage copy = src->img.copy();
+        if (!copy.valid())
+            return -1;
+        src = &self->layers[self->active]; /* reserve may move the array */
+        int at = self->active + 1;
+        for (int i = self->n; i > at; i--)
+            self->layers[i] = self->layers[i - 1];
+        CgLayer *l = &self->layers[at];
+        memset(l, 0, sizeof(*l));
+        snprintf(l->name, sizeof(l->name), "%.50s copy", src->name);
+        l->img.take_from(&copy);
+        l->visible = src->visible;
+        l->opacity = src->opacity;
+        l->blend = src->blend;
+        self->n++;
+        self->active = at;
+        return at;
+    }
+
+    int delete_layer(void) {
+        if (self->n <= 1 || self->active < 0 || self->active >= self->n)
+            return -1;
+        self->layers[self->active].img.drop();
+        for (int i = self->active; i < self->n - 1; i++)
+            self->layers[i] = self->layers[i + 1];
+        self->n--;
+        if (self->active >= self->n)
+            self->active = self->n - 1;
+        return 0;
+    }
+
+    /* dir +1 moves the active layer up (towards the top of the stack). */
+    int move_layer(int dir) {
+        int to = self->active + dir;
+        if (self->active < 0 || self->active >= self->n || to < 0 || to >= self->n)
+            return 0;
+        CgLayer tmp = self->layers[self->active];
+        self->layers[self->active] = self->layers[to];
+        self->layers[to] = tmp;
+        self->active = to;
+        return 1;
+    }
+
+    int merge_down(void) {
+        if (self->active <= 0 || self->active >= self->n)
+            return -1;
+        CgLayer *top = &self->layers[self->active];
+        CgLayer *bot = &self->layers[self->active - 1];
+        if (top->visible)
+            bot->img.compose_layer(&top->img, top->opacity, top->blend);
+        bot->opacity = 1.0;
+        bot->visible = 1;
+        bot->blend = CG_BLEND_NORMAL;
+        top->img.drop();
+        for (int i = self->active; i < self->n - 1; i++)
+            self->layers[i] = self->layers[i + 1];
+        self->n--;
+        self->active--;
+        return 0;
+    }
+
+    /* ---- document-wide geometry ---- */
+
+    void resize(int nw, int nh, int filter) {
+        self->sel_none();
+        for (int i = 0; i < self->n; i++) {
+            CgImage *limg = &self->layers[i].img;
+            CgImage r = limg->resized(nw, nh, filter);
+            if (!r.valid())
+                return;
+            limg->take_from(&r);
+        }
+        self->w = nw;
+        self->h = nh;
+    }
+
+    int crop(int x, int y, int cw, int ch) {
+        if (cw <= 0 || ch <= 0 || x < 0 || y < 0 || x + cw > self->w || y + ch > self->h)
+            return -1;
+        for (int i = 0; i < self->n; i++) {
+            CgImage *limg = &self->layers[i].img;
+            CgImage out = CgImage();
+            if (limg->crop(x, y, cw, ch, &out) != 0)
+                return -1;
+            limg->take_from(&out);
+        }
+        self->w = cw;
+        self->h = ch;
+        self->sel_none();
+        return 0;
+    }
+
+    void rotate(double degrees, CgColor bg) {
+        self->sel_none();
+        int nw = 0, nh = 0;
+        for (int i = 0; i < self->n; i++) {
+            CgImage *limg = &self->layers[i].img;
+            CgImage r = limg->rotated(degrees, bg);
+            if (!r.valid())
+                return;
+            nw = r.w;
+            nh = r.h;
+            limg->take_from(&r);
+        }
+        if (nw > 0 && nh > 0) {
+            self->w = nw;
+            self->h = nh;
+        }
+    }
+
+    void flip(int horizontal) {
+        for (int i = 0; i < self->n; i++) {
+            CgImage *limg = &self->layers[i].img;
+            CgImage r = limg->flipped(horizontal);
+            if (!r.valid())
+                return;
+            limg->take_from(&r);
+        }
+        if (horizontal != 0 && cg_mask_active(&self->sel)) {
+            unsigned char *sm = self->sel.ptr();
+            for (int y = 0; y < self->h; y++) {
+                for (int x = 0; x < self->w / 2; x++) {
+                    size_t a = (size_t)y * (size_t)self->w + (size_t)x;
+                    size_t b = (size_t)y * (size_t)self->w + (size_t)(self->w - 1 - x);
+                    unsigned char tmp = sm[a];
+                    sm[a] = sm[b];
+                    sm[b] = tmp;
+                }
+            }
+        }
+    }
+
+    /* Applies a filter to a layer, honouring the document selection. */
+    void fx_layer(CgImage *img, int which, double a, double b, double c) {
+        img->apply_fx_masked(which, a, b, c, self->sel.ptr());
+    }
+};
+
+static CPLUS_NULLABLE CgDoc *cg_doc_new_rgba(int w, int h, unsigned char r, unsigned char g, unsigned char b, unsigned char a) {
+    if (w <= 0 || h <= 0 || w > 32768 || h > 32768)
+        return nullptr;
+    CgDoc *d = (CgDoc *)calloc(1, sizeof(CgDoc));
+    if (d == nullptr)
+        return nullptr;
+    d->w = w;
+    d->h = h;
+    if (d->reserve(1) != 0)
+        return nullptr;
+    CgImage im = cg_image_fill_rgba(w, h, r, g, b, a);
+    if (!im.valid())
+        return nullptr;
+    CgLayer *l = &d->layers[0];
+    snprintf(l->name, sizeof(l->name), "Background");
+    l->img.take_from(&im);
+    l->visible = 1;
+    l->opacity = 1.0;
+    l->blend = CG_BLEND_NORMAL;
+    d->n = 1;
+    d->active = 0;
+    return d;
+}
+
+/* Wraps a decoded image as a one-layer document; takes ownership of *img. */
+static CPLUS_NULLABLE CgDoc *cg_doc_from_image(CPLUS_NULLABLE CgImage *img) {
+    if (img == nullptr || !img->valid())
+        return nullptr;
+    CgDoc *d = (CgDoc *)calloc(1, sizeof(CgDoc));
+    if (d == nullptr)
+        return nullptr;
+    d->w = img->w;
+    d->h = img->h;
+    if (d->reserve(1) != 0)
+        return nullptr;
+    CgLayer *l = &d->layers[0];
+    snprintf(l->name, sizeof(l->name), "Background");
+    l->img = CgImage();
+    l->img.take_from(img);
+    l->visible = 1;
+    l->opacity = 1.0;
+    l->blend = CG_BLEND_NORMAL;
+    d->n = 1;
+    d->active = 0;
+    return d;
+}
+
+static CPLUS_NULLABLE CgDoc *cg_doc_clone(CPLUS_NULLABLE CgDoc *src) {
+    if (src == nullptr)
+        return nullptr;
+    CgDoc *d = (CgDoc *)calloc(1, sizeof(CgDoc));
+    if (d == nullptr)
+        return nullptr;
+    d->w = src->w;
+    d->h = src->h;
+    d->active = src->active;
+    if (d->reserve(src->n) != 0)
+        return nullptr;
+    for (int i = 0; i < src->n; i++) {
+        CgLayer *sl = &src->layers[i];
+        CgLayer *dl = &d->layers[i];
+        *dl = *sl;
+        dl->img = CgImage();
+        CgImage cp = sl->img.copy();
+        dl->img.take_from(&cp);
+        if (!dl->img.valid()) {
+            d->n = i;
+            d->clear_storage();
+            free(d);
+            return nullptr;
+        }
+    }
+    d->n = src->n;
+    if (cg_mask_active(&src->sel)) {
+        CgMask *sm = &src->sel;
+        if (d->sel.ensure(src->w, src->h) != 0) {
+            d->clear_storage();
+            free(d);
+            return nullptr;
+        }
+        memcpy(d->sel.ptr(), sm->ptr(), (size_t)src->w * (size_t)src->h);
+    }
+    return d;
+}
+
+static void cg_doc_free(CPLUS_NULLABLE CgDoc *d) {
+    if (d == nullptr)
+        return;
+    d->clear_storage();
+    free(d);
+}
+
+/* ---- undo / redo history (one full snapshot per step) ---- */
+
+class CgHistory {
+    CPLUS_NULLABLE CgDoc **states;
+    CPLUS_NULLABLE char (*labels)[48];
+    int n;
+    int cur;
+    int cap;
+    int max_states;
+
+    CgHistory(void) {
+        self->states = nullptr;
+        self->labels = nullptr;
+        self->n = 0;
+        self->cur = 0;
+        self->cap = 0;
+        self->max_states = 0;
+    }
+
+    void clear_storage(void) {
+        for (int i = 0; i < self->n; i++)
+            cg_doc_free(self->states[i]);
+        if (self->states != nullptr)
+            free(self->states);
+        if (self->labels != nullptr)
+            free(self->labels);
+        self->states = nullptr;
+        self->labels = nullptr;
+        self->n = 0;
+        self->cur = 0;
+        self->cap = 0;
+        self->max_states = 0;
+    }
+
+    void drop(void) {
+        self->clear_storage();
+    }
+
+    int init(CgDoc *doc, int max_states) {
+        self->clear_storage();
+        if (max_states < 2)
+            max_states = 2;
+        self->max_states = max_states;
+        self->cap = max_states + 1;
+        self->states = (CgDoc **)calloc((size_t)self->cap, sizeof(CgDoc *));
+        self->labels = (char (*)[48])calloc((size_t)self->cap, 48u);
+        if (self->states == nullptr || self->labels == (char (*)[48])0) {
+            self->clear_storage();
+            return -1;
+        }
+        self->states[0] = cg_doc_clone(doc);
+        if (self->states[0] == nullptr) {
+            self->clear_storage();
+            return -1;
+        }
+        snprintf(self->labels[0], 48, "Open");
+        self->n = 1;
+        self->cur = 0;
+        return 0;
+    }
+
+    int commit(CgDoc *doc, CPLUS_NULLABLE const char *label) {
+        if (doc == nullptr)
+            return -1;
+        for (int i = self->cur + 1; i < self->n; i++)
+            cg_doc_free(self->states[i]);
+        self->n = self->cur + 1;
+        if (self->n >= self->cap) {
+            /* drop the oldest snapshot to make room */
+            cg_doc_free(self->states[0]);
+            for (int i = 1; i < self->n; i++) {
+                self->states[i - 1] = self->states[i];
+                memcpy(self->labels[i - 1], self->labels[i], 48u);
+            }
+            self->n--;
+            self->cur--;
+        }
+        CgDoc *snap = cg_doc_clone(doc);
+        if (snap == nullptr)
+            return -1;
+        self->states[self->n] = snap;
+        snprintf(self->labels[self->n], 48, "%s", label != nullptr ? label : "Edit");
+        self->cur = self->n;
+        self->n++;
+        return 0;
+    }
+
+    int can_undo(void) {
+        return self->cur > 0;
+    }
+
+    int can_redo(void) {
+        return self->cur + 1 < self->n;
+    }
+
+    /* Returns a fresh clone of the previous/next state, or NULL at the ends. */
+    CPLUS_NULLABLE CgDoc *undo(void) {
+        if (!self->can_undo())
+            return nullptr;
+        CgDoc *snap = cg_doc_clone(self->states[self->cur - 1]);
+        if (snap != nullptr)
+            self->cur--;
+        return snap;
+    }
+
+    CPLUS_NULLABLE CgDoc *redo(void) {
+        if (!self->can_redo())
+            return nullptr;
+        CgDoc *snap = cg_doc_clone(self->states[self->cur + 1]);
+        if (snap != nullptr)
+            self->cur++;
+        return snap;
+    }
+
+    CPLUS_NULLABLE const char *undo_label(void) {
+        if (!self->can_undo())
+            return "";
+        return self->labels[self->cur];
+    }
+
+    CPLUS_NULLABLE const char *redo_label(void) {
+        if (!self->can_redo())
+            return "";
+        return self->labels[self->cur + 1];
+    }
+};
+
+#endif
