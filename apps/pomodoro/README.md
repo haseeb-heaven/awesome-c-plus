@@ -111,8 +111,10 @@ quoted. Details in `benchmarks/pomodoro/results.md`.
 
 ## Port notes
 
-`TimerState`, `set_mode`, `reset_timer`, `add_minute`, `tick_timer`,
-`fmt_mmss` and `build_chime` mirror the Goose functions one-to-one. The Goose
+The `PomodoroTimer` class (`set_mode`, `reset_timer`, `add_minute`, `tick`,
+`fmt_mmss`, `mode_name`) mirrors the Goose timer state machine one-to-one, the
+`Chime` class synthesizes and streams the completion chord, and the
+`PomodoroApp` class owns the timer, the chime and the `ui()` frame. The Goose
 `ui::stroke_circle/stroke_arc` ring is drawn with the shared `cui.hp` arc
 helper (thick quads with round joins), and the `audio` import maps to SDL3's
 audio stream API (`SDL_OpenAudioDeviceStream` + `SDL_PutAudioStreamData`).
