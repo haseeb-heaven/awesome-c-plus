@@ -11,16 +11,44 @@
 
 enum { QP_NODE = 0, QP_ANON, QP_ANY_NAMED, QP_ANY, QP_ALT, QP_GROUP };
 
-typedef struct QPred {
+class QPred {
+public:
     char *op;
     char *cap;
     int nargs;
     char *args[4];
     CtRegex rx;
     int has_rx;
-} QPred;
+};
 
-typedef struct QPat {
+class QCap {
+public:
+    const char *name;
+    uint32_t node;
+};
+
+class QResult {
+public:
+    QCap *caps;
+    int ncaps;
+};
+
+class QResults {
+public:
+    QResult *v;
+    int n;
+    int cap;
+
+    void init(void);
+    void release(void);
+};
+
+typedef struct QState QState;
+typedef struct QPat QPat;
+typedef struct QLex QLex;
+
+class QPat {
+public:
     int type;
     int sym;
     char *anon_text;
@@ -28,7 +56,7 @@ typedef struct QPat {
     int field;
     int min_rep;
     int max_rep;
-    struct QPat **subs;
+    QPat **subs;
     int nsubs;
     int csubs;
     char **caps;
@@ -37,9 +65,17 @@ typedef struct QPat {
     QPred *preds;
     int npreds;
     int cpreds;
-} QPat;
 
-typedef struct CtQuery {
+    void add_sub(QPat *c);
+    void add_cap(const char *name);
+    void add_pred(QPred pr);
+    int eval_preds(CtTree *t, QState *st);
+    int match_child_pat(CtTree *t, uint32_t ci, QState *st);
+    int match_pat(CtTree *t, uint32_t ni, QState *st);
+};
+
+class CtQuery {
+public:
     CtGrammar *g;
     QPat **pats;
     int npats;
@@ -47,42 +83,36 @@ typedef struct CtQuery {
     int error;
     char err[256];
     char *text;
-} CtQuery;
 
-typedef struct QCap {
-    const char *name;
-    uint32_t node;
-} QCap;
+    void init(CtGrammar *g);
+    void release(void);
+    int compile(CtGrammar *g, const char *text);
+    void exec(CtTree *t, QResults *res);
+};
 
-typedef struct QState {
+class QState {
+public:
     QCap *caps;
     int ncaps;
     int cap;
-} QState;
 
-typedef struct QResult {
-    QCap *caps;
-    int ncaps;
-} QResult;
-
-typedef struct QResults {
-    QResult *v;
-    int n;
-    int cap;
-} QResults;
-
-/* ---------- query lexer ---------- */
+    void reset(void);
+    void add(const char *name, uint32_t node);
+    QCap *find(const char *name);
+};
 
 enum { QT_EOF = 0, QT_LPAREN, QT_RPAREN, QT_LBRACK, QT_RBRACK, QT_COLON, QT_QUANT, QT_CAPTURE, QT_STRING, QT_IDENT, QT_OP };
 
-typedef struct QTok {
+class QTok {
+public:
     int type;
     char *text;
     char qc;
     int pos;
-} QTok;
+};
 
-typedef struct QLex {
+class QLex {
+public:
     const char *src;
     size_t len;
     size_t pos;
@@ -90,12 +120,20 @@ typedef struct QLex {
     int have;
     int error;
     char err[200];
-} QLex;
 
-static void qlex_error(QLex *lx, const char *msg) {
-    if (!lx->error) {
-        lx->error = 1;
-        snprintf(lx->err, sizeof(lx->err), "offset %d: %s", (int)lx->pos, msg);
+    void error(const char *msg);
+    void next(void);
+    QTok *peek(void);
+    void advance(void);
+    void parse_postfix(QPat *p);
+    int parse_predicate(QPat *p);
+    QPat *parse_pattern(CtGrammar *g);
+};
+
+void QLex::error(const char *msg) {
+    if (!this->error) {
+        this->error = 1;
+        snprintf(this->err, sizeof(this->err), "offset %d: %s", (int)this->pos, msg);
     }
 }
 
@@ -119,77 +157,79 @@ static int q_ident_char(char c) {
     return q_ident_start(c) || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '?' || c == '!';
 }
 
-static void qlex_next(QLex *lx) {
-    lx->have = 0;
-    while (lx->pos < lx->len) {
-        char c = lx->src[lx->pos];
+void QLex::next() {
+    this->have = 0;
+    while (this->pos < this->len) {
+        char c = this->src[this->pos];
         if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
-            lx->pos++;
+            this->pos++;
             continue;
         }
         if (c == ';') {
-            while (lx->pos < lx->len && lx->src[lx->pos] != '\n')
-                lx->pos++;
+            while (this->pos < this->len && this->src[this->pos] != '\n')
+                this->pos++;
             continue;
         }
         if (c == '.') {
             /* anchor dot: skip */
-            lx->pos++;
+            this->pos++;
             continue;
         }
         break;
     }
-    QTok *t = &lx->cur;
-    memset(t, 0, sizeof(*t));
-    t->pos = (int)lx->pos;
-    if (lx->pos >= lx->len) {
+    QTok *t = &this->cur;
+    t->type = 0;
+    t->text = (char *)0;
+    t->qc = 0;
+    t->pos = (int)this->pos;
+    if (this->pos >= this->len) {
         t->type = QT_EOF;
-        lx->have = 1;
+        this->have = 1;
         return;
     }
-    char c = lx->src[lx->pos];
+    char c = this->src[this->pos];
     if (c == '(') {
         t->type = QT_LPAREN;
-        lx->pos++;
+        this->pos++;
     } else if (c == ')') {
         t->type = QT_RPAREN;
-        lx->pos++;
+        this->pos++;
     } else if (c == '[') {
         t->type = QT_LBRACK;
-        lx->pos++;
+        this->pos++;
     } else if (c == ']') {
         t->type = QT_RBRACK;
-        lx->pos++;
+        this->pos++;
     } else if (c == ':') {
         t->type = QT_COLON;
-        lx->pos++;
+        this->pos++;
     } else if (c == '?' || c == '*' || c == '+') {
         t->type = QT_QUANT;
         t->qc = c;
-        lx->pos++;
+        this->pos++;
     } else if (c == '@') {
-        size_t st = lx->pos + 1;
+        size_t st = this->pos + 1;
         size_t i = st;
-        while (i < lx->len && q_ident_char(lx->src[i]))
+        while (i < this->len && q_ident_char(this->src[i]))
             i++;
         if (i == st) {
-            qlex_error(lx, "empty capture name after '@'");
+            this->error("empty capture name after '@'");
             t->type = QT_EOF;
             return;
         }
         t->type = QT_CAPTURE;
-        t->text = q_strdup_n(lx->src + st, i - st);
-        lx->pos = i;
+        t->text = q_strdup_n(this->src + st, i - st);
+        this->pos = i;
     } else if (c == '"') {
-        size_t i = lx->pos + 1;
+        size_t i = this->pos + 1;
         size_t cap = 32;
         char *out = (char *)malloc(cap);
         size_t n = 0;
-        while (i < lx->len && lx->src[i] != '"') {
-            char ch = lx->src[i];
-            if (ch == '\\' && i + 1 < lx->len) {
+        while (i < this->len && this->src[i] != '"') {
+            char ch = this->src[i];
+            if (ch == '\\' && i + 1 < this->len) {
                 i++;
-                char e = lx->src[i];
+                char e = this->src[i];
                 if (e == 'n')
                     ch = '\n';
                 else if (e == 't')
@@ -211,48 +251,48 @@ static void qlex_next(QLex *lx) {
             out[n++] = ch;
             i++;
         }
-        if (i >= lx->len) {
+        if (i >= this->len) {
             free(out);
-            qlex_error(lx, "unterminated string literal");
+            this->error("unterminated string literal");
             t->type = QT_EOF;
             return;
         }
         out[n] = 0;
         t->type = QT_STRING;
         t->text = out;
-        lx->pos = i + 1;
+        this->pos = i + 1;
     } else if (c == '#') {
-        size_t st = lx->pos + 1;
+        size_t st = this->pos + 1;
         size_t i = st;
-        while (i < lx->len && q_ident_char(lx->src[i]))
+        while (i < this->len && q_ident_char(this->src[i]))
             i++;
         t->type = QT_OP;
-        t->text = q_strdup_n(lx->src + st, i - st);
-        lx->pos = i;
+        t->text = q_strdup_n(this->src + st, i - st);
+        this->pos = i;
     } else if (q_ident_start(c)) {
-        size_t st = lx->pos;
+        size_t st = this->pos;
         size_t i = st + 1;
-        while (i < lx->len && q_ident_char(lx->src[i]))
+        while (i < this->len && q_ident_char(this->src[i]))
             i++;
         t->type = QT_IDENT;
-        t->text = q_strdup_n(lx->src + st, i - st);
-        lx->pos = i;
+        t->text = q_strdup_n(this->src + st, i - st);
+        this->pos = i;
     } else {
-        qlex_error(lx, "unexpected character in query");
+        this->error("unexpected character in query");
         t->type = QT_EOF;
-        lx->pos++;
+        this->pos++;
     }
-    lx->have = 1;
+    this->have = 1;
 }
 
-static QTok *qpeek(QLex *lx) {
-    if (!lx->have)
-        qlex_next(lx);
-    return &lx->cur;
+QTok * QLex::peek() {
+    if (!this->have)
+        this->next();
+    return &this->cur;
 }
 
-static void qadvance(QLex *lx) {
-    lx->have = 0;
+void QLex::advance() {
+    this->have = 0;
 }
 
 /* ---------- query parser ---------- */
@@ -269,31 +309,31 @@ static QPat *q_newpat(int type) {
     return p;
 }
 
-static void q_add_sub(QPat *p, QPat *c) {
-    if (p->nsubs + 1 > p->csubs) {
-        int ncap = p->csubs == 0 ? 4 : p->csubs * 2;
-        p->subs = (QPat **)ct_realloc_or_die(p->subs, (size_t)ncap * sizeof(QPat *));
-        p->csubs = ncap;
+void QPat::add_sub(QPat *c) {
+    if (this->nsubs + 1 > this->csubs) {
+        int ncap = this->csubs == 0 ? 4 : this->csubs * 2;
+        this->subs = (QPat **)ct_realloc_or_die(this->subs, (size_t)ncap * sizeof(QPat *));
+        this->csubs = ncap;
     }
-    p->subs[p->nsubs++] = c;
+    this->subs[this->nsubs++] = c;
 }
 
-static void q_add_cap(QPat *p, const char *name) {
-    if (p->ncaps + 1 > p->ccaps) {
-        int ncap = p->ccaps == 0 ? 2 : p->ccaps * 2;
-        p->caps = (char **)ct_realloc_or_die(p->caps, (size_t)ncap * sizeof(char *));
-        p->ccaps = ncap;
+void QPat::add_cap(const char *name) {
+    if (this->ncaps + 1 > this->ccaps) {
+        int ncap = this->ccaps == 0 ? 2 : this->ccaps * 2;
+        this->caps = (char **)ct_realloc_or_die(this->caps, (size_t)ncap * sizeof(char *));
+        this->ccaps = ncap;
     }
-    p->caps[p->ncaps++] = q_strdup_n(name, strlen(name));
+    this->caps[this->ncaps++] = q_strdup_n(name, strlen(name));
 }
 
-static void q_add_pred(QPat *p, QPred pr) {
-    if (p->npreds + 1 > p->cpreds) {
-        int ncap = p->cpreds == 0 ? 2 : p->cpreds * 2;
-        p->preds = (QPred *)ct_realloc_or_die(p->preds, (size_t)ncap * sizeof(QPred));
-        p->cpreds = ncap;
+void QPat::add_pred(QPred pr) {
+    if (this->npreds + 1 > this->cpreds) {
+        int ncap = this->cpreds == 0 ? 2 : this->cpreds * 2;
+        this->preds = (QPred *)ct_realloc_or_die(this->preds, (size_t)ncap * sizeof(QPred));
+        this->cpreds = ncap;
     }
-    p->preds[p->npreds++] = pr;
+    this->preds[this->npreds++] = pr;
 }
 
 static int q_field_id(CtGrammar *g, const char *name) {
@@ -304,13 +344,12 @@ static int q_field_id(CtGrammar *g, const char *name) {
     return 0;
 }
 
-static QPat *q_parse_pattern(QLex *lx, CtGrammar *g);
 
-static void q_parse_postfix(QLex *lx, QPat *p) {
-    QTok *t = qpeek(lx);
+void QLex::parse_postfix(QPat *p) {
+    QTok *t = this->peek();
     if (t->type == QT_QUANT) {
         char qc = t->qc;
-        qadvance(lx);
+        this->advance();
         if (qc == '?') {
             p->min_rep = 0;
             p->max_rep = 1;
@@ -321,100 +360,101 @@ static void q_parse_postfix(QLex *lx, QPat *p) {
             p->min_rep = 1;
             p->max_rep = -1;
         }
-        t = qpeek(lx);
+        t = this->peek();
     }
     while (t->type == QT_CAPTURE) {
-        q_add_cap(p, t->text);
+        p->add_cap(t->text);
         free(t->text);
         t->text = NULL;
-        qadvance(lx);
-        t = qpeek(lx);
+        this->advance();
+        t = this->peek();
     }
 }
 
-static int q_parse_predicate(QLex *lx, QPat *p) {
+int QLex::parse_predicate(QPat *p) {
     /* current token is '(' and next is OP */
-    qadvance(lx);
-    QTok *t = qpeek(lx);
+    this->advance();
+    QTok *t = this->peek();
     if (t->type != QT_OP) {
-        qlex_error(lx, "expected predicate operator after '('");
+        this->error("expected predicate operator after '('");
         return 0;
     }
     QPred pr;
-    memset(&pr, 0, sizeof(pr));
+    pr.op = (char *)0;
+    pr.cap = (char *)0;
+    pr.nargs = 0;
+    pr.has_rx = 0;
     pr.op = q_strdup_n(t->text, strlen(t->text));
     free(t->text);
     t->text = NULL;
-    qadvance(lx);
-    t = qpeek(lx);
+    this->advance();
+    t = this->peek();
     if (t->type == QT_CAPTURE) {
         pr.cap = q_strdup_n(t->text, strlen(t->text));
         free(t->text);
         t->text = NULL;
-        qadvance(lx);
+        this->advance();
     }
-    t = qpeek(lx);
+    t = this->peek();
     while (t->type == QT_STRING && pr.nargs < 4) {
         pr.args[pr.nargs++] = q_strdup_n(t->text, strlen(t->text));
         free(t->text);
         t->text = NULL;
-        qadvance(lx);
-        t = qpeek(lx);
+        this->advance();
+        t = this->peek();
     }
-    t = qpeek(lx);
+    t = this->peek();
     if (t->type != QT_RPAREN) {
-        qlex_error(lx, "expected ')' at end of predicate");
+        this->error("expected ')' at end of predicate");
         return 0;
     }
-    qadvance(lx);
+    this->advance();
     if (strcmp(pr.op, "match?") == 0 || strcmp(pr.op, "not-match?") == 0) {
         if (pr.nargs < 1) {
-            qlex_error(lx, "#match? needs a regex argument");
+            this->error("#match? needs a regex argument");
             return 0;
         }
-        ct_rx_init(&pr.rx);
-        if (!ct_rx_compile(&pr.rx, pr.args[0], strlen(pr.args[0]))) {
-            qlex_error(lx, "invalid regex in #match? predicate");
+        pr.rx.init();
+        if (!pr.rx.compile(pr.args[0], strlen(pr.args[0]))) {
+            this->error("invalid regex in #match? predicate");
             return 0;
         }
         pr.has_rx = 1;
     }
-    q_add_pred(p, pr);
+    p->add_pred(pr);
     return 1;
 }
 
-static QPat *q_parse_pattern(QLex *lx, CtGrammar *g) {
-    QTok *t = qpeek(lx);
+QPat * QLex::parse_pattern(CtGrammar *g) {
+    QTok *t = this->peek();
     if (t->type == QT_LPAREN) {
         /* look ahead to distinguish node pattern, group and predicate */
-        size_t save_pos = lx->pos;
-        int save_have = lx->have;
-        QTok save_cur;
-        memset(&save_cur, 0, sizeof(save_cur));
-        save_cur = lx->cur;
-        qadvance(lx);
-        QTok *n = qpeek(lx);
+        size_t save_pos = this->pos;
+        int save_have = this->have;
+        QTok save_cur = this->cur;
+        this->advance();
+        QTok *n = this->peek();
         if (n->type == QT_OP) {
-            lx->pos = save_pos;
-            lx->have = save_have;
-            lx->cur = save_cur;
-            qlex_error(lx, "predicate outside a pattern");
+            this->pos = save_pos;
+            this->have = save_have;
+            this->cur = save_cur;
+            this->error("predicate outside a pattern");
             return (QPat *)0;
         }
         if (n->type == QT_IDENT) {
             /* node pattern: (kind ...) */
             char *kind = q_strdup_n(n->text, strlen(n->text));
-            qadvance(lx);
+            this->advance();
             QPat *p = q_newpat(QP_NODE);
             if (strcmp(kind, "_") == 0) {
                 p->type = QP_ANY_NAMED;
             } else {
-                int sym = ct_grammar_find(g, kind);
+                int sym = g->find(kind);
                 if (sym < 0) {
-                    lx->pos = save_pos;
+                    this->pos = save_pos;
                     char msg[160];
                     snprintf(msg, sizeof(msg), "unknown node type '%s'", kind);
-                    qlex_error(lx, msg);
+                    this->error(msg);
                     free(kind);
                     return (QPat *)0;
                 }
@@ -422,51 +462,51 @@ static QPat *q_parse_pattern(QLex *lx, CtGrammar *g) {
             }
             free(kind);
             for (;;) {
-                t = qpeek(lx);
+                t = this->peek();
                 if (t->type == QT_RPAREN) {
-                    qadvance(lx);
+                    this->advance();
                     break;
                 }
                 if (t->type == QT_EOF) {
-                    qlex_error(lx, "expected ')' to close node pattern");
+                    this->error("expected ')' to close node pattern");
                     return p;
                 }
                 if (t->type == QT_LPAREN) {
                     /* could be predicate or nested pattern */
-                    size_t p0 = lx->pos;
-                    int h0 = lx->have;
-                    QTok c0 = lx->cur;
-                    qadvance(lx);
-                    QTok *n2 = qpeek(lx);
+                    size_t p0 = this->pos;
+                    int h0 = this->have;
+                    QTok c0 = this->cur;
+                    this->advance();
+                    QTok *n2 = this->peek();
                     if (n2->type == QT_OP) {
-                        lx->pos = p0;
-                        lx->have = h0;
-                        lx->cur = c0;
-                        if (!q_parse_predicate(lx, p))
+                        this->pos = p0;
+                        this->have = h0;
+                        this->cur = c0;
+                        if (!this->parse_predicate(p))
                             return p;
                         continue;
                     }
-                    lx->pos = p0;
-                    lx->have = h0;
-                    lx->cur = c0;
+                    this->pos = p0;
+                    this->have = h0;
+                    this->cur = c0;
                 }
                 int has_field = 0;
                 int field = 0;
-                t = qpeek(lx);
+                t = this->peek();
                 if (t->type == QT_IDENT) {
-                    size_t p0 = lx->pos;
-                    int h0 = lx->have;
-                    QTok c0 = lx->cur;
+                    size_t p0 = this->pos;
+                    int h0 = this->have;
+                    QTok c0 = this->cur;
                     char *fname = q_strdup_n(t->text, strlen(t->text));
-                    qadvance(lx);
-                    QTok *t2 = qpeek(lx);
+                    this->advance();
+                    QTok *t2 = this->peek();
                     if (t2->type == QT_COLON) {
-                        qadvance(lx);
+                        this->advance();
                         field = q_field_id(g, fname);
                         if (field == 0) {
                             char msg[160];
                             snprintf(msg, sizeof(msg), "unknown field '%s'", fname);
-                            qlex_error(lx, msg);
+                            this->error(msg);
                             free(fname);
                             return p;
                         }
@@ -474,84 +514,84 @@ static QPat *q_parse_pattern(QLex *lx, CtGrammar *g) {
                         free(fname);
                     } else {
                         free(fname);
-                        lx->pos = p0;
-                        lx->have = h0;
-                        lx->cur = c0;
+                        this->pos = p0;
+                        this->have = h0;
+                        this->cur = c0;
                     }
                 }
-                QPat *child = q_parse_pattern(lx, g);
+                QPat *child = this->parse_pattern(g);
                 if (child == (QPat *)0)
                     return p;
                 if (has_field) {
                     child->has_field = 1;
                     child->field = field;
                 }
-                q_parse_postfix(lx, child);
-                q_add_sub(p, child);
+                this->parse_postfix(child);
+                p->add_sub(child);
             }
             return p;
         }
         /* group pattern: '(' pattern... predicate* ')' */
-        lx->pos = save_pos;
-        lx->have = save_have;
-        lx->cur = save_cur;
-        qadvance(lx);
+        this->pos = save_pos;
+        this->have = save_have;
+        this->cur = save_cur;
+        this->advance();
         QPat *p = q_newpat(QP_GROUP);
         for (;;) {
-            t = qpeek(lx);
+            t = this->peek();
             if (t->type == QT_RPAREN) {
-                qadvance(lx);
+                this->advance();
                 break;
             }
             if (t->type == QT_EOF) {
-                qlex_error(lx, "expected ')' to close group pattern");
+                this->error("expected ')' to close group pattern");
                 return p;
             }
             if (t->type == QT_LPAREN) {
-                size_t p0 = lx->pos;
-                int h0 = lx->have;
-                QTok c0 = lx->cur;
-                qadvance(lx);
-                QTok *n2 = qpeek(lx);
+                size_t p0 = this->pos;
+                int h0 = this->have;
+                QTok c0 = this->cur;
+                this->advance();
+                QTok *n2 = this->peek();
                 if (n2->type == QT_OP) {
-                    lx->pos = p0;
-                    lx->have = h0;
-                    lx->cur = c0;
-                    if (!q_parse_predicate(lx, p))
+                    this->pos = p0;
+                    this->have = h0;
+                    this->cur = c0;
+                    if (!this->parse_predicate(p))
                         return p;
                     continue;
                 }
-                lx->pos = p0;
-                lx->have = h0;
-                lx->cur = c0;
+                this->pos = p0;
+                this->have = h0;
+                this->cur = c0;
             }
-            QPat *sub = q_parse_pattern(lx, g);
+            QPat *sub = this->parse_pattern(g);
             if (sub == (QPat *)0)
                 return p;
-            q_parse_postfix(lx, sub);
-            q_add_sub(p, sub);
+            this->parse_postfix(sub);
+            p->add_sub(sub);
         }
         return p;
     }
     if (t->type == QT_LBRACK) {
-        qadvance(lx);
+        this->advance();
         QPat *p = q_newpat(QP_ALT);
         for (;;) {
-            QTok *n = qpeek(lx);
+            QTok *n = this->peek();
             if (n->type == QT_RBRACK) {
-                qadvance(lx);
+                this->advance();
                 break;
             }
             if (n->type == QT_EOF) {
-                qlex_error(lx, "expected ']' to close alternation");
+                this->error("expected ']' to close alternation");
                 return p;
             }
-            QPat *sub = q_parse_pattern(lx, g);
+            QPat *sub = this->parse_pattern(g);
             if (sub == (QPat *)0)
                 return p;
-            q_add_sub(p, sub);
+            p->add_sub(sub);
         }
-        q_parse_postfix(lx, p);
+        this->parse_postfix(p);
         return p;
     }
     if (t->type == QT_STRING) {
@@ -559,37 +599,42 @@ static QPat *q_parse_pattern(QLex *lx, CtGrammar *g) {
         p->anon_text = q_strdup_n(t->text, strlen(t->text));
         free(t->text);
         t->text = NULL;
-        qadvance(lx);
-        q_parse_postfix(lx, p);
+        this->advance();
+        this->parse_postfix(p);
         return p;
     }
     if (t->type == QT_IDENT && strcmp(t->text, "_") == 0) {
         QPat *p = q_newpat(QP_ANY);
-        qadvance(lx);
-        q_parse_postfix(lx, p);
+        this->advance();
+        this->parse_postfix(p);
         return p;
     }
     if (t->type == QT_CAPTURE) {
         /* capture directly after a pattern is handled in postfix; stray capture is an error */
-        qlex_error(lx, "capture without preceding pattern");
+        this->error("capture without preceding pattern");
         return (QPat *)0;
     }
-    qlex_error(lx, "expected pattern, '(', '[', \"literal\", or '_'");
+    this->error("expected pattern, '(', '[', \"literal\", or '_'");
     if (t->type != QT_EOF)
-        qadvance(lx);
+        this->advance();
     return (QPat *)0;
 }
 
-static void ct_query_init(CtQuery *q, CtGrammar *g) {
-    memset(q, 0, sizeof(*q));
-    q->g = g;
+void CtQuery::init(CtGrammar *g) {
+    this->g = g;
+    this->pats = (QPat **)0;
+    this->npats = 0;
+    this->cpats = 0;
+    this->error = 0;
+    this->err[0] = '\0';
+    this->text = (char *)0;
 }
 
-static void ct_query_free(CtQuery *q) {
+void CtQuery::release() {
     int i, j, k;
-    for (i = 0; i < q->npats; i++) {
+    for (i = 0; i < this->npats; i++) {
         /* patterns are freed shallowly: enough for the CLI which compiles once */
-        QPat *p = q->pats[i];
+        QPat *p = this->pats[i];
         if (p == (QPat *)0)
             continue;
         for (j = 0; j < p->nsubs; j++)
@@ -604,51 +649,64 @@ static void ct_query_free(CtQuery *q) {
             for (k = 0; k < p->preds[j].nargs; k++)
                 free(p->preds[j].args[k]);
             if (p->preds[j].has_rx)
-                ct_rx_free(&p->preds[j].rx);
+                p->preds[j].rx.release();
         }
         free(p->preds);
         free(p->anon_text);
         free(p);
     }
-    free(q->pats);
-    free(q->text);
-    memset(q, 0, sizeof(*q));
+    free(this->pats);
+    free(this->text);
+    this->g = (CtGrammar *)0;
+    this->pats = (QPat **)0;
+    this->npats = 0;
+    this->cpats = 0;
+    this->error = 0;
+    this->err[0] = '\0';
+    this->text = (char *)0;
 }
 
-static int ct_query_compile(CtQuery *q, CtGrammar *g, const char *text) {
-    ct_query_init(q, g);
-    q->text = q_strdup_n(text, strlen(text));
+int CtQuery::compile(CtGrammar *g, const char *text) {
+    this->init(g);
+    this->text = q_strdup_n(text, strlen(text));
     QLex lx;
-    memset(&lx, 0, sizeof(lx));
     lx.src = text;
     lx.len = strlen(text);
+    lx.pos = 0;
+    lx.have = 0;
+    lx.error = 0;
+    lx.err[0] = '\0';
+    lx.cur.type = 0;
+    lx.cur.text = (char *)0;
+    lx.cur.qc = 0;
+    lx.cur.pos = 0;
     for (;;) {
-        QTok *t = qpeek(&lx);
+        QTok *t = lx.peek();
         if (t->type == QT_EOF)
             break;
         if (lx.error)
             break;
-        QPat *p = q_parse_pattern(&lx, g);
+        QPat *p = lx.parse_pattern(g);
         if (p == (QPat *)0) {
             if (t->type != QT_EOF)
-                qadvance(&lx);
+                lx.advance();
             break;
         }
-        q_parse_postfix(&lx, p);
-        if (q->npats + 1 > q->cpats) {
-            q->cpats = q->cpats == 0 ? 4 : q->cpats * 2;
-            q->pats = (QPat **)ct_realloc_or_die(q->pats, (size_t)q->cpats * sizeof(QPat *));
+        lx.parse_postfix(p);
+        if (this->npats + 1 > this->cpats) {
+            this->cpats = this->cpats == 0 ? 4 : this->cpats * 2;
+            this->pats = (QPat **)ct_realloc_or_die(this->pats, (size_t)this->cpats * sizeof(QPat *));
         }
-        q->pats[q->npats++] = p;
+        this->pats[this->npats++] = p;
     }
     if (lx.error) {
-        q->error = 1;
-        snprintf(q->err, sizeof(q->err), "%s", lx.err);
+        this->error = 1;
+        snprintf(this->err, sizeof(this->err), "%s", lx.err);
         return 0;
     }
-    if (q->npats == 0) {
-        q->error = 1;
-        snprintf(q->err, sizeof(q->err), "query has no patterns");
+    if (this->npats == 0) {
+        this->error = 1;
+        snprintf(this->err, sizeof(this->err), "query has no patterns");
         return 0;
     }
     return 1;
@@ -656,93 +714,87 @@ static int ct_query_compile(CtQuery *q, CtGrammar *g, const char *text) {
 
 /* ---------- query matching ---------- */
 
-static void q_state_reset(QState *st) {
-    st->ncaps = 0;
+void QState::reset() {
+    this->ncaps = 0;
 }
 
-static void q_state_add(QState *st, const char *name, uint32_t node) {
-    if (st->ncaps + 1 > st->cap) {
-        st->cap = st->cap == 0 ? 16 : st->cap * 2;
-        st->caps = (QCap *)ct_realloc_or_die(st->caps, (size_t)st->cap * sizeof(QCap));
+void QState::add(const char *name, uint32_t node) {
+    if (this->ncaps + 1 > this->cap) {
+        this->cap = this->cap == 0 ? 16 : this->cap * 2;
+        this->caps = (QCap *)ct_realloc_or_die(this->caps, (size_t)this->cap * sizeof(QCap));
     }
-    st->caps[st->ncaps].name = name;
-    st->caps[st->ncaps].node = node;
-    st->ncaps++;
+    this->caps[this->ncaps].name = name;
+    this->caps[this->ncaps].node = node;
+    this->ncaps++;
 }
 
-static QCap *q_state_find(QState *st, const char *name) {
+QCap * QState::find(const char *name) {
     int i;
-    for (i = st->ncaps - 1; i >= 0; i--)
-        if (strcmp(st->caps[i].name, name) == 0)
-            return &st->caps[i];
+    for (i = this->ncaps - 1; i >= 0; i--)
+        if (strcmp(this->caps[i].name, name) == 0)
+            return &this->caps[i];
     return (QCap *)0;
 }
 
-static int q_node_text_eq(CtTree *t, uint32_t ni, const char *s) {
-    CtNode *nd = &t->nodes[ni];
-    size_t n = nd->end - nd->start;
-    size_t sl = strlen(s);
-    return n == sl && memcmp(t->src + nd->start, s, sl) == 0;
-}
 
-static int q_eval_preds(QPat *p, CtTree *t, QState *st) {
+int QPat::eval_preds(CtTree *t, QState *st) {
     int i;
-    for (i = 0; i < p->npreds; i++) {
-        QPred *pr = &p->preds[i];
+    for (i = 0; i < this->npreds; i++) {
+        QPred *pr = &this->preds[i];
         if (pr->cap == (char *)0)
             continue;
-        QCap *c = q_state_find(st, pr->cap);
+        QCap *c = st->find(pr->cap);
         if (c == (QCap *)0)
             continue;
         if (strcmp(pr->op, "eq?") == 0) {
-            if (pr->nargs < 1 || !q_node_text_eq(t, c->node, pr->args[0]))
+            if (pr->nargs < 1 || !t->text_equals(c->node, pr->args[0]))
                 return 0;
         } else if (strcmp(pr->op, "not-eq?") == 0) {
-            if (pr->nargs >= 1 && q_node_text_eq(t, c->node, pr->args[0]))
+            if (pr->nargs >= 1 && t->text_equals(c->node, pr->args[0]))
                 return 0;
         } else if (strcmp(pr->op, "match?") == 0) {
             CtNode *nd = &t->nodes[c->node];
             CtRxScratch sc;
-            ct_rx_scratch_init(&sc);
+            sc.init();
             int found = 0;
             size_t pos;
             size_t n = nd->end - nd->start;
             const char *s = t->src + nd->start;
             if (pr->has_rx) {
                 for (pos = 0; pos <= n; pos++) {
-                    if (ct_rx_match_at(&pr->rx, &sc, s, n, pos) >= 0) {
+                    if (pr->rx.match_at(&sc, s, n, pos) >= 0) {
                         found = 1;
                         break;
                     }
                 }
             }
-            ct_rx_scratch_free(&sc);
+            sc.release();
             if (!found)
                 return 0;
         } else if (strcmp(pr->op, "not-match?") == 0) {
             CtNode *nd = &t->nodes[c->node];
             CtRxScratch sc;
-            ct_rx_scratch_init(&sc);
+            sc.init();
             int found = 0;
             size_t pos;
             size_t n = nd->end - nd->start;
             const char *s = t->src + nd->start;
             if (pr->has_rx) {
                 for (pos = 0; pos <= n; pos++) {
-                    if (ct_rx_match_at(&pr->rx, &sc, s, n, pos) >= 0) {
+                    if (pr->rx.match_at(&sc, s, n, pos) >= 0) {
                         found = 1;
                         break;
                     }
                 }
             }
-            ct_rx_scratch_free(&sc);
+            sc.release();
             if (found)
                 return 0;
         } else if (strcmp(pr->op, "any-of?") == 0) {
             int matched = 0;
             int k;
             for (k = 0; k < pr->nargs; k++) {
-                if (q_node_text_eq(t, c->node, pr->args[k])) {
+                if (t->text_equals(c->node, pr->args[k])) {
                     matched = 1;
                     break;
                 }
@@ -754,13 +806,13 @@ static int q_eval_preds(QPat *p, CtTree *t, QState *st) {
     return 1;
 }
 
-static int q_match_pat(QPat *p, CtTree *t, uint32_t ni, QState *st);
 
-static int q_match_child_pat(QPat *p, CtTree *t, uint32_t ci, QState *st) {
-    if (p->has_field && t->nodes[ci].field != (uint32_t)p->field)
+int QPat::match_child_pat(CtTree *t, uint32_t ci, QState *st) {
+    if (this->has_field && t->nodes[ci].field != (uint32_t)this->field)
         return 0;
-    return q_match_pat(p, t, ci, st);
+    return this->match_pat(t, ci, st);
 }
+
 
 static int q_match_list(QPat **subs, int nsubs, int pi, CtTree *t, uint32_t parent, int cj, QState *st);
 
@@ -773,8 +825,8 @@ static int q_try_repeat(QPat **subs, int nsubs, int pi, QPat *p, CtTree *t, uint
         int j;
         for (j = k; j < nch; j++) {
             st->ncaps = save;
-            uint32_t ci = ct_child_index(t, parent, (uint32_t)j);
-            if (q_match_child_pat(p, t, ci, st)) {
+            uint32_t ci = t->child_index(parent, (uint32_t)j);
+            if (p->match_child_pat(t, ci, st)) {
                 if (q_try_repeat(subs, nsubs, pi, p, t, parent, j + 1, count + 1, st))
                     return 1;
             }
@@ -800,8 +852,8 @@ static int q_match_list(QPat **subs, int nsubs, int pi, CtTree *t, uint32_t pare
     int k;
     for (k = cj; k < nch; k++) {
         st->ncaps = save;
-        uint32_t ci = ct_child_index(t, parent, (uint32_t)k);
-        if (q_match_child_pat(p, t, ci, st)) {
+        uint32_t ci = t->child_index(parent, (uint32_t)k);
+        if (p->match_child_pat(t, ci, st)) {
             if (q_try_repeat(subs, nsubs, pi, p, t, parent, k + 1, 1, st))
                 return 1;
         }
@@ -810,16 +862,16 @@ static int q_match_list(QPat **subs, int nsubs, int pi, CtTree *t, uint32_t pare
     return 0;
 }
 
-static int q_match_pat(QPat *p, CtTree *t, uint32_t ni, QState *st) {
+int QPat::match_pat(CtTree *t, uint32_t ni, QState *st) {
     CtNode *nd = &t->nodes[ni];
     int ok = 0;
     int save = st->ncaps;
     int i;
-    switch (p->type) {
+    switch (this->type) {
     case QP_NODE:
-        if (nd->kind != (uint32_t)p->sym)
+        if (nd->kind != (uint32_t)this->sym)
             return 0;
-        if (!q_match_list(p->subs, p->nsubs, 0, t, ni, 0, st))
+        if (!q_match_list(this->subs, this->nsubs, 0, t, ni, 0, st))
             return 0;
         ok = 1;
         break;
@@ -827,9 +879,9 @@ static int q_match_pat(QPat *p, CtTree *t, uint32_t ni, QState *st) {
         if (nd->flags & CT_F_NAMED)
             return 0;
         if (nd->kind < (uint32_t)t->g->nsyms && t->g->syms[nd->kind].kind == CT_KIND_LITERAL) {
-            ok = strcmp(t->g->syms[nd->kind].name, p->anon_text) == 0;
+            ok = strcmp(t->g->syms[nd->kind].name, this->anon_text) == 0;
         } else {
-            ok = q_node_text_eq(t, ni, p->anon_text);
+            ok = t->text_equals(ni, this->anon_text);
         }
         if (!ok)
             return 0;
@@ -844,9 +896,9 @@ static int q_match_pat(QPat *p, CtTree *t, uint32_t ni, QState *st) {
         ok = 1;
         break;
     case QP_ALT:
-        for (i = 0; i < p->nsubs; i++) {
+        for (i = 0; i < this->nsubs; i++) {
             st->ncaps = save;
-            if (q_match_pat(p->subs[i], t, ni, st)) {
+            if (this->subs[i]->match_pat(t, ni, st)) {
                 ok = 1;
                 break;
             }
@@ -855,8 +907,8 @@ static int q_match_pat(QPat *p, CtTree *t, uint32_t ni, QState *st) {
             return 0;
         break;
     case QP_GROUP:
-        for (i = 0; i < p->nsubs; i++) {
-            if (!q_match_pat(p->subs[i], t, ni, st)) {
+        for (i = 0; i < this->nsubs; i++) {
+            if (!this->subs[i]->match_pat(t, ni, st)) {
                 st->ncaps = save;
                 return 0;
             }
@@ -867,9 +919,9 @@ static int q_match_pat(QPat *p, CtTree *t, uint32_t ni, QState *st) {
         return 0;
     }
     if (ok) {
-        for (i = 0; i < p->ncaps; i++)
-            q_state_add(st, p->caps[i], ni);
-        if (!q_eval_preds(p, t, st)) {
+        for (i = 0; i < this->ncaps; i++)
+            st->add(this->caps[i], ni);
+        if (!this->eval_preds(t, st)) {
             st->ncaps = save;
             return 0;
         }
@@ -877,27 +929,33 @@ static int q_match_pat(QPat *p, CtTree *t, uint32_t ni, QState *st) {
     return ok;
 }
 
-static void q_results_init(QResults *r) {
-    memset(r, 0, sizeof(*r));
+void QResults::init() {
+    this->v = (QResult *)0;
+    this->n = 0;
+    this->cap = 0;
 }
 
-static void q_results_free(QResults *r) {
+void QResults::release() {
     int i;
-    for (i = 0; i < r->n; i++)
-        free(r->v[i].caps);
-    free(r->v);
-    memset(r, 0, sizeof(*r));
+    for (i = 0; i < this->n; i++)
+        free(this->v[i].caps);
+    free(this->v);
+    this->v = (QResult *)0;
+    this->n = 0;
+    this->cap = 0;
 }
 
-static void ct_query_exec(CtQuery *q, CtTree *t, QResults *res) {
+void CtQuery::exec(CtTree *t, QResults *res) {
     QState st;
-    memset(&st, 0, sizeof(st));
+    st.caps = (QCap *)0;
+    st.ncaps = 0;
+    st.cap = 0;
     uint32_t i;
     int pi;
     for (i = 0; i < t->n; i++) {
-        for (pi = 0; pi < q->npats; pi++) {
-            q_state_reset(&st);
-            if (q_match_pat(q->pats[pi], t, i, &st)) {
+        for (pi = 0; pi < this->npats; pi++) {
+            st.reset();
+            if (this->pats[pi]->match_pat(t, i, &st)) {
                 if (res->n + 1 > res->cap) {
                     res->cap = res->cap == 0 ? 8 : res->cap * 2;
                     res->v = (QResult *)ct_realloc_or_die(res->v, (size_t)res->cap * sizeof(QResult));

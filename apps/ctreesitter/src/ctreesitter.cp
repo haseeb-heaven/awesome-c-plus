@@ -129,24 +129,29 @@ static CPLUS_NULLABLE const char *grammar_from_ext(const char *path) {
     return (const char *)0;
 }
 
-typedef struct LoadedGrammar {
+class LoadedGrammar {
+public:
     CtGrammar g;
     const char *highlights;
     const char *symbols;
     char err[256];
-} LoadedGrammar;
 
-static int load_grammar(const char *spec, LoadedGrammar *lg) {
-    memset(lg, 0, sizeof(*lg));
-    ct_grammar_init(&lg->g);
+    int load(const char *spec);
+};
+
+int LoadedGrammar::load(const char *spec) {
+    this->g.init();
+    this->highlights = (const char *)0;
+    this->symbols = (const char *)0;
+    this->err[0] = '\0';
     const CtBuiltin *bi = builtin_named(spec);
     if (bi != (const CtBuiltin *)0) {
-        if (!ct_grammar_compile(&lg->g, bi->grammar, strlen(bi->grammar), lg->err, sizeof(lg->err))) {
-            fprintf(stderr, "ctreesitter: built-in grammar '%s' failed: %s\n", spec, lg->err);
+        if (!this->g.compile(bi->grammar, strlen(bi->grammar), this->err, sizeof(this->err))) {
+            fprintf(stderr, "ctreesitter: built-in grammar '%s' failed: %s\n", spec, this->err);
             return 0;
         }
-        lg->highlights = bi->highlights;
-        lg->symbols = bi->symbols;
+        this->highlights = bi->highlights;
+        this->symbols = bi->symbols;
         return 1;
     }
     if (!file_exists(spec)) {
@@ -157,10 +162,10 @@ static int load_grammar(const char *spec, LoadedGrammar *lg) {
     size_t len = 0;
     if (!read_all(spec, &src, &len))
         return 0;
-    int ok = ct_grammar_compile(&lg->g, src, len, lg->err, sizeof(lg->err));
+    int ok = this->g.compile(src, len, this->err, sizeof(this->err));
     free(src);
     if (!ok) {
-        fprintf(stderr, "ctreesitter: grammar '%s': %s\n", spec, lg->err);
+        fprintf(stderr, "ctreesitter: grammar '%s': %s\n", spec, this->err);
         return 0;
     }
     return 1;
@@ -174,12 +179,12 @@ static void report_tree_errors(CtTree *t, const char *path) {
         if (!(nd->flags & (CT_F_ERROR | CT_F_MISSING)))
             continue;
         int line = 0, col = 0;
-        ct_tree_line_col(t, nd->start, &line, &col);
+        t->line_col(nd->start, &line, &col);
         if (nd->flags & CT_F_MISSING) {
-            fprintf(stderr, "%s:%d:%d: error: missing %s\n", path, line, col, ct_sym_name(t->g, (int)nd->kind));
+            fprintf(stderr, "%s:%d:%d: error: missing %s\n", path, line, col, t->g->sym_name((int)nd->kind));
         } else {
             int el = 0, ec = 0;
-            ct_tree_line_col(t, nd->end, &el, &ec);
+            t->line_col(nd->end, &el, &ec);
             fprintf(stderr, "%s:%d:%d: error: unexpected input (%.20s)\n", path, line, col,
                     nd->start < t->src_len ? t->src + nd->start : "");
         }
@@ -191,7 +196,7 @@ static void report_tree_errors(CtTree *t, const char *path) {
 
 static void tree_equal_summary(CtTree *a, CtTree *b, CtBuf *why) {
     if (a->n != b->n) {
-        ct_buf_printf(why, "node count %u vs %u", a->n, b->n);
+        why->printf("node count %u vs %u", a->n, b->n);
         return;
     }
     uint32_t i;
@@ -200,14 +205,11 @@ static void tree_equal_summary(CtTree *a, CtTree *b, CtBuf *why) {
         CtNode *y = &b->nodes[i];
         if (x->kind != y->kind || x->start != y->start || x->end != y->end || x->field != y->field ||
             x->flags != y->flags || x->child_count != y->child_count || x->first_child != y->first_child) {
-            ct_buf_printf(why, "node %u differs (kind %s/%s range %u-%u/%u-%u field %u/%u flags %u/%u children %u/%u size %u/%u)", i,
-                          ct_sym_name(a->g, (int)x->kind), ct_sym_name(b->g, (int)y->kind), x->start, x->end, y->start,
-                          y->end, x->field, y->field, x->flags, y->flags, x->child_count, y->child_count, x->subtree_size,
-                          y->subtree_size);
+            why->printf("node %u differs (kind %s/%s range %u-%u/%u-%u field %u/%u flags %u/%u children %u/%u size %u/%u)", i, a->g->sym_name((int)x->kind), b->g->sym_name((int)y->kind), x->start, x->end, y->start, y->end, x->field, y->field, x->flags, y->flags, x->child_count, y->child_count, x->subtree_size, y->subtree_size);
             return;
         }
     }
-    ct_buf_puts(why, "identical");
+    why->puts("identical");
 }
 
 static int trees_equal(CtTree *a, CtTree *b) {
@@ -277,34 +279,33 @@ static int cmd_parse(int argc, char **argv) {
         return 2;
     }
     LoadedGrammar lg;
-    if (!load_grammar(gspec, &lg))
+    if (!lg.load(gspec))
         return 2;
     CPLUS_NULLABLE char *src = (char *)0;
     size_t len = 0;
     if (!read_all(file, &src, &len)) {
-        ct_grammar_free(&lg.g);
+        lg.g.release();
         return 1;
     }
     CtTree t;
-    ct_tree_init(&t, &lg.g);
-    ct_parse_full(&lg.g, src, len, &t);
+    t.init(&lg.g);
+    { CtParseOps pf; pf.parse_full(&lg.g, src, len, &t); };
     if (!quiet) {
         CtBuf out;
-        ct_buf_init(&out);
+        out.init();
         if (json)
-            ct_tree_write_json(&t, &out);
+            t.write_json(&out);
         else
-            ct_tree_write_sexp(&t, &out);
-        if (out.data != (char *)0)
-            fwrite(out.data, 1, out.len, stdout);
+            t.write_sexp(&out);
+        { size_t fw = fwrite(out.cstr(), 1, out.size(), stdout); (void)fw; }
         fputc('\n', stdout);
-        ct_buf_free(&out);
+        out.release();
     }
     report_tree_errors(&t, file);
     int rc = (check && t.has_error) ? 1 : 0;
-    ct_tree_free(&t);
+    t.release();
     free(src);
-    ct_grammar_free(&lg.g);
+    lg.g.release();
     return rc;
 }
 
@@ -313,16 +314,15 @@ static int cmd_parse(int argc, char **argv) {
 static void capture_to_json(CtTree *t, const char *capname, uint32_t ni, CtBuf *b) {
     CtNode *nd = &t->nodes[ni];
     int sl = 0, sc = 0, el = 0, ec = 0;
-    ct_tree_line_col(t, nd->start, &sl, &sc);
-    ct_tree_line_col(t, nd->end, &el, &ec);
-    ct_buf_puts(b, "{\"capture\":");
-    ct_json_escape(b, capname, strlen(capname));
-    ct_buf_puts(b, ",\"kind\":");
-    ct_json_escape(b, ct_sym_name(t->g, (int)nd->kind), strlen(ct_sym_name(t->g, (int)nd->kind)));
-    ct_buf_printf(b, ",\"start_byte\":%u,\"end_byte\":%u,\"start_line\":%d,\"start_col\":%d,\"end_line\":%d,\"end_col\":%d,\"text\":",
-                  nd->start, nd->end, sl, sc, el, ec);
-    ct_json_escape(b, t->src + nd->start, (size_t)(nd->end - nd->start));
-    ct_buf_putc(b, '}');
+    t->line_col(nd->start, &sl, &sc);
+    t->line_col(nd->end, &el, &ec);
+    b->puts("{\"capture\":");
+    b->json_escape(capname, strlen(capname));
+    b->puts(",\"kind\":");
+    b->json_escape(t->g->sym_name((int)nd->kind), strlen(t->g->sym_name((int)nd->kind)));
+    b->printf(",\"start_byte\":%u,\"end_byte\":%u,\"start_line\":%d,\"start_col\":%d,\"end_line\":%d,\"end_col\":%d,\"text\":", nd->start, nd->end, sl, sc, el, ec);
+    b->json_escape(t->src + nd->start, (size_t)(nd->end - nd->start));
+    b->putc('}');
 }
 
 static int cmd_query(int argc, char **argv) {
@@ -374,7 +374,7 @@ static int cmd_query(int argc, char **argv) {
         qlen = strlen(qtext);
     }
     LoadedGrammar lg;
-    if (!load_grammar(gspec, &lg)) {
+    if (!lg.load(gspec)) {
         free(qtext);
         return 2;
     }
@@ -382,60 +382,58 @@ static int cmd_query(int argc, char **argv) {
     size_t len = 0;
     if (!read_all(file, &src, &len)) {
         free(qtext);
-        ct_grammar_free(&lg.g);
+        lg.g.release();
         return 1;
     }
     CtTree t;
-    ct_tree_init(&t, &lg.g);
-    ct_parse_full(&lg.g, src, len, &t);
+    t.init(&lg.g);
+    { CtParseOps pf; pf.parse_full(&lg.g, src, len, &t); };
     CtQuery q;
-    if (!ct_query_compile(&q, &lg.g, qtext)) {
+    if (!q.compile(&lg.g, qtext)) {
         fprintf(stderr, "ctreesitter: query error: %s\n", q.err);
-        ct_query_free(&q);
-        ct_tree_free(&t);
+        q.release();
+        t.release();
         free(src);
         free(qtext);
-        ct_grammar_free(&lg.g);
+        lg.g.release();
         return 2;
     }
     QResults res;
-    q_results_init(&res);
-    ct_query_exec(&q, &t, &res);
+    res.init();
+    q.exec(&t, &res);
     CtBuf out;
-    ct_buf_init(&out);
+    out.init();
     int ri, ci;
     if (json) {
-        ct_buf_puts(&out, "{\"captures\":[");
+        out.puts("{\"captures\":[");
         int first = 1;
         for (ri = 0; ri < res.n; ri++) {
             for (ci = 0; ci < res.v[ri].ncaps; ci++) {
                 if (!first)
-                    ct_buf_putc(&out, ',');
+                    out.putc(',');
                 first = 0;
                 capture_to_json(&t, res.v[ri].caps[ci].name, res.v[ri].caps[ci].node, &out);
             }
         }
-        ct_buf_puts(&out, "]}\n");
+        out.puts("]}\n");
     } else {
         for (ri = 0; ri < res.n; ri++) {
             for (ci = 0; ci < res.v[ri].ncaps; ci++) {
                 CtNode *nd = &t.nodes[res.v[ri].caps[ci].node];
                 int sl = 0, sc = 0;
-                ct_tree_line_col(&t, nd->start, &sl, &sc);
-                ct_buf_printf(&out, "%s\t%s\t%d:%d\t%.*s\n", res.v[ri].caps[ci].name, ct_sym_name(&lg.g, (int)nd->kind),
-                              sl, sc, (int)(nd->end - nd->start), t.src + nd->start);
+                t.line_col(nd->start, &sl, &sc);
+                out.printf("%s\t%s\t%d:%d\t%.*s\n", res.v[ri].caps[ci].name, lg.g.sym_name((int)nd->kind), sl, sc, (int)(nd->end - nd->start), t.src + nd->start);
             }
         }
     }
-    if (out.data != (char *)0)
-        fwrite(out.data, 1, out.len, stdout);
-    ct_buf_free(&out);
-    q_results_free(&res);
-    ct_query_free(&q);
-    ct_tree_free(&t);
+    { size_t fw = fwrite(out.cstr(), 1, out.size(), stdout); (void)fw; }
+    out.release();
+    res.release();
+    q.release();
+    t.release();
     free(src);
     free(qtext);
-    ct_grammar_free(&lg.g);
+    lg.g.release();
     return 0;
 }
 
@@ -479,69 +477,70 @@ static int cmd_highlight(int argc, char **argv) {
         return 2;
     }
     LoadedGrammar lg;
-    if (!load_grammar(gspec, &lg))
+    if (!lg.load(gspec))
         return 2;
     CPLUS_NULLABLE char *qtext = (char *)0;
     size_t qlen = 0;
     if (qfile != (const char *)0) {
         if (!read_all(qfile, &qtext, &qlen)) {
-            ct_grammar_free(&lg.g);
+            lg.g.release();
             return 1;
         }
     } else if (lg.highlights != (const char *)0) {
         qtext = strdup(lg.highlights);
     } else {
         fprintf(stderr, "ctreesitter: grammar '%s' has no built-in highlights query; pass --query FILE\n", gspec);
-        ct_grammar_free(&lg.g);
+        lg.g.release();
         return 2;
     }
     CPLUS_NULLABLE char *src = (char *)0;
     size_t len = 0;
     if (!read_all(file, &src, &len)) {
         free(qtext);
-        ct_grammar_free(&lg.g);
+        lg.g.release();
         return 1;
     }
     CtTree t;
-    ct_tree_init(&t, &lg.g);
-    ct_parse_full(&lg.g, src, len, &t);
+    t.init(&lg.g);
+    { CtParseOps pf; pf.parse_full(&lg.g, src, len, &t); };
     CtQuery q;
-    if (!ct_query_compile(&q, &lg.g, qtext)) {
+    if (!q.compile(&lg.g, qtext)) {
         fprintf(stderr, "ctreesitter: highlight query error: %s\n", q.err);
-        ct_query_free(&q);
-        ct_tree_free(&t);
+        q.release();
+        t.release();
         free(src);
         free(qtext);
-        ct_grammar_free(&lg.g);
+        lg.g.release();
         return 2;
     }
     QResults res;
-    q_results_init(&res);
-    ct_query_exec(&q, &t, &res);
+    res.init();
+    q.exec(&t, &res);
     CtSpans spans;
-    memset(&spans, 0, sizeof(spans));
-    ct_collect_spans(&t, &res, &spans);
+    spans.v = (CtSpan *)0;
+    spans.n = 0;
+    spans.cap = 0;
+    spans.collect(&t, &res);
     CtBuf out;
-    ct_buf_init(&out);
+    out.init();
     if (json) {
-        ct_spans_write_json(&t, &spans, &out);
-        ct_buf_putc(&out, '\n');
+        spans.write_json(&t, &out);
+        out.putc('\n');
     } else {
         int tty = !nocolor;
-        ct_highlight_paint(&t, &spans, tty, &out);
-        if (out.len > 0 && out.data[out.len - 1] != '\n')
-            ct_buf_putc(&out, '\n');
+        spans.paint(&t, tty, &out);
+        if (out.size() > 0 && out.cstr()[out.size() - 1] != '\n')
+            out.putc('\n');
     }
-    if (out.data != (char *)0)
-        fwrite(out.data, 1, out.len, stdout);
-    ct_buf_free(&out);
+    { size_t fw = fwrite(out.cstr(), 1, out.size(), stdout); (void)fw; }
+    out.release();
     free(spans.v);
-    q_results_free(&res);
-    ct_query_free(&q);
-    ct_tree_free(&t);
+    res.release();
+    q.release();
+    t.release();
     free(src);
     free(qtext);
-    ct_grammar_free(&lg.g);
+    lg.g.release();
     return 0;
 }
 
@@ -582,87 +581,85 @@ static int cmd_symbols(int argc, char **argv) {
         return 2;
     }
     LoadedGrammar lg;
-    if (!load_grammar(gspec, &lg))
+    if (!lg.load(gspec))
         return 2;
     CPLUS_NULLABLE char *qtext = (char *)0;
     size_t qlen = 0;
     if (qfile != (const char *)0) {
         if (!read_all(qfile, &qtext, &qlen)) {
-            ct_grammar_free(&lg.g);
+            lg.g.release();
             return 1;
         }
     } else if (lg.symbols != (const char *)0) {
         qtext = strdup(lg.symbols);
     } else {
         fprintf(stderr, "ctreesitter: grammar '%s' has no built-in symbols query; pass --query FILE\n", gspec);
-        ct_grammar_free(&lg.g);
+        lg.g.release();
         return 2;
     }
     CPLUS_NULLABLE char *src = (char *)0;
     size_t len = 0;
     if (!read_all(file, &src, &len)) {
         free(qtext);
-        ct_grammar_free(&lg.g);
+        lg.g.release();
         return 1;
     }
     CtTree t;
-    ct_tree_init(&t, &lg.g);
-    ct_parse_full(&lg.g, src, len, &t);
+    t.init(&lg.g);
+    { CtParseOps pf; pf.parse_full(&lg.g, src, len, &t); };
     CtQuery q;
-    if (!ct_query_compile(&q, &lg.g, qtext)) {
+    if (!q.compile(&lg.g, qtext)) {
         fprintf(stderr, "ctreesitter: symbols query error: %s\n", q.err);
-        ct_query_free(&q);
-        ct_tree_free(&t);
+        q.release();
+        t.release();
         free(src);
         free(qtext);
-        ct_grammar_free(&lg.g);
+        lg.g.release();
         return 2;
     }
     QResults res;
-    q_results_init(&res);
-    ct_query_exec(&q, &t, &res);
+    res.init();
+    q.exec(&t, &res);
     CtBuf out;
-    ct_buf_init(&out);
+    out.init();
     int ri, ci;
     if (json) {
-        ct_buf_puts(&out, "{\"symbols\":[");
+        out.puts("{\"symbols\":[");
         int first = 1;
         for (ri = 0; ri < res.n; ri++) {
             for (ci = 0; ci < res.v[ri].ncaps; ci++) {
                 CtNode *nd = &t.nodes[res.v[ri].caps[ci].node];
                 int sl = 0, sc = 0;
-                ct_tree_line_col(&t, nd->start, &sl, &sc);
+                t.line_col(nd->start, &sl, &sc);
                 if (!first)
-                    ct_buf_putc(&out, ',');
+                    out.putc(',');
                 first = 0;
-                ct_buf_puts(&out, "{\"kind\":");
-                ct_json_escape(&out, res.v[ri].caps[ci].name, strlen(res.v[ri].caps[ci].name));
-                ct_buf_printf(&out, ",\"name\":");
-                ct_json_escape(&out, t.src + nd->start, (size_t)(nd->end - nd->start));
-                ct_buf_printf(&out, ",\"line\":%d,\"col\":%d,\"start_byte\":%u,\"end_byte\":%u}", sl, sc, nd->start, nd->end);
+                out.puts("{\"kind\":");
+                out.json_escape(res.v[ri].caps[ci].name, strlen(res.v[ri].caps[ci].name));
+                out.printf(",\"name\":");
+                out.json_escape(t.src + nd->start, (size_t)(nd->end - nd->start));
+                out.printf(",\"line\":%d,\"col\":%d,\"start_byte\":%u,\"end_byte\":%u}", sl, sc, nd->start, nd->end);
             }
         }
-        ct_buf_puts(&out, "]}\n");
+        out.puts("]}\n");
     } else {
         for (ri = 0; ri < res.n; ri++) {
             for (ci = 0; ci < res.v[ri].ncaps; ci++) {
                 CtNode *nd = &t.nodes[res.v[ri].caps[ci].node];
                 int sl = 0, sc = 0;
-                ct_tree_line_col(&t, nd->start, &sl, &sc);
-                ct_buf_printf(&out, "%s\t%.*s\t%d:%d\n", res.v[ri].caps[ci].name, (int)(nd->end - nd->start),
-                              t.src + nd->start, sl, sc);
+                t.line_col(nd->start, &sl, &sc);
+                out.printf("%s\t%.*s\t%d:%d\n", res.v[ri].caps[ci].name, (int)(nd->end - nd->start), t.src + nd->start, sl, sc);
             }
         }
     }
-    if (out.data != (char *)0)
-        fwrite(out.data, 1, out.len, stdout);
-    ct_buf_free(&out);
-    q_results_free(&res);
-    ct_query_free(&q);
-    ct_tree_free(&t);
+    { size_t fw = fwrite(out.cstr(), 1, out.size(), stdout); (void)fw; }
+    out.release();
+    res.release();
+    q.release();
+    t.release();
     free(src);
     free(qtext);
-    ct_grammar_free(&lg.g);
+    lg.g.release();
     return 0;
 }
 
@@ -773,17 +770,17 @@ static int cmd_reparse(int argc, char **argv) {
         return 2;
     }
     LoadedGrammar lg;
-    if (!load_grammar(gspec, &lg))
+    if (!lg.load(gspec))
         return 2;
     CPLUS_NULLABLE char *src = (char *)0;
     size_t len = 0;
     if (!read_all(file, &src, &len)) {
-        ct_grammar_free(&lg.g);
+        lg.g.release();
         return 1;
     }
     CtTree t;
-    ct_tree_init(&t, &lg.g);
-    ct_parse_full(&lg.g, src, len, &t);
+    t.init(&lg.g);
+    { CtParseOps pf; pf.parse_full(&lg.g, src, len, &t); };
     free(src);
     int rc = 0;
     uint32_t reused_total = 0;
@@ -797,26 +794,26 @@ static int cmd_reparse(int argc, char **argv) {
             break;
         }
         CtEditStats st;
-        ct_tree_edit(&t, start, end, text, tlen, &st);
+        { CtTreeEditor ed; ed.t = &t; ed.edit(start, end, text, tlen, &st); };
         free(text);
         reused_total += st.reused_nodes;
         if (st.was_full)
             full_count++;
         if (verify) {
             CtTree fresh;
-            ct_tree_init(&fresh, &lg.g);
-            ct_parse_full(&lg.g, t.src, t.src_len, &fresh);
+            fresh.init(&lg.g);
+            { CtParseOps pf; pf.parse_full(&lg.g, t.src, t.src_len, &fresh); };
             if (!trees_equal(&t, &fresh)) {
                 CtBuf why;
-                ct_buf_init(&why);
+                why.init();
                 tree_equal_summary(&t, &fresh, &why);
-                fprintf(stderr, "verify: MISMATCH after edit %d: %s\n", i + 1, why.data != (char *)0 ? why.data : "?");
-                ct_buf_free(&why);
+                fprintf(stderr, "verify: MISMATCH after edit %d: %s\n", i + 1, why.cstr());
+                why.release();
                 rc = 1;
-                ct_tree_free(&fresh);
+                fresh.release();
                 break;
             }
-            ct_tree_free(&fresh);
+            fresh.release();
         }
         if (stats) {
             fprintf(stderr,
@@ -829,18 +826,17 @@ static int cmd_reparse(int argc, char **argv) {
         fprintf(stderr, "verify: ok (%d edits, %u nodes reused, %d full reparses)\n", nedits, reused_total, full_count);
     if (rc == 0 && !quiet) {
         CtBuf out;
-        ct_buf_init(&out);
+        out.init();
         if (json)
-            ct_tree_write_json(&t, &out);
+            t.write_json(&out);
         else
-            ct_tree_write_sexp(&t, &out);
-        if (out.data != (char *)0)
-            fwrite(out.data, 1, out.len, stdout);
+            t.write_sexp(&out);
+        { size_t fw = fwrite(out.cstr(), 1, out.size(), stdout); (void)fw; }
         fputc('\n', stdout);
-        ct_buf_free(&out);
+        out.release();
     }
-    ct_tree_free(&t);
-    ct_grammar_free(&lg.g);
+    t.release();
+    lg.g.release();
     return rc;
 }
 
@@ -868,11 +864,11 @@ static int cmd_check_grammar(int argc, char **argv) {
     if (!read_all(file, &src, &len))
         return 1;
     CtGrammar g;
-    ct_grammar_init(&g);
+    g.init();
     char err[256];
-    if (!ct_grammar_compile(&g, src, len, err, sizeof(err))) {
+    if (!g.compile(src, len, err, sizeof(err))) {
         fprintf(stderr, "ctreesitter: %s: invalid grammar: %s\n", file, err);
-        ct_grammar_free(&g);
+        g.release();
         free(src);
         return 1;
     }
@@ -887,19 +883,19 @@ static int cmd_check_grammar(int argc, char **argv) {
             nlits++;
     }
     printf("grammar %s\n", g.name != (char *)0 ? g.name : "(unnamed)");
-    printf("start: %s\n", ct_sym_name(&g, g.root_rule));
+    printf("start: %s\n", g.sym_name(g.root_rule));
     printf("symbols: %d (%d rules, %d tokens, %d literals)\n", g.nsyms, nrules, ntokens, nlits);
     printf("fields: %d\n", g.nfields);
     printf("extras:");
     int e;
     for (e = 0; e < g.nextras; e++)
-        printf(" %s", ct_sym_name(&g, g.extras[e]));
+        printf(" %s", g.sym_name(g.extras[e]));
     printf("\n");
     if (dump) {
         printf("rules:\n");
         for (i2 = 0; i2 < g.nrules; i2++) {
             CtRule *r = &g.rules[i2];
-            printf("  %s (%d alternatives, %d sequences)\n", ct_sym_name(&g, r->sym), r->body.n, r->body.n);
+            printf("  %s (%d alternatives, %d sequences)\n", g.sym_name(r->sym), r->body.n, r->body.n);
         }
         printf("symbols:\n");
         for (i2 = CT_SYM_FIRST_USER; i2 < g.nsyms; i2++) {
@@ -907,7 +903,7 @@ static int cmd_check_grammar(int argc, char **argv) {
             printf("  %d %s %s%s\n", i2, k, g.syms[i2].name, g.syms[i2].named ? "" : " (hidden)");
         }
     }
-    ct_grammar_free(&g);
+    g.release();
     return 0;
 }
 
@@ -924,9 +920,9 @@ static int cmd_grammars(int argc, char **argv) {
         const CtBuiltin *bi;
         for (bi = CT_BUILTINS; bi->name != (const char *)0; bi++) {
             CtGrammar g;
-            ct_grammar_init(&g);
+            g.init();
             char err[256];
-            ct_grammar_compile(&g, bi->grammar, strlen(bi->grammar), err, sizeof(err));
+            g.compile(bi->grammar, strlen(bi->grammar), err, sizeof(err));
             if (!first)
                 printf(",");
             first = 0;
@@ -942,7 +938,7 @@ static int cmd_grammars(int argc, char **argv) {
             printf("{\"name\":\"%s\",\"rules\":%d,\"tokens\":%d,\"literals\":%d,\"fields\":%d,\"highlights\":%s,\"symbols\":%s}",
                    bi->name, nrules, ntokens, nlits, g.nfields, bi->highlights ? "true" : "false",
                    bi->symbols ? "true" : "false");
-            ct_grammar_free(&g);
+            g.release();
         }
         printf("]}\n");
     } else {
@@ -1005,21 +1001,21 @@ static int cmd_bench(int argc, char **argv) {
         return 2;
     }
     LoadedGrammar lg;
-    if (!load_grammar(gspec, &lg))
+    if (!lg.load(gspec))
         return 2;
     CPLUS_NULLABLE char *src = (char *)0;
     size_t len = 0;
     if (!read_all(file, &src, &len)) {
-        ct_grammar_free(&lg.g);
+        lg.g.release();
         return 1;
     }
     CtTree t;
-    ct_tree_init(&t, &lg.g);
-    ct_parse_full(&lg.g, src, len, &t);
+    t.init(&lg.g);
+    { CtParseOps pf; pf.parse_full(&lg.g, src, len, &t); };
     double t0 = now_ms();
     int it;
     for (it = 0; it < iters; it++)
-        ct_parse_full(&lg.g, src, len, &t);
+        { CtParseOps pf; pf.parse_full(&lg.g, src, len, &t); };
     double full_total = now_ms() - t0;
     double full_ms = full_total / (double)iters;
     double mbps = len > 0 ? ((double)len / (1024.0 * 1024.0)) / (full_ms / 1000.0) : 0.0;
@@ -1071,7 +1067,7 @@ static int cmd_bench(int argc, char **argv) {
             size_t pos = nd.start + (size_t)(xorshift32(&seed) % (nd.end - nd.start));
             CtEditStats st;
             double e0 = now_ms();
-            ct_tree_edit(&t, pos, pos + 1, &repl, 1, &st);
+            { CtTreeEditor ed; ed.t = &t; ed.edit(pos, pos + 1, &repl, 1, &st); };
             double e1 = now_ms();
             isum += (e1 - e0);
             reused_sum += st.reused_nodes;
@@ -1081,11 +1077,11 @@ static int cmd_bench(int argc, char **argv) {
             done++;
             if (done % 25 == 0 && verify) {
                 CtTree fresh;
-                ct_tree_init(&fresh, &lg.g);
-                ct_parse_full(&lg.g, t.src, t.src_len, &fresh);
+                fresh.init(&lg.g);
+                { CtParseOps pf; pf.parse_full(&lg.g, t.src, t.src_len, &fresh); };
                 if (trees_equal(&t, &fresh))
                     verified++;
-                ct_tree_free(&fresh);
+                fresh.release();
             }
         }
         if (done > 0) {
@@ -1100,9 +1096,9 @@ static int cmd_bench(int argc, char **argv) {
                "\"incremental_edits\":%d,\"incremental_ms\":%.5f,\"reuse_pct\":%.2f,\"full_reparses\":%d}\n",
                len, t.n, iters, full_total, full_ms, mbps, incremental, inc_ms, reuse_pct, full_reparses);
     }
-    ct_tree_free(&t);
+    t.release();
     free(src);
-    ct_grammar_free(&lg.g);
+    lg.g.release();
     return 0;
 }
 
@@ -1146,8 +1142,8 @@ static const char *ST_C_SAMPLE =
 static int fuzz_edits(CtGrammar *g, const char *initial, size_t initial_len, int edits, uint32_t seed, int *full_count,
                       uint32_t *reused_total) {
     CtTree t;
-    ct_tree_init(&t, g);
-    ct_parse_full(g, initial, initial_len, &t);
+    t.init(g);
+    { CtParseOps pf; pf.parse_full(g, initial, initial_len, &t); };
     int i;
     for (i = 0; i < edits; i++) {
         uint32_t r = xorshift32(&seed);
@@ -1159,7 +1155,7 @@ static int fuzz_edits(CtGrammar *g, const char *initial, size_t initial_len, int
             static const char pool[] = "{}[]\",:;()=+-*/<>!&|. \n1aZ_";
             buf[0] = pool[xorshift32(&seed) % (sizeof(pool) - 1)];
             CtEditStats st;
-            ct_tree_edit(&t, pos, pos, buf, 1, &st);
+            { CtTreeEditor ed; ed.t = &t; ed.edit(pos, pos, buf, 1, &st); };
             if (st.was_full)
                 (*full_count)++;
             *reused_total += st.reused_nodes;
@@ -1170,7 +1166,7 @@ static int fuzz_edits(CtGrammar *g, const char *initial, size_t initial_len, int
             if (pos + del > len)
                 del = len - pos;
             CtEditStats st;
-            ct_tree_edit(&t, pos, pos + del, "", 0, &st);
+            { CtTreeEditor ed; ed.t = &t; ed.edit(pos, pos + del, "", 0, &st); };
             if (st.was_full)
                 (*full_count)++;
             *reused_total += st.reused_nodes;
@@ -1181,30 +1177,30 @@ static int fuzz_edits(CtGrammar *g, const char *initial, size_t initial_len, int
             static const char pool[] = "{}[]\",:;()=+-*/<>!&|. 1aZ_";
             buf[0] = pool[xorshift32(&seed) % (sizeof(pool) - 1)];
             CtEditStats st;
-            ct_tree_edit(&t, pos, pos + 1, buf, 1, &st);
+            { CtTreeEditor ed; ed.t = &t; ed.edit(pos, pos + 1, buf, 1, &st); };
             if (st.was_full)
                 (*full_count)++;
             *reused_total += st.reused_nodes;
         }
         CtTree fresh;
-        ct_tree_init(&fresh, g);
-        ct_parse_full(g, t.src, t.src_len, &fresh);
+        fresh.init(g);
+        { CtParseOps pf; pf.parse_full(g, t.src, t.src_len, &fresh); };
         int same = trees_equal(&t, &fresh);
         if (!same) {
             CtBuf why;
-            ct_buf_init(&why);
+            why.init();
             tree_equal_summary(&t, &fresh, &why);
-            fprintf(stderr, "selftest: incremental mismatch at edit %d: %s\n", i, why.data != (char *)0 ? why.data : "?");
+            fprintf(stderr, "selftest: incremental mismatch at edit %d: %s\n", i, why.cstr());
             fprintf(stderr, "selftest: source after edit:\n%.200s\n", t.src);
-            ct_buf_free(&why);
+            why.release();
         }
-        ct_tree_free(&fresh);
+        fresh.release();
         if (!same) {
-            ct_tree_free(&t);
+            t.release();
             return 0;
         }
     }
-    ct_tree_free(&t);
+    t.release();
     return 1;
 }
 
@@ -1217,57 +1213,57 @@ static int cmd_selftest(int argc, char **argv) {
     {
         CtRegex rx;
         CtRxScratch sc;
-        ct_rx_init(&rx);
-        ct_rx_scratch_init(&sc);
-        ct_check(ct_rx_compile(&rx, "ab+c", 4), "regex compile ab+c");
+        rx.init();
+        sc.init();
+        ct_check(rx.compile("ab+c", 4), "regex compile ab+c");
         const char *s = "xabbbcy";
-        ct_check(ct_rx_match_at(&rx, &sc, s, strlen(s), 1) == 6, "regex longest match abbc");
-        ct_check(ct_rx_match_at(&rx, &sc, s, strlen(s), 0) == -1, "regex no match at 0");
-        ct_rx_free(&rx);
-        ct_check(ct_rx_compile(&rx, "[a-zA-Z_][a-zA-Z0-9_]*", 22), "regex ident class");
+        ct_check(rx.match_at(&sc, s, strlen(s), 1) == 6, "regex longest match abbc");
+        ct_check(rx.match_at(&sc, s, strlen(s), 0) == -1, "regex no match at 0");
+        rx.release();
+        ct_check(rx.compile("[a-zA-Z_][a-zA-Z0-9_]*", 22), "regex ident class");
         const char *id = "foo_12 +";
-        ct_check(ct_rx_match_at(&rx, &sc, id, strlen(id), 0) == 6, "regex ident match length");
-        ct_rx_free(&rx);
-        ct_check(ct_rx_compile(&rx, "\"([^\"\\\\\\n]|\\\\.)*\"", strlen("\"([^\"\\\\\\n]|\\\\.)*\"")), "regex JSON string");
+        ct_check(rx.match_at(&sc, id, strlen(id), 0) == 6, "regex ident match length");
+        rx.release();
+        ct_check(rx.compile("\"([^\"\\\\\\n]|\\\\.)*\"", strlen("\"([^\"\\\\\\n]|\\\\.)*\"")), "regex JSON string");
         const char *js = "\"a\\\"b\" tail";
-        ct_check(ct_rx_match_at(&rx, &sc, js, strlen(js), 0) == 6, "regex JSON string escapes");
-        ct_rx_free(&rx);
-        ct_check(!ct_rx_compile(&rx, "(abc", 4), "regex rejects unbalanced group");
-        ct_rx_free(&rx);
-        ct_rx_scratch_free(&sc);
+        ct_check(rx.match_at(&sc, js, strlen(js), 0) == 6, "regex JSON string escapes");
+        rx.release();
+        ct_check(!rx.compile("(abc", 4), "regex rejects unbalanced group");
+        rx.release();
+        sc.release();
     }
     /* 2. grammars */
     CtGrammar gj;
     CtGrammar gc;
-    ct_grammar_init(&gj);
-    ct_grammar_init(&gc);
+    gj.init();
+    gc.init();
     char err[256];
-    ct_check(ct_grammar_compile(&gj, ct_embed_grammar_json, strlen(ct_embed_grammar_json), err, sizeof(err)),
+    ct_check(gj.compile(ct_embed_grammar_json, strlen(ct_embed_grammar_json), err, sizeof(err)),
              "json grammar compiles");
-    ct_check(ct_grammar_compile(&gc, ct_embed_grammar_c, strlen(ct_embed_grammar_c), err, sizeof(err)),
+    ct_check(gc.compile(ct_embed_grammar_c, strlen(ct_embed_grammar_c), err, sizeof(err)),
              "c grammar compiles");
     {
         CtGrammar bad;
-        ct_grammar_init(&bad);
-        ct_check(!ct_grammar_compile(&bad, "grammar x\nrule a = b\n", 20, err, sizeof(err)), "undefined symbol rejected");
-        ct_grammar_free(&bad);
-        ct_grammar_init(&bad);
-        ct_check(!ct_grammar_compile(&bad, "grammar x\ntoken t = /[a/ \nrule a = t\n", 31, err, sizeof(err)),
+        bad.init();
+        ct_check(!bad.compile("grammar x\nrule a = b\n", 20, err, sizeof(err)), "undefined symbol rejected");
+        bad.release();
+        bad.init();
+        ct_check(!bad.compile("grammar x\ntoken t = /[a/ \nrule a = t\n", 31, err, sizeof(err)),
                  "bad regex rejected");
-        ct_grammar_free(&bad);
+        bad.release();
     }
     /* 3. JSON parse */
     {
         CtTree t;
-        ct_tree_init(&t, &gj);
-        ct_parse_full(&gj, ST_JSON_SAMPLE, strlen(ST_JSON_SAMPLE), &t);
+        t.init(&gj);
+        { CtParseOps pf; pf.parse_full(&gj, ST_JSON_SAMPLE, strlen(ST_JSON_SAMPLE), &t); };
         CtBuf b;
-        ct_buf_init(&b);
-        ct_tree_write_sexp(&t, &b);
+        b.init();
+        t.write_sexp(&b);
         ct_check(!t.has_error, "json sample parses without errors");
-        ct_check(strstr(b.data, "(document (value (object") != (char *)0, "json root is document/object");
-        ct_check(strstr(b.data, "key: (STRING)") != (char *)0, "json pair key field");
-        ct_check(strstr(b.data, "value: (value") != (char *)0, "json pair value field");
+        ct_check(strstr(b.cstr(), "(document (value (object") != (char *)0, "json root is document/object");
+        ct_check(strstr(b.cstr(), "key: (STRING)") != (char *)0, "json pair key field");
+        ct_check(strstr(b.cstr(), "value: (value") != (char *)0, "json pair value field");
         /* every node range is within the source and children fit in parents */
         int ranges_ok = 1;
         uint32_t i;
@@ -1277,22 +1273,22 @@ static int cmd_selftest(int argc, char **argv) {
                 ranges_ok = 0;
             uint32_t k;
             for (k = 0; k < nd->child_count; k++) {
-                CtNode *ch = &t.nodes[ct_child_index(&t, i, k)];
+                CtNode *ch = &t.nodes[t.child_index(i, k)];
                 if (ch->start < nd->start || ch->end > nd->end)
                     ranges_ok = 0;
             }
         }
         ct_check(ranges_ok, "json node byte ranges nest correctly");
-        ct_buf_free(&b);
-        ct_tree_free(&t);
+        b.release();
+        t.release();
         /* malformed JSON: error recovery produces ERROR/MISSING and consumes all input */
         const char *bad_inputs[] = {"{\"a\": }", "{\"a\" 1}", "[1, 2,]", "{\"a\": [1, 2]", "tru", "{\"a\": 1} extra", "", "[[[[", "{\"a\": \"unterminated}"};
         int bi;
         for (bi = 0; bi < 9; bi++) {
             CtTree bt;
-            ct_tree_init(&bt, &gj);
+            bt.init(&gj);
             size_t bl = strlen(bad_inputs[bi]);
-            ct_parse_full(&gj, bad_inputs[bi], bl, &bt);
+            { CtParseOps pf; pf.parse_full(&gj, bad_inputs[bi], bl, &bt); };
             char label[96];
             snprintf(label, sizeof(label), "json error recovery #%d has error nodes", bi);
             if (bl > 0)
@@ -1300,46 +1296,46 @@ static int cmd_selftest(int argc, char **argv) {
             else
                 ct_check(bt.has_error || bt.n > 0, "empty input yields a tree");
             CtBuf sb;
-            ct_buf_init(&sb);
-            ct_tree_write_sexp(&bt, &sb);
-            ct_check(sb.data != (char *)0 && sb.len > 0, "malformed tree prints");
-            ct_buf_free(&sb);
-            ct_tree_free(&bt);
+            sb.init();
+            bt.write_sexp(&sb);
+            ct_check(sb.size() > 0, "malformed tree prints");
+            sb.release();
+            bt.release();
         }
     }
     /* 4. C parse */
     {
         CtTree t;
-        ct_tree_init(&t, &gc);
-        ct_parse_full(&gc, ST_C_SAMPLE, strlen(ST_C_SAMPLE), &t);
+        t.init(&gc);
+        { CtParseOps pf; pf.parse_full(&gc, ST_C_SAMPLE, strlen(ST_C_SAMPLE), &t); };
         CtBuf b;
-        ct_buf_init(&b);
-        ct_tree_write_sexp(&t, &b);
+        b.init();
+        t.write_sexp(&b);
         ct_check(!t.has_error, "c sample parses without errors");
-        ct_check(strstr(b.data, "(function_def") != (char *)0, "c function_def node");
-        ct_check(strstr(b.data, "(for_stmt") != (char *)0, "c for_stmt node");
-        ct_check(strstr(b.data, "(if_stmt") != (char *)0, "c if_stmt node");
-        ct_check(strstr(b.data, "(struct_def") != (char *)0, "c struct_def node");
-        ct_check(strstr(b.data, "name: (identifier)") != (char *)0, "c name field");
-        ct_buf_free(&b);
-        ct_tree_free(&t);
+        ct_check(strstr(b.cstr(), "(function_def") != (char *)0, "c function_def node");
+        ct_check(strstr(b.cstr(), "(for_stmt") != (char *)0, "c for_stmt node");
+        ct_check(strstr(b.cstr(), "(if_stmt") != (char *)0, "c if_stmt node");
+        ct_check(strstr(b.cstr(), "(struct_def") != (char *)0, "c struct_def node");
+        ct_check(strstr(b.cstr(), "name: (identifier)") != (char *)0, "c name field");
+        b.release();
+        t.release();
         const char *bad_c = "int main( { return 0; }";
         CtTree bt;
-        ct_tree_init(&bt, &gc);
-        ct_parse_full(&gc, bad_c, strlen(bad_c), &bt);
+        bt.init(&gc);
+        { CtParseOps pf; pf.parse_full(&gc, bad_c, strlen(bad_c), &bt); };
         ct_check(bt.has_error, "c malformed input has error nodes");
-        ct_tree_free(&bt);
+        bt.release();
     }
     /* 5. queries */
     {
         CtTree t;
-        ct_tree_init(&t, &gj);
-        ct_parse_full(&gj, ST_JSON_SAMPLE, strlen(ST_JSON_SAMPLE), &t);
+        t.init(&gj);
+        { CtParseOps pf; pf.parse_full(&gj, ST_JSON_SAMPLE, strlen(ST_JSON_SAMPLE), &t); };
         CtQuery q;
-        ct_check(ct_query_compile(&q, &gj, "(pair key: (STRING) @key value: (value (NUMBER)) @val)"), "query compiles");
+        ct_check(q.compile(&gj, "(pair key: (STRING) @key value: (value (NUMBER)) @val)"), "query compiles");
         QResults res;
-        q_results_init(&res);
-        ct_query_exec(&q, &t, &res);
+        res.init();
+        q.exec(&t, &res);
         int nkeys = 0, nvals = 0;
         int ri, ci;
         for (ri = 0; ri < res.n; ri++) {
@@ -1352,31 +1348,31 @@ static int cmd_selftest(int argc, char **argv) {
         }
         ct_check(nkeys >= 2, "query matched pair keys");
         ct_check(nvals >= 2, "query matched numeric pair values");
-        q_results_free(&res);
-        ct_query_free(&q);
-        ct_check(ct_query_compile(&q, &gj, "((STRING) @s (#eq? @s \"\\\"ctreesitter\\\"\"))"), "predicate query compiles");
-        q_results_init(&res);
-        ct_query_exec(&q, &t, &res);
+        res.release();
+        q.release();
+        ct_check(q.compile(&gj, "((STRING) @s (#eq? @s \"\\\"ctreesitter\\\"\"))"), "predicate query compiles");
+        res.init();
+        q.exec(&t, &res);
         ct_check(res.n == 1, "predicate #eq? filters to one string");
-        q_results_free(&res);
-        ct_query_free(&q);
-        ct_check(ct_query_compile(&q, &gj, "((STRING) @s (#match? @s \"^\\\"[a-z]+\\\"$\"))"), "match predicate compiles");
-        q_results_init(&res);
-        ct_query_exec(&q, &t, &res);
+        res.release();
+        q.release();
+        ct_check(q.compile(&gj, "((STRING) @s (#match? @s \"^\\\"[a-z]+\\\"$\"))"), "match predicate compiles");
+        res.init();
+        q.exec(&t, &res);
         ct_check(res.n >= 1, "predicate #match? finds lowercase string");
-        q_results_free(&res);
-        ct_query_free(&q);
-        ct_check(ct_query_compile(&q, &gj, "[ (NUMBER) (STRING) ] @atom"), "alternation query compiles");
-        q_results_init(&res);
-        ct_query_exec(&q, &t, &res);
+        res.release();
+        q.release();
+        ct_check(q.compile(&gj, "[ (NUMBER) (STRING) ] @atom"), "alternation query compiles");
+        res.init();
+        q.exec(&t, &res);
         ct_check(res.n > 0, "alternation matches nodes");
-        q_results_free(&res);
-        ct_query_free(&q);
-        ct_check(!ct_query_compile(&q, &gj, "(nosuchnode)"), "unknown node type rejected");
-        ct_query_free(&q);
-        ct_check(!ct_query_compile(&q, &gj, "(pair"), "unterminated pattern rejected");
-        ct_query_free(&q);
-        ct_tree_free(&t);
+        res.release();
+        q.release();
+        ct_check(!q.compile(&gj, "(nosuchnode)"), "unknown node type rejected");
+        q.release();
+        ct_check(!q.compile(&gj, "(pair"), "unterminated pattern rejected");
+        q.release();
+        t.release();
     }
     /* 6. incremental correctness on both grammars */
     {
@@ -1394,18 +1390,18 @@ static int cmd_selftest(int argc, char **argv) {
     /* 7. targeted incremental edit: change one number inside a big array */
     {
         CtBuf big;
-        ct_buf_init(&big);
-        ct_buf_puts(&big, "[");
+        big.init();
+        big.puts("[");
         int k;
         for (k = 0; k < 200; k++) {
             if (k > 0)
-                ct_buf_puts(&big, ",");
-            ct_buf_printf(&big, "{\"id\":%d,\"name\":\"item%d\"}", k, k);
+                big.puts(",");
+            big.printf("{\"id\":%d,\"name\":\"item%d\"}", k, k);
         }
-        ct_buf_puts(&big, "]");
+        big.puts("]");
         CtTree t;
-        ct_tree_init(&t, &gj);
-        ct_parse_full(&gj, big.data, big.len, &t);
+        t.init(&gj);
+        { CtParseOps pf; pf.parse_full(&gj, big.cstr(), big.size(), &t); };
         uint32_t before = t.n;
         const char *needle = "\"id\":150";
         const char *at = strstr(t.src, needle);
@@ -1413,38 +1409,38 @@ static int cmd_selftest(int argc, char **argv) {
         if (at != (const char *)0) {
             size_t pos = (size_t)(at - t.src) + 7;
             CtEditStats st;
-            ct_tree_edit(&t, pos, pos + 1, "9", 1, &st);
+            { CtTreeEditor ed; ed.t = &t; ed.edit(pos, pos + 1, "9", 1, &st); };
             ct_check(!st.was_full, "localized number edit does not need a full reparse");
             ct_check(st.reused_nodes > before / 2, "localized edit reuses most nodes");
             CtTree fresh;
-            ct_tree_init(&fresh, &gj);
-            ct_parse_full(&gj, t.src, t.src_len, &fresh);
+            fresh.init(&gj);
+            { CtParseOps pf; pf.parse_full(&gj, t.src, t.src_len, &fresh); };
             ct_check(trees_equal(&t, &fresh), "targeted incremental parse equals fresh parse");
-            ct_tree_free(&fresh);
+            fresh.release();
         }
-        ct_tree_free(&t);
-        ct_buf_free(&big);
+        t.release();
+        big.release();
     }
     /* 8. C insertion edit: add a statement inside a function */
     {
         CtTree t;
-        ct_tree_init(&t, &gc);
-        ct_parse_full(&gc, ST_C_SAMPLE, strlen(ST_C_SAMPLE), &t);
+        t.init(&gc);
+        { CtParseOps pf; pf.parse_full(&gc, ST_C_SAMPLE, strlen(ST_C_SAMPLE), &t); };
         const char *at = strstr(t.src, "int total = 0;");
         if (at != (const char *)0) {
             size_t pos = (size_t)(at - t.src) + strlen("int total = 0;");
             CtEditStats st;
             const char *ins = "\n  total += 1;";
-            ct_tree_edit(&t, pos, pos, ins, strlen(ins), &st);
+            { CtTreeEditor ed; ed.t = &t; ed.edit(pos, pos, ins, strlen(ins), &st); };
             ct_check(!st.was_full, "statement insertion reparses locally");
             CtTree fresh;
-            ct_tree_init(&fresh, &gc);
-            ct_parse_full(&gc, t.src, t.src_len, &fresh);
+            fresh.init(&gc);
+            { CtParseOps pf; pf.parse_full(&gc, t.src, t.src_len, &fresh); };
             ct_check(trees_equal(&t, &fresh), "statement insertion equals fresh parse");
             ct_check(!t.has_error, "statement insertion stays error-free");
-            ct_tree_free(&fresh);
+            fresh.release();
         }
-        ct_tree_free(&t);
+        t.release();
     }
     printf("selftest: %d passed, %d failed\n", st_pass, st_fail);
     return st_fail == 0 ? 0 : 1;

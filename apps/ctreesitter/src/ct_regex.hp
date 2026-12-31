@@ -29,14 +29,20 @@ static void *ct_realloc_or_die(void *ptr, size_t size) {
     return next;
 }
 
-typedef struct CtRxState {
+class CtRxState {
+public:
     int c;
     int out1;
     int out2;
     unsigned char cls[32];
-} CtRxState;
 
-typedef struct CtRegex {
+    int has_char(unsigned char ch);
+};
+
+typedef struct CtRxScratch CtRxScratch;
+
+class CtRegex {
+public:
     CtRxState *states;
     int n;
     int cap;
@@ -45,9 +51,17 @@ typedef struct CtRegex {
     int error;
     int compiled;
     char err[160];
-} CtRegex;
 
-typedef struct CtRxScratch {
+    void init(void);
+    void release(void);
+    int compile(const char *pat, size_t patlen);
+    int closure(CtRxScratch *sc, int *in, int nin, int *out, size_t at, size_t slen);
+    int match_at(CtRxScratch *sc, const char *s, size_t len, size_t pos);
+    int search(CtRxScratch *sc, const char *s, size_t len, size_t start);
+};
+
+class CtRxScratch {
+public:
     int *bufa;
     int *bufb;
     int *raw;
@@ -55,88 +69,127 @@ typedef struct CtRxScratch {
     unsigned char *seen;
     int cap;
     int stamp;
-} CtRxScratch;
 
-typedef struct CtRxPatch {
+    void init(void);
+    void release(void);
+    void ensure(int need);
+};
+
+class CtRxPatch {
+public:
     int *v;
     int n;
     int cap;
-} CtRxPatch;
 
-typedef struct CtRxFrag {
+    void add(int st, int which);
+    void join(CtRxPatch *src);
+    void apply(CtRegex *rx, int target);
+    void clear(void);
+};
+
+class CtRxFrag {
+public:
     int start;
     CtRxPatch outs;
-} CtRxFrag;
+};
 
-typedef struct CtRxBuild {
+class CtRxBuild {
+public:
     CtRegex *rx;
     const char *p;
     size_t len;
     size_t i;
     int err;
     char msg[120];
-} CtRxBuild;
 
-static void ct_rx_init(CtRegex *rx) {
-    memset(rx, 0, sizeof(*rx));
-    rx->start = -1;
-    rx->accept = -1;
+    void bset(char *msg);
+    int newstate(int c);
+    CtRxFrag make_empty(void);
+    int escape_char(char c);
+    CtRxFrag parse_class(void);
+    CtRxFrag parse_atom(void);
+    CtRxFrag parse_quant(void);
+    CtRxFrag parse_concat(void);
+    CtRxFrag parse_alt(void);
+};
+
+void CtRegex::init() {
+    this->states = (CtRxState *)0;
+    this->n = 0;
+    this->cap = 0;
+    this->start = -1;
+    this->accept = -1;
+    this->error = 0;
+    this->compiled = 0;
+    this->err[0] = '\0';
 }
 
-static void ct_rx_free(CtRegex *rx) {
-    free(rx->states);
-    ct_rx_init(rx);
+void CtRegex::release() {
+    free(this->states);
+    this->init();
 }
 
-static void ct_rx_scratch_init(CtRxScratch *sc) {
-    memset(sc, 0, sizeof(*sc));
+void CtRxScratch::init() {
+    this->bufa = (int *)0;
+    this->bufb = (int *)0;
+    this->raw = (int *)0;
+    this->stack = (int *)0;
+    this->seen = (unsigned char *)0;
+    this->cap = 0;
+    this->stamp = 0;
 }
 
-static void ct_rx_scratch_free(CtRxScratch *sc) {
-    free(sc->bufa);
-    free(sc->bufb);
-    free(sc->raw);
-    free(sc->stack);
-    free(sc->seen);
-    memset(sc, 0, sizeof(*sc));
+void CtRxScratch::release() {
+    free(this->bufa);
+    free(this->bufb);
+    free(this->raw);
+    free(this->stack);
+    free(this->seen);
+    this->bufa = (int *)0;
+    this->bufb = (int *)0;
+    this->raw = (int *)0;
+    this->stack = (int *)0;
+    this->seen = (unsigned char *)0;
+    this->cap = 0;
+    this->stamp = 0;
 }
 
-static void ct_rx_scratch_ensure(CtRxScratch *sc, int need) {
+void CtRxScratch::ensure(int need) {
     if (need < 16)
         need = 16;
-    if (need <= sc->cap)
+    if (need <= this->cap)
         return;
-    int ncap = sc->cap == 0 ? 64 : sc->cap;
+    int ncap = this->cap == 0 ? 64 : this->cap;
     while (ncap < need)
         ncap *= 2;
-    sc->bufa = (int *)ct_realloc_or_die(sc->bufa, (size_t)ncap * sizeof(int));
-    sc->bufb = (int *)ct_realloc_or_die(sc->bufb, (size_t)ncap * sizeof(int));
-    sc->raw = (int *)ct_realloc_or_die(sc->raw, (size_t)ncap * sizeof(int));
-    sc->stack = (int *)ct_realloc_or_die(sc->stack, (size_t)ncap * sizeof(int));
-    sc->seen = (unsigned char *)ct_realloc_or_die(sc->seen, (size_t)ncap * sizeof(unsigned char));
-    if (sc->bufa == (int *)0 || sc->bufb == (int *)0 || sc->raw == (int *)0 ||
-        sc->stack == (int *)0 || sc->seen == (unsigned char *)0) {
+    this->bufa = (int *)ct_realloc_or_die(this->bufa, (size_t)ncap * sizeof(int));
+    this->bufb = (int *)ct_realloc_or_die(this->bufb, (size_t)ncap * sizeof(int));
+    this->raw = (int *)ct_realloc_or_die(this->raw, (size_t)ncap * sizeof(int));
+    this->stack = (int *)ct_realloc_or_die(this->stack, (size_t)ncap * sizeof(int));
+    this->seen = (unsigned char *)ct_realloc_or_die(this->seen, (size_t)ncap * sizeof(unsigned char));
+    if (this->bufa == (int *)0 || this->bufb == (int *)0 || this->raw == (int *)0 ||
+        this->stack == (int *)0 || this->seen == (unsigned char *)0) {
         fprintf(stderr, "ctreesitter: out of memory\n");
         exit(70);
     }
-    memset(sc->seen, 0, (size_t)ncap);
-    sc->cap = ncap;
-    sc->stamp = 0;
+    memset(this->seen, 0, (size_t)ncap);
+    this->cap = ncap;
+    this->stamp = 0;
 }
 
 /* ---------- compile ---------- */
 
-static void rx_bset(CtRxBuild *b, char *msg) {
-    if (!b->err) {
-        b->err = 1;
-        snprintf(b->msg, sizeof(b->msg), "%s", msg);
+void CtRxBuild::bset(char *msg) {
+    if (!this->err) {
+        this->err = 1;
+        snprintf(this->msg, sizeof(this->msg), "%s", msg);
     }
 }
 
-static int rx_newstate(CtRxBuild *b, int c) {
-    CtRegex *rx = b->rx;
+int CtRxBuild::newstate(int c) {
+    CtRegex *rx = this->rx;
     if (rx->n >= CT_RX_MAX_STATES) {
-        rx_bset(b, "regex too large");
+        this->bset("regex too large");
         return -1;
     }
     if (rx->n + 1 > rx->cap) {
@@ -150,86 +203,84 @@ static int rx_newstate(CtRxBuild *b, int c) {
         rx->cap = ncap;
     }
     CtRxState *s = &rx->states[rx->n];
-    memset(s, 0, sizeof(*s));
+    for (int zi = 0; zi < 32; zi++)
+        s->cls[zi] = 0;
     s->c = c;
     s->out1 = -1;
     s->out2 = -1;
     return rx->n++;
 }
 
-static void rx_patch_add(CtRxPatch *pl, int st, int which) {
-    if (pl->n + 1 > pl->cap) {
-        int ncap = pl->cap == 0 ? 8 : pl->cap * 2;
-        pl->v = (int *)ct_realloc_or_die(pl->v, (size_t)ncap * sizeof(int));
-        if (pl->v == (int *)0) {
+void CtRxPatch::add(int st, int which) {
+    if (this->n + 1 > this->cap) {
+        int ncap = this->cap == 0 ? 8 : this->cap * 2;
+        this->v = (int *)ct_realloc_or_die(this->v, (size_t)ncap * sizeof(int));
+        if (this->v == (int *)0) {
             fprintf(stderr, "ctreesitter: out of memory\n");
             exit(70);
         }
-        pl->cap = ncap;
+        this->cap = ncap;
     }
-    pl->v[pl->n++] = st * 2 + which;
+    this->v[this->n++] = st * 2 + which;
 }
 
-static void rx_patch_join(CtRxPatch *dst, CtRxPatch *src) {
+void CtRxPatch::join(CtRxPatch *src) {
     int i;
     for (i = 0; i < src->n; i++)
-        rx_patch_add(dst, src->v[i] / 2, src->v[i] & 1);
+        this->add(src->v[i] / 2, src->v[i] & 1);
     src->n = 0;
 }
 
-static void rx_patch_apply(CtRegex *rx, CtRxPatch *pl, int target) {
+void CtRxPatch::apply(CtRegex *rx, int target) {
     int i;
-    for (i = 0; i < pl->n; i++) {
-        int st = pl->v[i] / 2;
-        if ((pl->v[i] & 1) == 0)
+    for (i = 0; i < this->n; i++) {
+        int st = this->v[i] / 2;
+        if ((this->v[i] & 1) == 0)
             rx->states[st].out1 = target;
         else
             rx->states[st].out2 = target;
     }
-    pl->n = 0;
+    this->n = 0;
 }
 
-static void rx_patch_clear(CtRxPatch *pl) {
-    free(pl->v);
-    pl->v = (int *)0;
-    pl->n = 0;
-    pl->cap = 0;
+void CtRxPatch::clear() {
+    free(this->v);
+    this->v = (int *)0;
+    this->n = 0;
+    this->cap = 0;
 }
 
-static CtRxFrag rx_empty(CtRxBuild *b) {
+CtRxFrag CtRxBuild::make_empty() {
     CtRxFrag f;
-    f.start = rx_newstate(b, CT_RX_EPS);
+    f.start = this->newstate(CT_RX_EPS);
     f.outs.v = (int *)0;
     f.outs.n = 0;
     f.outs.cap = 0;
-    rx_patch_add(&f.outs, f.start, 0);
+    f.outs.add(f.start, 0);
     return f;
 }
 
-static CtRxFrag rx_atom(CtRxBuild *b);
-static CtRxFrag rx_quant(CtRxBuild *b);
-static CtRxFrag rx_concat(CtRxBuild *b);
 
-static CtRxFrag rx_alt(CtRxBuild *b) {
-    CtRxFrag acc = rx_concat(b);
-    while (b->i < b->len && b->p[b->i] == '|' && !b->err) {
-        b->i++;
-        CtRxFrag rhs = rx_concat(b);
-        if (b->err) {
-            rx_patch_clear(&rhs.outs);
+CtRxFrag CtRxBuild::parse_alt() {
+    CtRxFrag acc = this->parse_concat();
+    while (this->i < this->len && this->p[this->i] == '|' && !this->err) {
+        this->i++;
+        CtRxFrag rhs = this->parse_concat();
+        if (this->err) {
+            rhs.outs.clear();
             break;
         }
-        int split = rx_newstate(b, CT_RX_EPS);
+        int split = this->newstate(CT_RX_EPS);
         if (split < 0) {
-            rx_patch_clear(&acc.outs);
-            rx_patch_clear(&rhs.outs);
+            acc.outs.clear();
+            rhs.outs.clear();
             break;
         }
-        b->rx->states[split].out1 = acc.start;
-        b->rx->states[split].out2 = rhs.start;
+        this->rx->states[split].out1 = acc.start;
+        this->rx->states[split].out2 = rhs.start;
         acc.start = split;
-        rx_patch_join(&acc.outs, &rhs.outs);
-        rx_patch_clear(&rhs.outs);
+        acc.outs.join(&rhs.outs);
+        rhs.outs.clear();
     }
     return acc;
 }
@@ -274,7 +325,7 @@ static void rx_class_shorthand(unsigned char cls[32], char kind) {
     }
 }
 
-static int rx_escape_char(CtRxBuild *b, char c) {
+int CtRxBuild::escape_char(char c) {
     if (c == 'n')
         return '\n';
     if (c == 'r')
@@ -288,46 +339,48 @@ static int rx_escape_char(CtRxBuild *b, char c) {
     if (c == '0')
         return 0;
     if (c == 'x') {
-        if (b->i + 1 < b->len) {
-            int h1 = rx_hexval(b->p[b->i]);
-            int h2 = rx_hexval(b->p[b->i + 1]);
+        if (this->i + 1 < this->len) {
+            int h1 = rx_hexval(this->p[this->i]);
+            int h2 = rx_hexval(this->p[this->i + 1]);
             if (h1 >= 0 && h2 >= 0) {
-                b->i += 2;
+                this->i += 2;
                 return h1 * 16 + h2;
             }
         }
-        rx_bset(b, "bad \\x escape");
+        this->bset("bad \\x escape");
         return 0;
     }
     return (unsigned char)c;
 }
 
-static CtRxFrag rx_class(CtRxBuild *b) {
+CtRxFrag CtRxBuild::parse_class() {
     CtRxFrag f;
-    memset(&f, 0, sizeof(f));
     f.start = -1;
-    int st = rx_newstate(b, CT_RX_CLASS);
+    f.outs.v = (int *)0;
+    f.outs.n = 0;
+    f.outs.cap = 0;
+    int st = this->newstate(CT_RX_CLASS);
     if (st < 0)
         return f;
     unsigned char cls[32];
     memset(cls, 0, sizeof(cls));
     int negate = 0;
-    if (b->i < b->len && b->p[b->i] == '^') {
+    if (this->i < this->len && this->p[this->i] == '^') {
         negate = 1;
-        b->i++;
+        this->i++;
     }
     int first = 1;
-    while (b->i < b->len && (b->p[b->i] != ']' || first)) {
+    while (this->i < this->len && (this->p[this->i] != ']' || first)) {
         first = 0;
         int lo = -1;
         int isclass = 0;
-        char c = b->p[b->i++];
+        char c = this->p[this->i++];
         if (c == '\\') {
-            if (b->i >= b->len) {
-                rx_bset(b, "trailing backslash in class");
+            if (this->i >= this->len) {
+                this->bset("trailing backslash in class");
                 break;
             }
-            char e = b->p[b->i++];
+            char e = this->p[this->i++];
             if (e == 'd' || e == 'w' || e == 's') {
                 rx_class_shorthand(cls, e);
                 isclass = 1;
@@ -342,28 +395,28 @@ static CtRxFrag rx_class(CtRxBuild *b) {
                 }
                 isclass = 1;
             } else {
-                lo = rx_escape_char(b, e);
+                lo = this->escape_char(e);
             }
         } else {
             lo = (unsigned char)c;
         }
         if (isclass)
             continue;
-        if (b->i + 1 < b->len && b->p[b->i] == '-' && b->p[b->i + 1] != ']') {
-            b->i++;
+        if (this->i + 1 < this->len && this->p[this->i] == '-' && this->p[this->i + 1] != ']') {
+            this->i++;
             int hi = -1;
-            char c2 = b->p[b->i++];
+            char c2 = this->p[this->i++];
             if (c2 == '\\') {
-                if (b->i >= b->len) {
-                    rx_bset(b, "trailing backslash in class");
+                if (this->i >= this->len) {
+                    this->bset("trailing backslash in class");
                     break;
                 }
-                hi = rx_escape_char(b, b->p[b->i++]);
+                hi = this->escape_char(this->p[this->i++]);
             } else {
                 hi = (unsigned char)c2;
             }
             if (hi < lo) {
-                rx_bset(b, "bad character range");
+                this->bset("bad character range");
                 break;
             }
             rx_class_range(cls, lo, hi);
@@ -371,10 +424,10 @@ static CtRxFrag rx_class(CtRxBuild *b) {
             rx_class_add(cls, lo);
         }
     }
-    if (b->i < b->len && b->p[b->i] == ']')
-        b->i++;
+    if (this->i < this->len && this->p[this->i] == ']')
+        this->i++;
     else
-        rx_bset(b, "unterminated character class");
+        this->bset("unterminated character class");
     if (negate) {
         int k;
         for (k = 0; k < 256; k++) {
@@ -384,64 +437,66 @@ static CtRxFrag rx_class(CtRxBuild *b) {
                 cls[k >> 3] |= (unsigned char)(1u << (k & 7));
         }
     }
-    memcpy(b->rx->states[st].cls, cls, 32);
+    memcpy(this->rx->states[st].cls, cls, 32);
     f.start = st;
     f.outs.v = (int *)0;
     f.outs.n = 0;
     f.outs.cap = 0;
-    rx_patch_add(&f.outs, st, 0);
+    f.outs.add(st, 0);
     return f;
 }
 
-static CtRxFrag rx_atom(CtRxBuild *b) {
+CtRxFrag CtRxBuild::parse_atom() {
     CtRxFrag f;
-    memset(&f, 0, sizeof(f));
     f.start = -1;
-    if (b->i >= b->len) {
-        rx_bset(b, "unexpected end of pattern");
+    f.outs.v = (int *)0;
+    f.outs.n = 0;
+    f.outs.cap = 0;
+    if (this->i >= this->len) {
+        this->bset("unexpected end of pattern");
         return f;
     }
-    char c = b->p[b->i];
+    char c = this->p[this->i];
     if (c == '^' || c == '$') {
-        b->i++;
-        int st = rx_newstate(b, c == '^' ? CT_RX_BOL : CT_RX_EOL);
+        this->i++;
+        int st = this->newstate(c == '^' ? CT_RX_BOL : CT_RX_EOL);
         if (st >= 0) {
             f.start = st;
-            rx_patch_add(&f.outs, st, 0);
+            f.outs.add(st, 0);
         }
         return f;
     }
     if (c == '(') {
-        b->i++;
-        f = rx_alt(b);
-        if (b->i < b->len && b->p[b->i] == ')')
-            b->i++;
-        else if (!b->err)
-            rx_bset(b, "unbalanced parenthesis");
+        this->i++;
+        f = this->parse_alt();
+        if (this->i < this->len && this->p[this->i] == ')')
+            this->i++;
+        else if (!this->err)
+            this->bset("unbalanced parenthesis");
     } else if (c == '[') {
-        b->i++;
-        f = rx_class(b);
+        this->i++;
+        f = this->parse_class();
     } else if (c == '.') {
-        b->i++;
-        int st = rx_newstate(b, CT_RX_CLASS);
+        this->i++;
+        int st = this->newstate(CT_RX_CLASS);
         if (st >= 0) {
             unsigned char cls[32];
             memset(cls, 0, sizeof(cls));
             rx_class_range(cls, 0, 255);
             cls['\n' >> 3] &= (unsigned char)~(1u << ('\n' & 7));
-            memcpy(b->rx->states[st].cls, cls, 32);
+            memcpy(this->rx->states[st].cls, cls, 32);
             f.start = st;
-            rx_patch_add(&f.outs, st, 0);
+            f.outs.add(st, 0);
         }
     } else if (c == '\\') {
-        b->i++;
-        if (b->i >= b->len) {
-            rx_bset(b, "trailing backslash");
+        this->i++;
+        if (this->i >= this->len) {
+            this->bset("trailing backslash");
             return f;
         }
-        char e = b->p[b->i++];
+        char e = this->p[this->i++];
         if (e == 'd' || e == 'w' || e == 's' || e == 'D' || e == 'W' || e == 'S') {
-            int st = rx_newstate(b, CT_RX_CLASS);
+            int st = this->newstate(CT_RX_CLASS);
             if (st >= 0) {
                 unsigned char cls[32];
                 memset(cls, 0, sizeof(cls));
@@ -457,63 +512,63 @@ static CtRxFrag rx_atom(CtRxBuild *b) {
                             rx_class_add(cls, k);
                     }
                 }
-                memcpy(b->rx->states[st].cls, cls, 32);
+                memcpy(this->rx->states[st].cls, cls, 32);
                 f.start = st;
-                rx_patch_add(&f.outs, st, 0);
+                f.outs.add(st, 0);
             }
             return f;
         }
-        int ch = rx_escape_char(b, e);
-        if (b->err)
+        int ch = this->escape_char(e);
+        if (this->err)
             return f;
-        int st = rx_newstate(b, ch);
+        int st = this->newstate(ch);
         if (st >= 0) {
             f.start = st;
-            rx_patch_add(&f.outs, st, 0);
+            f.outs.add(st, 0);
         }
         return f;
     } else {
-        b->i++;
-        int st = rx_newstate(b, (unsigned char)c);
+        this->i++;
+        int st = this->newstate((unsigned char)c);
         if (st >= 0) {
             f.start = st;
-            rx_patch_add(&f.outs, st, 0);
+            f.outs.add(st, 0);
         }
         return f;
     }
     return f;
 }
 
-static CtRxFrag rx_quant(CtRxBuild *b) {
-    CtRxFrag f = rx_atom(b);
-    while (b->i < b->len && !b->err) {
-        char c = b->p[b->i];
+CtRxFrag CtRxBuild::parse_quant() {
+    CtRxFrag f = this->parse_atom();
+    while (this->i < this->len && !this->err) {
+        char c = this->p[this->i];
         if (c != '*' && c != '+' && c != '?')
             break;
-        b->i++;
+        this->i++;
         if (f.start < 0) {
-            rx_bset(b, "quantifier without operand");
+            this->bset("quantifier without operand");
             break;
         }
-        int split = rx_newstate(b, CT_RX_EPS);
+        int split = this->newstate(CT_RX_EPS);
         if (split < 0) {
-            rx_patch_clear(&f.outs);
+            f.outs.clear();
             break;
         }
         if (c == '*') {
-            b->rx->states[split].out1 = f.start;
-            rx_patch_apply(b->rx, &f.outs, split);
+            this->rx->states[split].out1 = f.start;
+            f.outs.apply(this->rx, split);
             f.outs.n = 0;
             f.start = split;
-            rx_patch_add(&f.outs, split, 1);
+            f.outs.add(split, 1);
         } else if (c == '+') {
-            b->rx->states[split].out1 = f.start;
-            rx_patch_apply(b->rx, &f.outs, split);
+            this->rx->states[split].out1 = f.start;
+            f.outs.apply(this->rx, split);
             f.outs.n = 0;
-            rx_patch_add(&f.outs, split, 1);
+            f.outs.add(split, 1);
         } else {
-            b->rx->states[split].out1 = f.start;
-            rx_patch_add(&f.outs, split, 1);
+            this->rx->states[split].out1 = f.start;
+            f.outs.add(split, 1);
             f.start = split;
         }
     }
@@ -521,18 +576,20 @@ static CtRxFrag rx_quant(CtRxBuild *b) {
 }
 
 /* quant applies to atoms; concat calls quant */
-static CtRxFrag rx_concat(CtRxBuild *b) {
+CtRxFrag CtRxBuild::parse_concat() {
     CtRxFrag acc;
     int have = 0;
-    memset(&acc, 0, sizeof(acc));
     acc.start = -1;
-    while (b->i < b->len && !b->err) {
-        char c = b->p[b->i];
+    acc.outs.v = (int *)0;
+    acc.outs.n = 0;
+    acc.outs.cap = 0;
+    while (this->i < this->len && !this->err) {
+        char c = this->p[this->i];
         if (c == '|' || c == ')')
             break;
-        CtRxFrag part = rx_quant(b);
-        if (b->err) {
-            rx_patch_clear(&part.outs);
+        CtRxFrag part = this->parse_quant();
+        if (this->err) {
+            part.outs.clear();
             break;
         }
         if (part.start < 0)
@@ -541,59 +598,60 @@ static CtRxFrag rx_concat(CtRxBuild *b) {
             acc = part;
             have = 1;
         } else {
-            rx_patch_apply(b->rx, &acc.outs, part.start);
-            rx_patch_join(&acc.outs, &part.outs);
-            rx_patch_clear(&part.outs);
+            acc.outs.apply(this->rx, part.start);
+            acc.outs.join(&part.outs);
+            part.outs.clear();
         }
     }
     if (!have)
-        acc = rx_empty(b);
+        acc = this->make_empty();
     return acc;
 }
 
-static int ct_rx_compile(CtRegex *rx, const char *pat, size_t patlen) {
-    ct_rx_free(rx);
-    rx->compiled = 1;
+int CtRegex::compile(const char *pat, size_t patlen) {
+    this->release();
+    this->compiled = 1;
     CtRxBuild b;
-    memset(&b, 0, sizeof(b));
-    b.rx = rx;
+    b.rx = this;
     b.p = pat;
     b.len = patlen;
     b.i = 0;
-    CtRxFrag f = rx_alt(&b);
+    b.err = 0;
+    b.msg[0] = '\0';
+    CtRxFrag f = b.parse_alt();
     if (b.err) {
-        rx_patch_clear(&f.outs);
-        rx->error = 1;
-        rx->start = -1;
-        rx->accept = -1;
-        snprintf(rx->err, sizeof(rx->err), "%s", b.msg);
+        f.outs.clear();
+        this->error = 1;
+        this->start = -1;
+        this->accept = -1;
+        snprintf(this->err, sizeof(this->err), "%s", b.msg);
         return 0;
     }
-    int accept = rx_newstate(&b, CT_RX_ACCEPT);
+    int accept = b.newstate(CT_RX_ACCEPT);
     if (accept < 0) {
-        rx_patch_clear(&f.outs);
-        rx->error = 1;
-        snprintf(rx->err, sizeof(rx->err), "%s", b.msg);
+        f.outs.clear();
+        this->error = 1;
+        snprintf(this->err, sizeof(this->err), "%s", b.msg);
         return 0;
     }
-    rx_patch_apply(rx, &f.outs, accept);
-    rx_patch_clear(&f.outs);
-    rx->start = f.start;
-    rx->accept = accept;
-    rx->error = 0;
+    f.outs.apply(this, accept);
+    f.outs.clear();
+    this->start = f.start;
+    this->accept = accept;
+    this->error = 0;
     return 1;
 }
 
 /* ---------- matching ---------- */
 
-static int rx_state_has_char(const CtRxState *s, unsigned char ch) {
-    if (s->c == CT_RX_CLASS)
-        return (s->cls[ch >> 3] & (1u << (ch & 7))) != 0;
-    return s->c == (int)ch;
+int CtRxState::has_char(unsigned char ch) {
+    if (this->c == CT_RX_CLASS)
+        return (this->cls[ch >> 3] & (1u << (ch & 7))) != 0;
+    return this->c == (int)ch;
 }
 
 /* Compute the epsilon closure of in[0..nin) into out; returns count. */
-static int rx_closure(CtRegex *rx, CtRxScratch *sc, int *in, int nin, int *out, size_t at, size_t slen) {
+int CtRegex::closure(CtRxScratch *sc, int *in, int nin, int *out, size_t at, size_t slen) {
     int sp = 0;
     int outn = 0;
     sc->stamp++;
@@ -607,7 +665,7 @@ static int rx_closure(CtRegex *rx, CtRxScratch *sc, int *in, int nin, int *out, 
     }
     while (sp > 0) {
         int st = sc->stack[--sp];
-        CtRxState *s = &rx->states[st];
+        CtRxState *s = &this->states[st];
         int eps = 0;
         if (s->c == CT_RX_EPS)
             eps = 1;
@@ -640,47 +698,47 @@ static int rx_in_list(int *v, int n, int val) {
 }
 
 /* Longest anchored match at pos; returns end offset or -1. */
-static int ct_rx_match_at(CtRegex *rx, CtRxScratch *sc, const char *s, size_t len, size_t pos) {
-    if (rx->error || !rx->compiled || rx->start < 0 || rx->accept < 0)
+int CtRegex::match_at(CtRxScratch *sc, const char *s, size_t len, size_t pos) {
+    if (this->error || !this->compiled || this->start < 0 || this->accept < 0)
         return -1;
-    ct_rx_scratch_ensure(sc, rx->n + 2);
+    sc->ensure(this->n + 2);
     int *cur = sc->bufa;
     int *alt = sc->bufb;
-    int ncur = rx_closure(rx, sc, &rx->start, 1, cur, pos, len);
+    int ncur = this->closure(sc, &this->start, 1, cur, pos, len);
     int best = -1;
-    if (rx_in_list(cur, ncur, rx->accept))
+    if (rx_in_list(cur, ncur, this->accept))
         best = (int)pos;
     size_t i = pos;
     while (i < len && ncur > 0) {
         int nraw = 0;
         int k;
         for (k = 0; k < ncur; k++) {
-            CtRxState *st = &rx->states[cur[k]];
+            CtRxState *st = &this->states[cur[k]];
             if (st->c != CT_RX_EPS && st->c != CT_RX_ACCEPT && st->c != CT_RX_BOL && st->c != CT_RX_EOL &&
-                rx_state_has_char(st, (unsigned char)s[i])) {
+                st->has_char((unsigned char)s[i])) {
                 if (st->out1 >= 0)
                     sc->raw[nraw++] = st->out1;
             }
         }
         if (nraw == 0)
             break;
-        int nnext = rx_closure(rx, sc, sc->raw, nraw, alt, i + 1, len);
+        int nnext = this->closure(sc, sc->raw, nraw, alt, i + 1, len);
         int *tmp = cur;
         cur = alt;
         alt = tmp;
         ncur = nnext;
         i++;
-        if (rx_in_list(cur, ncur, rx->accept))
+        if (rx_in_list(cur, ncur, this->accept))
             best = (int)i;
     }
     return best;
 }
 
 /* First match anywhere at or after start; returns start offset or -1. */
-static int ct_rx_search(CtRegex *rx, CtRxScratch *sc, const char *s, size_t len, size_t start) {
+int CtRegex::search(CtRxScratch *sc, const char *s, size_t len, size_t start) {
     size_t i;
     for (i = start; i <= len; i++) {
-        int end = ct_rx_match_at(rx, sc, s, len, i);
+        int end = this->match_at(sc, s, len, i);
         if (end >= 0)
             return (int)i;
     }
