@@ -116,19 +116,34 @@ static void pg_init_empty(uint8_t *pg, int type, uint32_t next_or_left) {
 /* Index keys                                                          */
 /* ------------------------------------------------------------------ */
 
-typedef struct BTree {
+typedef struct BtSplit BtSplit;
+
+class BTree {
     Pager *p;
     uint32_t root;
     int is_index;
     int ncols;
-} BTree;
+
+    int cmp_key(const uint8_t *a, int alen, const uint8_t *b, int blen);
+    const uint8_t *leaf_cell_key(uint8_t *body, int clen, int *klen);
+    uint32_t route(uint8_t *pg, const uint8_t *key, int klen);
+    int leaf_insert(uint32_t pgno, const uint8_t *key, int klen, const uint8_t *val, int vlen, BtSplit *out);
+    int insert_rec(uint32_t pgno, const uint8_t *key, int klen, const uint8_t *val, int vlen, BtSplit *out);
+    int insert(const uint8_t *key, int klen, const uint8_t *val, int vlen);
+    int delete_rec(uint32_t pgno, const uint8_t *key, int klen, int *deleted);
+    int delete_key(const uint8_t *key, int klen, int *deleted);
+    int find(const uint8_t *key, int klen, const uint8_t **val, int *vlen);
+    int find_rowid(int64_t rowid, const uint8_t **val, int *vlen);
+    int max_rowid(int64_t *rowid);
+    int create_root(uint32_t *root_out);
+};
 
 /* Decode one value from an index key.  Text/blob pointers alias the key. */
 static int idx_decode_val(const uint8_t *k, int klen, int *pos, Val *v) {
     if (*pos >= klen) return -1;
     uint8_t t = k[*pos];
     *pos = *pos + 1;
-    val_init(v);
+    v->init();
     if (t == VT_NULL) return 0;
     if (t == VT_INT) {
         if (*pos + 8 > klen) return -1;
@@ -219,7 +234,7 @@ static int idx_key_compare(int ncols, const uint8_t *a, int alen, const uint8_t 
     if (idx_key_decode(a, alen, ncols, va, &ra) != 0) return 0;
     if (idx_key_decode(b, blen, ncols, vb, &rb) != 0) return 0;
     for (int i = 0; i < ncols; i++) {
-        int c = val_compare(&va[i], &vb[i]);
+        int c = va[i].compare(&vb[i]);
         if (c != 0) return c;
     }
     if (ra < rb) return -1;
@@ -233,65 +248,40 @@ static int idx_prefix_compare(int n, const Val *vals, const uint8_t *k, int klen
     for (int i = 0; i < n; i++) {
         Val v;
         if (idx_decode_val(k, klen, &pos, &v) != 0) return 0;
-        int c = val_compare(&vals[i], &v);
+        int c = vals[i].compare(&v);
         if (c != 0) return c;
     }
     return 0;
 }
 
-static int bt_cmp_key(BTree *t, const uint8_t *a, int alen, const uint8_t *b, int blen) {
-    if (!t->is_index) {
-        int64_t ia = (int64_t)get_be64(a);
-        int64_t ib = (int64_t)get_be64(b);
-        if (ia < ib) return -1;
-        if (ia > ib) return 1;
-        return 0;
-    }
-    return idx_key_compare(t->ncols, a, alen, b, blen);
-}
 
-static const uint8_t *leaf_cell_key(BTree *t, uint8_t *body, int clen, int *klen) {
-    if (t->is_index) {
-        *klen = clen;
-        return body;
-    }
-    *klen = 8;
-    return body;
-}
+
+
 
 /* ------------------------------------------------------------------ */
 /* Tree construction, insert, delete, find                             */
 /* ------------------------------------------------------------------ */
 
-static int btree_create(Pager *p, int is_index, uint32_t *root_out) {
-    uint32_t no = pager_alloc_page(p);
+int BTree::create_root(uint32_t *root_out) {
+    uint32_t no = this->p->alloc_page();
     if (no == 0) return -1;
-    uint8_t *pg = pager_write(p, no);
+    uint8_t *pg = this->p->write(no);
     if (pg == (uint8_t *)0) return -1;
-    pg_init_empty(pg, is_index ? PT_INDEX_LEAF : PT_TABLE_LEAF, 0);
+    pg_init_empty(pg, this->is_index ? PT_INDEX_LEAF : PT_TABLE_LEAF, 0);
     *root_out = no;
     return 0;
 }
 
-static uint32_t bt_route(BTree *t, uint8_t *pg, const uint8_t *key, int klen) {
-    int nc = pg_ncells(pg);
-    int lo = 0;
-    int hi = nc;
-    while (lo < hi) {
-        int mid = (lo + hi) / 2;
-        int clen = 0;
-        uint8_t *body = pg_cell_const(pg, mid, &clen);
-        int c = bt_cmp_key(t, body + 4, clen - 4, key, klen);
-        if (c <= 0) lo = mid + 1;
-        else hi = mid;
-    }
-    if (lo > 0) {
-        int clen = 0;
-        uint8_t *body = pg_cell_const(pg, lo - 1, &clen);
-        return get_be32(body);
-    }
-    return get_be32(pg + 4);
+static int btree_create(Pager *p, int is_index, uint32_t *root_out) {
+    BTree t;
+    t.p = p;
+    t.root = 0;
+    t.is_index = is_index;
+    t.ncols = 0;
+    return t.create_root(root_out);
 }
+
+
 
 /* Pick the split point by bytes: the left half receives cells until it
  * holds about half a page, so a page full of mixed-size cells still splits
@@ -311,29 +301,116 @@ static int bt_split_point(const int *blens, int total) {
     return mid;
 }
 
-typedef struct BtSplit {
+class BtSplit {
     int did;
     uint8_t key[CSQL_MAX_KEY + 16];
     int keylen;
     uint32_t right;
-} BtSplit;
+};
 
-static int bt_leaf_insert(Pager *p, BTree *t, uint32_t pgno, const uint8_t *key, int klen,
-                          const uint8_t *val, int vlen, BtSplit *out) {
-    uint8_t *pg = pager_write(p, pgno);
+
+
+
+
+/* Returns 0 inserted, 1 duplicate key, -1 error. */
+
+
+
+
+
+
+/* Locate key in a leaf.  Returns 1 found (sets val and vlen into the page
+ * buffer), 0 not found, -1 error. */
+
+
+
+
+/* Largest key in a table tree; returns 1 and sets *rowid, or 0 when empty. */
+
+
+/* ------------------------------------------------------------------ */
+/* Cursor                                                              */
+/* ------------------------------------------------------------------ */
+
+class BCursor {
+    BTree *t;
+    uint32_t leaf;
+    int slot;
+    int valid;
+    int eof;
+
+    int settle(void);
+    int first(void);
+    int seek(const uint8_t *key, int klen);
+    int next(void);
+    const uint8_t *key(int *klen);
+    const uint8_t *val(int *vlen);
+};
+
+
+
+
+
+
+
+
+
+
+
+
+
+int BTree::cmp_key(const uint8_t *a, int alen, const uint8_t *b, int blen) {
+    if (!this->is_index) {
+        int64_t ia = (int64_t)get_be64(a);
+        int64_t ib = (int64_t)get_be64(b);
+        if (ia < ib) return -1;
+        if (ia > ib) return 1;
+        return 0;
+    }
+    return idx_key_compare(this->ncols, a, alen, b, blen);
+}
+const uint8_t * BTree::leaf_cell_key(uint8_t *body, int clen, int *klen) {
+    if (this->is_index) {
+        *klen = clen;
+        return body;
+    }
+    *klen = 8;
+    return body;
+}
+uint32_t BTree::route(uint8_t *pg, const uint8_t *key, int klen) {
+    int nc = pg_ncells(pg);
+    int lo = 0;
+    int hi = nc;
+    while (lo < hi) {
+        int mid = (lo + hi) / 2;
+        int clen = 0;
+        uint8_t *body = pg_cell_const(pg, mid, &clen);
+        int c = this->cmp_key(body + 4, clen - 4, key, klen);
+        if (c <= 0) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo > 0) {
+        int clen = 0;
+        uint8_t *body = pg_cell_const(pg, lo - 1, &clen);
+        return get_be32(body);
+    }
+    return get_be32(pg + 4);
+}
+int BTree::leaf_insert(uint32_t pgno, const uint8_t *key, int klen, const uint8_t *val, int vlen, BtSplit *out) {
+    uint8_t *pg = this->p->write(pgno);
     if (pg == (uint8_t *)0) return -1;
     uint8_t cell[CSQL_MAX_CELL + 8];
     int clen = 0;
-    if (t->is_index) {
+    if (this->is_index) {
         if (klen > CSQL_MAX_KEY) {
-            pager_set_err(p, "index key too large (%d bytes; limit %d)", klen, CSQL_MAX_KEY);
+            this->p->set_err("index key too large (%d bytes; limit %d)", klen, CSQL_MAX_KEY);
             return -1;
         }
         memcpy(cell, key, (size_t)klen);
         clen = klen;
     } else {
         if (8 + vlen > CSQL_MAX_CELL) {
-            pager_set_err(p, "row too large (%d bytes; limit %d)", 8 + vlen, CSQL_MAX_CELL);
+            this->p->set_err("row too large (%d bytes; limit %d)", 8 + vlen, CSQL_MAX_CELL);
             return -1;
         }
         uint8_t *cbody = cell;
@@ -350,8 +427,8 @@ static int bt_leaf_insert(Pager *p, BTree *t, uint32_t pgno, const uint8_t *key,
         int mclen = 0;
         uint8_t *body = pg_cell_const(pg, mid, &mclen);
         int mklen = 0;
-        const uint8_t *mk = leaf_cell_key(t, body, mclen, &mklen);
-        int c = bt_cmp_key(t, mk, mklen, key, klen);
+        const uint8_t *mk = this->leaf_cell_key(body, mclen, &mklen);
+        int c = this->cmp_key(mk, mklen, key, klen);
         if (c < 0) lo = mid + 1;
         else if (c > 0) hi = mid;
         else {
@@ -372,7 +449,7 @@ static int bt_leaf_insert(Pager *p, BTree *t, uint32_t pgno, const uint8_t *key,
     }
     int total = nc + 1;
     if (total > PG_MAX_CELLS - 2) {
-        pager_set_err(p, "page cell limit exceeded");
+        this->p->set_err("page cell limit exceeded");
         return -1;
     }
     uint8_t *bodies[PG_MAX_CELLS];
@@ -396,17 +473,17 @@ static int bt_leaf_insert(Pager *p, BTree *t, uint32_t pgno, const uint8_t *key,
     }
     int mid = bt_split_point(blens, total);
     uint32_t old_next = get_be32(pg + 4);
-    uint32_t rightno = pager_alloc_page(p);
+    uint32_t rightno = this->p->alloc_page();
     if (rightno == 0) return -1;
-    uint8_t *rpg = pager_write(p, rightno);
+    uint8_t *rpg = this->p->write(rightno);
     if (rpg == (uint8_t *)0) return -1;
-    int ltype = t->is_index ? PT_INDEX_LEAF : PT_TABLE_LEAF;
+    int ltype = this->is_index ? PT_INDEX_LEAF : PT_TABLE_LEAF;
     pg_init_empty(pg, ltype, rightno);
     pg_init_empty(rpg, ltype, old_next);
     for (int i = 0; i < mid; i++) pg_insert_cell_at(pg, pg_ncells(pg), bodies[i], blens[i]);
     for (int i = mid; i < total; i++) pg_insert_cell_at(rpg, pg_ncells(rpg), bodies[i], blens[i]);
     int pklen = 0;
-    const uint8_t *pk = leaf_cell_key(t, bodies[mid], blens[mid], &pklen);
+    const uint8_t *pk = this->leaf_cell_key(bodies[mid], blens[mid], &pklen);
     if (pklen > CSQL_MAX_KEY) pklen = CSQL_MAX_KEY;
     memcpy(out->key, pk, (size_t)pklen);
     out->keylen = pklen;
@@ -414,15 +491,13 @@ static int bt_leaf_insert(Pager *p, BTree *t, uint32_t pgno, const uint8_t *key,
     out->did = 1;
     return 0;
 }
-
-static int bt_insert_rec(Pager *p, BTree *t, uint32_t pgno, const uint8_t *key, int klen,
-                         const uint8_t *val, int vlen, BtSplit *out) {
-    uint8_t *pg = pager_write(p, pgno);
+int BTree::insert_rec(uint32_t pgno, const uint8_t *key, int klen, const uint8_t *val, int vlen, BtSplit *out) {
+    uint8_t *pg = this->p->write(pgno);
     if (pg == (uint8_t *)0) return -1;
     int type = (int)pg[0];
     if (type == PT_TABLE_LEAF || type == PT_INDEX_LEAF)
-        return bt_leaf_insert(p, t, pgno, key, klen, val, vlen, out);
-    uint32_t child = bt_route(t, pg, key, klen);
+        return this->leaf_insert(pgno, key, klen, val, vlen, out);
+    uint32_t child = this->route(pg, key, klen);
     int idx = 0;
     {
         int nc = pg_ncells(pg);
@@ -432,7 +507,7 @@ static int bt_insert_rec(Pager *p, BTree *t, uint32_t pgno, const uint8_t *key, 
             int mid = (lo + hi) / 2;
             int clen = 0;
             uint8_t *body = pg_cell_const(pg, mid, &clen);
-            int c = bt_cmp_key(t, body + 4, clen - 4, key, klen);
+            int c = this->cmp_key(body + 4, clen - 4, key, klen);
             if (c <= 0) lo = mid + 1;
             else hi = mid;
         }
@@ -440,7 +515,7 @@ static int bt_insert_rec(Pager *p, BTree *t, uint32_t pgno, const uint8_t *key, 
     }
     BtSplit sub;
     memset(&sub, 0, sizeof(sub));
-    int rc = bt_insert_rec(p, t, child, key, klen, val, vlen, &sub);
+    int rc = this->insert_rec(child, key, klen, val, vlen, &sub);
     if (rc != 0) return rc;
     if (!sub.did) {
         out->did = 0;
@@ -450,7 +525,7 @@ static int bt_insert_rec(Pager *p, BTree *t, uint32_t pgno, const uint8_t *key, 
     put_be32(cell, sub.right);
     memcpy(cell + 4, sub.key, (size_t)sub.keylen);
     int clen = 4 + sub.keylen;
-    pg = pager_write(p, pgno);
+    pg = this->p->write(pgno);
     if (pg == (uint8_t *)0) return -1;
     int nc = pg_ncells(pg);
     int pos = idx;
@@ -481,11 +556,11 @@ static int bt_insert_rec(Pager *p, BTree *t, uint32_t pgno, const uint8_t *key, 
         }
     }
     int mid = bt_split_point(blens, total);
-    uint32_t rightno = pager_alloc_page(p);
+    uint32_t rightno = this->p->alloc_page();
     if (rightno == 0) return -1;
-    uint8_t *rpg = pager_write(p, rightno);
+    uint8_t *rpg = this->p->write(rightno);
     if (rpg == (uint8_t *)0) return -1;
-    int itype = t->is_index ? PT_INDEX_INTERIOR : PT_TABLE_INTERIOR;
+    int itype = this->is_index ? PT_INDEX_INTERIOR : PT_TABLE_INTERIOR;
     uint32_t old_left = get_be32(pg + 4);
     uint32_t new_left = get_be32(bodies[mid]);
     pg_init_empty(pg, itype, old_left);
@@ -500,30 +575,27 @@ static int bt_insert_rec(Pager *p, BTree *t, uint32_t pgno, const uint8_t *key, 
     out->did = 1;
     return 0;
 }
-
-/* Returns 0 inserted, 1 duplicate key, -1 error. */
-static int btree_insert(Pager *p, BTree *t, const uint8_t *key, int klen, const uint8_t *val, int vlen) {
+int BTree::insert(const uint8_t *key, int klen, const uint8_t *val, int vlen) {
     BtSplit sp;
     memset(&sp, 0, sizeof(sp));
-    int rc = bt_insert_rec(p, t, t->root, key, klen, val, vlen, &sp);
+    int rc = this->insert_rec(this->root, key, klen, val, vlen, &sp);
     if (rc != 0) return rc;
     if (sp.did) {
-        uint32_t newroot = pager_alloc_page(p);
+        uint32_t newroot = this->p->alloc_page();
         if (newroot == 0) return -1;
-        uint8_t *pg = pager_write(p, newroot);
+        uint8_t *pg = this->p->write(newroot);
         if (pg == (uint8_t *)0) return -1;
-        pg_init_empty(pg, t->is_index ? PT_INDEX_INTERIOR : PT_TABLE_INTERIOR, t->root);
+        pg_init_empty(pg, this->is_index ? PT_INDEX_INTERIOR : PT_TABLE_INTERIOR, this->root);
         uint8_t cell[4 + CSQL_MAX_KEY + 16];
         put_be32(cell, sp.right);
         memcpy(cell + 4, sp.key, (size_t)sp.keylen);
         pg_insert_cell_at(pg, 0, cell, 4 + sp.keylen);
-        t->root = newroot;
+        this->root = newroot;
     }
     return 0;
 }
-
-static int bt_delete_rec(Pager *p, BTree *t, uint32_t pgno, const uint8_t *key, int klen, int *deleted) {
-    uint8_t *pg = pager_write(p, pgno);
+int BTree::delete_rec(uint32_t pgno, const uint8_t *key, int klen, int *deleted) {
+    uint8_t *pg = this->p->write(pgno);
     if (pg == (uint8_t *)0) return -1;
     int type = (int)pg[0];
     if (type == PT_TABLE_LEAF || type == PT_INDEX_LEAF) {
@@ -535,8 +607,8 @@ static int bt_delete_rec(Pager *p, BTree *t, uint32_t pgno, const uint8_t *key, 
             int mclen = 0;
             uint8_t *body = pg_cell_const(pg, mid, &mclen);
             int mklen = 0;
-            const uint8_t *mk = leaf_cell_key(t, body, mclen, &mklen);
-            int c = bt_cmp_key(t, mk, mklen, key, klen);
+            const uint8_t *mk = this->leaf_cell_key(body, mclen, &mklen);
+            int c = this->cmp_key(mk, mklen, key, klen);
             if (c < 0) lo = mid + 1;
             else hi = mid;
         }
@@ -544,8 +616,8 @@ static int bt_delete_rec(Pager *p, BTree *t, uint32_t pgno, const uint8_t *key, 
             int mclen = 0;
             uint8_t *body = pg_cell_const(pg, lo, &mclen);
             int mklen = 0;
-            const uint8_t *mk = leaf_cell_key(t, body, mclen, &mklen);
-            if (bt_cmp_key(t, mk, mklen, key, klen) == 0) {
+            const uint8_t *mk = this->leaf_cell_key(body, mclen, &mklen);
+            if (this->cmp_key(mk, mklen, key, klen) == 0) {
                 pg_remove_cell_at(pg, lo);
                 *deleted = 1;
                 return 0;
@@ -554,21 +626,17 @@ static int bt_delete_rec(Pager *p, BTree *t, uint32_t pgno, const uint8_t *key, 
         *deleted = 0;
         return 0;
     }
-    uint32_t child = bt_route(t, pg, key, klen);
-    return bt_delete_rec(p, t, child, key, klen, deleted);
+    uint32_t child = this->route(pg, key, klen);
+    return this->delete_rec(child, key, klen, deleted);
 }
-
-static int btree_delete(Pager *p, BTree *t, const uint8_t *key, int klen, int *deleted) {
+int BTree::delete_key(const uint8_t *key, int klen, int *deleted) {
     *deleted = 0;
-    return bt_delete_rec(p, t, t->root, key, klen, deleted);
+    return this->delete_rec(this->root, key, klen, deleted);
 }
-
-/* Locate key in a leaf.  Returns 1 found (sets val and vlen into the page
- * buffer), 0 not found, -1 error. */
-static int btree_find(Pager *p, BTree *t, const uint8_t *key, int klen, const uint8_t **val, int *vlen) {
-    uint32_t pgno = t->root;
+int BTree::find(const uint8_t *key, int klen, const uint8_t **val, int *vlen) {
+    uint32_t pgno = this->root;
     for (;;) {
-        uint8_t *pg = pager_get(p, pgno);
+        uint8_t *pg = this->p->get(pgno);
         if (pg == (uint8_t *)0) return -1;
         int type = (int)pg[0];
         if (type == PT_TABLE_LEAF || type == PT_INDEX_LEAF) {
@@ -580,8 +648,8 @@ static int btree_find(Pager *p, BTree *t, const uint8_t *key, int klen, const ui
                 int mclen = 0;
                 uint8_t *body = pg_cell_const(pg, mid, &mclen);
                 int mklen = 0;
-                const uint8_t *mk = leaf_cell_key(t, body, mclen, &mklen);
-                int c = bt_cmp_key(t, mk, mklen, key, klen);
+                const uint8_t *mk = this->leaf_cell_key(body, mclen, &mklen);
+                int c = this->cmp_key(mk, mklen, key, klen);
                 if (c < 0) lo = mid + 1;
                 else hi = mid;
             }
@@ -589,9 +657,9 @@ static int btree_find(Pager *p, BTree *t, const uint8_t *key, int klen, const ui
                 int mclen = 0;
                 uint8_t *body = pg_cell_const(pg, lo, &mclen);
                 int mklen = 0;
-                const uint8_t *mk = leaf_cell_key(t, body, mclen, &mklen);
-                if (bt_cmp_key(t, mk, mklen, key, klen) == 0) {
-                    if (t->is_index) {
+                const uint8_t *mk = this->leaf_cell_key(body, mclen, &mklen);
+                if (this->cmp_key(mk, mklen, key, klen) == 0) {
+                    if (this->is_index) {
                         *val = (const uint8_t *)0;
                         *vlen = 0;
                     } else {
@@ -603,21 +671,18 @@ static int btree_find(Pager *p, BTree *t, const uint8_t *key, int klen, const ui
             }
             return 0;
         }
-        pgno = bt_route(t, pg, key, klen);
+        pgno = this->route(pg, key, klen);
     }
 }
-
-static int btree_find_rowid(Pager *p, BTree *t, int64_t rowid, const uint8_t **val, int *vlen) {
+int BTree::find_rowid(int64_t rowid, const uint8_t **val, int *vlen) {
     uint8_t k[8];
     put_be64(k, (uint64_t)rowid);
-    return btree_find(p, t, k, 8, val, vlen);
+    return this->find(k, 8, val, vlen);
 }
-
-/* Largest key in a table tree; returns 1 and sets *rowid, or 0 when empty. */
-static int btree_max_rowid(Pager *p, BTree *t, int64_t *rowid) {
-    uint32_t pgno = t->root;
+int BTree::max_rowid(int64_t *rowid) {
+    uint32_t pgno = this->root;
     for (;;) {
-        uint8_t *pg = pager_get(p, pgno);
+        uint8_t *pg = this->p->get(pgno);
         if (pg == (uint8_t *)0) return -1;
         int type = (int)pg[0];
         int nc = pg_ncells(pg);
@@ -636,68 +701,53 @@ static int btree_max_rowid(Pager *p, BTree *t, int64_t *rowid) {
         }
     }
 }
-
-/* ------------------------------------------------------------------ */
-/* Cursor                                                              */
-/* ------------------------------------------------------------------ */
-
-typedef struct BCursor {
-    BTree *t;
-    uint32_t leaf;
-    int slot;
-    int valid;
-    int eof;
-} BCursor;
-
-static int bc_settle(BCursor *c) {
-    while (c->leaf != 0) {
-        uint8_t *pg = pager_get(c->t->p, c->leaf);
+int BCursor::settle() {
+    while (this->leaf != 0) {
+        uint8_t *pg = this->t->p->get(this->leaf);
         if (pg == (uint8_t *)0) {
-            c->valid = 0;
-            c->eof = 1;
+            this->valid = 0;
+            this->eof = 1;
             return -1;
         }
         int nc = pg_ncells(pg);
-        if (c->slot < nc) {
-            c->valid = 1;
-            c->eof = 0;
+        if (this->slot < nc) {
+            this->valid = 1;
+            this->eof = 0;
             return 0;
         }
-        c->leaf = get_be32(pg + 4);
-        c->slot = 0;
+        this->leaf = get_be32(pg + 4);
+        this->slot = 0;
     }
-    c->valid = 0;
-    c->eof = 1;
+    this->valid = 0;
+    this->eof = 1;
     return 0;
 }
-
-static int bc_first(BCursor *c) {
-    uint32_t pgno = c->t->root;
+int BCursor::first() {
+    uint32_t pgno = this->t->root;
     for (;;) {
-        uint8_t *pg = pager_get(c->t->p, pgno);
+        uint8_t *pg = this->t->p->get(pgno);
         if (pg == (uint8_t *)0) {
-            c->valid = 0;
-            c->eof = 1;
+            this->valid = 0;
+            this->eof = 1;
             return -1;
         }
         int type = (int)pg[0];
         if (type == PT_TABLE_LEAF || type == PT_INDEX_LEAF) break;
         pgno = get_be32(pg + 4);
     }
-    c->leaf = pgno;
-    c->slot = 0;
-    c->valid = 0;
-    c->eof = 0;
-    return bc_settle(c);
+    this->leaf = pgno;
+    this->slot = 0;
+    this->valid = 0;
+    this->eof = 0;
+    return this->settle();
 }
-
-static int bc_seek(BCursor *c, const uint8_t *key, int klen) {
-    uint32_t pgno = c->t->root;
+int BCursor::seek(const uint8_t *key, int klen) {
+    uint32_t pgno = this->t->root;
     for (;;) {
-        uint8_t *pg = pager_get(c->t->p, pgno);
+        uint8_t *pg = this->t->p->get(pgno);
         if (pg == (uint8_t *)0) {
-            c->valid = 0;
-            c->eof = 1;
+            this->valid = 0;
+            this->eof = 1;
             return -1;
         }
         int type = (int)pg[0];
@@ -710,49 +760,46 @@ static int bc_seek(BCursor *c, const uint8_t *key, int klen) {
                 int mclen = 0;
                 uint8_t *body = pg_cell_const(pg, mid, &mclen);
                 int mklen = 0;
-                const uint8_t *mk = leaf_cell_key(c->t, body, mclen, &mklen);
-                int cmp = bt_cmp_key(c->t, mk, mklen, key, klen);
+                const uint8_t *mk = this->t->leaf_cell_key(body, mclen, &mklen);
+                int cmp = this->t->cmp_key(mk, mklen, key, klen);
                 if (cmp < 0) lo = mid + 1;
                 else hi = mid;
             }
-            c->leaf = pgno;
-            c->slot = lo;
-            c->valid = 0;
-            c->eof = 0;
+            this->leaf = pgno;
+            this->slot = lo;
+            this->valid = 0;
+            this->eof = 0;
             if (lo >= nc) {
                 uint32_t next = get_be32(pg + 4);
-                c->leaf = next;
-                c->slot = 0;
+                this->leaf = next;
+                this->slot = 0;
             }
-            return bc_settle(c);
+            return this->settle();
         }
-        pgno = bt_route(c->t, pg, key, klen);
+        pgno = this->t->route(pg, key, klen);
     }
 }
-
-static int bc_next(BCursor *c) {
-    if (!c->valid) return 0;
-    c->slot = c->slot + 1;
-    return bc_settle(c);
+int BCursor::next() {
+    if (!this->valid) return 0;
+    this->slot = this->slot + 1;
+    return this->settle();
 }
-
-static const uint8_t *bc_key(BCursor *c, int *klen) {
-    uint8_t *pg = pager_get(c->t->p, c->leaf);
+const uint8_t * BCursor::key(int *klen) {
+    uint8_t *pg = this->t->p->get(this->leaf);
     if (pg == (uint8_t *)0) return (const uint8_t *)0;
     int clen = 0;
-    uint8_t *body = pg_cell_const(pg, c->slot, &clen);
+    uint8_t *body = pg_cell_const(pg, this->slot, &clen);
     int n = 0;
-    const uint8_t *k = leaf_cell_key(c->t, body, clen, &n);
+    const uint8_t *k = this->t->leaf_cell_key(body, clen, &n);
     if (klen != (int *)0) *klen = n;
     return k;
 }
-
-static const uint8_t *bc_val(BCursor *c, int *vlen) {
-    uint8_t *pg = pager_get(c->t->p, c->leaf);
+const uint8_t * BCursor::val(int *vlen) {
+    uint8_t *pg = this->t->p->get(this->leaf);
     if (pg == (uint8_t *)0) return (const uint8_t *)0;
     int clen = 0;
-    uint8_t *body = pg_cell_const(pg, c->slot, &clen);
-    if (c->t->is_index) {
+    uint8_t *body = pg_cell_const(pg, this->slot, &clen);
+    if (this->t->is_index) {
         if (vlen != (int *)0) *vlen = 0;
         return (const uint8_t *)0;
     }
