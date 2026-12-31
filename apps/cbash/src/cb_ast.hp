@@ -37,7 +37,7 @@ enum {
     R_BOTH_APPEND
 };
 
-typedef struct CbRedir {
+class CbRedir {
     int fd;
     int kind;
     char *target;
@@ -46,47 +46,168 @@ typedef struct CbRedir {
     int here_expand;
     int here_strip;
     struct CbRedir *next;
-} CbRedir;
 
-typedef struct CbAssign {
+    CbRedir() {
+        this->fd = 0;
+        this->kind = 0;
+        this->target = (char *)0;
+        this->body = (char *)0;
+        this->body_len = 0;
+        this->here_expand = 0;
+        this->here_strip = 0;
+        this->next = (struct CbRedir *)0;
+    }
+
+    void clear_fields(void) {
+        cb_release_ptr(this->target);
+        cb_release_ptr(this->body);
+        this->target = (char *)0;
+        this->body = (char *)0;
+    }
+
+    void drop(void) {
+        this->clear_fields();
+    }
+
+    void destroy(void) {
+        this->clear_fields();
+        cb_release_ptr(this);
+    }
+};
+
+class CbAssign {
     char *name;
     int append;
     char *index;
     char *value_raw;
     int is_array;
-    CbStrs words;
+    CbStrs *words;
     struct CbAssign *next;
-} CbAssign;
 
-struct CbNode {
+    CbAssign() {
+        this->name = (char *)0;
+        this->append = 0;
+        this->index = (char *)0;
+        this->value_raw = (char *)0;
+        this->is_array = 0;
+        this->words = cb_strs_new();
+        this->next = (struct CbAssign *)0;
+    }
+
+    void clear_fields(void) {
+        cb_release_ptr(this->name);
+        cb_release_ptr(this->index);
+        cb_release_ptr(this->value_raw);
+        this->name = (char *)0;
+        this->index = (char *)0;
+        this->value_raw = (char *)0;
+        CbStrs *w = this->words;
+        this->words = (CbStrs *)0;
+        if (w != (CbStrs *)0)
+            w->drop();
+    }
+
+    void drop(void) {
+        this->clear_fields();
+    }
+
+    void destroy(void) {
+        this->clear_fields();
+        cb_release_ptr(this);
+    }
+
+    void words_init() { this->words->init(); }
+    void words_drop() { this->words->drop(); }
+    void words_free_all() { this->words->free_all(); }
+    void words_clear_keep() { this->words->clear_keep(); }
+    size_t words_len() { return this->words->len(); }
+    void words_push(const char *s) { this->words->push(s); }
+    void words_push_own(char *s) { this->words->push_own(s); }
+    void words_set_own(size_t i, const char *s) { this->words->set_own(i, s); }
+    const char * words_get(size_t i) { return this->words->get(i); }
+    void words_remove(size_t i) { this->words->remove(i); }
+    void words_sort() { this->words->sort(); }
+    void words_reserve_to(size_t want) { this->words->reserve_to(want); }
+    void words_move_from(CbStrs *src) { this->words->move_from(src); }
+    void words_copy_from(CbStrs *src) { this->words->copy_from(src); }
+};
+
+class CbNode {
     int kind;
-    struct CbNode *next;
-    struct CbNode *a;
-    struct CbNode *b;
-    struct CbNode *c;
-    CbStrs words;
+    CbNode *next;
+    CbNode *a;
+    CbNode *b;
+    CbNode *c;
+    CbStrs *words;
     CbAssign *assigns;
     CbRedir *redirs;
     char *name;
     char *text;
     int flags;
     int is_bg;
+
+    CbNode() {
+        this->kind = 0;
+        this->next = (CbNode *)0;
+        this->a = (CbNode *)0;
+        this->b = (CbNode *)0;
+        this->c = (CbNode *)0;
+        this->words = cb_strs_new();
+        this->assigns = (CbAssign *)0;
+        this->redirs = (CbRedir *)0;
+        this->name = (char *)0;
+        this->text = (char *)0;
+        this->flags = 0;
+        this->is_bg = 0;
+    }
+
+    void clear_fields(void) {
+        CbStrs *w = this->words;
+        this->words = (CbStrs *)0;
+        if (w != (CbStrs *)0)
+            w->drop();
+        cb_release_ptr(this->name);
+        cb_release_ptr(this->text);
+        this->name = (char *)0;
+        this->text = (char *)0;
+    }
+
+    void drop(void) {
+        this->clear_fields();
+    }
+
+    void destroy(void) {
+        this->clear_fields();
+        cb_release_ptr(this);
+    }
+
+    void words_init() { this->words->init(); }
+    void words_drop() { this->words->drop(); }
+    void words_free_all() { this->words->free_all(); }
+    void words_clear_keep() { this->words->clear_keep(); }
+    size_t words_len() { return this->words->len(); }
+    void words_push(const char *s) { this->words->push(s); }
+    void words_push_own(char *s) { this->words->push_own(s); }
+    void words_set_own(size_t i, const char *s) { this->words->set_own(i, s); }
+    const char * words_get(size_t i) { return this->words->get(i); }
+    void words_remove(size_t i) { this->words->remove(i); }
+    void words_sort() { this->words->sort(); }
+    void words_reserve_to(size_t want) { this->words->reserve_to(want); }
+    void words_move_from(CbStrs *src) { this->words->move_from(src); }
+    void words_copy_from(CbStrs *src) { this->words->copy_from(src); }
 };
 
 static CbNode *cb_node_new(int kind) {
     CbNode *n = (CbNode *)cb_xmalloc(sizeof(CbNode));
-    memset(n, 0, sizeof(CbNode));
+    *n = CbNode();
     n->kind = kind;
-    CbStrs_init(&n->words);
     return n;
 }
 
 static void cb_redir_free(CbRedir *r) {
     while (r != (CbRedir *)0) {
         CbRedir *next = r->next;
-        free(r->target);
-        free(r->body);
-        free(r);
+        r->destroy();
         r = next;
     }
 }
@@ -94,11 +215,7 @@ static void cb_redir_free(CbRedir *r) {
 static void cb_assign_free(CbAssign *a) {
     while (a != (CbAssign *)0) {
         CbAssign *next = a->next;
-        free(a->name);
-        free(a->index);
-        free(a->value_raw);
-        CbStrs_free_all(&a->words);
-        free(a);
+        a->destroy();
         a = next;
     }
 }
@@ -110,12 +227,9 @@ static void cb_node_free(CbNode *n) {
     cb_node_free(n->a);
     cb_node_free(n->b);
     cb_node_free(n->c);
-    CbStrs_free_all(&n->words);
     cb_assign_free(n->assigns);
     cb_redir_free(n->redirs);
-    free(n->name);
-    free(n->text);
-    free(n);
+    n->destroy();
 }
 
 /* ------------------------------------------------------------------ */
@@ -130,13 +244,26 @@ enum {
     T_IONUM
 };
 
-typedef struct CbTok {
+class CbTok {
     int kind;
     char *text;
     int fd;
-} CbTok;
 
-typedef struct CbParser {
+    CbTok() {
+        this->kind = T_EOF;
+        this->text = (char *)0;
+        this->fd = -1;
+    }
+
+    void clear(void) {
+        cb_release_ptr(this->text);
+        this->text = (char *)0;
+        this->kind = T_EOF;
+        this->fd = -1;
+    }
+};
+
+class CbParser {
     CbShell *sh;
     const char *src;
     size_t len;
@@ -148,13 +275,29 @@ typedef struct CbParser {
     CbRedir *pending[32];
     int npending;
     int depth;
-} CbParser;
+
+    CbParser() {
+        this->sh = (CbShell *)0;
+        this->src = (const char *)0;
+        this->len = 0;
+        this->pos = 0;
+        this->cur = CbTok();
+        this->have = 0;
+        this->err[0] = 0;
+        this->incomplete = 0;
+        for (int i = 0; i < 32; i++)
+            this->pending[i] = (CbRedir *)0;
+        this->npending = 0;
+        this->depth = 0;
+    }
+
+    void drop(void) {
+        this->cur.clear();
+    }
+};
 
 static void cb_tok_clear(CbTok *t) {
-    free(t->text);
-    t->text = (char *)0;
-    t->kind = T_EOF;
-    t->fd = -1;
+    t->clear();
 }
 
 /* Scans a paren group starting at s[i]=='(' and returns the index just past
@@ -408,7 +551,7 @@ static void cb_parser_read_heredocs(CbParser *p) {
     for (int h = 0; h < p->npending; h++) {
         CbRedir *r = p->pending[h];
         /* Unquote the delimiter stored in r->target */
-        CbBuf delim = {0};
+        CbBuf delim = CbBuf();
         int quoted = 0;
         const char *t = r->target;
         for (size_t i = 0; t[i] != 0; i++) {
@@ -417,7 +560,7 @@ static void cb_parser_read_heredocs(CbParser *p) {
                 quoted = 1;
                 i++;
                 while (t[i] != 0 && t[i] != '\'') {
-                    CbBuf_appc(&delim, t[i]);
+                    delim.appc(t[i]);
                     i++;
                 }
                 if (t[i] == 0)
@@ -430,11 +573,11 @@ static void cb_parser_read_heredocs(CbParser *p) {
                         (t[i + 1u] == '"' || t[i + 1u] == '\\' ||
                          t[i + 1u] == '$' || t[i + 1u] == '`')) {
                         i++;
-                        CbBuf_appc(&delim, t[i]);
+                        delim.appc(t[i]);
                         i++;
                         continue;
                     }
-                    CbBuf_appc(&delim, t[i]);
+                    delim.appc(t[i]);
                     i++;
                 }
                 if (t[i] == 0)
@@ -442,15 +585,15 @@ static void cb_parser_read_heredocs(CbParser *p) {
             } else if (c == '\\') {
                 quoted = 1;
                 if (t[i + 1u] != 0) {
-                    CbBuf_appc(&delim, t[i + 1u]);
+                    delim.appc(t[i + 1u]);
                     i++;
                 }
             } else {
-                CbBuf_appc(&delim, c);
+                delim.appc(c);
             }
         }
         r->here_expand = quoted ? 0 : 1;
-        CbBuf body = {0};
+        CbBuf body = CbBuf();
         int found = 0;
         while (p->pos <= p->len) {
             size_t start = p->pos;
@@ -464,8 +607,8 @@ static void cb_parser_read_heredocs(CbParser *p) {
                     cmp_start++;
             }
             size_t cmp_len = e - cmp_start;
-            if (cmp_len == delim.len &&
-                strncmp(p->src + cmp_start, CbBuf_cstr(&delim), delim.len) == 0) {
+            if (cmp_len == delim.len() &&
+                strncmp(p->src + cmp_start, delim.cstr(), delim.len()) == 0) {
                 p->pos = e < p->len ? e + 1u : e;
                 found = 1;
                 break;
@@ -473,21 +616,21 @@ static void cb_parser_read_heredocs(CbParser *p) {
             if (e >= p->len) {
                 /* EOF before delimiter */
                 if (cmp_len > 0u)
-                    CbBuf_app(&body, p->src + cmp_start, cmp_len);
+                    body.app(p->src + cmp_start, cmp_len);
                 p->pos = p->len;
                 break;
             }
-            CbBuf_app(&body, p->src + cmp_start, cmp_len);
-            CbBuf_appc(&body, '\n');
+            body.app(p->src + cmp_start, cmp_len);
+            body.appc('\n');
             p->pos = e + 1u;
         }
         if (!found) {
             p->incomplete = 1;
-            snprintf(p->err, sizeof(p->err), "here-document delimited by end-of-file (wanted `%s')", CbBuf_cstr(&delim));
+            snprintf(p->err, sizeof(p->err), "here-document delimited by end-of-file (wanted `%s')", delim.cstr());
         }
-        r->body = CbBuf_take(&body);
+        r->body = body.take();
         r->body_len = strlen(r->body);
-    CbBuf_drop(&body); CbBuf_drop(&delim); 
+    body.drop(); delim.drop(); 
 }
     p->npending = 0;
 }
@@ -634,7 +777,7 @@ static int cb_parse_redir(CbParser *p, CbRedir **head, CbRedir **tail) {
         /* peek the op after the number without consuming if it is not a
          * redirection (e.g. "2" as a command name) */
         size_t save_pos = p->pos;
-        CbTok save_tok;
+        CbTok save_tok = CbTok();
         save_tok = p->cur;
         int save_have = p->have;
         int num_fd = t->fd;
@@ -702,7 +845,7 @@ static int cb_parse_redir(CbParser *p, CbRedir **head, CbRedir **tail) {
         return -1;
     }
     CbRedir *r = (CbRedir *)cb_xmalloc(sizeof(CbRedir));
-    memset(r, 0, sizeof(CbRedir));
+    *r = CbRedir();
     r->fd = both ? -1 : fd;
     r->kind = kind;
     r->target = cb_xstrdup(tg->text);
@@ -1015,7 +1158,7 @@ static CbNode *cb_parse_cond(CbParser *p, int *ok) {
             cb_advance(p);
             break;
         }
-        CbStrs_push(&n->words, t->text);
+        n->words_push(t->text);
         cb_advance(p);
     }
     cb_append_redirs(p, n);
@@ -1142,7 +1285,7 @@ static CbNode *cb_parse_for(CbParser *p, int *ok) {
         }
         CbNode *node = cb_node_new(NODE_FORARITH);
         /* split top-level semicolons into 3 parts */
-        CbBuf part = {0};
+        CbBuf part = CbBuf();
         int partno = 0;
         int depth = 0;
         for (size_t i = 0; inner[i] != 0; i++) {
@@ -1152,17 +1295,17 @@ static CbNode *cb_parse_for(CbParser *p, int *ok) {
             else if (c == ')')
                 depth--;
             if (c == ';' && depth == 0 && partno < 2) {
-                CbStrs_push(&node->words, CbBuf_cstr(&part));
-                CbBuf_reset(&part);
+                node->words_push(part.cstr());
+                part.reset();
                 partno++;
                 continue;
             }
-            CbBuf_appc(&part, c);
+            part.appc(c);
         }
-        CbStrs_push(&node->words, CbBuf_cstr(&part));
-        while (node->words.n < 3u)
-            CbStrs_push(&node->words, "");
-        free(inner);
+        node->words_push(part.cstr());
+        while (node->words_len() < 3u)
+            node->words_push("");
+        cb_release_ptr(inner);
         cb_skip_newlines(p);
         if (cb_tok_op(p, ";"))
             cb_advance(p);
@@ -1174,13 +1317,13 @@ static CbNode *cb_parse_for(CbParser *p, int *ok) {
                 cb_set_err(p, "syntax error near `%s' (expected `do')", cb_pk(p)->text);
             *ok = 0;
             cb_node_free(node);
-            { __typeof__(( CbNode * ) 0) __cplus_ret = (( CbNode * ) 0); CbBuf_drop(&part);  return __cplus_ret;; }
+            return ( CbNode * ) 0;
         }
         cb_advance(p);
         node->a = cb_parse_list(p, "done", ok);
         if (!*ok) {
             cb_node_free(node);
-            CbBuf_drop(&part);
+            part.drop();
             return (CbNode *)0;
         }
         if (!cb_tok_word(p, "done")) {
@@ -1190,13 +1333,13 @@ static CbNode *cb_parse_for(CbParser *p, int *ok) {
                 cb_set_err(p, "syntax error near `%s' (expected `done')", cb_pk(p)->text);
             *ok = 0;
             cb_node_free(node);
-            CbBuf_drop(&part);
+            part.drop();
             return (CbNode *)0;
         }
         cb_advance(p);
         cb_append_redirs(p, node);
-        { __typeof__(node) __cplus_ret = (node); CbBuf_drop(&part);  return __cplus_ret;; }
-    CbBuf_drop(&part); 
+        return node;
+    part.drop(); 
 }
     if (cb_pk(p)->kind != T_WORD) {
         if (p->incomplete)
@@ -1217,7 +1360,7 @@ static CbNode *cb_parse_for(CbParser *p, int *ok) {
         {
             if (strcmp(cb_pk(p)->text, "do") == 0)
                 break;
-            CbStrs_push(&node->words, cb_pk(p)->text);
+            node->words_push(cb_pk(p)->text);
             cb_advance(p);
         }
         if (cb_tok_op(p, ";") || cb_pk(p)->kind == T_NL)
@@ -1312,7 +1455,7 @@ static CbNode *cb_parse_case(CbParser *p, int *ok) {
                 cb_node_free(node);
                 return (CbNode *)0;
             }
-            CbStrs_push(&item->words, cb_pk(p)->text);
+            item->words_push(cb_pk(p)->text);
             got_pat = 1;
             cb_advance(p);
             if (cb_tok_op(p, "|")) {
@@ -1392,7 +1535,7 @@ static CbNode *cb_parse_funcdef(CbParser *p, int *ok, const char *name, int is_f
         if (*ok)
             cb_set_err(p, "syntax error near `%s'", cb_pk(p)->text);
         *ok = 0;
-        free(fname);
+        cb_release_ptr(fname);
         cb_node_free(body);
         return (CbNode *)0;
     }
@@ -1554,12 +1697,12 @@ static CbNode *cb_parse_command(CbParser *p, int *ok) {
                 return (CbNode *)0;
             }
             /* not a redirection: the digits form an ordinary word */
-            CbStrs_push(&n->words, cur->text);
+            n->words_push(cur->text);
             cb_advance(p);
             continue;
         }
         if (cur->kind == T_WORD) {
-            if (n->words.n == 0u && cb_looks_like_assign(cur->text)) {
+            if (n->words_len() == 0u && cb_looks_like_assign(cur->text)) {
                 char *name = (char *)0;
                 char *index = (char *)0;
                 char *value = (char *)0;
@@ -1567,8 +1710,7 @@ static CbNode *cb_parse_command(CbParser *p, int *ok) {
                 int array_eq = 0;
                 cb_parse_assign_parts(cur->text, &name, &append, &index, &value, &array_eq);
                 CbAssign *a = (CbAssign *)cb_xmalloc(sizeof(CbAssign));
-                memset(a, 0, sizeof(CbAssign));
-                CbStrs_init(&a->words);
+                *a = CbAssign();
                 a->name = name;
                 a->append = append;
                 a->index = index;
@@ -1582,11 +1724,11 @@ static CbNode *cb_parse_command(CbParser *p, int *ok) {
                         while (!cb_tok_op(p, ")")) {
                             if (cb_pk(p)->kind == T_EOF) {
                                 p->incomplete = 1;
-                                CbStrs_free_all(&a->words);
-                                free(a->name);
-                                free(a->index);
-                                free(a->value_raw);
-                                free(a);
+                                a->words_free_all();
+                                cb_release_ptr(a->name);
+                                cb_release_ptr(a->index);
+                                cb_release_ptr(a->value_raw);
+                                cb_release_ptr(a);
                                 *ok = 0;
                                 cb_node_free(n);
                                 return (CbNode *)0;
@@ -1598,15 +1740,15 @@ static CbNode *cb_parse_command(CbParser *p, int *ok) {
                             if (cb_pk(p)->kind != T_WORD) {
                                 cb_set_err(p, "syntax error near `%s'", cb_pk(p)->text);
                                 *ok = 0;
-                                CbStrs_free_all(&a->words);
-                                free(a->name);
-                                free(a->index);
-                                free(a->value_raw);
-                                free(a);
+                                a->words_free_all();
+                                cb_release_ptr(a->name);
+                                cb_release_ptr(a->index);
+                                cb_release_ptr(a->value_raw);
+                                cb_release_ptr(a);
                                 cb_node_free(n);
                                 return (CbNode *)0;
                             }
-                            CbStrs_push(&a->words, cb_pk(p)->text);
+                            a->words_push(cb_pk(p)->text);
                             cb_advance(p);
                         }
                         cb_advance(p);
@@ -1619,13 +1761,13 @@ static CbNode *cb_parse_command(CbParser *p, int *ok) {
                 atail = a;
                 continue;
             }
-            CbStrs_push(&n->words, cur->text);
+            n->words_push(cur->text);
             cb_advance(p);
             continue;
         }
         break;
     }
-    if (n->words.n == 0u && n->assigns == (CbAssign *)0 && n->redirs == (CbRedir *)0) {
+    if (n->words_len() == 0u && n->assigns == (CbAssign *)0 && n->redirs == (CbRedir *)0) {
         if (p->incomplete) {
             *ok = 0;
         } else {
@@ -1739,8 +1881,7 @@ static int cb_src_needs_more(const char *s, size_t n) {
  * *incomplete is set the input is an unterminated construct. */
 static int cb_parse(const char *src, CbShell *sh, CbNode **out, char *errbuf,
                     size_t errcap, int *incomplete) {
-    CbParser p;
-    memset(&p, 0, sizeof(p));
+    CbParser p = CbParser();
     p.sh = sh;
     p.src = src;
     p.len = strlen(src);

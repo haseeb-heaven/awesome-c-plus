@@ -5,6 +5,13 @@
  * history, tab completion, traps, readline-style editing and a programmable
  * prompt. See apps/cbash/README.md for the full feature and compatibility
  * matrix. */
+#include "cplus/cplus.h"
+#include <cplus/vector.h>
+#include <cplus/string.h>
+#include <cplus/map.h>
+#include <cplus/set.h>
+#include <cplus/span.h>
+#include "stdlib/string.hp"
 #include "cb_core.hp"
 #include "cb_ast.hp"
 #include "cb_arith.hp"
@@ -77,7 +84,7 @@ static int cb_st_expand_one(CbShell *sh, const char *raw, const char *expect,
     } else {
         t->passed++;
     }
-    free(out);
+    cb_release_ptr(out);
     return ok;
 }
 
@@ -119,32 +126,32 @@ static int cb_selftest(CbShell *sh) {
                 "arith syntax error");
 
     /* brace expansion */
-    CbStrs br;
-    CbStrs_init(&br);
+    CbStrs br = CbStrs();
+    br.init();
     cb_brace_expand("a{b,c}d", &br);
-    cb_st_check(&t, br.n == 2u && strcmp(CbStrs_get(&br, 0), "abd") == 0 &&
-                        strcmp(CbStrs_get(&br, 1), "acd") == 0,
+    cb_st_check(&t, br.len() == 2u && strcmp(br.get(0), "abd") == 0 &&
+                        strcmp(br.get(1), "acd") == 0,
                 "brace list");
-    CbStrs_free_all(&br);
-    CbStrs_free_all(&br);
+    br.free_all();
+    br.free_all();
     cb_brace_expand("{1..5}", &br);
-    cb_st_check(&t, br.n == 5u && strcmp(CbStrs_get(&br, 4), "5") == 0, "brace range");
-    CbStrs_free_all(&br);
-    CbStrs_free_all(&br);
+    cb_st_check(&t, br.len() == 5u && strcmp(br.get(4), "5") == 0, "brace range");
+    br.free_all();
+    br.free_all();
     cb_brace_expand("x{1..7..2}y", &br);
-    cb_st_check(&t, br.n == 4u && strcmp(CbStrs_get(&br, 0), "x1y") == 0 &&
-                        strcmp(CbStrs_get(&br, 3), "x7y") == 0,
+    cb_st_check(&t, br.len() == 4u && strcmp(br.get(0), "x1y") == 0 &&
+                        strcmp(br.get(3), "x7y") == 0,
                 "brace range step");
-    CbStrs_free_all(&br);
-    CbStrs_free_all(&br);
+    br.free_all();
+    br.free_all();
     cb_brace_expand("{a,b}{1,2}", &br);
-    cb_st_check(&t, br.n == 4u && strcmp(CbStrs_get(&br, 3), "b2") == 0,
+    cb_st_check(&t, br.len() == 4u && strcmp(br.get(3), "b2") == 0,
                 "brace cartesian");
-    CbStrs_free_all(&br);
+    br.free_all();
 
     /* parameter expansion */
-    CbVar *xv = cb_get_var(sh, "ST_X");
-    free(xv->value);
+    CbVar *xv = sh->get_var("ST_X");
+    cb_release_ptr(xv->value);
     xv->value = cb_xstrdup("hello world");
     xv->is_set = 1;
     cb_st_expand_one(sh, "${ST_X}", "hello world", &t, "param plain");
@@ -163,64 +170,64 @@ static int cb_selftest(CbShell *sh) {
     cb_st_expand_one(sh, "${#ST_X}!", "11!", &t, "param length literal");
 
     /* arrays */
-    CbVar *av = cb_get_var(sh, "ST_ARR");
-    free(av->value);
+    CbVar *av = sh->get_var("ST_ARR");
+    cb_release_ptr(av->value);
     av->value = cb_xstrdup("one");
     av->kind = CB_VAR_INDEXED;
-    CbStrs_push(&av->elems, "one");
-    CbStrs_push(&av->elems, "two");
-    CbStrs_push(&av->elems, "three");
+    av->elems_push("one");
+    av->elems_push("two");
+    av->elems_push("three");
     av->is_set = 1;
     cb_st_expand_one(sh, "${ST_ARR[1]}", "two", &t, "array index");
     cb_st_expand_one(sh, "${ST_ARR[@]}", "one two three", &t, "array all");
     cb_st_expand_one(sh, "${#ST_ARR[@]}", "3", &t, "array count");
     cb_st_expand_one(sh, "${ST_ARR[*]:1:2}", "two three", &t, "array slice");
     cb_st_expand_one(sh, "${ST_ARR[-1]}", "three", &t, "array negative index");
-    CbVar *mv = cb_get_var(sh, "ST_MAP");
+    CbVar *mv = sh->get_var("ST_MAP");
     mv->kind = CB_VAR_ASSOC;
-    CbStrs_push(&mv->keys, "alpha");
-    CbStrs_push(&mv->vals, "1");
-    CbStrs_push(&mv->keys, "beta");
-    CbStrs_push(&mv->vals, "2");
-    free(mv->value);
+    mv->keys_push("alpha");
+    mv->vals_push("1");
+    mv->keys_push("beta");
+    mv->vals_push("2");
+    cb_release_ptr(mv->value);
     mv->value = cb_xstrdup("");
     mv->is_set = 1;
     cb_st_expand_one(sh, "${ST_MAP[beta]}", "2", &t, "assoc lookup");
     cb_st_expand_one(sh, "${#ST_MAP[@]}", "2", &t, "assoc count");
 
     /* splitting */
-    CbStrs fields;
-    CbStrs_init(&fields);
+    CbStrs fields = CbStrs();
+    fields.init();
     if (cb_expand_word(sh, "$ST_X", EXP_SPLIT | EXP_GLOB, &fields, err,
                        sizeof(err)) == 0)
-        cb_st_check(&t, fields.n == 2u, "word splitting");
+        cb_st_check(&t, fields.len() == 2u, "word splitting");
     else
         cb_st_check(&t, 0, "word splitting");
-    CbStrs_free_all(&fields);
-    CbStrs_free_all(&fields);
+    fields.free_all();
+    fields.free_all();
     if (cb_expand_word(sh, "\"$ST_X\"", EXP_SPLIT | EXP_GLOB, &fields, err,
                        sizeof(err)) == 0)
-        cb_st_check(&t, fields.n == 1u, "quoted no split");
+        cb_st_check(&t, fields.len() == 1u, "quoted no split");
     else
         cb_st_check(&t, 0, "quoted no split");
-    CbStrs_free_all(&fields);
+    fields.free_all();
 
     /* arithmetic expansion through the expander */
     cb_st_expand_one(sh, "$((6 * 7))", "42", &t, "arith expansion");
     cb_st_expand_one(sh, "$((ST_NUM = 9))-$ST_NUM", "9-9", &t, "arith assign var");
 
     /* pathname globbing */
-    CbStrs_free_all(&fields);
-    CbStrs_init(&fields);
+    fields.free_all();
+    fields.init();
     const char *globpat = "apps/cbash/src/cb_*.hp";
     if (access("apps/cbash/src", F_OK) != 0)
         globpat = "src/cb_*.hp";
     if (cb_expand_word(sh, globpat, EXP_SPLIT | EXP_GLOB,
                        &fields, err, sizeof(err)) == 0)
-        cb_st_check(&t, fields.n >= 5u, "glob matches source files");
+        cb_st_check(&t, fields.len() >= 5u, "glob matches source files");
     else
         cb_st_check(&t, 0, "glob matches source files");
-    CbStrs_free_all(&fields);
+    fields.free_all();
 
     printf("cbash selftest: %d passed, %d failed\n", t.passed, t.failed);
     return t.failed == 0 ? 0 : 1;
@@ -261,8 +268,8 @@ static void cb_dump_node(CbNode *n, int depth) {
             printf(" name=%s", c->name);
         if (c->text != (char *)0)
             printf(" text=%s", c->text);
-        for (size_t i = 0; i < c->words.n; i++)
-            printf(" [%s]", CbStrs_get(&c->words, i));
+        for (size_t i = 0; i < c->words_len(); i++)
+            printf(" [%s]", c->words_get(i));
         printf("\n");
         if (c->kind == NODE_LIST)
             cb_dump_node(c->a, depth + 1);
@@ -291,69 +298,69 @@ static void cb_shell_import_env(CbShell *sh) {
             continue;
         char *name = cb_xstrndup(e[i], (size_t)(eq - e[i]));
         if (!cb_valid_ident(name)) {
-            free(name);
+            cb_release_ptr(name);
             continue;
         }
-        CbVar *v = cb_get_var(sh, name);
-        free(v->value);
+        CbVar *v = sh->get_var(name);
+        cb_release_ptr(v->value);
         v->value = cb_xstrdup(eq + 1);
         v->is_set = 1;
         v->kind = CB_VAR_SCALAR;
         v->flags |= CB_V_EXPORT;
-        free(name);
+        cb_release_ptr(name);
     }
 }
 
 static void cb_shell_set_defaults(CbShell *sh) {
     char cwd[PATH_MAX];
     if (getcwd(cwd, sizeof(cwd)) != (char *)0) {
-        CbVar *pv = cb_get_var(sh, "PWD");
-        free(pv->value);
+        CbVar *pv = sh->get_var("PWD");
+        cb_release_ptr(pv->value);
         pv->value = cb_xstrdup(cwd);
         pv->is_set = 1;
         pv->flags |= CB_V_EXPORT;
     }
-    CbVar *path = cb_find_var(sh, "PATH");
+    CbVar *path = sh->find_var("PATH");
     if (path == (CbVar *)0 || !path->is_set) {
-        path = cb_get_var(sh, "PATH");
-        free(path->value);
+        path = sh->get_var("PATH");
+        cb_release_ptr(path->value);
         path->value = cb_xstrdup("/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
         path->is_set = 1;
         path->flags |= CB_V_EXPORT;
     }
-    CbVar *ver = cb_get_var(sh, "CBASH_VERSION");
-    free(ver->value);
+    CbVar *ver = sh->get_var("CBASH_VERSION");
+    cb_release_ptr(ver->value);
     ver->value = cb_xasprintf("%s (C+ 0.3.3-alpha)", CBASH_VERSION_STR);
     ver->is_set = 1;
-    CbVar *ps1 = cb_find_var(sh, "PS1");
+    CbVar *ps1 = sh->find_var("PS1");
     if (ps1 == (CbVar *)0 || !ps1->is_set) {
-        ps1 = cb_get_var(sh, "PS1");
-        free(ps1->value);
+        ps1 = sh->get_var("PS1");
+        cb_release_ptr(ps1->value);
         ps1->value = cb_xstrdup("\\u@\\h:\\w\\$ ");
         ps1->is_set = 1;
     }
-    CbVar *ps2 = cb_find_var(sh, "PS2");
+    CbVar *ps2 = sh->find_var("PS2");
     if (ps2 == (CbVar *)0 || !ps2->is_set) {
-        ps2 = cb_get_var(sh, "PS2");
-        free(ps2->value);
+        ps2 = sh->get_var("PS2");
+        cb_release_ptr(ps2->value);
         ps2->value = cb_xstrdup("> ");
         ps2->is_set = 1;
     }
-    CbVar * CPLUS_NULLABLE hf = cb_find_var(sh, "HISTFILE");
+    CbVar * CPLUS_NULLABLE hf = sh->find_var("HISTFILE");
     if (hf == (CbVar *)0 || !hf->is_set) {
         const char *home = getenv("HOME");
-        hf = cb_get_var(sh, "HISTFILE");
-        free(hf->value);
+        hf = sh->get_var("HISTFILE");
+        cb_release_ptr(hf->value);
         if (home != (const char *)0)
             hf->value = cb_xasprintf("%s/.cbash_history", home);
         else
             hf->value = cb_xstrdup("");
         hf->is_set = 1;
     }
-    CbVar * CPLUS_NULLABLE hs = cb_find_var(sh, "HISTSIZE");
+    CbVar * CPLUS_NULLABLE hs = sh->find_var("HISTSIZE");
     if (hs == (CbVar *)0 || !hs->is_set) {
-        hs = cb_get_var(sh, "HISTSIZE");
-        free(hs->value);
+        hs = sh->get_var("HISTSIZE");
+        cb_release_ptr(hs->value);
         hs->value = cb_xstrdup("1000");
         hs->is_set = 1;
     }
@@ -363,14 +370,14 @@ static void cb_shell_set_defaults(CbShell *sh) {
 static void cb_shell_load_hist_config(CbShell *sh) {
     char * CPLUS_NULLABLE hf = (char *)0;
     if (cb_lookup_var(sh, "HISTFILE", &hf) && hf != (char *)0) {
-        free(sh->histfile);
+        cb_release_ptr(sh->histfile);
         sh->histfile = cb_xstrdup(hf);
     }
-    free(hf);
+    cb_release_ptr(hf);
     char * CPLUS_NULLABLE hs = (char *)0;
     if (cb_lookup_var(sh, "HISTSIZE", &hs) && hs != (char *)0)
         sh->histsize = (size_t)atol(hs);
-    free(hs);
+    cb_release_ptr(hs);
 }
 
 static void cb_shell_finish(CbShell *sh, int status) {
@@ -381,13 +388,14 @@ static void cb_shell_finish(CbShell *sh, int status) {
         sh->last_status = status;
         int pe = 0;
         cb_exec_string(sh, cmd, &pe);
-        free(cmd);
+        cb_release_ptr(cmd);
         sh->last_status = saved;
     }
 }
 
 int main(int argc, char **argv) {
-    CbShell *sh = cb_shell_new();
+    CbShell shell = CbShell();
+    CbShell *sh = &shell;
     cb_shell_import_env(sh);
     cb_shell_set_defaults(sh);
 
@@ -440,11 +448,11 @@ int main(int argc, char **argv) {
             i += 2;
             /* remaining args become $0, $1, ... */
             if (i < argc) {
-                free(sh->arg0);
+                cb_release_ptr(sh->arg0);
                 sh->arg0 = cb_xstrdup(argv[i]);
                 i++;
                 while (i < argc) {
-                    CbStrs_push(&sh->pos, argv[i]);
+                    sh->pos_push(argv[i]);
                     i++;
                 }
             }
@@ -508,7 +516,7 @@ int main(int argc, char **argv) {
                 script = argv[i];
                 i++;
                 while (i < argc) {
-                    CbStrs_push(&sh->pos, argv[i]);
+                    sh->pos_push(argv[i]);
                     i++;
                 }
             }
@@ -522,7 +530,7 @@ int main(int argc, char **argv) {
         script = a;
         i++;
         while (i < argc) {
-            CbStrs_push(&sh->pos, argv[i]);
+            sh->pos_push(argv[i]);
             i++;
         }
         break;
@@ -540,13 +548,13 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "cbash: %s: %s\n", script, strerror(errno));
                 return 1;
             }
-            CbBuf b = {0};
+            CbBuf b = CbBuf();
             char chunk[4096];
             size_t got;
             while ((got = fread(chunk, 1u, sizeof(chunk), f)) > 0u)
-                CbBuf_app(&b, chunk, got);
+                b.app(chunk, got);
             fclose(f);
-            src = CbBuf_take(&b);
+            src = b.take();
         }
         CbNode *ast = (CbNode *)0;
         char errbuf[256];
@@ -561,7 +569,7 @@ int main(int argc, char **argv) {
     }
 
     if (script != (const char *)0) {
-        free(sh->arg0);
+        cb_release_ptr(sh->arg0);
         sh->arg0 = cb_xstrdup(script);
     }
 
@@ -595,10 +603,10 @@ int main(int argc, char **argv) {
                     if (access(rcfile, R_OK) == 0)
                         cb_exec_file(sh, rcfile);
                 } else if (home != (const char *)0) {
-                    CbBuf rc = {0};
-                    CbBuf_appf(&rc, "%s/.cbashrc", home);
-                    if (access(CbBuf_cstr(&rc), R_OK) == 0)
-                        cb_exec_file(sh, CbBuf_cstr(&rc));
+                    CbBuf rc = CbBuf();
+                    rc.appf("%s/.cbashrc", home);
+                    if (access(rc.cstr(), R_OK) == 0)
+                        cb_exec_file(sh, rc.cstr());
                 }
             }
             cb_shell_load_hist_config(sh);
@@ -615,10 +623,10 @@ int main(int argc, char **argv) {
                 if (access(rcfile, R_OK) == 0)
                     cb_exec_file(sh, rcfile);
             } else if (home != (const char *)0) {
-                CbBuf rc = {0};
-                CbBuf_appf(&rc, "%s/.cbashrc", home);
-                if (access(CbBuf_cstr(&rc), R_OK) == 0)
-                    cb_exec_file(sh, CbBuf_cstr(&rc));
+                CbBuf rc = CbBuf();
+                rc.appf("%s/.cbashrc", home);
+                if (access(rc.cstr(), R_OK) == 0)
+                    cb_exec_file(sh, rc.cstr());
             }
         }
         cb_shell_load_hist_config(sh);
