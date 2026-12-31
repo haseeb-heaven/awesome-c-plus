@@ -4,157 +4,91 @@
 
 #include "cjq_query.hp"
 #include "stdlib/string.hp"
+#include "stdlib/ctl/vector.hp"
 
-typedef struct {
+class BjBinding {
     char *name;
     size_t len;
-    BjValue *val;
-} BjBinding;
+    struct BjValue *val;
 
-class BjVars {
-    BjBinding *items;
-    size_t count;
-    size_t cap;
-
-    BjVars() {
-        this->items = (BjBinding *)0;
-        this->count = 0;
-        this->cap = 0;
-    }
-
-    void drop(void) {
-        this->items = (BjBinding *)0;
-        this->count = 0;
-        this->cap = 0;
-    }
-
-    void set(BjArena *arena, const char *name, size_t len, BjValue *val) {
-        size_t i;
-        for (i = 0; i < this->count; i++) {
-            if (this->items[i].len == len &&
-                memcmp(this->items[i].name, name, len) == 0) {
-                this->items[i].val = val;
-                return;
-            }
-        }
-        if (this->count == this->cap) {
-            size_t ncap = this->cap == 0u ? 8u : this->cap * 2u;
-            BjBinding *next = (BjBinding *)arena->alloc(ncap * sizeof(BjBinding));
-            if (this->count > 0u)
-                memcpy(next, this->items, this->count * sizeof(BjBinding));
-            this->items = next;
-            this->cap = ncap;
-        }
-        this->items[this->count].name = (char *)arena->copy(name, len);
-        this->items[this->count].len = len;
-        this->items[this->count].val = val;
-        this->count++;
-    }
-
-    BjValue *find(const char *name, size_t len) {
-        size_t i;
-        for (i = 0; i < this->count; i++) {
-            if (this->items[i].len == len &&
-                memcmp(this->items[i].name, name, len) == 0)
-                return this->items[i].val;
-        }
-        return (BjValue *)0;
+    BjBinding() {
+        this->name = nullptr;
+        this->len = 0;
+        this->val = nullptr;
     }
 };
 
-typedef struct {
-    BjArena *arena;
-    BjArena *lit_arena;
-    BjVars *vars;
-    const char *err;
-    char errbuf[256];
-    BjValue *v_true;
-    BjValue *v_false;
-} BjRun;
+class BjVars {
+    vector<struct BjBinding *, arena> items;
 
-typedef struct {
-    BjValue **items;
+    BjVars() {
+    }
+
+    void drop(void) {
+        this->items.drop();
+    }
+
+    void set(struct BjArena *arena, const char *name, size_t len,
+             struct BjValue *val) {
+        size_t i;
+        for (i = 0; i < this->items.length(); i++) {
+            struct BjBinding *b = this->items.at(i);
+            if (b->len == len && memcmp(b->name, name, len) == 0) {
+                b->val = val;
+                return;
+            }
+        }
+        struct BjBinding *nb = (struct BjBinding *)arena->alloc(sizeof(BjBinding));
+        nb->name = (char *)arena->copy(name, len);
+        nb->len = len;
+        nb->val = val;
+        this->items.push(nb);
+    }
+
+    struct BjValue *find(const char *name, size_t len) {
+        size_t i;
+        for (i = 0; i < this->items.length(); i++) {
+            struct BjBinding *b = this->items.at(i);
+            if (b->len == len && memcmp(b->name, name, len) == 0)
+                return b->val;
+        }
+        return nullptr;
+    }
+};
+
+class BjList {
+    struct BjValue **items;
     size_t count;
     size_t cap;
-    BjValue *inline_buf[4];
-} BjList;
+    struct BjValue *inline_buf[4];
 
-static void bj_list_init(BjList *l) {
-    l->items = l->inline_buf;
-    l->count = 0;
-    l->cap = 4u;
-}
-
-static void bj_list_push(BjArena *arena, BjList *l, BjValue *v) {
-    if (l->count == l->cap) {
-        size_t ncap = l->cap * 2u;
-        l->items = (BjValue **)bj_grow(arena, l->items,
-                                       l->count * sizeof(BjValue *),
-                                       ncap * sizeof(BjValue *));
-        l->cap = ncap;
+    BjList() {
+        this->items = this->inline_buf;
+        this->count = 0;
+        this->cap = 4u;
     }
-    l->items[l->count++] = v;
-}
 
-static void bj_list_join(BjArena *arena, BjList *dst, BjList *src) {
-    size_t i;
-    for (i = 0; i < src->count; i++)
-        bj_list_push(arena, dst, src->items[i]);
-}
-
-static const char *bj_type_name(int type) {
-    if (type == BJ_NULL)
-        return "null";
-    if (type == BJ_BOOL)
-        return "boolean";
-    if (type == BJ_NUM)
-        return "number";
-    if (type == BJ_STR)
-        return "string";
-    if (type == BJ_ARR)
-        return "array";
-    return "object";
-}
-
-static int bj_truthy(const BjValue *v) {
-    if (v->type == BJ_NULL)
-        return 0;
-    if (v->type == BJ_BOOL)
-        return v->boolean;
-    return 1;
-}
-
-static void bj_num_text(const BjValue *v, char *buf, size_t cap) {
-    if (v->str != (const char *)0 && v->len > 0u) {
-        size_t n = 0;
-        size_t i = 0;
-        while (i < v->len && n + 4u < cap) {
-            char c = v->str[i];
-            if (c == 'e' || c == 'E') {
-                buf[n++] = 'E';
-                i++;
-                if (i < v->len && (v->str[i] == '+' || v->str[i] == '-'))
-                    buf[n++] = v->str[i++];
-                else
-                    buf[n++] = '+';
-                continue;
-            }
-            buf[n++] = c;
-            i++;
+    void push(struct BjArena *arena, struct BjValue *v) {
+        if (this->count == this->cap) {
+            size_t ncap = this->cap * 2u;
+            this->items = (struct BjValue **)arena->grow(
+                this->items, this->count * sizeof(struct BjValue *),
+                ncap * sizeof(struct BjValue *));
+            this->cap = ncap;
         }
-        buf[n] = 0;
-        return;
+        this->items[this->count++] = v;
     }
-    double d = v->num;
-    if (isfinite(d) && d == floor(d) && fabs(d) < 1e15)
-        snprintf(buf, cap, "%.0f", d);
-    else
-        snprintf(buf, cap, "%.17g", d);
-}
 
-typedef struct {
+    void join(struct BjArena *arena, struct BjList *src) {
+        size_t i;
+        for (i = 0; i < src->count; i++)
+            this->push(arena, src->items[i]);
+    }
+};
+
+class BjWriter {
     FILE *fp;
-    BjArena *arena;
+    struct BjArena *arena;
     int compact;
     int sort_keys;
     char unit[16];
@@ -162,53 +96,203 @@ typedef struct {
     char outbuf[65536];
     size_t outlen;
     int failed;
-} BjWriter;
 
-static void bj_w_flush(BjWriter *w) {
-    if (w->outlen > 0u) {
-        size_t wrote = fwrite(w->outbuf, 1u, w->outlen, w->fp);
-        if (wrote != w->outlen)
-            w->failed = 1;
-        w->outlen = 0u;
+    BjWriter() {
+        this->fp = nullptr;
+        this->arena = nullptr;
+        this->compact = 0;
+        this->sort_keys = 0;
+        this->unit[0] = 0;
+        this->unit_len = 0;
+        this->outlen = 0;
+        this->failed = 0;
+    }
+
+    void init(FILE *out, struct BjArena *a, int is_compact, int sorted,
+              int use_tab, int indent) {
+        int k;
+        this->fp = out;
+        this->arena = a;
+        this->compact = is_compact;
+        this->sort_keys = sorted;
+        this->outlen = 0;
+        this->failed = 0;
+        if (use_tab) {
+            this->unit[0] = '\t';
+            this->unit_len = 1u;
+        } else {
+            for (k = 0; k < indent; k++)
+                this->unit[k] = ' ';
+            this->unit_len = (size_t)indent;
+        }
+    }
+
+    void flush(void);
+    void write_bytes(const char *p, size_t n);
+    void put_char(int c);
+    void write_cstr(const char *s);
+    void write_indent(int depth);
+    void write_json_str(const char *s, size_t len);
+    void write_value(const struct BjValue *v, int depth);
+    void emit_value(struct BjValue *v, int raw_strings, int *last_truthy,
+                    int *had_output);
+};
+
+class BjRun {
+    struct BjArena *arena;
+    struct BjArena *lit_arena;
+    struct BjVars *vars;
+    const char *err;
+    char errbuf[256];
+    struct BjValue *v_true;
+    struct BjValue *v_false;
+
+    BjRun() {
+        int i;
+        this->arena = nullptr;
+        this->lit_arena = nullptr;
+        this->vars = nullptr;
+        this->err = nullptr;
+        for (i = 0; i < 256; i++)
+            this->errbuf[i] = 0;
+        this->v_true = nullptr;
+        this->v_false = nullptr;
+    }
+
+    void fail(const char *fmt, const char *a, const char *b);
+    struct BjValue *lit_value(struct BjQuery *q);
+    struct BjValue *bool_value(int b);
+    void eval_field(struct BjQuery *q, struct BjValue *in, struct BjList *out);
+    void eval_index(struct BjQuery *q, struct BjValue *in, struct BjList *out);
+    void eval_iter(struct BjQuery *q, struct BjValue *in, struct BjList *out);
+    void eval_object(struct BjQuery *q, struct BjValue *in, struct BjList *out);
+    void eval_call(struct BjQuery *q, struct BjValue *in, struct BjList *out);
+    int eval_one(struct BjQuery *q, struct BjValue *in, struct BjValue **out);
+    void eval(struct BjQuery *q, struct BjValue *in, struct BjList *out);
+    int apply(struct BjWriter *w, struct BjQuery *query, struct BjValue *input,
+              int raw_strings, int raw0, int join, int unbuffered,
+              int *last_truthy, int *had_output, const char *label);
+};
+
+class BjFastFilter {
+    int ok;
+    const char *cond_key;
+    size_t cond_len;
+    int cmp;
+    struct BjValue *lit;
+    struct BjValue *null_v;
+    size_t npairs;
+    const char *keys[16];
+    size_t key_lens[16];
+    const char *fields[16];
+    size_t field_lens[16];
+    size_t nneed;
+    const char *need_keys[17];
+    size_t need_lens[17];
+    size_t cond_need;
+    size_t field_need[16];
+
+    BjFastFilter() {
+        int i;
+        this->ok = 0;
+        this->cond_key = nullptr;
+        this->cond_len = 0;
+        this->cmp = 0;
+        this->lit = nullptr;
+        this->null_v = nullptr;
+        this->npairs = 0;
+        this->nneed = 0;
+        this->cond_need = 0;
+        for (i = 0; i < 16; i++) {
+            this->keys[i] = nullptr;
+            this->key_lens[i] = 0;
+            this->fields[i] = nullptr;
+            this->field_lens[i] = 0;
+            this->field_need[i] = 0;
+        }
+        for (i = 0; i < 17; i++) {
+            this->need_keys[i] = nullptr;
+            this->need_lens[i] = 0;
+        }
+    }
+
+    int add_need(const char *key, size_t klen);
+    int prepare(struct BjRun *rt, struct BjQuery *rest);
+    int key_less(size_t a, size_t b);
+    int elem(struct BjRun *rt, struct BjWriter *w, struct BjArena *elem_arena,
+             const char *src, size_t len, size_t pos, size_t *next_pos,
+             int raw0, int join, int unbuffered, int *last_truthy,
+             int *had_output);
+    int stream_array(struct BjRun *rt, struct BjWriter *w,
+                     struct BjQuery *rest, struct BjArena *elem_arena,
+                     const char *src, size_t len, size_t *pos_io,
+                     const char *label, int raw_strings, int raw0, int join,
+                     int unbuffered, int *last_truthy, int *had_output,
+                     int *stop_out);
+};
+
+static void bj_report_parse_error(const char *label, const char *src,
+                                  size_t pos, const char *err) {
+    size_t line = 1;
+    size_t col = 1;
+    size_t i;
+    for (i = 0; i < pos; i++) {
+        if (src[i] == '\n') {
+            line++;
+            col = 1;
+        } else {
+            col++;
+        }
+    }
+    fprintf(stderr, "jq: parse error: %s at %s:%zu:%zu\n", err, label, line,
+            col);
+}
+
+void BjWriter::flush(void) {
+    if (this->outlen > 0u) {
+        size_t wrote = fwrite(this->outbuf, 1u, this->outlen, this->fp);
+        if (wrote != this->outlen)
+            this->failed = 1;
+        this->outlen = 0u;
     }
 }
 
-static void bj_w_write(BjWriter *w, const char *p, size_t n) {
+void BjWriter::write_bytes(const char *p, size_t n) {
     while (n > 0u) {
-        size_t room = sizeof(w->outbuf) - w->outlen;
+        size_t room = sizeof(this->outbuf) - this->outlen;
         size_t take = n < room ? n : room;
         if (take > 0u)
-            memcpy(w->outbuf + w->outlen, p, take);
-        w->outlen += take;
+            memcpy(this->outbuf + this->outlen, p, take);
+        this->outlen += take;
         p += take;
         n -= take;
-        if (w->outlen == sizeof(w->outbuf))
-            bj_w_flush(w);
+        if (this->outlen == sizeof(this->outbuf))
+            this->flush();
     }
 }
 
-static void bj_w_putc(BjWriter *w, int c) {
-    if (w->outlen == sizeof(w->outbuf))
-        bj_w_flush(w);
-    w->outbuf[w->outlen++] = (char)c;
+void BjWriter::put_char(int c) {
+    if (this->outlen == sizeof(this->outbuf))
+        this->flush();
+    this->outbuf[this->outlen++] = (char)c;
 }
 
-static void bj_w_cstr(BjWriter *w, const char *s) {
-    bj_w_write(w, s, strlen(s));
+void BjWriter::write_cstr(const char *s) {
+    this->write_bytes(s, strlen(s));
 }
 
-static void bj_indent(BjWriter *w, int depth) {
+void BjWriter::write_indent(int depth) {
     int d;
-    if (w->unit_len == 0u)
+    if (this->unit_len == 0u)
         return;
     for (d = 0; d < depth; d++)
-        bj_w_write(w, w->unit, w->unit_len);
+        this->write_bytes(this->unit, this->unit_len);
 }
 
-static void bj_write_json_str(BjWriter *w, const char *s, size_t len) {
+void BjWriter::write_json_str(const char *s, size_t len) {
     size_t i = 0;
     size_t start = 0;
-    bj_w_putc(w, '"');
+    this->put_char('"');
     while (i < len) {
         unsigned char c = (unsigned char)s[i];
         if (c != '"' && c != '\\' && c >= 0x20u) {
@@ -216,21 +300,21 @@ static void bj_write_json_str(BjWriter *w, const char *s, size_t len) {
             continue;
         }
         if (i > start)
-            bj_w_write(w, s + start, i - start);
+            this->write_bytes(s + start, i - start);
         if (c == '"')
-            bj_w_write(w, "\\\"", 2u);
+            this->write_bytes("\\\"", 2u);
         else if (c == '\\')
-            bj_w_write(w, "\\\\", 2u);
+            this->write_bytes("\\\\", 2u);
         else if (c == '\b')
-            bj_w_write(w, "\\b", 2u);
+            this->write_bytes("\\b", 2u);
         else if (c == '\f')
-            bj_w_write(w, "\\f", 2u);
+            this->write_bytes("\\f", 2u);
         else if (c == '\n')
-            bj_w_write(w, "\\n", 2u);
+            this->write_bytes("\\n", 2u);
         else if (c == '\r')
-            bj_w_write(w, "\\r", 2u);
+            this->write_bytes("\\r", 2u);
         else if (c == '\t')
-            bj_w_write(w, "\\t", 2u);
+            this->write_bytes("\\t", 2u);
         else {
             char esc[8];
             static const char *hexd = "0123456789abcdef";
@@ -240,277 +324,222 @@ static void bj_write_json_str(BjWriter *w, const char *s, size_t len) {
             esc[3] = '0';
             esc[4] = hexd[(c >> 4) & 0xfu];
             esc[5] = hexd[c & 0xfu];
-            bj_w_write(w, esc, 6u);
+            this->write_bytes(esc, 6u);
         }
         i++;
         start = i;
     }
     if (len > start)
-        bj_w_write(w, s + start, len - start);
-    bj_w_putc(w, '"');
+        this->write_bytes(s + start, len - start);
+    this->put_char('"');
 }
 
-static int bj_key_before(const BjValue *obj, size_t a, size_t b) {
-    size_t la = obj->members[a].klen;
-    size_t lb = obj->members[b].klen;
-    size_t n = la < lb ? la : lb;
-    int cmp = memcmp(obj->members[a].key, obj->members[b].key, n);
-    if (cmp != 0)
-        return cmp < 0;
-    return la < lb;
-}
-
-static void bj_write_value(BjWriter *w, const BjValue *v, int depth) {
+void BjWriter::write_value(const struct BjValue *v, int depth) {
     if (v->type == BJ_NULL) {
-        bj_w_cstr(w, "null");
+        this->write_cstr("null");
         return;
     }
     if (v->type == BJ_BOOL) {
-        bj_w_cstr(w, v->boolean ? "true" : "false");
+        this->write_cstr(v->boolean ? "true" : "false");
         return;
     }
     if (v->type == BJ_NUM) {
         char nb[512];
-        bj_num_text(v, nb, sizeof(nb));
-        bj_w_cstr(w, nb);
+        v->num_text(nb, sizeof(nb));
+        this->write_cstr(nb);
         return;
     }
     if (v->type == BJ_STR) {
-        bj_write_json_str(w, v->str, v->len);
+        this->write_json_str(v->str, v->len);
         return;
     }
     if (v->type == BJ_ARR) {
         if (v->count == 0u) {
-            bj_w_cstr(w, "[]");
+            this->write_cstr("[]");
             return;
         }
-        bj_w_putc(w, '[');
+        this->put_char('[');
         size_t i;
         for (i = 0; i < v->count; i++) {
             if (i > 0u)
-                bj_w_putc(w, ',');
-            if (!w->compact) {
-                bj_w_putc(w, '\n');
-                bj_indent(w, depth + 1);
+                this->put_char(',');
+            if (!this->compact) {
+                this->put_char('\n');
+                this->write_indent(depth + 1);
             }
-            bj_write_value(w, v->items[i], depth + 1);
+            this->write_value(v->items[i], depth + 1);
         }
-        if (!w->compact) {
-            bj_w_putc(w, '\n');
-            bj_indent(w, depth);
+        if (!this->compact) {
+            this->put_char('\n');
+            this->write_indent(depth);
         }
-        bj_w_putc(w, ']');
+        this->put_char(']');
         return;
     }
     if (v->count == 0u) {
-        bj_w_cstr(w, "{}");
+        this->write_cstr("{}");
         return;
     }
-    BjArena *warena = w->arena;
+    struct BjArena *warena = this->arena;
     size_t *order = (size_t *)warena->alloc(v->count * sizeof(size_t));
     size_t i;
     for (i = 0; i < v->count; i++)
         order[i] = i;
-    if (w->sort_keys) {
+    if (this->sort_keys) {
         for (i = 1; i < v->count; i++) {
             size_t cur = order[i];
             size_t j = i;
-            while (j > 0u && bj_key_before(v, cur, order[j - 1u])) {
+            while (j > 0u && v->key_before(cur, order[j - 1u])) {
                 order[j] = order[j - 1u];
                 j--;
             }
             order[j] = cur;
         }
     }
-    bj_w_putc(w, '{');
+    this->put_char('{');
     for (i = 0; i < v->count; i++) {
         size_t k = order[i];
         if (i > 0u)
-            bj_w_putc(w, ',');
-        if (!w->compact) {
-            bj_w_putc(w, '\n');
-            bj_indent(w, depth + 1);
+            this->put_char(',');
+        if (!this->compact) {
+            this->put_char('\n');
+            this->write_indent(depth + 1);
         }
-        bj_write_json_str(w, v->members[k].key, v->members[k].klen);
-        bj_w_putc(w, ':');
-        if (!w->compact)
-            bj_w_putc(w, ' ');
-        bj_write_value(w, v->members[k].val, depth + 1);
+        this->write_json_str(v->members[k].key, v->members[k].klen);
+        this->put_char(':');
+        if (!this->compact)
+            this->put_char(' ');
+        this->write_value(v->members[k].val, depth + 1);
     }
-    if (!w->compact) {
-        bj_w_putc(w, '\n');
-        bj_indent(w, depth);
+    if (!this->compact) {
+        this->put_char('\n');
+        this->write_indent(depth);
     }
-    bj_w_putc(w, '}');
+    this->put_char('}');
 }
 
-static void bj_run_fail(BjRun *rt, const char *fmt, const char *a,
-                        const char *b) {
-    snprintf(rt->errbuf, sizeof(rt->errbuf), fmt, a, b);
-    rt->err = rt->errbuf;
-}
-
-static BjValue *bj_obj_get(const BjValue *obj, const char *key, size_t klen) {
-    int idx = bj_obj_find(obj, key, klen);
-    return idx < 0 ? (BjValue *)0 : obj->members[idx].val;
-}
-
-static int bj_values_equal(const BjValue *a, const BjValue *b) {
-    if (a->type != b->type)
-        return 0;
-    if (a->type == BJ_NULL)
-        return 1;
-    if (a->type == BJ_BOOL)
-        return a->boolean == b->boolean;
-    if (a->type == BJ_NUM)
-        return a->num == b->num;
-    if (a->type == BJ_STR)
-        return a->len == b->len && memcmp(a->str, b->str, a->len) == 0;
-    if (a->type == BJ_ARR) {
-        if (a->count != b->count)
-            return 0;
-        size_t i;
-        for (i = 0; i < a->count; i++) {
-            if (!bj_values_equal(a->items[i], b->items[i]))
-                return 0;
-        }
-        return 1;
+void BjWriter::emit_value(struct BjValue *v, int raw_strings, int *last_truthy,
+                          int *had_output) {
+    if (v->type == BJ_STR && raw_strings) {
+        if (v->len > 0u)
+            this->write_bytes(v->str, v->len);
+    } else {
+        this->write_value(v, 0);
     }
-    if (a->count != b->count)
-        return 0;
-    size_t i;
-    for (i = 0; i < a->count; i++) {
-        BjValue *bv = bj_obj_get(b, a->members[i].key, a->members[i].klen);
-        if (bv == (BjValue *)0 || !bj_values_equal(a->members[i].val, bv))
-            return 0;
-    }
-    return 1;
+    *last_truthy = v->truthy();
+    *had_output = 1;
 }
 
-static int bj_type_rank(const BjValue *v) {
-    if (v->type == BJ_NULL)
-        return 0;
-    if (v->type == BJ_BOOL)
-        return v->boolean ? 2 : 1;
-    if (v->type == BJ_NUM)
-        return 3;
-    if (v->type == BJ_STR)
-        return 4;
-    if (v->type == BJ_ARR)
-        return 5;
-    return 6;
+void BjRun::fail(const char *fmt, const char *a, const char *b) {
+    snprintf(this->errbuf, sizeof(this->errbuf), fmt, a, b);
+    this->err = this->errbuf;
 }
 
-static int bj_compare_values(const BjValue *a, const BjValue *b) {
-    int ra = bj_type_rank(a);
-    int rb = bj_type_rank(b);
-    if (ra != rb)
-        return ra < rb ? -1 : 1;
-    if (a->type == BJ_NULL)
-        return 0;
-    if (a->type == BJ_BOOL)
-        return 0;
-    if (a->type == BJ_NUM)
-        return a->num < b->num ? -1 : (a->num > b->num ? 1 : 0);
-    if (a->type == BJ_STR) {
-        size_t n = a->len < b->len ? a->len : b->len;
-        int cmp = memcmp(a->str, b->str, n);
-        if (cmp != 0)
-            return cmp < 0 ? -1 : 1;
-        if (a->len == b->len)
-            return 0;
-        return a->len < b->len ? -1 : 1;
+struct BjValue *BjRun::lit_value(struct BjQuery *q) {
+    struct BjArena *la = this->lit_arena != nullptr ? this->lit_arena : this->arena;
+    if (q->lit != nullptr)
+        return q->lit;
+    if (q->lit_type == BQ_LIT_NULL)
+        q->lit = la->make_null();
+    else if (q->lit_type == BQ_LIT_BOOL)
+        q->lit = la->make_bool(q->boolean);
+    else if (q->lit_type == BQ_LIT_NUM) {
+        q->lit = la->make_num(q->num);
+        q->lit->str = q->raw;
+        q->lit->len = q->raw_len;
+    } else {
+        q->lit = la->make_str(q->name, q->name_len);
     }
-    if (a->type == BJ_ARR) {
-        size_t n = a->count < b->count ? a->count : b->count;
-        size_t i;
-        for (i = 0; i < n; i++) {
-            int c = bj_compare_values(a->items[i], b->items[i]);
-            if (c != 0)
-                return c;
-        }
-        if (a->count == b->count)
-            return 0;
-        return a->count < b->count ? -1 : 1;
-    }
-    if (bj_values_equal(a, b))
-        return 0;
-    return a->count < b->count ? -1 : 1;
+    return q->lit;
 }
 
-static void bj_eval(BjRun *rt, BjQuery *q, BjValue *in, BjList *out);
+struct BjValue *BjRun::bool_value(int b) {
+    struct BjArena *la = this->lit_arena != nullptr ? this->lit_arena : this->arena;
+    if (b) {
+        if (this->v_true == nullptr)
+            this->v_true = la->make_bool(1);
+        return this->v_true;
+    }
+    if (this->v_false == nullptr)
+        this->v_false = la->make_bool(0);
+    return this->v_false;
+}
 
-static void bj_eval_field(BjRun *rt, BjQuery *q, BjValue *in, BjList *out) {
+void BjRun::eval_field(struct BjQuery *q, struct BjValue *in,
+                       struct BjList *out) {
     if (in->type == BJ_NULL) {
-        bj_list_push(rt->arena, out, bj_make_null(rt->arena));
+        out->push(this->arena, this->arena->make_null());
         return;
     }
     if (in->type != BJ_OBJ) {
         if (q->optional)
             return;
-        bj_run_fail(rt, "Cannot index %s with string (\"%s\")",
-                    bj_type_name(in->type), "");
+        this->fail("Cannot index %s with string (\"%s\")",
+                   in->type_name(), "");
         return;
     }
-    BjValue *v = bj_obj_get(in, q->name, q->name_len);
-    bj_list_push(rt->arena, out, v == (BjValue *)0 ? bj_make_null(rt->arena) : v);
+    struct BjValue *v = in->get_key(q->name, q->name_len);
+    out->push(this->arena, v == nullptr ? this->arena->make_null() : v);
 }
 
-static void bj_eval_index(BjRun *rt, BjQuery *q, BjValue *in, BjList *out) {
+void BjRun::eval_index(struct BjQuery *q, struct BjValue *in,
+                       struct BjList *out) {
     if (in->type == BJ_NULL) {
-        bj_list_push(rt->arena, out, bj_make_null(rt->arena));
+        out->push(this->arena, this->arena->make_null());
         return;
     }
     if (in->type != BJ_ARR) {
         if (q->optional)
             return;
-        bj_run_fail(rt, "Cannot index %s with number", bj_type_name(in->type), "");
+        this->fail("Cannot index %s with number", in->type_name(), "");
         return;
     }
     long idx = q->index;
     if (idx < 0)
         idx += (long)in->count;
     if (idx < 0 || idx >= (long)in->count)
-        bj_list_push(rt->arena, out, bj_make_null(rt->arena));
+        out->push(this->arena, this->arena->make_null());
     else
-        bj_list_push(rt->arena, out, in->items[idx]);
+        out->push(this->arena, in->items[idx]);
 }
 
-static void bj_eval_iter(BjRun *rt, BjQuery *q, BjValue *in, BjList *out) {
+void BjRun::eval_iter(struct BjQuery *q, struct BjValue *in,
+                      struct BjList *out) {
     size_t i;
     if (in->type == BJ_ARR) {
         for (i = 0; i < in->count; i++)
-            bj_list_push(rt->arena, out, in->items[i]);
+            out->push(this->arena, in->items[i]);
         return;
     }
     if (in->type == BJ_OBJ) {
         for (i = 0; i < in->count; i++)
-            bj_list_push(rt->arena, out, in->members[i].val);
+            out->push(this->arena, in->members[i].val);
         return;
     }
     if (q->optional)
         return;
-    bj_run_fail(rt, "Cannot iterate over %s (%s)", bj_type_name(in->type), "");
+    this->fail("Cannot iterate over %s (%s)", in->type_name(), "");
 }
 
-static void bj_eval_object(BjRun *rt, BjQuery *q, BjValue *in, BjList *out) {
-    BjValue *obj = bj_new(rt->arena, BJ_OBJ);
-    BjQuery *pair = q->a;
-    while (pair != (BjQuery *)0) {
-        BjList vals;
-        bj_list_init(&vals);
-        bj_eval(rt, pair->a, in, &vals);
-        if (rt->err != (const char *)0)
+void BjRun::eval_object(struct BjQuery *q, struct BjValue *in,
+                        struct BjList *out) {
+    struct BjValue *obj = this->arena->new_value(BJ_OBJ);
+    struct BjQuery *pair = q->a;
+    while (pair != nullptr) {
+        BjList vals = BjList();
+        this->eval(pair->a, in, &vals);
+        if (this->err != nullptr)
             return;
         if (vals.count > 0u)
-            bj_obj_add(rt->arena, obj, (char *)pair->name, pair->name_len,
-                       vals.items[0]);
+            obj->add_member(pair->name, pair->name_len,
+                            vals.items[0]);
         pair = pair->next;
     }
-    bj_list_push(rt->arena, out, obj);
+    out->push(this->arena, obj);
 }
 
-static void bj_eval_call(BjRun *rt, BjQuery *q, BjValue *in, BjList *out) {
+void BjRun::eval_call(struct BjQuery *q, struct BjValue *in,
+                      struct BjList *out) {
     if (q->kind == BQ_LENGTH) {
         double n = 0.0;
         if (in->type == BJ_STR) {
@@ -525,36 +554,34 @@ static void bj_eval_call(BjRun *rt, BjQuery *q, BjValue *in, BjList *out) {
         } else if (in->type == BJ_NUM) {
             n = fabs(in->num);
         }
-        bj_list_push(rt->arena, out, bj_make_num(rt->arena, n));
+        out->push(this->arena, this->arena->make_num(n));
         return;
     }
     if (q->kind == BQ_TYPE) {
-        bj_list_push(rt->arena, out,
-                     bj_make_str(rt->arena, bj_type_name(in->type),
-                                 strlen(bj_type_name(in->type))));
+        const char *tn = in->type_name();
+        out->push(this->arena, this->arena->make_str(tn, strlen(tn)));
         return;
     }
     if (q->kind == BQ_EMPTY)
         return;
     if (q->kind == BQ_NOT) {
-        bj_list_push(rt->arena, out, bj_make_bool(rt->arena, !bj_truthy(in)));
+        out->push(this->arena, this->arena->make_bool(!in->truthy()));
         return;
     }
     if (q->kind == BQ_KEYS) {
         if (in->type == BJ_ARR) {
-            BjValue *arr = bj_make_arr(rt->arena);
+            struct BjValue *arr = this->arena->make_arr();
             size_t i;
             for (i = 0; i < in->count; i++)
-                bj_arr_push(rt->arena, arr, bj_make_num(rt->arena, (double)i));
-            bj_list_push(rt->arena, out, arr);
+                arr->push_item(this->arena->make_num((double)i));
+            out->push(this->arena, arr);
             return;
         }
         if (in->type != BJ_OBJ) {
-            bj_run_fail(rt, "%s (%s) has no keys",
-                        bj_type_name(in->type), "");
+            this->fail("%s (%s) has no keys", in->type_name(), "");
             return;
         }
-        BjArena *rarena = rt->arena;
+        struct BjArena *rarena = this->arena;
         size_t *order = (size_t *)rarena->alloc(in->count * sizeof(size_t));
         size_t i;
         for (i = 0; i < in->count; i++)
@@ -562,41 +589,40 @@ static void bj_eval_call(BjRun *rt, BjQuery *q, BjValue *in, BjList *out) {
         for (i = 1; i < in->count; i++) {
             size_t cur = order[i];
             size_t j = i;
-            while (j > 0u && bj_key_before(in, cur, order[j - 1u])) {
+            while (j > 0u && in->key_before(cur, order[j - 1u])) {
                 order[j] = order[j - 1u];
                 j--;
             }
             order[j] = cur;
         }
-        BjValue *arr = bj_make_arr(rt->arena);
+        struct BjValue *arr = this->arena->make_arr();
         for (i = 0; i < in->count; i++) {
             size_t k = order[i];
-            bj_arr_push(rt->arena, arr,
-                        bj_make_str(rt->arena, in->members[k].key,
-                                    in->members[k].klen));
+            arr->push_item(this->arena->make_str(in->members[k].key,
+                                                 in->members[k].klen));
         }
-        bj_list_push(rt->arena, out, arr);
+        out->push(this->arena, arr);
         return;
     }
     if (q->kind == BQ_HAS) {
         if (in->type != BJ_OBJ) {
-            bj_run_fail(rt, "Cannot check whether %s has a string key",
-                        bj_type_name(in->type), "");
+            this->fail("Cannot check whether %s has a string key",
+                       in->type_name(), "");
             return;
         }
-        int found = bj_obj_find(in, q->name, q->name_len) >= 0;
-        bj_list_push(rt->arena, out, bj_make_bool(rt->arena, found));
+        int found = in->find_key(q->name, q->name_len) >= 0;
+        out->push(this->arena, this->arena->make_bool(found));
         return;
     }
     if (q->kind == BQ_JOIN) {
         if (in->type != BJ_ARR) {
-            bj_run_fail(rt, "Cannot iterate over %s", bj_type_name(in->type), "");
+            this->fail("Cannot iterate over %s", in->type_name(), "");
             return;
         }
         size_t i;
         string buf = string("");
         for (i = 0; i < in->count; i++) {
-            BjValue *it = in->items[i];
+            struct BjValue *it = in->items[i];
             if (i > 0u) {
                 size_t k;
                 for (k = 0; k < q->name_len; k++)
@@ -608,21 +634,20 @@ static void bj_eval_call(BjRun *rt, BjQuery *q, BjValue *in, BjList *out) {
                     buf.push_back(it->str[k]);
             } else if (it->type == BJ_NUM) {
                 char nb[512];
-                bj_num_text(it, nb, sizeof(nb));
+                it->num_text(nb, sizeof(nb));
                 buf.append(nb);
             } else if (it->type == BJ_BOOL) {
                 buf.append(it->boolean ? "true" : "false");
             }
         }
-        BjArena *rarena = rt->arena;
+        struct BjArena *rarena = this->arena;
         const char *dup = (const char *)rarena->copy(buf.c_str(), buf.len());
-        bj_list_push(rt->arena, out,
-                     bj_make_str(rt->arena, dup, buf.len()));
+        out->push(this->arena, this->arena->make_str(dup, buf.len()));
         return;
     }
     if (q->kind == BQ_ADD) {
         if (in->type != BJ_ARR) {
-            bj_run_fail(rt, "Cannot iterate over %s", bj_type_name(in->type), "");
+            this->fail("Cannot iterate over %s", in->type_name(), "");
             return;
         }
         int atype = BJ_NULL;
@@ -634,7 +659,7 @@ static void bj_eval_call(BjRun *rt, BjQuery *q, BjValue *in, BjList *out) {
             }
         }
         if (atype == BJ_NULL) {
-            bj_list_push(rt->arena, out, bj_make_null(rt->arena));
+            out->push(this->arena, this->arena->make_null());
             return;
         }
         if (atype == BJ_NUM) {
@@ -643,13 +668,13 @@ static void bj_eval_call(BjRun *rt, BjQuery *q, BjValue *in, BjList *out) {
                 if (in->items[i]->type == BJ_NULL)
                     continue;
                 if (in->items[i]->type != BJ_NUM) {
-                    bj_run_fail(rt, "number and %s cannot be added",
-                                bj_type_name(in->items[i]->type), "");
+                    this->fail("number and %s cannot be added",
+                               in->items[i]->type_name(), "");
                     return;
                 }
                 sum += in->items[i]->num;
             }
-            bj_list_push(rt->arena, out, bj_make_num(rt->arena, sum));
+            out->push(this->arena, this->arena->make_num(sum));
             return;
         }
         if (atype == BJ_STR) {
@@ -658,206 +683,172 @@ static void bj_eval_call(BjRun *rt, BjQuery *q, BjValue *in, BjList *out) {
                 if (in->items[i]->type == BJ_NULL)
                     continue;
                 if (in->items[i]->type != BJ_STR) {
-                    bj_run_fail(rt, "string and %s cannot be added",
-                                bj_type_name(in->items[i]->type), "");
+                    this->fail("string and %s cannot be added",
+                               in->items[i]->type_name(), "");
                     return;
                 }
                 size_t k;
                 for (k = 0; k < in->items[i]->len; k++)
                     buf.push_back(in->items[i]->str[k]);
             }
-            BjArena *rarena = rt->arena;
+            struct BjArena *rarena = this->arena;
             const char *dup = (const char *)rarena->copy(buf.c_str(), buf.len());
-            bj_list_push(rt->arena, out,
-                         bj_make_str(rt->arena, dup, buf.len()));
+            out->push(this->arena, this->arena->make_str(dup, buf.len()));
             return;
         }
         if (atype == BJ_ARR) {
-            BjValue *arr = bj_make_arr(rt->arena);
+            struct BjValue *arr = this->arena->make_arr();
             for (i = 0; i < in->count; i++) {
                 if (in->items[i]->type == BJ_NULL)
                     continue;
                 if (in->items[i]->type != BJ_ARR) {
-                    bj_run_fail(rt, "array and %s cannot be added",
-                                bj_type_name(in->items[i]->type), "");
+                    this->fail("array and %s cannot be added",
+                               in->items[i]->type_name(), "");
                     return;
                 }
                 size_t j;
                 for (j = 0; j < in->items[i]->count; j++)
-                    bj_arr_push(rt->arena, arr, in->items[i]->items[j]);
+                    arr->push_item(in->items[i]->items[j]);
             }
-            bj_list_push(rt->arena, out, arr);
+            out->push(this->arena, arr);
             return;
         }
         if (atype == BJ_OBJ) {
-            BjValue *obj = bj_new(rt->arena, BJ_OBJ);
+            struct BjValue *obj = this->arena->new_value(BJ_OBJ);
             for (i = 0; i < in->count; i++) {
                 if (in->items[i]->type == BJ_NULL)
                     continue;
                 if (in->items[i]->type != BJ_OBJ) {
-                    bj_run_fail(rt, "object and %s cannot be added",
-                                bj_type_name(in->items[i]->type), "");
+                    this->fail("object and %s cannot be added",
+                               in->items[i]->type_name(), "");
                     return;
                 }
                 size_t j;
                 for (j = 0; j < in->items[i]->count; j++)
-                    bj_obj_add(rt->arena, obj,
-                               (char *)in->items[i]->members[j].key,
-                               in->items[i]->members[j].klen,
-                               in->items[i]->members[j].val);
+                    obj->add_member(in->items[i]->members[j].key,
+                                    in->items[i]->members[j].klen,
+                                    in->items[i]->members[j].val);
             }
-            bj_list_push(rt->arena, out, obj);
+            out->push(this->arena, obj);
             return;
         }
-        bj_run_fail(rt, "%s cannot be added", bj_type_name(atype), "");
+        this->fail("%s cannot be added", in->type_name_of(atype), "");
         return;
     }
     if (q->kind == BQ_MAP) {
-        BjValue *arr = bj_make_arr(rt->arena);
+        struct BjValue *arr = this->arena->make_arr();
         size_t i;
         if (in->type == BJ_ARR) {
             for (i = 0; i < in->count; i++) {
-                BjList vals;
-                bj_list_init(&vals);
-                bj_eval(rt, q->a, in->items[i], &vals);
-                if (rt->err != (const char *)0)
+                BjList vals = BjList();
+                this->eval(q->a, in->items[i], &vals);
+                if (this->err != nullptr)
                     return;
                 size_t j;
                 for (j = 0; j < vals.count; j++)
-                    bj_arr_push(rt->arena, arr, vals.items[j]);
+                    arr->push_item(vals.items[j]);
             }
         } else if (in->type == BJ_OBJ) {
             for (i = 0; i < in->count; i++) {
-                BjList vals;
-                bj_list_init(&vals);
-                bj_eval(rt, q->a, in->members[i].val, &vals);
-                if (rt->err != (const char *)0)
+                BjList vals = BjList();
+                this->eval(q->a, in->members[i].val, &vals);
+                if (this->err != nullptr)
                     return;
                 size_t j;
                 for (j = 0; j < vals.count; j++)
-                    bj_arr_push(rt->arena, arr, vals.items[j]);
+                    arr->push_item(vals.items[j]);
             }
         } else {
-            bj_run_fail(rt, "Cannot iterate over %s", bj_type_name(in->type), "");
+            this->fail("Cannot iterate over %s", in->type_name(), "");
             return;
         }
-        bj_list_push(rt->arena, out, arr);
+        out->push(this->arena, arr);
         return;
     }
     if (q->kind == BQ_SELECT) {
-        BjList cond;
-        bj_list_init(&cond);
-        bj_eval(rt, q->a, in, &cond);
-        if (rt->err != (const char *)0)
+        BjList cond = BjList();
+        this->eval(q->a, in, &cond);
+        if (this->err != nullptr)
             return;
         size_t i;
         for (i = 0; i < cond.count; i++) {
-            if (bj_truthy(cond.items[i]))
-                bj_list_push(rt->arena, out, in);
+            if (cond.items[i]->truthy())
+                out->push(this->arena, in);
         }
         return;
     }
-}
-
-static BjValue *bj_lit_value(BjRun *rt, BjQuery *q) {
-    BjArena *la = rt->lit_arena != (BjArena *)0 ? rt->lit_arena : rt->arena;
-    if (q->lit != (BjValue *)0)
-        return q->lit;
-    if (q->lit_type == BQ_LIT_NULL)
-        q->lit = bj_make_null(la);
-    else if (q->lit_type == BQ_LIT_BOOL)
-        q->lit = bj_make_bool(la, q->boolean);
-    else if (q->lit_type == BQ_LIT_NUM) {
-        q->lit = bj_make_num(la, q->num);
-        q->lit->str = q->raw;
-        q->lit->len = q->raw_len;
-    } else {
-        q->lit = bj_make_str(la, q->name, q->name_len);
-    }
-    return q->lit;
-}
-
-static BjValue *bj_bool_value(BjRun *rt, int b) {
-    BjArena *la = rt->lit_arena != (BjArena *)0 ? rt->lit_arena : rt->arena;
-    if (b) {
-        if (rt->v_true == (BjValue *)0)
-            rt->v_true = bj_make_bool(la, 1);
-        return rt->v_true;
-    }
-    if (rt->v_false == (BjValue *)0)
-        rt->v_false = bj_make_bool(la, 0);
-    return rt->v_false;
 }
 
 /* Evaluate a query that yields at most one value without building the
  * intermediate lists.  Returns 1 with *out set, 2 when the query produced no
  * value, and 0 when the general list evaluator is required. */
-static int bj_eval_one(BjRun *rt, BjQuery *q, BjValue *in, BjValue **out) {
-    if (q == (BjQuery *)0)
+int BjRun::eval_one(struct BjQuery *q, struct BjValue *in,
+                    struct BjValue **out) {
+    if (q == nullptr)
         return 0;
     if (q->kind == BQ_IDENTITY) {
         *out = in;
         return 1;
     }
     if (q->kind == BQ_LITERAL) {
-        *out = bj_lit_value(rt, q);
+        *out = this->lit_value(q);
         return 1;
     }
     if (q->kind == BQ_VAR) {
-        BjVars *rvars = rt->vars;
-        BjValue *v = rvars == (BjVars *)0
-                         ? (BjValue *)0
-                         : rvars->find(q->name, q->name_len);
-        if (v == (BjValue *)0) {
-            bj_run_fail(rt, "$%s is not defined", q->name, "");
-            *out = bj_make_null(rt->arena);
+        struct BjVars *rvars = this->vars;
+        struct BjValue *v = rvars == nullptr
+                                ? nullptr
+                                : rvars->find(q->name, q->name_len);
+        if (v == nullptr) {
+            this->fail("$%s is not defined", q->name, "");
+            *out = this->arena->make_null();
             return 1;
         }
         *out = v;
         return 1;
     }
     if (q->kind == BQ_FIELD) {
-        BjValue *base = (BjValue *)0;
-        int rc = bj_eval_one(rt, q->a, in, &base);
+        struct BjValue *base = nullptr;
+        int rc = this->eval_one(q->a, in, &base);
         if (rc != 1)
             return rc;
-        if (rt->err != (const char *)0)
+        if (this->err != nullptr)
             return 1;
         if (base->type == BJ_NULL) {
-            *out = bj_make_null(rt->arena);
+            *out = this->arena->make_null();
             return 1;
         }
         if (base->type != BJ_OBJ) {
             if (q->optional)
                 return 2;
-            bj_run_fail(rt, "Cannot index %s with string (\"%s\")",
-                        bj_type_name(base->type), "");
-            *out = bj_make_null(rt->arena);
+            this->fail("Cannot index %s with string (\"%s\")",
+                       base->type_name(), "");
+            *out = this->arena->make_null();
             return 1;
         }
         {
-            BjValue *v = bj_obj_get(base, q->name, q->name_len);
-            *out = v == (BjValue *)0 ? bj_make_null(rt->arena) : v;
+            struct BjValue *v = base->get_key(q->name, q->name_len);
+            *out = v == nullptr ? this->arena->make_null() : v;
         }
         return 1;
     }
     if (q->kind == BQ_INDEX) {
-        BjValue *base = (BjValue *)0;
-        int rc = bj_eval_one(rt, q->a, in, &base);
+        struct BjValue *base = nullptr;
+        int rc = this->eval_one(q->a, in, &base);
         if (rc != 1)
             return rc;
-        if (rt->err != (const char *)0)
+        if (this->err != nullptr)
             return 1;
         if (base->type == BJ_NULL) {
-            *out = bj_make_null(rt->arena);
+            *out = this->arena->make_null();
             return 1;
         }
         if (base->type != BJ_ARR) {
             if (q->optional)
                 return 2;
-            bj_run_fail(rt, "Cannot index %s with number",
-                        bj_type_name(base->type), "");
-            *out = bj_make_null(rt->arena);
+            this->fail("Cannot index %s with number",
+                       base->type_name(), "");
+            *out = this->arena->make_null();
             return 1;
         }
         {
@@ -865,27 +856,27 @@ static int bj_eval_one(BjRun *rt, BjQuery *q, BjValue *in, BjValue **out) {
             if (idx < 0)
                 idx += (long)base->count;
             if (idx < 0 || idx >= (long)base->count)
-                *out = bj_make_null(rt->arena);
+                *out = this->arena->make_null();
             else
                 *out = base->items[idx];
         }
         return 1;
     }
     if (q->kind == BQ_CMP) {
-        BjValue *l = (BjValue *)0;
-        BjValue *r = (BjValue *)0;
-        int rc = bj_eval_one(rt, q->a, in, &l);
+        struct BjValue *l = nullptr;
+        struct BjValue *r = nullptr;
+        int rc = this->eval_one(q->a, in, &l);
         if (rc != 1)
             return rc;
-        rc = bj_eval_one(rt, q->b, in, &r);
+        rc = this->eval_one(q->b, in, &r);
         if (rc != 1)
             return rc;
-        if (rt->err != (const char *)0) {
-            *out = bj_make_null(rt->arena);
+        if (this->err != nullptr) {
+            *out = this->arena->make_null();
             return 1;
         }
         {
-            int c = bj_compare_values(l, r);
+            int c = l->compare(r);
             int res = 0;
             if (q->cmp == BQ_CMP_EQ) res = c == 0;
             else if (q->cmp == BQ_CMP_NE) res = c != 0;
@@ -893,203 +884,195 @@ static int bj_eval_one(BjRun *rt, BjQuery *q, BjValue *in, BjValue **out) {
             else if (q->cmp == BQ_CMP_LE) res = c <= 0;
             else if (q->cmp == BQ_CMP_GT) res = c > 0;
             else res = c >= 0;
-            *out = bj_bool_value(rt, res);
+            *out = this->bool_value(res);
         }
         return 1;
     }
     if (q->kind == BQ_NOT) {
-        BjValue *v = in;
-        if (q->a != (BjQuery *)0) {
-            int rc = bj_eval_one(rt, q->a, in, &v);
+        struct BjValue *v = in;
+        if (q->a != nullptr) {
+            int rc = this->eval_one(q->a, in, &v);
             if (rc != 1)
                 return rc;
         }
-        if (rt->err != (const char *)0) {
-            *out = bj_make_null(rt->arena);
+        if (this->err != nullptr) {
+            *out = this->arena->make_null();
             return 1;
         }
-        *out = bj_bool_value(rt, !bj_truthy(v));
+        *out = this->bool_value(!v->truthy());
         return 1;
     }
     if (q->kind == BQ_SELECT) {
-        BjValue *c = (BjValue *)0;
-        int rc = bj_eval_one(rt, q->a, in, &c);
+        struct BjValue *c = nullptr;
+        int rc = this->eval_one(q->a, in, &c);
         if (rc != 1)
             return rc;
-        if (rt->err != (const char *)0)
+        if (this->err != nullptr)
             return 1;
-        if (bj_truthy(c)) {
+        if (c->truthy()) {
             *out = in;
             return 1;
         }
         return 2;
     }
     if (q->kind == BQ_OBJECT) {
-        BjValue *obj = bj_new(rt->arena, BJ_OBJ);
-        BjQuery *pair = q->a;
-        while (pair != (BjQuery *)0) {
-            BjValue *v = (BjValue *)0;
-            int rc = bj_eval_one(rt, pair->a, in, &v);
+        struct BjValue *obj = this->arena->new_value(BJ_OBJ);
+        struct BjQuery *pair = q->a;
+        while (pair != nullptr) {
+            struct BjValue *v = nullptr;
+            int rc = this->eval_one(pair->a, in, &v);
             if (rc == 2) {
                 pair = pair->next;
                 continue;
             }
             if (rc != 1)
                 return 0;
-            if (rt->err != (const char *)0)
+            if (this->err != nullptr)
                 return 0;
-            bj_obj_add(rt->arena, obj, (char *)pair->name, pair->name_len, v);
+            obj->add_member(pair->name, pair->name_len, v);
             pair = pair->next;
         }
         *out = obj;
         return 1;
     }
     if (q->kind == BQ_PIPE) {
-        BjValue *mid = (BjValue *)0;
-        int rc = bj_eval_one(rt, q->a, in, &mid);
+        struct BjValue *mid = nullptr;
+        int rc = this->eval_one(q->a, in, &mid);
         if (rc != 1)
             return rc;
-        if (rt->err != (const char *)0)
+        if (this->err != nullptr)
             return 1;
-        return bj_eval_one(rt, q->b, mid, out);
+        return this->eval_one(q->b, mid, out);
     }
     return 0;
 }
 
-static void bj_eval(BjRun *rt, BjQuery *q, BjValue *in, BjList *out) {
+void BjRun::eval(struct BjQuery *q, struct BjValue *in, struct BjList *out) {
     if (q->kind == BQ_IDENTITY) {
-        bj_list_push(rt->arena, out, in);
+        out->push(this->arena, in);
         return;
     }
     if (q->kind == BQ_FIELD) {
-        BjList vals;
-        bj_list_init(&vals);
-        bj_eval(rt, q->a, in, &vals);
-        if (rt->err != (const char *)0)
+        BjList vals = BjList();
+        this->eval(q->a, in, &vals);
+        if (this->err != nullptr)
             return;
         size_t i;
         for (i = 0; i < vals.count; i++)
-            bj_eval_field(rt, q, vals.items[i], out);
+            this->eval_field(q, vals.items[i], out);
         return;
     }
     if (q->kind == BQ_INDEX) {
-        BjList vals;
-        bj_list_init(&vals);
-        bj_eval(rt, q->a, in, &vals);
-        if (rt->err != (const char *)0)
+        BjList vals = BjList();
+        this->eval(q->a, in, &vals);
+        if (this->err != nullptr)
             return;
         size_t i;
         for (i = 0; i < vals.count; i++)
-            bj_eval_index(rt, q, vals.items[i], out);
+            this->eval_index(q, vals.items[i], out);
         return;
     }
     if (q->kind == BQ_ITER) {
-        BjList vals;
-        bj_list_init(&vals);
-        bj_eval(rt, q->a, in, &vals);
-        if (rt->err != (const char *)0)
+        BjList vals = BjList();
+        this->eval(q->a, in, &vals);
+        if (this->err != nullptr)
             return;
         size_t i;
         for (i = 0; i < vals.count; i++)
-            bj_eval_iter(rt, q, vals.items[i], out);
+            this->eval_iter(q, vals.items[i], out);
         return;
     }
     if (q->kind == BQ_LITERAL) {
-        bj_list_push(rt->arena, out, bj_lit_value(rt, q));
+        out->push(this->arena, this->lit_value(q));
         return;
     }
     if (q->kind == BQ_VAR) {
-        BjVars *rvars = rt->vars;
-        BjValue *v = rvars == (BjVars *)0
-                         ? (BjValue *)0
-                         : rvars->find(q->name, q->name_len);
-        if (v == (BjValue *)0) {
-            bj_run_fail(rt, "$%s is not defined", q->name, "");
+        struct BjVars *rvars = this->vars;
+        struct BjValue *v = rvars == nullptr
+                                ? nullptr
+                                : rvars->find(q->name, q->name_len);
+        if (v == nullptr) {
+            this->fail("$%s is not defined", q->name, "");
             return;
         }
-        bj_list_push(rt->arena, out, v);
+        out->push(this->arena, v);
         return;
     }
     if (q->kind == BQ_PIPE) {
-        BjValue *one = (BjValue *)0;
-        int one_rc = bj_eval_one(rt, q, in, &one);
-        if (rt->err != (const char *)0)
+        struct BjValue *one = nullptr;
+        int one_rc = this->eval_one(q, in, &one);
+        if (this->err != nullptr)
             return;
         if (one_rc == 1) {
-            bj_list_push(rt->arena, out, one);
+            out->push(this->arena, one);
             return;
         }
         if (one_rc == 2)
             return;
     }
     if (q->kind == BQ_PIPE) {
-        BjList left;
-        bj_list_init(&left);
-        bj_eval(rt, q->a, in, &left);
-        if (rt->err != (const char *)0)
+        BjList left = BjList();
+        this->eval(q->a, in, &left);
+        if (this->err != nullptr)
             return;
         size_t i;
         for (i = 0; i < left.count; i++) {
-            BjValue *one = (BjValue *)0;
-            int one_rc = bj_eval_one(rt, q->b, left.items[i], &one);
-            if (rt->err != (const char *)0)
+            struct BjValue *one = nullptr;
+            int one_rc = this->eval_one(q->b, left.items[i], &one);
+            if (this->err != nullptr)
                 return;
             if (one_rc == 1) {
-                bj_list_push(rt->arena, out, one);
+                out->push(this->arena, one);
                 continue;
             }
             if (one_rc == 2)
                 continue;
             {
-                BjList right;
-                bj_list_init(&right);
-                bj_eval(rt, q->b, left.items[i], &right);
-                if (rt->err != (const char *)0)
+                BjList right = BjList();
+                this->eval(q->b, left.items[i], &right);
+                if (this->err != nullptr)
                     return;
-                bj_list_join(rt->arena, out, &right);
+                out->join(this->arena, &right);
             }
         }
         return;
     }
     if (q->kind == BQ_COMMA) {
-        bj_eval(rt, q->a, in, out);
-        if (rt->err != (const char *)0)
+        this->eval(q->a, in, out);
+        if (this->err != nullptr)
             return;
-        bj_eval(rt, q->b, in, out);
+        this->eval(q->b, in, out);
         return;
     }
     if (q->kind == BQ_ALT) {
-        BjList left;
-        bj_list_init(&left);
-        bj_eval(rt, q->a, in, &left);
-        if (rt->err != (const char *)0)
+        BjList left = BjList();
+        this->eval(q->a, in, &left);
+        if (this->err != nullptr)
             return;
         size_t i;
         int any = 0;
         for (i = 0; i < left.count; i++) {
-            if (bj_truthy(left.items[i])) {
-                bj_list_push(rt->arena, out, left.items[i]);
+            if (left.items[i]->truthy()) {
+                out->push(this->arena, left.items[i]);
                 any = 1;
             }
         }
         if (!any)
-            bj_eval(rt, q->b, in, out);
+            this->eval(q->b, in, out);
         return;
     }
     if (q->kind == BQ_CMP) {
-        BjList left;
-        BjList right;
-        bj_list_init(&left);
-        bj_list_init(&right);
-        bj_eval(rt, q->a, in, &left);
-        if (rt->err != (const char *)0)
+        BjList left = BjList();
+        BjList right = BjList();
+        this->eval(q->a, in, &left);
+        if (this->err != nullptr)
             return;
-        bj_eval(rt, q->b, in, &right);
-        if (rt->err != (const char *)0)
+        this->eval(q->b, in, &right);
+        if (this->err != nullptr)
             return;
         if (left.count == 0u || right.count == 0u)
             return;
-        int c = bj_compare_values(left.items[0], right.items[0]);
+        int c = left.items[0]->compare(right.items[0]);
         int res = 0;
         if (q->cmp == BQ_CMP_EQ) res = c == 0;
         else if (q->cmp == BQ_CMP_NE) res = c != 0;
@@ -1097,41 +1080,382 @@ static void bj_eval(BjRun *rt, BjQuery *q, BjValue *in, BjList *out) {
         else if (q->cmp == BQ_CMP_LE) res = c <= 0;
         else if (q->cmp == BQ_CMP_GT) res = c > 0;
         else res = c >= 0;
-        bj_list_push(rt->arena, out, bj_make_bool(rt->arena, res));
+        out->push(this->arena, this->arena->make_bool(res));
         return;
     }
     if (q->kind == BQ_OBJECT) {
-        bj_eval_object(rt, q, in, out);
+        this->eval_object(q, in, out);
         return;
     }
     if (q->kind == BQ_ARRAY) {
-        BjValue *arr = bj_make_arr(rt->arena);
-        if (q->a != (BjQuery *)0) {
-            BjList vals;
-            bj_list_init(&vals);
-            bj_eval(rt, q->a, in, &vals);
-            if (rt->err != (const char *)0)
+        struct BjValue *arr = this->arena->make_arr();
+        if (q->a != nullptr) {
+            BjList vals = BjList();
+            this->eval(q->a, in, &vals);
+            if (this->err != nullptr)
                 return;
             size_t i;
             for (i = 0; i < vals.count; i++)
-                bj_arr_push(rt->arena, arr, vals.items[i]);
+                arr->push_item(vals.items[i]);
         }
-        bj_list_push(rt->arena, out, arr);
+        out->push(this->arena, arr);
         return;
     }
-    bj_eval_call(rt, q, in, out);
+    this->eval_call(q, in, out);
 }
 
-static void bj_emit_value(BjRun *rt, BjWriter *w, BjValue *v, int raw_strings,
-                          int *last_truthy, int *had_output) {
-    if (v->type == BJ_STR && raw_strings) {
-        if (v->len > 0u)
-            bj_w_write(w, v->str, v->len);
-    } else {
-        bj_write_value(w, v, 0);
+int BjRun::apply(struct BjWriter *w, struct BjQuery *query,
+                 struct BjValue *input, int raw_strings, int raw0, int join,
+                 int unbuffered, int *last_truthy, int *had_output,
+                 const char *label) {
+    this->err = nullptr;
+    BjList results = BjList();
+    this->eval(query, input, &results);
+    if (this->err != nullptr) {
+        fprintf(stderr, "jq: error (at %s:1): %s\n", label, this->err);
+        return 1;
     }
-    *last_truthy = bj_truthy(v);
+    size_t i;
+    for (i = 0; i < results.count; i++) {
+        if (raw0 && results.items[i]->type == BJ_STR &&
+            memchr(results.items[i]->str, 0, results.items[i]->len) !=
+                (void *)0) {
+            fprintf(stderr,
+                    "jq: error (at %s:0): Cannot dump a string containing NUL with --raw-output0 option\n",
+                    label);
+            return 1;
+        }
+        w->emit_value(results.items[i], raw_strings, last_truthy,
+                      had_output);
+        if (raw0)
+            w->put_char(0);
+        else if (!join)
+            w->put_char('\n');
+        if (unbuffered) {
+            w->flush();
+            fflush(w->fp);
+        }
+    }
+    return 0;
+}
+
+int BjFastFilter::add_need(const char *key, size_t klen) {
+    size_t i;
+    for (i = 0; i < this->nneed; i++) {
+        if (bj_jp_key_eq(this->need_keys[i], this->need_lens[i], key, klen))
+            return (int)i;
+    }
+    if (this->nneed >= 17u)
+        return -1;
+    this->need_keys[this->nneed] = key;
+    this->need_lens[this->nneed] = klen;
+    this->nneed++;
+    return (int)(this->nneed - 1u);
+}
+
+int BjFastFilter::prepare(struct BjRun *rt, struct BjQuery *rest) {
+    struct BjQuery *pair;
+    size_t np = 0u;
+    size_t i;
+    this->ok = 0;
+    this->npairs = 0;
+    this->nneed = 0;
+    if (rest == nullptr)
+        return 0;
+    if (rest->kind != BQ_PIPE)
+        return 0;
+    {
+        struct BjQuery *sel = rest->a;
+        struct BjQuery *obj = rest->b;
+        struct BjQuery *cmp;
+        struct BjQuery *l;
+        struct BjQuery *r;
+        if (sel == nullptr || sel->kind != BQ_SELECT)
+            return 0;
+        if (obj == nullptr || obj->kind != BQ_OBJECT)
+            return 0;
+        cmp = sel->a;
+        if (cmp == nullptr || cmp->kind != BQ_CMP)
+            return 0;
+        l = cmp->a;
+        r = cmp->b;
+        if (l == nullptr || l->kind != BQ_FIELD ||
+            l->a == nullptr || l->a->kind != BQ_IDENTITY)
+            return 0;
+        if (r == nullptr || r->kind != BQ_LITERAL)
+            return 0;
+        this->cond_key = l->name;
+        this->cond_len = l->name_len;
+        this->cmp = cmp->cmp;
+        this->lit = rt->lit_value(r);
+        if (this->lit == nullptr)
+            return 0;
+        {
+            struct BjArena *la = rt->lit_arena != nullptr ? rt->lit_arena : rt->arena;
+            this->null_v = la->make_null();
+        }
+        pair = obj->a;
+    }
+    while (pair != nullptr) {
+        struct BjQuery *fld;
+        if (np >= 16u)
+            return 0;
+        if (pair->kind != BQ_PAIR)
+            return 0;
+        fld = pair->a;
+        if (fld == nullptr || fld->kind != BQ_FIELD ||
+            fld->a == nullptr || fld->a->kind != BQ_IDENTITY)
+            return 0;
+        for (i = 0; i < np; i++) {
+            if (this->key_lens[i] == pair->name_len &&
+                memcmp(this->keys[i], pair->name, pair->name_len) == 0)
+                return 0;
+        }
+        this->keys[np] = pair->name;
+        this->key_lens[np] = pair->name_len;
+        this->fields[np] = fld->name;
+        this->field_lens[np] = fld->name_len;
+        np++;
+        pair = pair->next;
+    }
+    if (np == 0u)
+        return 0;
+    this->npairs = np;
+    {
+        int ci = this->add_need(this->cond_key, this->cond_len);
+        if (ci < 0)
+            return 0;
+        this->cond_need = (size_t)ci;
+        for (i = 0; i < np; i++) {
+            int ni = this->add_need(this->fields[i], this->field_lens[i]);
+            if (ni < 0)
+                return 0;
+            this->field_need[i] = (size_t)ni;
+        }
+    }
+    this->ok = 1;
+    return 1;
+}
+
+int BjFastFilter::key_less(size_t a, size_t b) {
+    size_t la = this->key_lens[a];
+    size_t lb = this->key_lens[b];
+    size_t n = la < lb ? la : lb;
+    int cmp = memcmp(this->keys[a], this->keys[b], n);
+    if (cmp != 0)
+        return cmp < 0;
+    return la < lb;
+}
+
+int BjFastFilter::elem(struct BjRun *rt, struct BjWriter *w,
+                       struct BjArena *elem_arena, const char *src, size_t len,
+                       size_t pos, size_t *next_pos, int raw0, int join,
+                       int unbuffered, int *last_truthy, int *had_output) {
+    BjJsonParser p = BjJsonParser();
+    struct BjValue *outv[17];
+    struct BjValue *vals[16];
+    struct BjValue *cond = nullptr;
+    size_t order[16];
+    size_t i;
+    int passed = 0;
+    p.src = src;
+    p.len = len;
+    p.pos = pos;
+    p.arena = elem_arena;
+    p.err = nullptr;
+    p.err_pos = 0;
+    p.depth = 0;
+    for (i = 0; i < this->nneed; i++)
+        outv[i] = nullptr;
+    if (!p.filter_object(this->need_keys, this->need_lens, this->nneed, outv))
+        return 0;
+    cond = outv[this->cond_need];
+    for (i = 0; i < this->npairs; i++)
+        vals[i] = outv[this->field_need[i]];
+    {
+        struct BjValue *cv = cond == nullptr ? this->null_v : cond;
+        int c = cv->compare(this->lit);
+        if (this->cmp == BQ_CMP_EQ) passed = c == 0;
+        else if (this->cmp == BQ_CMP_NE) passed = c != 0;
+        else if (this->cmp == BQ_CMP_LT) passed = c < 0;
+        else if (this->cmp == BQ_CMP_LE) passed = c <= 0;
+        else if (this->cmp == BQ_CMP_GT) passed = c > 0;
+        else passed = c >= 0;
+    }
+    *next_pos = p.pos;
+    if (!passed)
+        return 1;
+    for (i = 0; i < this->npairs; i++)
+        order[i] = i;
+    if (w->sort_keys) {
+        size_t a;
+        for (a = 1; a < this->npairs; a++) {
+            size_t cur = order[a];
+            size_t j = a;
+            while (j > 0u && this->key_less(cur, order[j - 1u])) {
+                order[j] = order[j - 1u];
+                j--;
+            }
+            order[j] = cur;
+        }
+    }
+    w->put_char('{');
+    for (i = 0; i < this->npairs; i++) {
+        size_t k = order[i];
+        if (i > 0u)
+            w->put_char(',');
+        if (!w->compact) {
+            w->put_char('\n');
+            w->write_indent(1);
+        }
+        w->write_json_str(this->keys[k], this->key_lens[k]);
+        w->put_char(':');
+        if (!w->compact)
+            w->put_char(' ');
+        if (vals[k] != nullptr)
+            w->write_value(vals[k], 1);
+        else
+            w->write_cstr("null");
+    }
+    if (!w->compact) {
+        w->put_char('\n');
+        w->write_indent(0);
+    }
+    w->put_char('}');
+    if (raw0)
+        w->put_char(0);
+    else if (!join)
+        w->put_char('\n');
+    if (unbuffered) {
+        w->flush();
+        fflush(w->fp);
+    }
+    *last_truthy = 1;
     *had_output = 1;
+    return 1;
+}
+
+int BjFastFilter::stream_array(struct BjRun *rt, struct BjWriter *w,
+                               struct BjQuery *rest,
+                               struct BjArena *elem_arena, const char *src,
+                               size_t len, size_t *pos_io, const char *label,
+                               int raw_strings, int raw0, int join,
+                               int unbuffered, int *last_truthy,
+                               int *had_output, int *stop_out) {
+    struct BjArena *saved = rt->arena;
+    size_t pos = *pos_io + 1u;
+    rt->arena = elem_arena;
+    while (pos < len && (src[pos] == ' ' || src[pos] == '\t' ||
+                         src[pos] == '\n' || src[pos] == '\r'))
+        pos++;
+    if (pos < len && src[pos] == ']') {
+        pos++;
+        rt->arena = saved;
+        *pos_io = pos;
+        return 0;
+    }
+    for (;;) {
+        size_t next_pos = 0u;
+        int handled = 0;
+        if (pos >= len) {
+            bj_report_parse_error(label, src, pos, "unexpected end of input");
+            rt->arena = saved;
+            *stop_out = 1;
+            return 5;
+        }
+        elem_arena->reset();
+        if (this->ok) {
+            if (this->elem(rt, w, elem_arena, src, len, pos, &next_pos,
+                           raw0, join, unbuffered, last_truthy,
+                           had_output) == 1)
+                handled = 1;
+        }
+        if (!handled) {
+            size_t rel_err = 0u;
+            const char *e = nullptr;
+            struct BjValue *elem;
+            elem_arena->reset();
+            elem = elem_arena->parse_next_at(src, len, pos, &next_pos, &e,
+                                             &rel_err);
+            if (elem == nullptr) {
+                bj_report_parse_error(label, src, rel_err, e);
+                rt->arena = saved;
+                *stop_out = 1;
+                return 5;
+            }
+            {
+                int done_one = 0;
+                if (rest->is_single()) {
+                    struct BjValue *val = nullptr;
+                    int one_rc;
+                    rt->err = nullptr;
+                    one_rc = rt->eval_one(rest, elem, &val);
+                    if (rt->err != nullptr) {
+                        fprintf(stderr, "jq: error (at %s:1): %s\n", label,
+                                rt->err);
+                        rt->arena = saved;
+                        *stop_out = 1;
+                        return 5;
+                    }
+                    if (one_rc == 2)
+                        done_one = 1;
+                    else if (one_rc == 1) {
+                        if (raw0 && val->type == BJ_STR &&
+                            memchr(val->str, 0, val->len) != (void *)0) {
+                            fprintf(stderr,
+                                    "jq: error (at %s:0): Cannot dump a string containing NUL with --raw-output0 option\n",
+                                    label);
+                            rt->arena = saved;
+                            *stop_out = 1;
+                            return 5;
+                        }
+                        w->emit_value(val, raw_strings, last_truthy,
+                                      had_output);
+                        if (raw0)
+                            w->put_char(0);
+                        else if (!join)
+                            w->put_char('\n');
+                        if (unbuffered) {
+                            w->flush();
+                            fflush(w->fp);
+                        }
+                        done_one = 1;
+                    }
+                }
+                if (!done_one) {
+                    if (rt->apply(w, rest, elem, raw_strings, raw0, join,
+                                  unbuffered, last_truthy, had_output,
+                                  label) != 0) {
+                        rt->arena = saved;
+                        *stop_out = 1;
+                        return 5;
+                    }
+                }
+            }
+        }
+        pos = next_pos;
+        if (pos >= len) {
+            bj_report_parse_error(label, src, len, "unterminated array");
+            rt->arena = saved;
+            *stop_out = 1;
+            return 5;
+        }
+        if (src[pos] == ',') {
+            pos++;
+            continue;
+        }
+        if (src[pos] == ']') {
+            pos++;
+            break;
+        }
+        bj_report_parse_error(label, src, pos, "expected ',' or ']' in array");
+        rt->arena = saved;
+        *stop_out = 1;
+        return 5;
+    }
+    rt->arena = saved;
+    *pos_io = pos;
+    return 0;
 }
 
 #endif
