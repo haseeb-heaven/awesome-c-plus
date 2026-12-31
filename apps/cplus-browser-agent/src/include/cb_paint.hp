@@ -56,20 +56,111 @@ typedef struct CbPaintOp {
     CbImage *image;    /* borrowed from the image store, not owned */
 } CbPaintOp;
 
-typedef struct CbImageStore {
+/* Decoded images referenced by paint ops (owns the CbImage records). */
+class CbImageStore {
     CbImage *images;
     uint32_t count;
     uint32_t capacity;
-} CbImageStore;
 
-typedef struct CbDisplayList {
+    int add(CbImage *image) {
+        uint32_t idx;
+        if (!self || !image) return -1;
+        if (self->count >= self->capacity) {
+            uint32_t ncap = self->capacity ? self->capacity * 2 : 8;
+            CbImage *grown = (CbImage *)cb_realloc_mem(self->images, (size_t)ncap * sizeof(CbImage));
+            if (!grown) return -1;
+            self->images = grown;
+            self->capacity = ncap;
+        }
+        idx = self->count;
+        self->images[idx] = *image;
+        image->pixels = NULL;
+        image->owns = 0;
+        self->count++;
+        return (int)idx;
+    }
+
+    void drop() {
+        uint32_t i;
+        if (!self) return;
+        if (self->images) {
+            for (i = 0; i < self->count; i++) {
+                CbImage *im = &self->images[i];
+                if (im->pixels) im->drop();
+            }
+            cb_free_mem(self->images);
+        }
+        self->images = NULL;
+        self->count = 0;
+        self->capacity = 0;
+    }
+
+    const CbImage *get(uint32_t index) {
+        if (!self || index >= self->count) return NULL;
+        return &self->images[index];
+    }
+};
+
+/* Flattened paint tree: ordered draw ops plus the image store they reference. */
+class CbDisplayList {
     CbPaintOp *ops;
     uint32_t op_count;
     uint32_t op_capacity;
     CbImageStore images; /* decoded images referenced by paint ops */
     float width;
     float height;
-} CbDisplayList;
+
+    void init() {
+        CbImageStore *store;
+        if (!self) return;
+        self->ops = NULL;
+        self->op_count = 0;
+        self->op_capacity = 0;
+        store = &self->images;
+        store->images = NULL;
+        store->count = 0;
+        store->capacity = 0;
+        self->width = 0.0f;
+        self->height = 0.0f;
+    }
+
+    void clear() {
+        CbImageStore *store;
+        if (!self) return;
+        self->op_count = 0;
+        store = &self->images;
+        store->drop();
+        self->width = 0.0f;
+        self->height = 0.0f;
+    }
+
+    void drop() {
+        CbImageStore *store;
+        if (!self) return;
+        if (self->ops) cb_free_mem(self->ops);
+        self->ops = NULL;
+        self->op_count = 0;
+        self->op_capacity = 0;
+        store = &self->images;
+        store->drop();
+        self->width = 0.0f;
+        self->height = 0.0f;
+    }
+
+    int push_op(const CbPaintOp *op) {
+        if (!self || !op) return -1;
+        if (self->op_count >= self->op_capacity) {
+            uint32_t ncap = self->op_capacity ? self->op_capacity * 2 : 64;
+            CbPaintOp *grown = (CbPaintOp *)cb_realloc_mem(self->ops, (size_t)ncap * sizeof(CbPaintOp));
+            if (!grown) return -1;
+            self->ops = grown;
+            self->op_capacity = ncap;
+        }
+        self->ops[self->op_count] = *op;
+        self->op_count++;
+        return 0;
+    }
+};
 
 typedef struct CbPaintOpts {
     CbColor background; /* initial canvas fill, usually opaque white */

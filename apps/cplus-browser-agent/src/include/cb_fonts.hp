@@ -789,7 +789,8 @@ class CbFontFace {
     memset(&pts, 0, sizeof(pts));
     self->points(gid, 0, &budget, &pts);
     if (pts.count == 0) {
-        pts.drop();
+        CbGlyfPoints *pp = &pts;
+        pp->drop();
         return -1;
     }
     for (e = 0; e < pts.end_count; e++) {
@@ -801,7 +802,10 @@ class CbFontFace {
         }
         first = last + 1;
     }
-    pts.drop();
+    {
+        CbGlyfPoints *pp = &pts;
+        pp->drop();
+    }
     return 0;
 }
 

@@ -3,6 +3,10 @@
  * Not part of the frozen cb_*.hp contract. Extra public helpers implemented
  * beyond cb_raster.hp (arcs, explicit fill rule, module selftest) live here so
  * integration code can call them without editing the frozen header.
+ *
+ * The raster state types (CbCanvas, CbPath, CbFlatPath, CbImage) are classes
+ * with their methods inline in cb_raster.hp; the module-private point list
+ * used by the stroker lives here.
  */
 #ifndef CB_RASTER_INTERNAL_HP
 #define CB_RASTER_INTERNAL_HP
@@ -20,38 +24,50 @@ CbColor cb_color_unpremultiply(CbColor c);
 float cb_srgb_to_linear(float c);
 float cb_linear_to_srgb(float c);
 
-/* C ABI shim (shims/cb_image_shim.c). */
-int cb_shim_image_decode(const unsigned char *data, size_t len, unsigned char **out_pixels,
-                         uint32_t *out_w, uint32_t *out_h, const char **err);
-void cb_shim_image_free(void *p);
-int cb_shim_encode_png(const unsigned char *rgba, int w, int h, int stride,
-                       unsigned char **out_data, size_t *out_len);
-int cb_shim_encode_jpeg(const unsigned char *rgb, int w, int h, int quality,
-                        unsigned char **out_data, size_t *out_len);
-void cb_shim_buffer_free(void *p);
-
 /* Internal cross-file helpers. */
-typedef struct CbFlatPath {
-    float *xs;
-    float *ys;
-    uint32_t count;
-    uint32_t capacity;
-    uint32_t *contour_start;
-    uint32_t *contour_count;
-    uint8_t *contour_closed;
-    uint32_t contours;
-    uint32_t contour_capacity;
-} CbFlatPath;
-
 int cb_flatten_path(const CbPath *path, float tolerance, CbFlatPath *out);
 void cb_flat_path_drop(CbFlatPath *flat);
 
-/* Alpha-composite one straight sRGB sample at (x, y) with coverage 0..1. */
-void cb_blend_pixel(CbCanvas *c, int x, int y, float r, float g, float b, float a,
-                    float coverage, CbBlendMode mode);
 /* Overlap area (0..1) of pixel (x, y) with `clip`; 1.0 when clip is NULL. */
 float cb_pixel_clip_coverage(const CbRect *clip, int x, int y);
-/* Integer pixel bounds of `clip` (or the canvas) clipped to the canvas. */
-int cb_clip_bounds(const CbCanvas *c, const CbRect *clip, int *x0, int *y0, int *x1, int *y1);
+
+/* Growable list of stroke outline points. */
+class CbPts {
+    float *xs;
+    float *ys;
+    uint32_t n;
+    uint32_t cap;
+
+    void init() {
+        if (!self) return;
+        memset(self, 0, sizeof(*self));
+    }
+
+    void free_points() {
+        if (!self) return;
+        if (self->xs) cb_free_mem(self->xs);
+        if (self->ys) cb_free_mem(self->ys);
+        memset(self, 0, sizeof(*self));
+    }
+
+    void push(float x, float y) {
+        if (self->n + 1u > self->cap) {
+            uint32_t ncap = self->cap ? self->cap * 2u : 32u;
+            float *nx = (float *)cb_realloc_mem(self->xs, (size_t)ncap * sizeof(float));
+            float *ny = (float *)cb_realloc_mem(self->ys, (size_t)ncap * sizeof(float));
+            if (!nx || !ny) {
+                if (nx) self->xs = nx;
+                if (ny) self->ys = ny;
+                return;
+            }
+            self->xs = nx;
+            self->ys = ny;
+            self->cap = ncap;
+        }
+        self->xs[self->n] = x;
+        self->ys[self->n] = y;
+        self->n++;
+    }
+};
 
 #endif /* CB_RASTER_INTERNAL_HP */

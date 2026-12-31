@@ -7,21 +7,18 @@
  * Canvas pixels are 8-bit RGBA, non-premultiplied when exposed to encoders
  * and premultiplied internally; the API treats CbColor as straight sRGB and
  * premultiplies at blend time. Row 0 is the top row; stride is in bytes.
+ *
+ * CbPath, CbFlatPath, CbImage and CbCanvas are classes with their behaviour
+ * inline; the public cb_canvas_* / cb_path_* / cb_image_* functions are
+ * thin compatibility wrappers delegating to the methods.
  */
 #ifndef CB_RASTER_HP
 #define CB_RASTER_HP
 
 #include <stddef.h>
 #include <stdint.h>
+#include <math.h>
 #include "cb_base.hp"
-
-typedef struct CbCanvas {
-    uint8_t *pixels; /* RGBA8, width * 4 bytes per row (stride == width * 4) */
-    uint32_t width;
-    uint32_t height;
-    uint32_t stride;
-    int owns;
-} CbCanvas;
 
 typedef enum CbBlendMode {
     CB_BLEND_NORMAL = 0,
@@ -52,16 +49,1322 @@ typedef enum CbPathVerb {
     CB_PATH_CLOSE = 4
 } CbPathVerb;
 
+/* C ABI shim (shims/cb_image_shim.c). */
+int cb_shim_image_decode(const unsigned char *data, size_t len, unsigned char **out_pixels,
+                         uint32_t *out_w, uint32_t *out_h, const char **err);
+void cb_shim_image_free(void *p);
+int cb_shim_encode_png(const unsigned char *rgba, int w, int h, int stride,
+                       unsigned char **out_data, size_t *out_len);
+int cb_shim_encode_jpeg(const unsigned char *rgb, int w, int h, int quality,
+                        unsigned char **out_data, size_t *out_len);
+void cb_shim_buffer_free(void *p);
+
+/* ---- small numeric helpers shared by the raster classes ---- */
+
+static float cb_rs_clamp01(float v) {
+    if (v < 0.0f) return 0.0f;
+    if (v > 1.0f) return 1.0f;
+    return v;
+}
+
+static uint8_t cb_rs_to_u8(float v) {
+    int i;
+    v = cb_rs_clamp01(v);
+    i = (int)(v * 255.0f + 0.5f);
+    if (i < 0) i = 0;
+    if (i > 255) i = 255;
+    return (uint8_t)i;
+}
+
+static uint8_t cb_rs_filter_u8(float v) {
+    int i;
+    if (v <= 0.0f) return 0;
+    if (v >= 1.0f) return 255;
+    i = (int)(v * 255.0f + 0.5f);
+    if (i < 0) i = 0;
+    if (i > 255) i = 255;
+    return (uint8_t)i;
+}
+
+static float cb_rs_blend_channel(CbBlendMode mode, float cs, float cd) {
+    cs = cb_rs_clamp01(cs);
+    cd = cb_rs_clamp01(cd);
+    switch (mode) {
+        case CB_BLEND_MULTIPLY:
+            return cs * cd;
+        case CB_BLEND_SCREEN:
+            return cs + cd - cs * cd;
+        case CB_BLEND_OVERLAY:
+            return cd <= 0.5f ? 2.0f * cs * cd : 1.0f - 2.0f * (1.0f - cs) * (1.0f - cd);
+        case CB_BLEND_DARKEN:
+            return cs < cd ? cs : cd;
+        case CB_BLEND_LIGHTEN:
+            return cs > cd ? cs : cd;
+        case CB_BLEND_NORMAL:
+        default:
+            return cs;
+    }
+}
+
+static int cb_rs_sample_axis(float u, uint32_t size, uint32_t *i0, uint32_t *i1, float *frac) {
+    float maxi;
+    if (size == 0u) return -1;
+    maxi = (float)(size - 1u);
+    if (u <= 0.0f) {
+        *i0 = 0u;
+        *i1 = 0u;
+        *frac = 0.0f;
+        return 0;
+    }
+    if (u >= maxi) {
+        *i0 = size - 1u;
+        *i1 = size - 1u;
+        *frac = 0.0f;
+        return 0;
+    }
+    {
+        uint32_t a = (uint32_t)floorf(u);
+        uint32_t b = a + 1u;
+        if (a >= size) a = size - 1u;
+        if (b >= size) b = size - 1u;
+        *i0 = a;
+        *i1 = b;
+        *frac = u - (float)a;
+        return 0;
+    }
+}
+
+/* ---- path ---- */
+
 /* Path commands: each verb consumes 1 (move/line), 2 (quad) or 3 (cubic)
  * points from `points`; close consumes none. Verbs are stored in order. */
-typedef struct CbPath {
+class CbPath {
     uint8_t *verbs;
     uint32_t verb_count;
     uint32_t verb_capacity;
     CbPoint *points;
     uint32_t point_count;
     uint32_t point_capacity;
-} CbPath;
+
+    void init() {
+        if (!self) return;
+        memset(self, 0, sizeof(*self));
+    }
+
+    void drop() {
+        if (!self) return;
+        if (self->verbs) cb_free_mem(self->verbs);
+        if (self->points) cb_free_mem(self->points);
+        memset(self, 0, sizeof(*self));
+    }
+
+    void clear() {
+        if (!self) return;
+        self->verb_count = 0;
+        self->point_count = 0;
+    }
+
+    int reserve_verbs(uint32_t extra) {
+        uint32_t need, cap;
+        uint8_t *grown;
+        if (!self) return -1;
+        need = self->verb_count + extra;
+        if (need <= self->verb_capacity) return 0;
+        cap = self->verb_capacity ? self->verb_capacity : 16u;
+        while (cap < need) cap *= 2u;
+        grown = (uint8_t *)cb_realloc_mem(self->verbs, (size_t)cap);
+        if (!grown) return -1;
+        self->verbs = grown;
+        self->verb_capacity = cap;
+        return 0;
+    }
+
+    int reserve_points(uint32_t extra) {
+        uint32_t need, cap;
+        CbPoint *grown;
+        if (!self) return -1;
+        need = self->point_count + extra;
+        if (need <= self->point_capacity) return 0;
+        cap = self->point_capacity ? self->point_capacity : 16u;
+        while (cap < need) cap *= 2u;
+        grown = (CbPoint *)cb_realloc_mem(self->points, (size_t)cap * sizeof(CbPoint));
+        if (!grown) return -1;
+        self->points = grown;
+        self->point_capacity = cap;
+        return 0;
+    }
+
+    int push_verb(uint8_t verb) {
+        if (!self) return -1;
+        if (self->reserve_verbs(1u) != 0) return -1;
+        self->verbs[self->verb_count++] = verb;
+        return 0;
+    }
+
+    int push_point(float x, float y) {
+        CbPoint *p;
+        if (!self) return -1;
+        if (self->reserve_points(1u) != 0) return -1;
+        p = &self->points[self->point_count++];
+        p->x = x;
+        p->y = y;
+        return 0;
+    }
+
+    int move_to(float x, float y) {
+        if (!self) return -1;
+        if (self->push_verb(CB_PATH_MOVE) != 0) return -1;
+        return self->push_point(x, y);
+    }
+
+    int line_to(float x, float y) {
+        if (!self) return -1;
+        if (self->push_verb(CB_PATH_LINE) != 0) return -1;
+        return self->push_point(x, y);
+    }
+
+    int quad_to(float cx, float cy, float x, float y) {
+        if (!self) return -1;
+        if (self->push_verb(CB_PATH_QUAD) != 0) return -1;
+        if (self->push_point(cx, cy) != 0) return -1;
+        return self->push_point(x, y);
+    }
+
+    int cubic_to(float c1x, float c1y, float c2x, float c2y, float x, float y) {
+        if (!self) return -1;
+        if (self->push_verb(CB_PATH_CUBIC) != 0) return -1;
+        if (self->push_point(c1x, c1y) != 0) return -1;
+        if (self->push_point(c2x, c2y) != 0) return -1;
+        return self->push_point(x, y);
+    }
+
+    int close() {
+        if (!self) return -1;
+        return self->push_verb(CB_PATH_CLOSE);
+    }
+
+    int rect(const CbRect *rect) {
+        float x0, y0, x1, y1;
+        if (!self || !rect) return -1;
+        x0 = rect->x;
+        y0 = rect->y;
+        x1 = rect->x + rect->w;
+        y1 = rect->y + rect->h;
+        if (x1 < x0) { float t = x0; x0 = x1; x1 = t; }
+        if (y1 < y0) { float t = y0; y0 = y1; y1 = t; }
+        if (x1 <= x0 || y1 <= y0) return 0;
+        if (self->move_to(x0, y0) != 0) return -1;
+        if (self->line_to(x1, y0) != 0) return -1;
+        if (self->line_to(x1, y1) != 0) return -1;
+        if (self->line_to(x0, y1) != 0) return -1;
+        return self->close();
+    }
+
+    int round_rect(const CbRect *rect, float radius) {
+        float x0, y0, x1, y1, r, mx, my, k;
+        if (!self || !rect) return -1;
+        x0 = rect->x;
+        y0 = rect->y;
+        x1 = rect->x + rect->w;
+        y1 = rect->y + rect->h;
+        if (x1 < x0) { float t = x0; x0 = x1; x1 = t; }
+        if (y1 < y0) { float t = y0; y0 = y1; y1 = t; }
+        mx = (x1 - x0) * 0.5f;
+        my = (y1 - y0) * 0.5f;
+        if (mx <= 0.0f || my <= 0.0f) return 0;
+        if (radius <= 0.0f) return self->rect(rect);
+        r = radius;
+        if (r > mx) r = mx;
+        if (r > my) r = my;
+        k = r * 0.5522847498f; /* cubic circle constant */
+        if (self->move_to(x0 + r, y0) != 0) return -1;
+        if (self->line_to(x1 - r, y0) != 0) return -1;
+        if (self->cubic_to(x1 - r + k, y0, x1, y0 + r - k, x1, y0 + r) != 0) return -1;
+        if (self->line_to(x1, y1 - r) != 0) return -1;
+        if (self->cubic_to(x1, y1 - r + k, x1 - r + k, y1, x1 - r, y1) != 0) return -1;
+        if (self->line_to(x0 + r, y1) != 0) return -1;
+        if (self->cubic_to(x0 + r - k, y1, x0, y1 - r + k, x0, y1 - r) != 0) return -1;
+        if (self->line_to(x0, y0 + r) != 0) return -1;
+        if (self->cubic_to(x0, y0 + r - k, x0 + r - k, y0, x0 + r, y0) != 0) return -1;
+        return self->close();
+    }
+
+    /* Elliptical arc as cubic segments. Positive sweep is clockwise in device
+     * coordinates (y down), matching the upstream raster contract. */
+    int arc(float cx, float cy, float rx, float ry, float start_angle, float sweep) {
+        const float pi = 3.14159265358979323846f;
+        int segments, i;
+        float step, px, py;
+        if (!self) return -1;
+        if (sweep == 0.0f || rx == 0.0f || ry == 0.0f) return 0;
+        if (fabsf(sweep) > 2.0f * pi * 4.0f) sweep = (sweep < 0.0f ? -1.0f : 1.0f) * 2.0f * pi * 4.0f;
+        segments = (int)ceilf(fabsf(sweep) / (pi * 0.5f));
+        if (segments < 1) segments = 1;
+        step = sweep / (float)segments;
+        px = cx + rx * cosf(start_angle);
+        py = cy + ry * sinf(start_angle);
+        if (self->verb_count == 0 || self->verbs[self->verb_count - 1] == CB_PATH_CLOSE) {
+            if (self->move_to(px, py) != 0) return -1;
+        } else if (self->line_to(px, py) != 0) {
+            return -1;
+        }
+        for (i = 0; i < segments; i++) {
+            float a0 = start_angle + step * (float)i;
+            float a1 = a0 + step;
+            float k = 4.0f / 3.0f * tanf(step * 0.25f);
+            float x0 = cx + rx * cosf(a0);
+            float y0 = cy + ry * sinf(a0);
+            float x1 = cx + rx * cosf(a1);
+            float y1 = cy + ry * sinf(a1);
+            float d0x = -rx * sinf(a0) * k;
+            float d0y = ry * cosf(a0) * k;
+            float d1x = -rx * sinf(a1) * k;
+            float d1y = ry * cosf(a1) * k;
+            if (self->cubic_to(x0 + d0x, y0 + d0y, x1 - d1x, y1 - d1y, x1, y1) != 0) return -1;
+        }
+        return 0;
+    }
+};
+
+/* Flattened path: straight-line contours with their closure flags. */
+class CbFlatPath {
+    float *xs;
+    float *ys;
+    uint32_t count;
+    uint32_t capacity;
+    uint32_t *contour_start;
+    uint32_t *contour_count;
+    uint8_t *contour_closed;
+    uint32_t contours;
+    uint32_t contour_capacity;
+
+    void drop() {
+        if (!self) return;
+        if (self->xs) cb_free_mem(self->xs);
+        if (self->ys) cb_free_mem(self->ys);
+        if (self->contour_start) cb_free_mem(self->contour_start);
+        if (self->contour_count) cb_free_mem(self->contour_count);
+        if (self->contour_closed) cb_free_mem(self->contour_closed);
+        memset(self, 0, sizeof(*self));
+    }
+
+    int append_point(float x, float y) {
+        if (self->count + 1u > self->capacity) {
+            uint32_t cap = self->capacity ? self->capacity * 2u : 32u;
+            float *nx = (float *)cb_realloc_mem(self->xs, (size_t)cap * sizeof(float));
+            float *ny = (float *)cb_realloc_mem(self->ys, (size_t)cap * sizeof(float));
+            if (!nx || !ny) {
+                if (nx) self->xs = nx;
+                if (ny) self->ys = ny;
+                return -1;
+            }
+            self->xs = nx;
+            self->ys = ny;
+            self->capacity = cap;
+        }
+        self->xs[self->count] = x;
+        self->ys[self->count] = y;
+        self->count++;
+        return 0;
+    }
+
+    int start_contour(float x, float y) {
+        if (self->contours + 1u > self->contour_capacity) {
+            uint32_t cap = self->contour_capacity ? self->contour_capacity * 2u : 8u;
+            uint32_t *ns = (uint32_t *)cb_realloc_mem(self->contour_start, (size_t)cap * sizeof(uint32_t));
+            uint32_t *nc = (uint32_t *)cb_realloc_mem(self->contour_count, (size_t)cap * sizeof(uint32_t));
+            uint8_t *ncl = (uint8_t *)cb_realloc_mem(self->contour_closed, (size_t)cap);
+            if (!ns || !nc || !ncl) {
+                if (ns) self->contour_start = ns;
+                if (nc) self->contour_count = nc;
+                if (ncl) self->contour_closed = ncl;
+                return -1;
+            }
+            self->contour_start = ns;
+            self->contour_count = nc;
+            self->contour_closed = ncl;
+            self->contour_capacity = cap;
+        }
+        self->contour_start[self->contours] = self->count;
+        self->contour_count[self->contours] = 1u;
+        self->contour_closed[self->contours] = 0;
+        self->contours++;
+        return self->append_point(x, y);
+    }
+
+    int add_point(float x, float y) {
+        if (self->contours == 0) return self->start_contour(x, y);
+        self->contour_count[self->contours - 1u]++;
+        return self->append_point(x, y);
+    }
+
+    void quad_rec(float x0, float y0, float cx, float cy, float x1, float y1, float tol, int depth) {
+        float mx = 0.5f * (x0 + x1);
+        float my = 0.5f * (y0 + y1);
+        float dx = cx - mx;
+        float dy = cy - my;
+        if (depth >= 12 || (dx * dx + dy * dy) <= tol * tol) {
+            self->add_point(x1, y1);
+            return;
+        }
+        {
+            float c0x = 0.5f * (x0 + cx);
+            float c0y = 0.5f * (y0 + cy);
+            float c1x = 0.5f * (cx + x1);
+            float c1y = 0.5f * (cy + y1);
+            float mdx = 0.5f * (c0x + c1x);
+            float mdy = 0.5f * (c0y + c1y);
+            self->quad_rec(x0, y0, c0x, c0y, mdx, mdy, tol, depth + 1);
+            self->quad_rec(mdx, mdy, c1x, c1y, x1, y1, tol, depth + 1);
+        }
+    }
+
+    void cubic_rec(float x0, float y0, float c1x, float c1y, float c2x, float c2y, float x1,
+                   float y1, float tol, int depth) {
+        float dx = x1 - x0;
+        float dy = y1 - y0;
+        float len2 = dx * dx + dy * dy;
+        float d1, d2, flatness = 0.0f;
+        if (len2 > 1e-9f) {
+            d1 = fabsf((c1x - x1) * dy - (c1y - y1) * dx);
+            d2 = fabsf((c2x - x1) * dy - (c2y - y1) * dx);
+            flatness = (d1 > d2 ? d1 : d2) / sqrtf(len2);
+        } else {
+            float ax = c1x - x0, ay = c1y - y0;
+            float bx = c2x - x0, by = c2y - y0;
+            d1 = sqrtf(ax * ax + ay * ay);
+            d2 = sqrtf(bx * bx + by * by);
+            flatness = d1 > d2 ? d1 : d2;
+        }
+        if (depth >= 14 || flatness <= tol) {
+            self->add_point(x1, y1);
+            return;
+        }
+        {
+            float abx = 0.5f * (x0 + c1x), aby = 0.5f * (y0 + c1y);
+            float bcx = 0.5f * (c1x + c2x), bcy = 0.5f * (c1y + c2y);
+            float cdx = 0.5f * (c2x + x1), cdy = 0.5f * (c2y + y1);
+            float abcx = 0.5f * (abx + bcx), abcy = 0.5f * (aby + bcy);
+            float bcdx = 0.5f * (bcx + cdx), bcdy = 0.5f * (bcy + cdy);
+            float mx = 0.5f * (abcx + bcdx), my = 0.5f * (abcy + bcdy);
+            self->cubic_rec(x0, y0, abx, aby, abcx, abcy, mx, my, tol, depth + 1);
+            self->cubic_rec(mx, my, bcdx, bcdy, cdx, cdy, x1, y1, tol, depth + 1);
+        }
+    }
+
+    int flatten(const CbPath *path, float tolerance) {
+        uint32_t vi, pi;
+        float cx = 0.0f, cy = 0.0f;
+        float sx = 0.0f, sy = 0.0f;
+        int have_current = 0;
+        int in_contour = 0;
+        if (!self) return -1;
+        memset(self, 0, sizeof(*self));
+        if (!path) return 0;
+        if (tolerance <= 0.0f) tolerance = 0.25f;
+        pi = 0;
+        for (vi = 0; vi < path->verb_count; vi++) {
+            uint8_t verb = path->verbs[vi];
+            if (verb == CB_PATH_MOVE) {
+                if (pi >= path->point_count) break;
+                cx = path->points[pi].x;
+                cy = path->points[pi].y;
+                pi++;
+                sx = cx;
+                sy = cy;
+                have_current = 1;
+                in_contour = 1;
+                if (self->start_contour(cx, cy) != 0) return -1;
+            } else if (verb == CB_PATH_LINE) {
+                float x, y;
+                if (pi >= path->point_count) break;
+                x = path->points[pi].x;
+                y = path->points[pi].y;
+                pi++;
+                if (!in_contour) {
+                    if (self->start_contour(have_current ? cx : 0.0f, have_current ? cy : 0.0f) != 0) return -1;
+                    in_contour = 1;
+                }
+                if (self->add_point(x, y) != 0) return -1;
+                cx = x;
+                cy = y;
+                have_current = 1;
+            } else if (verb == CB_PATH_QUAD) {
+                float qx, qy, x, y;
+                if (pi + 1u >= path->point_count) break;
+                qx = path->points[pi].x;
+                qy = path->points[pi].y;
+                x = path->points[pi + 1u].x;
+                y = path->points[pi + 1u].y;
+                pi += 2u;
+                if (!in_contour) {
+                    if (self->start_contour(have_current ? cx : 0.0f, have_current ? cy : 0.0f) != 0) return -1;
+                    in_contour = 1;
+                }
+                self->quad_rec(cx, cy, qx, qy, x, y, tolerance, 0);
+                cx = x;
+                cy = y;
+                have_current = 1;
+            } else if (verb == CB_PATH_CUBIC) {
+                float c1x, c1y, c2x, c2y, x, y;
+                if (pi + 2u >= path->point_count) break;
+                c1x = path->points[pi].x;
+                c1y = path->points[pi].y;
+                c2x = path->points[pi + 1u].x;
+                c2y = path->points[pi + 1u].y;
+                x = path->points[pi + 2u].x;
+                y = path->points[pi + 2u].y;
+                pi += 3u;
+                if (!in_contour) {
+                    if (self->start_contour(have_current ? cx : 0.0f, have_current ? cy : 0.0f) != 0) return -1;
+                    in_contour = 1;
+                }
+                self->cubic_rec(cx, cy, c1x, c1y, c2x, c2y, x, y, tolerance, 0);
+                cx = x;
+                cy = y;
+                have_current = 1;
+            } else if (verb == CB_PATH_CLOSE) {
+                if (in_contour) {
+                    uint32_t ci = self->contours - 1u;
+                    uint32_t st = self->contour_start[ci];
+                    uint32_t cnt = self->contour_count[ci];
+                    if (cnt >= 2u) {
+                        float lx = self->xs[self->count - 1u];
+                        float ly = self->ys[self->count - 1u];
+                        float fx = self->xs[st];
+                        float fy = self->ys[st];
+                        if (lx != fx || ly != fy) {
+                            if (self->add_point(fx, fy) != 0) return -1;
+                        }
+                        cx = fx;
+                        cy = fy;
+                    }
+                    self->contour_closed[ci] = 1;
+                    in_contour = 0;
+                }
+            }
+        }
+        (void)sx;
+        (void)sy;
+        return 0;
+    }
+};
+
+/* ---- image ---- */
+
+class CbImage {
+    uint8_t *pixels; /* RGBA8, width * 4 bytes per row */
+    uint32_t width;
+    uint32_t height;
+    int owns;
+
+    /* Releases owned pixels and zeroes the record (destructor-equivalent). */
+    void drop() {
+        if (!self) return;
+        if (self->owns && self->pixels) cb_free_mem(self->pixels);
+        memset(self, 0, sizeof(*self));
+    }
+
+    int decode(const unsigned char *data, size_t len, const char **err) {
+        CPLUS_NULLABLE unsigned char *px = NULL;
+        uint32_t w = 0u, h = 0u;
+        if (!self) return -1;
+        memset(self, 0, sizeof(*self));
+        if (cb_shim_image_decode(data, len, &px, &w, &h, err) != 0) return -1;
+        if (!px) {
+            if (err) *err = "decoder returned an empty image";
+            return -1;
+        }
+        if (w == 0u || h == 0u) {
+            cb_shim_image_free(px);
+            if (err) *err = "decoder returned an empty image";
+            return -1;
+        }
+        {
+            size_t bytes = (size_t)w * (size_t)h * 4u;
+            unsigned char *copy;
+            if ((uint64_t)w * (uint64_t)h * 4u > (uint64_t)SIZE_MAX) {
+                cb_shim_image_free(px);
+                if (err) *err = "decoded image is too large";
+                return -1;
+            }
+            copy = (unsigned char *)cb_alloc(bytes);
+            if (!copy) {
+                cb_shim_image_free(px);
+                if (err) *err = "out of memory decoding image";
+                return -1;
+            }
+            memcpy(copy, px, bytes);
+            cb_shim_image_free(px);
+            self->pixels = copy;
+        }
+        self->width = w;
+        self->height = h;
+        self->owns = 1;
+        return 0;
+    }
+
+    int resize(uint32_t width, uint32_t height, CbImage *dst) {
+        uint8_t *out;
+        uint32_t x, y;
+        if (!self || !self->pixels || !dst || self->width == 0u || self->height == 0u) return -1;
+        if (width == 0u || height == 0u || width > (1u << 20) || height > (1u << 20)) return -1;
+        out = (uint8_t *)cb_alloc((size_t)width * (size_t)height * 4u);
+        if (!out) return -1;
+        for (y = 0; y < height; y++) {
+            float v = ((float)y + 0.5f) * (float)self->height / (float)height - 0.5f;
+            uint32_t y0 = 0, y1 = 0;
+            float fy = 0.0f;
+            cb_rs_sample_axis(v, self->height, &y0, &y1, &fy);
+            for (x = 0; x < width; x++) {
+                float u = ((float)x + 0.5f) * (float)self->width / (float)width - 0.5f;
+                uint32_t x0 = 0, x1 = 0;
+                float fx = 0.0f;
+                const uint8_t *p00, *p10, *p01, *p11;
+                float w00, w10, w01, w11;
+                float ar, ag, ab, aa;
+                uint8_t *o;
+                cb_rs_sample_axis(u, self->width, &x0, &x1, &fx);
+                p00 = self->pixels + ((size_t)y0 * self->width + x0) * 4u;
+                p10 = self->pixels + ((size_t)y0 * self->width + x1) * 4u;
+                p01 = self->pixels + ((size_t)y1 * self->width + x0) * 4u;
+                p11 = self->pixels + ((size_t)y1 * self->width + x1) * 4u;
+                w00 = (1.0f - fx) * (1.0f - fy);
+                w10 = fx * (1.0f - fy);
+                w01 = (1.0f - fx) * fy;
+                w11 = fx * fy;
+                {
+                    float a00 = (float)p00[3] / 255.0f;
+                    float a10 = (float)p10[3] / 255.0f;
+                    float a01 = (float)p01[3] / 255.0f;
+                    float a11 = (float)p11[3] / 255.0f;
+                    aa = w00 * a00 + w10 * a10 + w01 * a01 + w11 * a11;
+                    ar = w00 * ((float)p00[0] / 255.0f) * a00 + w10 * ((float)p10[0] / 255.0f) * a10 +
+                         w01 * ((float)p01[0] / 255.0f) * a01 + w11 * ((float)p11[0] / 255.0f) * a11;
+                    ag = w00 * ((float)p00[1] / 255.0f) * a00 + w10 * ((float)p10[1] / 255.0f) * a10 +
+                         w01 * ((float)p01[1] / 255.0f) * a01 + w11 * ((float)p11[1] / 255.0f) * a11;
+                    ab = w00 * ((float)p00[2] / 255.0f) * a00 + w10 * ((float)p10[2] / 255.0f) * a10 +
+                         w01 * ((float)p01[2] / 255.0f) * a01 + w11 * ((float)p11[2] / 255.0f) * a11;
+                }
+                o = out + ((size_t)y * width + x) * 4u;
+                if (aa > 1e-6f) {
+                    float r = ar / aa, g = ag / aa, b = ab / aa;
+                    int iv;
+                    iv = (int)(r * 255.0f + 0.5f); if (iv < 0) iv = 0; if (iv > 255) iv = 255; o[0] = (uint8_t)iv;
+                    iv = (int)(g * 255.0f + 0.5f); if (iv < 0) iv = 0; if (iv > 255) iv = 255; o[1] = (uint8_t)iv;
+                    iv = (int)(b * 255.0f + 0.5f); if (iv < 0) iv = 0; if (iv > 255) iv = 255; o[2] = (uint8_t)iv;
+                } else {
+                    o[0] = 0;
+                    o[1] = 0;
+                    o[2] = 0;
+                }
+                {
+                    int ia = (int)(aa * 255.0f + 0.5f);
+                    if (ia < 0) ia = 0;
+                    if (ia > 255) ia = 255;
+                    o[3] = (uint8_t)ia;
+                }
+            }
+        }
+        dst->pixels = out;
+        dst->width = width;
+        dst->height = height;
+        dst->owns = 1;
+        return 0;
+    }
+};
+
+typedef struct CbStrokeStyle {
+    float width;
+    CbColor color;
+    CbLineCap cap;
+    CbLineJoin join;
+    float miter_limit;
+    float dash[8];
+    uint32_t dash_count;
+} CbStrokeStyle;
+
+/* Fill edge/crossing records used by the scanline filler. */
+typedef struct CbFillEdge {
+    float x0;
+    float y0;
+    float x1;
+    float y1;
+    int dir;
+} CbFillEdge;
+
+typedef struct CbCross {
+    float x;
+    int dir;
+} CbCross;
+
+/* Implemented in cb_raster_fill.cp / cb_raster_stroke.cp. */
+int cb_cross_cmp(const void *pa, const void *pb);
+void cb_add_span(float *cov, int xlo, int xhi, float xa, float xb, float weight);
+float cb_pixel_clip_coverage(const CbRect *clip, int x, int y);
+int cb_stroke_outline(const CbPath *path, const CbStrokeStyle *style, CbPath *outline);
+
+/* ---- canvas ---- */
+
+class CbCanvas {
+    uint8_t *pixels; /* RGBA8, width * 4 bytes per row (stride == width * 4) */
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride;
+    int owns;
+
+    int init(uint32_t width, uint32_t height) {
+        size_t bytes;
+        if (!self) return -1;
+        memset(self, 0, sizeof(*self));
+        if (width == 0u || height == 0u) return -1;
+        if (width > (uint32_t)(1u << 20) || height > (uint32_t)(1u << 20)) return -1;
+        bytes = (size_t)width * (size_t)height * 4u;
+        self->pixels = (uint8_t *)cb_alloc0(bytes, 1u);
+        if (!self->pixels) return -1;
+        self->width = width;
+        self->height = height;
+        self->stride = width * 4u;
+        self->owns = 1;
+        return 0;
+    }
+
+    void drop() {
+        if (!self) return;
+        if (self->owns && self->pixels) cb_free_mem(self->pixels);
+        memset(self, 0, sizeof(*self));
+    }
+
+    void clear(CbColor color) {
+        uint8_t r, g, b, a;
+        size_t i, n;
+        if (!self || !self->pixels) return;
+        r = cb_rs_to_u8(color.r);
+        g = cb_rs_to_u8(color.g);
+        b = cb_rs_to_u8(color.b);
+        a = cb_rs_to_u8(color.a);
+        n = (size_t)self->stride * (size_t)self->height;
+        if (r == g && g == b && b == a && r == 0u) {
+            memset(self->pixels, 0, n);
+            return;
+        }
+        for (i = 0; i + 3u < n; i += 4u) {
+            self->pixels[i] = r;
+            self->pixels[i + 1u] = g;
+            self->pixels[i + 2u] = b;
+            self->pixels[i + 3u] = a;
+        }
+    }
+
+    CbColor get(int x, int y) {
+        CbColor c;
+        const uint8_t *px;
+        if (!self || !self->pixels || x < 0 || y < 0 ||
+            (uint32_t)x >= self->width || (uint32_t)y >= self->height) {
+            c.r = 0.0f;
+            c.g = 0.0f;
+            c.b = 0.0f;
+            c.a = 0.0f;
+            return c;
+        }
+        px = self->pixels + (size_t)y * self->stride + (size_t)x * 4u;
+        c.r = (float)px[0] / 255.0f;
+        c.g = (float)px[1] / 255.0f;
+        c.b = (float)px[2] / 255.0f;
+        c.a = (float)px[3] / 255.0f;
+        return c;
+    }
+
+    void set(int x, int y, CbColor color) {
+        uint8_t *px;
+        if (!self || !self->pixels || x < 0 || y < 0 ||
+            (uint32_t)x >= self->width || (uint32_t)y >= self->height) return;
+        px = self->pixels + (size_t)y * self->stride + (size_t)x * 4u;
+        px[0] = cb_rs_to_u8(color.r);
+        px[1] = cb_rs_to_u8(color.g);
+        px[2] = cb_rs_to_u8(color.b);
+        px[3] = cb_rs_to_u8(color.a);
+    }
+
+    /* Alpha-composite one straight sRGB sample at (x, y) with coverage 0..1. */
+    void blend_pixel(int x, int y, float r, float g, float b, float a, float coverage,
+                     CbBlendMode mode) {
+        uint8_t *px;
+        float sa, da, ao;
+        float sr, sg, sb, dr, dg, db;
+        float br, bg, bb, or_, og, ob;
+        if (!self || !self->pixels || x < 0 || y < 0 ||
+            (uint32_t)x >= self->width || (uint32_t)y >= self->height) return;
+        if (coverage <= 0.0f) return;
+        sa = cb_rs_clamp01(a) * cb_rs_clamp01(coverage);
+        if (sa <= 0.0f) return;
+        px = self->pixels + (size_t)y * self->stride + (size_t)x * 4u;
+        da = (float)px[3] / 255.0f;
+        dr = (float)px[0] / 255.0f;
+        dg = (float)px[1] / 255.0f;
+        db = (float)px[2] / 255.0f;
+        sr = cb_rs_clamp01(r);
+        sg = cb_rs_clamp01(g);
+        sb = cb_rs_clamp01(b);
+        ao = sa + da - sa * da;
+        if (ao <= 0.0f) {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+            px[3] = 0;
+            return;
+        }
+        br = cb_rs_blend_channel(mode, sr, dr);
+        bg = cb_rs_blend_channel(mode, sg, dg);
+        bb = cb_rs_blend_channel(mode, sb, db);
+        or_ = ((1.0f - da) * sa * sr + (1.0f - sa) * da * dr + sa * da * br) / ao;
+        og = ((1.0f - da) * sa * sg + (1.0f - sa) * da * dg + sa * da * bg) / ao;
+        ob = ((1.0f - da) * sa * sb + (1.0f - sa) * da * db + sa * da * bb) / ao;
+        px[0] = cb_rs_to_u8(or_);
+        px[1] = cb_rs_to_u8(og);
+        px[2] = cb_rs_to_u8(ob);
+        px[3] = cb_rs_to_u8(ao);
+    }
+
+    /* Integer pixel bounds of `clip` (or the canvas) clipped to the canvas. */
+    int clip_bounds(const CbRect *clip, int *x0, int *y0, int *x1, int *y1) {
+        int cx0 = 0, cy0 = 0, cx1 = (int)self->width, cy1 = (int)self->height;
+        if (!self) return 0;
+        if (clip) {
+            int fx0 = (int)floorf(clip->x);
+            int fy0 = (int)floorf(clip->y);
+            int fx1 = (int)ceilf(clip->x + clip->w);
+            int fy1 = (int)ceilf(clip->y + clip->h);
+            if (fx0 > cx0) cx0 = fx0;
+            if (fy0 > cy0) cy0 = fy0;
+            if (fx1 < cx1) cx1 = fx1;
+            if (fy1 < cy1) cy1 = fy1;
+        }
+        *x0 = cx0;
+        *y0 = cy0;
+        *x1 = cx1;
+        *y1 = cy1;
+        return (cx1 > cx0 && cy1 > cy0) ? 1 : 0;
+    }
+
+    void region(const CbRect *rect, int *x0, int *y0, int *x1, int *y1) {
+        int rx0 = 0, ry0 = 0, rx1 = (int)self->width, ry1 = (int)self->height;
+        if (rect) {
+            rx0 = (int)floorf(rect->x);
+            ry0 = (int)floorf(rect->y);
+            rx1 = (int)ceilf(rect->x + rect->w);
+            ry1 = (int)ceilf(rect->y + rect->h);
+        }
+        if (rx0 < 0) rx0 = 0;
+        if (ry0 < 0) ry0 = 0;
+        if (rx1 > (int)self->width) rx1 = (int)self->width;
+        if (ry1 > (int)self->height) ry1 = (int)self->height;
+        if (rx1 < rx0) rx1 = rx0;
+        if (ry1 < ry0) ry1 = ry0;
+        *x0 = rx0;
+        *y0 = ry0;
+        *x1 = rx1;
+        *y1 = ry1;
+    }
+
+    void fill_rect(const CbRect *rect, CbColor color, CbBlendMode mode) {
+        float x0, y0, x1, y1;
+        int ix0, iy0, ix1, iy1, x, y;
+        if (!self || !self->pixels || !rect) return;
+        if (rect->w <= 0.0f || rect->h <= 0.0f) return;
+        x0 = rect->x < 0.0f ? 0.0f : rect->x;
+        y0 = rect->y < 0.0f ? 0.0f : rect->y;
+        x1 = rect->x + rect->w;
+        y1 = rect->y + rect->h;
+        if (x0 > (float)self->width) x0 = (float)self->width;
+        if (y0 > (float)self->height) y0 = (float)self->height;
+        if (x1 > (float)self->width) x1 = (float)self->width;
+        if (y1 > (float)self->height) y1 = (float)self->height;
+        if (x1 <= x0 || y1 <= y0) return;
+        ix0 = (int)x0;
+        iy0 = (int)y0;
+        ix1 = (int)x1;
+        iy1 = (int)y1;
+        /* Integer-aligned fast path. */
+        if ((float)ix0 == x0 && (float)iy0 == y0 && (float)ix1 == x1 && (float)iy1 == y1) {
+            for (y = iy0; y < iy1; y++) {
+                for (x = ix0; x < ix1; x++) {
+                    self->blend_pixel(x, y, color.r, color.g, color.b, color.a, 1.0f, mode);
+                }
+            }
+            return;
+        }
+        /* Fractional edges: analytic per-pixel coverage. */
+        for (y = iy0; y <= iy1 && y < (int)self->height; y++) {
+            float cy0 = (float)y > y0 ? (float)y : y0;
+            float cy1 = (float)(y + 1) < y1 ? (float)(y + 1) : y1;
+            if (cy1 <= cy0) continue;
+            for (x = ix0; x <= ix1 && x < (int)self->width; x++) {
+                float cx0 = (float)x > x0 ? (float)x : x0;
+                float cx1 = (float)(x + 1) < x1 ? (float)(x + 1) : x1;
+                float cov;
+                if (cx1 <= cx0) continue;
+                cov = (cx1 - cx0) * (cy1 - cy0);
+                if (cov > 0.0f) {
+                    self->blend_pixel(x, y, color.r, color.g, color.b, color.a, cov, mode);
+                }
+            }
+        }
+    }
+
+    void fill_round_rect(const CbRect *rect, const float radius[4], CbColor color,
+                         CbBlendMode mode) {
+        CbPath path;
+        CbPath *p = &path;
+        float x0, y0, x1, y1, w, h;
+        float rtl, rtr, rbr, rbl, k = 0.5522847498f;
+        float scale = 1.0f;
+        if (!self || !rect) return;
+        if (rect->w <= 0.0f || rect->h <= 0.0f) return;
+        if (!radius) {
+            self->fill_rect(rect, color, mode);
+            return;
+        }
+        x0 = rect->x;
+        y0 = rect->y;
+        x1 = rect->x + rect->w;
+        y1 = rect->y + rect->h;
+        w = x1 - x0;
+        h = y1 - y0;
+        rtl = radius[0] > 0.0f ? radius[0] : 0.0f;
+        rtr = radius[1] > 0.0f ? radius[1] : 0.0f;
+        rbr = radius[2] > 0.0f ? radius[2] : 0.0f;
+        rbl = radius[3] > 0.0f ? radius[3] : 0.0f;
+        if (rtl == 0.0f && rtr == 0.0f && rbr == 0.0f && rbl == 0.0f) {
+            self->fill_rect(rect, color, mode);
+            return;
+        }
+        if (rtl + rtr > w && rtl + rtr > 0.0f) {
+            float s = w / (rtl + rtr);
+            if (s < scale) scale = s;
+        }
+        if (rbl + rbr > w && rbl + rbr > 0.0f) {
+            float s = w / (rbl + rbr);
+            if (s < scale) scale = s;
+        }
+        if (rtl + rbl > h && rtl + rbl > 0.0f) {
+            float s = h / (rtl + rbl);
+            if (s < scale) scale = s;
+        }
+        if (rtr + rbr > h && rtr + rbr > 0.0f) {
+            float s = h / (rtr + rbr);
+            if (s < scale) scale = s;
+        }
+        if (scale < 1.0f) {
+            rtl *= scale;
+            rtr *= scale;
+            rbr *= scale;
+            rbl *= scale;
+        }
+        p->init();
+        p->move_to(x0 + rtl, y0);
+        p->line_to(x1 - rtr, y0);
+        if (rtr > 0.0f)
+            p->cubic_to(x1 - rtr + rtr * k, y0, x1, y0 + rtr - rtr * k, x1, y0 + rtr);
+        p->line_to(x1, y1 - rbr);
+        if (rbr > 0.0f)
+            p->cubic_to(x1, y1 - rbr + rbr * k, x1 - rbr + rbr * k, y1, x1 - rbr, y1);
+        p->line_to(x0 + rbl, y1);
+        if (rbl > 0.0f)
+            p->cubic_to(x0 + rbl - rbl * k, y1, x0, y1 - rbl + rbl * k, x0, y1 - rbl);
+        p->line_to(x0, y0 + rtl);
+        if (rtl > 0.0f)
+            p->cubic_to(x0, y0 + rtl - rtl * k, x0 + rtl - rtl * k, y0, x0 + rtl, y0);
+        p->close();
+        self->fill_path_rule(p, color, NULL, mode, 0);
+        p->drop();
+    }
+
+    /* Alpha-composites `src` over this canvas at (dx, dy) with `opacity`. */
+    int draw_image(const CbImage *src, int dx, int dy, float opacity, CbBlendMode mode) {
+        uint32_t ix, iy;
+        if (!self || !self->pixels || !src || !src->pixels) return -1;
+        if (!isfinite(opacity)) opacity = 0.0f;
+        if (opacity < 0.0f) opacity = 0.0f;
+        if (opacity > 1.0f) opacity = 1.0f;
+        if (opacity <= 0.0f) return 0;
+        for (iy = 0; iy < src->height; iy++) {
+            int y = dy + (int)iy;
+            if (y < 0 || (uint32_t)y >= self->height) continue;
+            for (ix = 0; ix < src->width; ix++) {
+                int x = dx + (int)ix;
+                const uint8_t *sp;
+                if (x < 0 || (uint32_t)x >= self->width) continue;
+                sp = src->pixels + ((size_t)iy * src->width + ix) * 4u;
+                if (sp[3] == 0u) continue;
+                self->blend_pixel(x, y, (float)sp[0] / 255.0f, (float)sp[1] / 255.0f,
+                                  (float)sp[2] / 255.0f, (float)sp[3] / 255.0f, opacity, mode);
+            }
+        }
+        return 0;
+    }
+
+    /* Anti-aliased scanline path fill (nonzero + even-odd) with clipping. */
+    void fill_path_rule(const CbPath *path, CbColor color, const CbRect *clip, CbBlendMode mode,
+                        int even_odd) {
+        CbFlatPath flat;
+        CbFlatPath *fp = &flat;
+        CbFillEdge *edges;
+        uint32_t edge_count = 0, edge_cap = 64;
+        uint32_t ci;
+        float minx = 0.0f, miny = 0.0f, maxx = 0.0f, maxy = 0.0f;
+        int have_bounds = 0;
+        int bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;
+        int py, px;
+
+        if (!self || !self->pixels || !path) return;
+        if (fp->flatten(path, 0.25f) != 0) {
+            fp->drop();
+            return;
+        }
+        edges = (CbFillEdge *)cb_alloc((size_t)edge_cap * sizeof(CbFillEdge));
+        if (!edges) {
+            fp->drop();
+            return;
+        }
+        /* Gather non-horizontal edges (all contours implicitly closed). */
+        for (ci = 0; ci < fp->contours; ci++) {
+            uint32_t st = fp->contour_start[ci];
+            uint32_t cnt = fp->contour_count[ci];
+            uint32_t k;
+            if (cnt < 2u) continue;
+            for (k = 0; k < cnt; k++) {
+                uint32_t ia = st + k;
+                uint32_t ib = st + ((k + 1u) % cnt);
+                float ax = fp->xs[ia], ay = fp->ys[ia];
+                float bx = fp->xs[ib], by = fp->ys[ib];
+                float x0, y0, x1, y1;
+                int dir;
+                if (!isfinite(ax) || !isfinite(ay) || !isfinite(bx) || !isfinite(by)) continue;
+                if (!have_bounds) {
+                    minx = maxx = ax;
+                    miny = maxy = ay;
+                    have_bounds = 1;
+                }
+                if (ax < minx) minx = ax;
+                if (ax > maxx) maxx = ax;
+                if (ay < miny) miny = ay;
+                if (ay > maxy) maxy = ay;
+                if (ay == by) continue;
+                if (ay < by) {
+                    x0 = ax; y0 = ay; x1 = bx; y1 = by; dir = 1;
+                } else {
+                    x0 = bx; y0 = by; x1 = ax; y1 = ay; dir = -1;
+                }
+                if (edge_count + 1u > edge_cap) {
+                    uint32_t cap = edge_cap * 2u;
+                    CbFillEdge *grown = (CbFillEdge *)cb_realloc_mem(edges, (size_t)cap * sizeof(CbFillEdge));
+                    if (!grown) {
+                        cb_free_mem(edges);
+                        fp->drop();
+                        return;
+                    }
+                    edges = grown;
+                    edge_cap = cap;
+                }
+                edges[edge_count].x0 = x0;
+                edges[edge_count].y0 = y0;
+                edges[edge_count].x1 = x1;
+                edges[edge_count].y1 = y1;
+                edges[edge_count].dir = dir;
+                edge_count++;
+            }
+        }
+        if (!have_bounds || edge_count == 0u) {
+            cb_free_mem(edges);
+            fp->drop();
+            return;
+        }
+        if (!self->clip_bounds(clip, &bx0, &by0, &bx1, &by1)) {
+            cb_free_mem(edges);
+            fp->drop();
+            return;
+        }
+        {
+            int fy0 = (int)floorf(miny);
+            int fy1 = (int)ceilf(maxy);
+            if (fy0 > by0) by0 = fy0;
+            if (fy1 < by1) by1 = fy1;
+            if (by1 <= by0) {
+                cb_free_mem(edges);
+                fp->drop();
+                return;
+            }
+        }
+        {
+        CbCross *crossings = (CbCross *)cb_alloc((size_t)edge_count * sizeof(CbCross));
+        float *cov = (float *)cb_alloc((size_t)(bx1 - bx0) * sizeof(float));
+        if (!crossings || !cov) {
+            cb_free_mem(crossings);
+            cb_free_mem(cov);
+            cb_free_mem(edges);
+            fp->drop();
+            return;
+        }
+
+        for (py = by0; py < by1; py++) {
+            int sub;
+            memset(cov, 0, (size_t)(bx1 - bx0) * sizeof(float));
+            for (sub = 0; sub < 16; sub++) {
+                float ys = (float)py + ((float)sub + 0.5f) / (float)16;
+                uint32_t n = 0;
+                uint32_t k;
+                int winding = 0;
+                for (k = 0; k < edge_count; k++) {
+                    CbFillEdge *e = &edges[k];
+                    if (ys >= e->y0 && ys < e->y1) {
+                        float t = (ys - e->y0) / (e->y1 - e->y0);
+                        crossings[n].x = e->x0 + (e->x1 - e->x0) * t;
+                        crossings[n].dir = e->dir;
+                        n++;
+                    }
+                }
+                if (n < 2u) continue;
+                qsort(crossings, (size_t)n, sizeof(CbCross), cb_cross_cmp);
+                for (k = 0; k + 1u < n; k++) {
+                    int inside;
+                    winding += crossings[k].dir;
+                    inside = even_odd ? (winding & 1) : (winding != 0);
+                    if (inside) {
+                        cb_add_span(cov, bx0, bx1, crossings[k].x, crossings[k + 1u].x,
+                                    1.0f / (float)16);
+                    }
+                }
+            }
+            for (px = bx0; px < bx1; px++) {
+                float c = cov[px - bx0];
+                if (c <= 0.0f) continue;
+                if (clip) {
+                    c *= cb_pixel_clip_coverage(clip, px, py);
+                    if (c <= 0.0f) continue;
+                }
+                if (c > 1.0f) c = 1.0f;
+                self->blend_pixel(px, py, color.r, color.g, color.b, color.a, c, mode);
+            }
+        }
+        cb_free_mem(crossings);
+        cb_free_mem(cov);
+        }
+        cb_free_mem(edges);
+        fp->drop();
+    }
+
+    void fill_path(const CbPath *path, CbColor color, const CbRect *clip, CbBlendMode mode) {
+        self->fill_path_rule(path, color, clip, mode, 0);
+    }
+
+    void stroke_path(const CbPath *path, const CbStrokeStyle *style, const CbRect *clip,
+                     CbBlendMode mode) {
+        CbPath outline;
+        CbPath *outline_p = &outline;
+        if (!self || !self->pixels || !path || !style) return;
+        if (!isfinite(style->width)) return;
+        outline_p->init();
+        if (cb_stroke_outline(path, style, outline_p) != 0) {
+            outline_p->drop();
+            return;
+        }
+        if (outline_p->verb_count > 0u) {
+            self->fill_path_rule(outline_p, style->color, clip, mode, 0);
+        }
+        outline_p->drop();
+    }
+
+    void draw_line(float x0, float y0, float x1, float y1, const CbStrokeStyle *style,
+                   CbBlendMode mode) {
+        CbPath path;
+        CbPath *p = &path;
+        CbRect full;
+        if (!style || !self) return;
+        p->init();
+        p->move_to(x0, y0);
+        p->line_to(x1, y1);
+        full = cb_rect_make(0.0f, 0.0f, (float)self->width, (float)self->height);
+        self->stroke_path(p, style, &full, mode);
+        p->drop();
+    }
+
+    /* Separable Gaussian blur (premultiplied) over `rect` or the canvas. */
+    void blur(const CbRect *rect, float sigma) {
+        int x0 = 0, y0 = 0, x1 = 0, y1 = 0, w, h, radius, k;
+        float *src, *tmp, *kernel;
+        float sum = 0.0f;
+        int x, y;
+        if (!self || !self->pixels) return;
+        if (!isfinite(sigma) || sigma <= 0.0f) return;
+        self->region(rect, &x0, &y0, &x1, &y1);
+        w = x1 - x0;
+        h = y1 - y0;
+        if (w <= 0 || h <= 0) return;
+        if (sigma > 512.0f) sigma = 512.0f;
+        radius = (int)ceilf(sigma * 3.0f);
+        if (radius > 4096) radius = 4096;
+        if (radius < 1) return;
+        kernel = (float *)cb_alloc((size_t)(radius * 2 + 1) * sizeof(float));
+        src = (float *)cb_alloc((size_t)w * (size_t)h * 4u * sizeof(float));
+        tmp = (float *)cb_alloc((size_t)w * (size_t)h * 4u * sizeof(float));
+        if (!kernel || !src || !tmp) {
+            cb_free_mem(kernel);
+            cb_free_mem(src);
+            cb_free_mem(tmp);
+            return;
+        }
+        for (k = -radius; k <= radius; k++) {
+            float v = expf(-(float)(k * k) / (2.0f * sigma * sigma));
+            kernel[k + radius] = v;
+            sum += v;
+        }
+        for (k = 0; k <= radius * 2; k++) kernel[k] /= sum;
+
+        /* Load premultiplied region. */
+        for (y = 0; y < h; y++) {
+            for (x = 0; x < w; x++) {
+                const uint8_t *p = self->pixels + (size_t)(y0 + y) * self->stride +
+                                   (size_t)(x0 + x) * 4u;
+                float a = (float)p[3] / 255.0f;
+                float *d = src + ((size_t)y * w + x) * 4u;
+                d[0] = (float)p[0] / 255.0f * a;
+                d[1] = (float)p[1] / 255.0f * a;
+                d[2] = (float)p[2] / 255.0f * a;
+                d[3] = a;
+            }
+        }
+        /* Horizontal pass. */
+        for (y = 0; y < h; y++) {
+            for (x = 0; x < w; x++) {
+                float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+                for (k = -radius; k <= radius; k++) {
+                    int sx = x + k;
+                    const float *s;
+                    float wt;
+                    if (sx < 0) sx = 0;
+                    if (sx >= w) sx = w - 1;
+                    s = src + ((size_t)y * w + sx) * 4u;
+                    wt = kernel[k + radius];
+                    acc0 += s[0] * wt;
+                    acc1 += s[1] * wt;
+                    acc2 += s[2] * wt;
+                    acc3 += s[3] * wt;
+                }
+                {
+                    float *d = tmp + ((size_t)y * w + x) * 4u;
+                    d[0] = acc0;
+                    d[1] = acc1;
+                    d[2] = acc2;
+                    d[3] = acc3;
+                }
+            }
+        }
+        /* Vertical pass + store unpremultiplied. */
+        for (y = 0; y < h; y++) {
+            for (x = 0; x < w; x++) {
+                float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+                uint8_t *o;
+                for (k = -radius; k <= radius; k++) {
+                    int sy = y + k;
+                    const float *s;
+                    float wt;
+                    if (sy < 0) sy = 0;
+                    if (sy >= h) sy = h - 1;
+                    s = tmp + ((size_t)sy * w + x) * 4u;
+                    wt = kernel[k + radius];
+                    acc0 += s[0] * wt;
+                    acc1 += s[1] * wt;
+                    acc2 += s[2] * wt;
+                    acc3 += s[3] * wt;
+                }
+                o = self->pixels + (size_t)(y0 + y) * self->stride + (size_t)(x0 + x) * 4u;
+                if (acc3 > 1e-6f) {
+                    o[0] = cb_rs_filter_u8(acc0 / acc3);
+                    o[1] = cb_rs_filter_u8(acc1 / acc3);
+                    o[2] = cb_rs_filter_u8(acc2 / acc3);
+                    o[3] = cb_rs_filter_u8(acc3);
+                } else {
+                    o[0] = 0;
+                    o[1] = 0;
+                    o[2] = 0;
+                    o[3] = 0;
+                }
+            }
+        }
+        cb_free_mem(kernel);
+        cb_free_mem(src);
+        cb_free_mem(tmp);
+    }
+
+    void apply_alpha(const CbRect *rect, float factor) {
+        int x0 = 0, y0 = 0, x1 = 0, y1 = 0, x, y;
+        if (!self || !self->pixels) return;
+        if (!isfinite(factor)) factor = 0.0f;
+        if (factor < 0.0f) factor = 0.0f;
+        if (factor > 1.0f) factor = 1.0f;
+        self->region(rect, &x0, &y0, &x1, &y1);
+        for (y = y0; y < y1; y++) {
+            uint8_t *row = self->pixels + (size_t)y * self->stride;
+            for (x = x0; x < x1; x++) {
+                uint8_t *p = row + (size_t)x * 4u;
+                float a = (float)p[3] / 255.0f * factor;
+                p[3] = cb_rs_filter_u8(a);
+            }
+        }
+    }
+
+    int encode_png(CbBuf *out) {
+        CPLUS_NULLABLE unsigned char *encoded = NULL;
+        size_t encoded_len = 0;
+        int rc;
+        if (!out) return -1;
+        out->clear();
+        if (!self || !self->pixels || self->width == 0u || self->height == 0u) return -1;
+        rc = cb_shim_encode_png(self->pixels, (int)self->width, (int)self->height,
+                                (int)self->stride, &encoded, &encoded_len);
+        if (rc != 0 || !encoded) return -1;
+        rc = out->append((const char *)encoded, encoded_len);
+        cb_shim_buffer_free(encoded);
+        return rc == 0 ? 0 : -1;
+    }
+
+    int encode_jpeg(int quality, CbBuf *out) {
+        unsigned char *rgb;
+        CPLUS_NULLABLE unsigned char *encoded = NULL;
+        size_t encoded_len = 0;
+        uint32_t x, y;
+        int rc;
+        if (!out) return -1;
+        out->clear();
+        if (!self || !self->pixels || self->width == 0u || self->height == 0u) return -1;
+        if (quality < 1) quality = 1;
+        if (quality > 100) quality = 100;
+        rgb = (unsigned char *)cb_alloc((size_t)self->width * (size_t)self->height * 3u);
+        if (!rgb) return -1;
+        for (y = 0; y < self->height; y++) {
+            const uint8_t *row = self->pixels + (size_t)y * self->stride;
+            for (x = 0; x < self->width; x++) {
+                const uint8_t *p = row + (size_t)x * 4u;
+                size_t di = ((size_t)y * self->width + x) * 3u;
+                uint32_t a = p[3];
+                uint32_t inv = 255u - a;
+                rgb[di] = (uint8_t)((p[0] * a + 255u * inv + 127u) / 255u);
+                rgb[di + 1u] = (uint8_t)((p[1] * a + 255u * inv + 127u) / 255u);
+                rgb[di + 2u] = (uint8_t)((p[2] * a + 255u * inv + 127u) / 255u);
+            }
+        }
+        rc = cb_shim_encode_jpeg(rgb, (int)self->width, (int)self->height, quality, &encoded,
+                                 &encoded_len);
+        cb_free_mem(rgb);
+        if (rc != 0 || !encoded) return -1;
+        rc = out->append((const char *)encoded, encoded_len);
+        cb_shim_buffer_free(encoded);
+        return rc == 0 ? 0 : -1;
+    }
+};
+
+/* ---- public compatibility wrappers (implemented in src/raster/*.cp) ---- */
 
 void cb_path_init(CbPath *path);
 void cb_path_drop(CbPath *path);
@@ -74,13 +1377,6 @@ int cb_path_close(CbPath *path);
 int cb_path_rect(CbPath *path, const CbRect *rect);
 int cb_path_round_rect(CbPath *path, const CbRect *rect, float radius);
 
-typedef struct CbImage {
-    uint8_t *pixels; /* RGBA8, width * 4 bytes per row */
-    uint32_t width;
-    uint32_t height;
-    int owns;
-} CbImage;
-
 /* Decode PNG/JPEG (and GIF/WebP when the shim supports them) from memory.
  * Returns 0 on success, -1 on unsupported/corrupt data (err gets a static
  * message when non-NULL). cb_image_free releases pixels. */
@@ -88,16 +1384,6 @@ int cb_image_decode(const unsigned char *data, size_t len, CbImage *out, const c
 void cb_image_free(CbImage *image);
 /* Bilinear resample of `src` into `dst` at the given size. */
 int cb_image_resize(const CbImage *src, uint32_t width, uint32_t height, CbImage *dst);
-
-typedef struct CbStrokeStyle {
-    float width;
-    CbColor color;
-    CbLineCap cap;
-    CbLineJoin join;
-    float miter_limit;
-    float dash[8];
-    uint32_t dash_count;
-} CbStrokeStyle;
 
 /* Canvas lifecycle. cb_canvas_init allocates zeroed transparent pixels. */
 int cb_canvas_init(CbCanvas *canvas, uint32_t width, uint32_t height);
