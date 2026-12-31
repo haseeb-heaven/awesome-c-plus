@@ -12,6 +12,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
+#include "stdlib/arena.hp"
+#include "stdlib/ctl/vector.hp"
+#include "stdlib/ctl/string.hp"
 
 #define CWASM_VERSION "1.0.0"
 
@@ -149,7 +153,7 @@ enum {
     SPEC_UNSUPPORTED
 };
 
-typedef struct {
+class WasmOpMeta {
     uint16_t op;
     const char *name;
     uint8_t imm;
@@ -158,7 +162,7 @@ typedef struct {
     uint8_t p[4];
     uint8_t nr;
     uint8_t r[2];
-} WasmOpMeta;
+};
 
 /* ------------------------------------------------------------------ */
 /* Errors                                                              */
@@ -166,137 +170,280 @@ typedef struct {
 #define WASM_ERR_MALFORMED 0
 #define WASM_ERR_INVALID 1
 
-typedef struct {
+class WasmError {
     int has_error;
     int kind;                 /* WASM_ERR_MALFORMED / WASM_ERR_INVALID */
     const char *section;      /* static name, e.g. "code" */
     uint32_t offset;          /* byte offset in the file */
     uint32_t func_index;      /* function index or 0xffffffff */
     char detail[240];         /* message without the "file:section:offset:" prefix */
-} WasmError;
 
-static void wasm_error_clear(WasmError *err) {
-    err->has_error = 0;
-    err->kind = WASM_ERR_MALFORMED;
-    err->section = "module";
-    err->offset = 0;
-    err->func_index = 0xffffffffu;
-    err->detail[0] = '\0';
-}
-
-/* Record the first error only; later ones are ignored so the first
- * diagnostic always points at the root cause. */
-static void wasm_error_vset(WasmError *err, int kind, const char *section,
-                            uint32_t offset, const char *fmt, va_list ap) {
-    if (err->has_error)
-        return;
-    err->has_error = 1;
-    err->kind = kind;
-    err->section = section != (const char *)0 ? section : "module";
-    err->offset = offset;
-    vsnprintf(err->detail, sizeof(err->detail), fmt, ap);
-}
-
-static void wasm_error_set(WasmError *err, int kind, const char *section,
-                           uint32_t offset, const char *fmt, ...) {
-    va_list ap;
-    va_start(ap, fmt);
-    wasm_error_vset(err, kind, section, offset, fmt, ap);
-    va_end(ap);
-}
-
-/* Format "file:section:offset: detail" into buf. */
-static void wasm_error_format(const WasmError *err, const char *file, char *buf, size_t cap) {
-    if (!err->has_error) {
-        snprintf(buf, cap, "%s: ok", file);
-        return;
+    WasmError(void) {
+        this->clear();
     }
-    snprintf(buf, cap, "%s:%s:%u: %s", file, err->section, err->offset, err->detail);
-}
+
+    void clear(void) {
+        this->has_error = 0;
+        this->kind = WASM_ERR_MALFORMED;
+        this->section = "module";
+        this->offset = 0;
+        this->func_index = 0xffffffffu;
+        this->detail[0] = '\0';
+    }
+
+    /* Record the first error only; later ones are ignored so the first
+     * diagnostic always points at the root cause. */
+    void vset(int kind, const char *section, uint32_t offset, const char *fmt, va_list ap) {
+        if (this->has_error)
+            return;
+        this->has_error = 1;
+        this->kind = kind;
+        this->section = section != (const char *)0 ? section : "module";
+        this->offset = offset;
+        vsnprintf(this->detail, sizeof(this->detail), fmt, ap);
+    }
+
+    void set(int kind, const char *section, uint32_t offset, const char *fmt, ...) {
+        va_list ap;
+        va_start(ap, fmt);
+        this->vset(kind, section, offset, fmt, ap);
+        va_end(ap);
+    }
+
+    /* Format "file:section:offset: detail" into buf. */
+    void format(const char *file, char *buf, size_t cap) {
+        if (!this->has_error) {
+            snprintf(buf, cap, "%s: ok", file);
+            return;
+        }
+        snprintf(buf, cap, "%s:%s:%u: %s", file, this->section, this->offset, this->detail);
+    }
+};
 
 /* ------------------------------------------------------------------ */
-/* Name helpers                                                        */
+/* Format metadata helpers                                             */
 /* ------------------------------------------------------------------ */
-static const char *wasm_valtype_name(uint32_t vt) {
-    switch (vt) {
-        case VT_I32: return "i32";
-        case VT_I64: return "i64";
-        case VT_F32: return "f32";
-        case VT_F64: return "f64";
-        case VT_V128: return "v128";
-        case VT_FUNCREF: return "funcref";
-        case VT_EXTERNREF: return "externref";
-        case VT_EMPTY: return "empty";
-        case VT_UNKNOWN: return "any";
-        default: return "?type";
+class WasmFormat {
+    WasmFormat(void) { }
+
+    const char *valtype_name(uint32_t vt) {
+        switch (vt) {
+            case VT_I32: return "i32";
+            case VT_I64: return "i64";
+            case VT_F32: return "f32";
+            case VT_F64: return "f64";
+            case VT_V128: return "v128";
+            case VT_FUNCREF: return "funcref";
+            case VT_EXTERNREF: return "externref";
+            case VT_EMPTY: return "empty";
+            case VT_UNKNOWN: return "any";
+            default: return "?type";
+        }
     }
-}
 
-static const char *wasm_section_name(uint32_t id) {
-    switch (id) {
-        case SEC_CUSTOM: return "custom";
-        case SEC_TYPE: return "type";
-        case SEC_IMPORT: return "import";
-        case SEC_FUNCTION: return "function";
-        case SEC_TABLE: return "table";
-        case SEC_MEMORY: return "memory";
-        case SEC_GLOBAL: return "global";
-        case SEC_EXPORT: return "export";
-        case SEC_START: return "start";
-        case SEC_ELEMENT: return "element";
-        case SEC_CODE: return "code";
-        case SEC_DATA: return "data";
-        case SEC_DATACOUNT: return "datacount";
-        default: return "unknown";
+    const char *section_name(uint32_t id) {
+        switch (id) {
+            case SEC_CUSTOM: return "custom";
+            case SEC_TYPE: return "type";
+            case SEC_IMPORT: return "import";
+            case SEC_FUNCTION: return "function";
+            case SEC_TABLE: return "table";
+            case SEC_MEMORY: return "memory";
+            case SEC_GLOBAL: return "global";
+            case SEC_EXPORT: return "export";
+            case SEC_START: return "start";
+            case SEC_ELEMENT: return "element";
+            case SEC_CODE: return "code";
+            case SEC_DATA: return "data";
+            case SEC_DATACOUNT: return "datacount";
+            default: return "unknown";
+        }
     }
-}
 
-static const char *wasm_external_kind_name(uint32_t k) {
-    switch (k) {
-        case EXT_FUNC: return "func";
-        case EXT_TABLE: return "table";
-        case EXT_MEMORY: return "memory";
-        case EXT_GLOBAL: return "global";
-        default: return "?ext";
+    const char *external_kind_name(uint32_t k) {
+        switch (k) {
+            case EXT_FUNC: return "func";
+            case EXT_TABLE: return "table";
+            case EXT_MEMORY: return "memory";
+            case EXT_GLOBAL: return "global";
+            default: return "?ext";
+        }
     }
-}
 
-/* Canonical emission rank for section ids: 1,2,...,9,12,10,11. */
-static int wasm_section_rank(uint32_t id) {
-    if (id == SEC_DATACOUNT) return 10;
-    if (id == SEC_CODE) return 11;
-    if (id == SEC_DATA) return 12;
-    if (id >= 1 && id <= 9) return (int)id;
-    return 0;
-}
+    /* Canonical emission rank for section ids: 1,2,...,9,12,10,11. */
+    int section_rank(uint32_t id) {
+        if (id == SEC_DATACOUNT) return 10;
+        if (id == SEC_CODE) return 11;
+        if (id == SEC_DATA) return 12;
+        if (id >= 1 && id <= 9) return (int)id;
+        return 0;
+    }
 
-static int wasm_is_valtype(uint32_t vt) {
-    return vt == VT_I32 || vt == VT_I64 || vt == VT_F32 || vt == VT_F64 || vt == VT_V128 ||
-           vt == VT_FUNCREF || vt == VT_EXTERNREF;
-}
+    int is_valtype(uint32_t vt) {
+        return vt == VT_I32 || vt == VT_I64 || vt == VT_F32 || vt == VT_F64 || vt == VT_V128 ||
+               vt == VT_FUNCREF || vt == VT_EXTERNREF;
+    }
 
-static int wasm_is_num(uint32_t vt) {
-    return vt == VT_I32 || vt == VT_I64 || vt == VT_F32 || vt == VT_F64;
-}
+    int is_num(uint32_t vt) {
+        return vt == VT_I32 || vt == VT_I64 || vt == VT_F32 || vt == VT_F64;
+    }
 
-static int wasm_is_ref(uint32_t vt) {
-    return vt == VT_FUNCREF || vt == VT_EXTERNREF;
-}
+    int is_ref(uint32_t vt) {
+        return vt == VT_FUNCREF || vt == VT_EXTERNREF;
+    }
 
-static int wasm_is_vec(uint32_t vt) {
-    return vt == VT_V128;
-}
+    int is_vec(uint32_t vt) {
+        return vt == VT_V128;
+    }
 
-static int wasm_is_reftype_byte(uint32_t b) {
-    return b == VT_FUNCREF || b == VT_EXTERNREF;
-}
+    int is_reftype_byte(uint32_t b) {
+        return b == VT_FUNCREF || b == VT_EXTERNREF;
+    }
+
+    int mem_natural_align(uint8_t prefix, uint32_t op) {
+        if (prefix == 0) {
+            switch (op) {
+                case 0x28: return 2;
+                case 0x29: return 3;
+                case 0x2a: return 2;
+                case 0x2b: return 3;
+                case 0x2c: case 0x2d: return 0;
+                case 0x2e: case 0x2f: return 1;
+                case 0x30: case 0x31: return 0;
+                case 0x32: case 0x33: return 1;
+                case 0x34: case 0x35: return 2;
+                case 0x36: case 0x38: case 0x3a: return 2;
+                case 0x37: case 0x39: return 3;
+                case 0x3b: return 1;
+                case 0x3c: return 0;
+                case 0x3d: return 1;
+                case 0x3e: return 2;
+                default: return -1;
+            }
+        }
+        if (prefix == 0xfd) {
+            switch (op) {
+                case 0: return 4;
+                case 1: case 2: case 3: case 4: case 5: case 6: return 3;
+                case 7: return 0;
+                case 8: return 1;
+                case 9: return 2;
+                case 10: return 3;
+                case 11: return 4;
+                case 84: case 88: return 0;
+                case 85: case 89: return 1;
+                case 86: case 90: return 2;
+                case 87: case 91: return 3;
+                case 92: return 2;
+                case 93: return 3;
+                default: return -1;
+            }
+        }
+        return -1;
+    }
+
+    uint8_t mem_access_type(uint8_t prefix, uint32_t op) {
+        if (prefix == 0xfd)
+            return VT_V128;
+        switch (op) {
+            case 0x28: case 0x2c: case 0x2d: case 0x2e: case 0x2f:
+            case 0x36: case 0x3a: case 0x3b:
+                return VT_I32;
+            case 0x29: case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: case 0x35:
+            case 0x37: case 0x3c: case 0x3d: case 0x3e:
+                return VT_I64;
+            case 0x2a: case 0x38:
+                return VT_F32;
+            case 0x2b: case 0x39:
+                return VT_F64;
+            default:
+                return VT_UNKNOWN;
+        }
+    }
+
+    int lane_limit(uint8_t prefix, uint32_t op) {
+        if (prefix != 0xfd)
+            return -1;
+        switch (op) {
+            case 21: case 22: case 23: case 84: case 88: return 16;
+            case 24: case 25: case 26: case 85: case 89: return 8;
+            case 27: case 28: case 31: case 32: case 86: case 90: return 4;
+            case 29: case 30: case 33: case 34: case 87: case 91: return 2;
+            default: return -1;
+        }
+    }
+};
+
+/* ------------------------------------------------------------------ */
+/* Arena-backed string wrapper (one string instantiation per program)  */
+/* ------------------------------------------------------------------ */
+class ArenaString {
+    string<arena> s;
+
+    ArenaString(void) { }
+
+    void clear(void) { this->s.clear(); }
+
+    void push_back(char c) { this->s.push_back(c); }
+
+    void append(const char *p) { this->s.append(p); }
+
+    const char *c_str(void) { return this->s.c_str(); }
+
+    uint32_t length(void) { return (uint32_t)this->s.length(); }
+
+    void drop(void) { this->s.drop(); }
+};
+
+/* ------------------------------------------------------------------ */
+/* Arena-backed list helpers (one vector instantiation per element type) */
+/* ------------------------------------------------------------------ */
+class ByteVec {
+    vector<uint8_t, arena> items;
+
+    ByteVec(void) { }
+
+    uint32_t length(void) { return (uint32_t)this->items.length(); }
+
+    uint8_t at(uint32_t i) { return this->items.at((size_t)i); }
+
+    void push(uint8_t v) { this->items.push(v); }
+
+    void set(uint32_t i, uint8_t v) { this->items.set((size_t)i, v); }
+
+    void pop(void) { this->items.pop(); }
+
+    void clear(void) { this->items.clear(); }
+
+    void drop(void) { this->items.drop(); }
+};
+
+class U32Vec {
+    vector<uint32_t, arena> items;
+
+    U32Vec(void) { }
+
+    uint32_t length(void) { return (uint32_t)this->items.length(); }
+
+    uint32_t at(uint32_t i) { return this->items.at((size_t)i); }
+
+    void push(uint32_t v) { this->items.push(v); }
+
+    void set(uint32_t i, uint32_t v) { this->items.set((size_t)i, v); }
+
+    void pop(void) { this->items.pop(); }
+
+    void clear(void) { this->items.clear(); }
+
+    void drop(void) { this->items.drop(); }
+};
 
 /* ------------------------------------------------------------------ */
 /* Decoded instruction                                                 */
 /* ------------------------------------------------------------------ */
 #define WASM_MAX_TABLE_TARGETS 65536
 
-typedef struct {
+class WasmInstr {
     uint8_t prefix;       /* 0x00 primary, 0xfc misc, 0xfd simd, 0xfe atomics */
     uint32_t op;          /* primary opcode or sub-opcode */
     uint32_t offset;      /* file offset of the first byte */
@@ -324,17 +471,56 @@ typedef struct {
     uint32_t u32;          /* i32.const / select type count */
     int64_t s64;
     uint8_t valtype;
-    uint32_t *targets;     /* br_table targets (heap) */
-    uint32_t ntargets;
+    U32Vec targets;        /* br_table targets */
     uint32_t default_target;
-} WasmInstr;
 
-static void wasm_instr_free(WasmInstr *in) {
-    if (in->targets != (uint32_t *)0) {
-        free(in->targets);
-        in->targets = (uint32_t *)0;
+    WasmInstr(void) {
+        this->targets = U32Vec();
+        this->reset();
     }
-    in->ntargets = 0;
-}
+
+    void reset(void) {
+        int k;
+        this->prefix = 0;
+        this->op = 0;
+        this->offset = 0;
+        this->len = 0;
+        this->meta = (const WasmOpMeta *)0;
+        this->bt_kind = 0;
+        this->bt_val = 0;
+        this->typeidx = 0;
+        this->labelidx = 0;
+        this->funcidx = 0;
+        this->localidx = 0;
+        this->globalidx = 0;
+        this->tableidx = 0;
+        this->tableidx2 = 0;
+        this->memidx = 0;
+        this->memidx2 = 0;
+        this->dataidx = 0;
+        this->elemidx = 0;
+        this->align = 0;
+        this->offset_field = 0;
+        this->lane = 0;
+        for (k = 0; k < 16; k++)
+            this->lanes[k] = 0;
+        this->u64 = 0;
+        this->u32 = 0;
+        this->s64 = 0;
+        this->valtype = 0;
+        this->targets.clear();
+        this->default_target = 0;
+    }
+
+    uint32_t ntargets(void) { return (uint32_t)this->targets.length(); }
+
+    uint32_t target_at(uint32_t i) { return this->targets.at((size_t)i); }
+
+    void add_target(uint32_t t) { this->targets.push(t); }
+
+    void drop(void) {
+        this->targets.drop();
+    }
+};
 
 #endif

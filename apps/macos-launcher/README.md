@@ -6,7 +6,7 @@ A Spotlight-style app launcher written in C+: a **prefix-indexed fuzzy matcher**
 
 ## Why C+?
 
-The index, matcher, ranking and SDL3 panel/UI live in `src/launcher_core.cp` with its API in `src/launcher_core.h`, compiled by the C+ driver in default checked mode (`c+ build --release`) on the C+ stdlib SDL3 facade (`stdlib/gfx_sdl3.hp`, `stdlib/input.hp`).
+The index, matcher, ranking and SDL3 panel/UI live in `src/launcher_core.cp` with its API in `src/launcher_core.hp`, compiled by the C+ driver in default checked mode (`c+ build --release`) on the C+ stdlib SDL3 facade (`stdlib/gfx_sdl3.hp`, `stdlib/input.hp`).
 
 ## How the matcher works
 

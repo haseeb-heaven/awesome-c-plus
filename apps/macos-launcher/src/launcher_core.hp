@@ -1,0 +1,27 @@
+/*
+ * launcher_core.hp — public API of the macos-launcher C+ core: a prefix-indexed
+ * fuzzy matcher over an arena string pool of application names. The SDL3 panel
+ * lives in launcher_run_gui().
+ */
+#ifndef LAUNCHER_CORE_H
+#define LAUNCHER_CORE_H
+#include <stdint.h>
+#include "cplus/cplus.h"
+
+class LchHit {
+    int score;
+    const char *name;
+    const char *path;
+
+    LchHit(void) {
+        this->score = 0;
+        this->name = nullptr;
+        this->path = nullptr;
+    }
+};
+
+int launcher_query_into(CPLUS_NULLABLE const char *q, int max, LchHit *out);
+int launcher_app_count(void);
+int launcher_run_gui(CPLUS_NULLABLE const char *initial_query);
+
+#endif

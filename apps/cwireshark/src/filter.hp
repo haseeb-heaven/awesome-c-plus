@@ -18,344 +18,195 @@
 
 #define CW_FBUF ((size_t)64)
 
-typedef struct FVal {
+enum { FV_NONE = 0, FV_NUM = 1, FV_STR = 2 };
+
+class FVal {
     int type; /* 0 none, 1 number, 2 string */
     int64_t num;
     char str[384];
-} FVal;
 
-enum { FV_NONE = 0, FV_NUM = 1, FV_STR = 2 };
+    FVal(void) {
+        this->type = 0;
+        this->num = 0;
+        this->str[0] = '\0';
+    }
 
-typedef struct FieldDef {
+    void set_num(int64_t n) {
+        this->type = FV_NUM;
+        this->num = n;
+        this->str[0] = '\0';
+    }
+
+    void set_str(const char *s) {
+        this->type = FV_STR;
+        this->num = 0;
+        snprintf(this->str, sizeof(this->str), "%s", s);
+    }
+};
+
+class FieldDef {
     const char *name;
     const char *type;
     const char *desc;
-} FieldDef;
+};
 
-static const FieldDef cw_fields[] = {
-    {"frame.number", "num", "Frame number (1-based)"},
-    {"frame.len", "num", "Frame length on the wire in bytes"},
-    {"frame.cap_len", "num", "Frame length captured in bytes"},
-    {"frame.time_epoch", "str", "Seconds since the epoch (with nanoseconds)"},
-    {"frame.protocols", "str", "Colon-separated protocol chain"},
-    {"eth.src", "str", "Ethernet source MAC address"},
-    {"eth.dst", "str", "Ethernet destination MAC address"},
-    {"eth.type", "num", "Ethernet type field"},
-    {"vlan.id", "num", "802.1Q VLAN identifier"},
-    {"arp.opcode", "num", "ARP opcode (1 request, 2 reply)"},
-    {"arp.src.hw_mac", "str", "ARP sender hardware address"},
-    {"arp.dst.hw_mac", "str", "ARP target hardware address"},
-    {"arp.src.proto_ipv4", "str", "ARP sender IPv4 address"},
-    {"arp.dst.proto_ipv4", "str", "ARP target IPv4 address"},
-    {"ip.version", "num", "IP version"},
-    {"ip.hdr_len", "num", "IPv4 header length in bytes"},
-    {"ip.dsfield", "num", "IPv4 differentiated services field"},
-    {"ip.len", "num", "IPv4 total length"},
-    {"ip.id", "num", "IPv4 identification"},
-    {"ip.flags", "num", "IPv4 flags bits"},
-    {"ip.flags.df", "num", "IPv4 don't-fragment flag"},
-    {"ip.flags.mf", "num", "IPv4 more-fragments flag"},
-    {"ip.frag_offset", "num", "IPv4 fragment offset in bytes"},
-    {"ip.ttl", "num", "IPv4 time to live / IPv6 hop limit"},
-    {"ip.proto", "num", "IP payload protocol number"},
-    {"ip.checksum", "num", "IPv4 header checksum"},
-    {"ip.checksum.status", "num", "IPv4 checksum status (1 good, 0 bad, 2 unverified)"},
-    {"ip.src", "str", "IPv4 source address"},
-    {"ip.dst", "str", "IPv4 destination address"},
-    {"ip.addr", "str", "IPv4 source or destination address"},
-    {"ip.is_fragment", "num", "1 when the packet is an IP fragment"},
-    {"ipv6.tclass", "num", "IPv6 traffic class"},
-    {"ipv6.flow", "num", "IPv6 flow label"},
-    {"ipv6.plen", "num", "IPv6 payload length"},
-    {"ipv6.nxt", "num", "IPv6 next header"},
-    {"ipv6.hlim", "num", "IPv6 hop limit"},
-    {"ipv6.src", "str", "IPv6 source address"},
-    {"ipv6.dst", "str", "IPv6 destination address"},
-    {"ipv6.addr", "str", "IPv6 source or destination address"},
-    {"tcp.srcport", "num", "TCP source port"},
-    {"tcp.dstport", "num", "TCP destination port"},
-    {"tcp.port", "num", "TCP source or destination port"},
-    {"tcp.seq", "num", "TCP sequence number"},
-    {"tcp.ack", "num", "TCP acknowledgment number"},
-    {"tcp.hdr_len", "num", "TCP header length in bytes"},
-    {"tcp.flags", "num", "TCP flags word"},
-    {"tcp.flags.fin", "num", "TCP FIN flag"},
-    {"tcp.flags.syn", "num", "TCP SYN flag"},
-    {"tcp.flags.rst", "num", "TCP RST flag"},
-    {"tcp.flags.psh", "num", "TCP PSH flag"},
-    {"tcp.flags.ack", "num", "TCP ACK flag"},
-    {"tcp.flags.urg", "num", "TCP URG flag"},
-    {"tcp.flags.ece", "num", "TCP ECE flag"},
-    {"tcp.flags.cwr", "num", "TCP CWR flag"},
-    {"tcp.window_size", "num", "TCP receive window"},
-    {"tcp.checksum", "num", "TCP checksum"},
-    {"tcp.urg_ptr", "num", "TCP urgent pointer"},
-    {"tcp.len", "num", "TCP payload length"},
-    {"tcp.options.mss", "num", "TCP maximum segment size option"},
-    {"udp.srcport", "num", "UDP source port"},
-    {"udp.dstport", "num", "UDP destination port"},
-    {"udp.port", "num", "UDP source or destination port"},
-    {"udp.length", "num", "UDP length field"},
-    {"udp.checksum", "num", "UDP checksum"},
-    {"udp.len", "num", "UDP payload length"},
-    {"icmp.type", "num", "ICMP type"},
-    {"icmp.code", "num", "ICMP code"},
-    {"icmp.ident", "num", "ICMP echo identifier"},
-    {"icmp.seq", "num", "ICMP echo sequence number"},
-    {"icmpv6.type", "num", "ICMPv6 type"},
-    {"icmpv6.code", "num", "ICMPv6 code"},
-    {"dns.id", "num", "DNS transaction ID"},
-    {"dns.flags.response", "num", "1 for a DNS response"},
-    {"dns.flags.opcode", "num", "DNS opcode"},
-    {"dns.flags.rcode", "num", "DNS response code"},
-    {"dns.count.queries", "num", "DNS question count"},
-    {"dns.count.answers", "num", "DNS answer count"},
-    {"dns.qry.name", "str", "DNS question name"},
-    {"dns.qry.type", "num", "DNS question type"},
-    {"dns.answers", "str", "DNS answer summary"},
-    {"dns.a", "str", "First IPv4 answer address"},
-    {"http.request.method", "str", "HTTP request method"},
-    {"http.request.uri", "str", "HTTP request URI"},
-    {"http.request.version", "str", "HTTP version"},
-    {"http.host", "str", "HTTP Host header"},
-    {"http.user_agent", "str", "HTTP User-Agent header"},
-    {"http.response.code", "num", "HTTP response status code"},
-    {"http.response.phrase", "str", "HTTP response reason phrase"},
-    {"http.server", "str", "HTTP Server header"},
-    {"http.content_type", "str", "HTTP Content-Type header"},
-    {"http.content_length", "num", "HTTP Content-Length header"},
-    {"tls.record.content_type", "num", "TLS record content type"},
-    {"tls.record.version", "num", "TLS record version"},
-    {"tls.record.length", "num", "TLS record length"},
-    {"tls.handshake.type", "num", "TLS handshake type"},
-    {"tls.handshake.extensions_server_name", "str", "TLS ClientHello SNI"},
-    {"tls.handshake.alpn", "str", "TLS ClientHello ALPN protocol"},
-    {"tls.alert.level", "num", "TLS alert level"},
-    {"tls.alert.description", "num", "TLS alert description"},
-    {"data.len", "num", "Application payload length"},
-    {"protocol", "str", "Protocol column (highest layer)"},
-    {"info", "str", "Info column summary"},
-    {"src", "str", "Source endpoint (IP or MAC address)"},
-    {"dst", "str", "Destination endpoint (IP or MAC address)"},
+class FieldRegistry {
+    FieldDef items[192];
+    int count;
+
+FieldRegistry(void) {
+        this->fill();
+    }
+
+    void fill(void) {
+        this->count = 0;
+        this->count = 0;
+        this->add("frame.number", "num", "Frame number (1-based)");
+        this->add("frame.len", "num", "Frame length on the wire in bytes");
+        this->add("frame.cap_len", "num", "Frame length captured in bytes");
+        this->add("frame.time_epoch", "str", "Seconds since the epoch (with nanoseconds)");
+        this->add("frame.protocols", "str", "Colon-separated protocol chain");
+        this->add("eth.src", "str", "Ethernet source MAC address");
+        this->add("eth.dst", "str", "Ethernet destination MAC address");
+        this->add("eth.type", "num", "Ethernet type field");
+        this->add("vlan.id", "num", "802.1Q VLAN identifier");
+        this->add("arp.opcode", "num", "ARP opcode (1 request, 2 reply)");
+        this->add("arp.src.hw_mac", "str", "ARP sender hardware address");
+        this->add("arp.dst.hw_mac", "str", "ARP target hardware address");
+        this->add("arp.src.proto_ipv4", "str", "ARP sender IPv4 address");
+        this->add("arp.dst.proto_ipv4", "str", "ARP target IPv4 address");
+        this->add("ip.version", "num", "IP version");
+        this->add("ip.hdr_len", "num", "IPv4 header length in bytes");
+        this->add("ip.dsfield", "num", "IPv4 differentiated services field");
+        this->add("ip.len", "num", "IPv4 total length");
+        this->add("ip.id", "num", "IPv4 identification");
+        this->add("ip.flags", "num", "IPv4 flags bits");
+        this->add("ip.flags.df", "num", "IPv4 don't-fragment flag");
+        this->add("ip.flags.mf", "num", "IPv4 more-fragments flag");
+        this->add("ip.frag_offset", "num", "IPv4 fragment offset in bytes");
+        this->add("ip.ttl", "num", "IPv4 time to live / IPv6 hop limit");
+        this->add("ip.proto", "num", "IP payload protocol number");
+        this->add("ip.checksum", "num", "IPv4 header checksum");
+        this->add("ip.checksum.status", "num", "IPv4 checksum status (1 good, 0 bad, 2 unverified)");
+        this->add("ip.src", "str", "IPv4 source address");
+        this->add("ip.dst", "str", "IPv4 destination address");
+        this->add("ip.addr", "str", "IPv4 source or destination address");
+        this->add("ip.is_fragment", "num", "1 when the packet is an IP fragment");
+        this->add("ipv6.tclass", "num", "IPv6 traffic class");
+        this->add("ipv6.flow", "num", "IPv6 flow label");
+        this->add("ipv6.plen", "num", "IPv6 payload length");
+        this->add("ipv6.nxt", "num", "IPv6 next header");
+        this->add("ipv6.hlim", "num", "IPv6 hop limit");
+        this->add("ipv6.src", "str", "IPv6 source address");
+        this->add("ipv6.dst", "str", "IPv6 destination address");
+        this->add("ipv6.addr", "str", "IPv6 source or destination address");
+        this->add("tcp.srcport", "num", "TCP source port");
+        this->add("tcp.dstport", "num", "TCP destination port");
+        this->add("tcp.port", "num", "TCP source or destination port");
+        this->add("tcp.seq", "num", "TCP sequence number");
+        this->add("tcp.ack", "num", "TCP acknowledgment number");
+        this->add("tcp.hdr_len", "num", "TCP header length in bytes");
+        this->add("tcp.flags", "num", "TCP flags word");
+        this->add("tcp.flags.fin", "num", "TCP FIN flag");
+        this->add("tcp.flags.syn", "num", "TCP SYN flag");
+        this->add("tcp.flags.rst", "num", "TCP RST flag");
+        this->add("tcp.flags.psh", "num", "TCP PSH flag");
+        this->add("tcp.flags.ack", "num", "TCP ACK flag");
+        this->add("tcp.flags.urg", "num", "TCP URG flag");
+        this->add("tcp.flags.ece", "num", "TCP ECE flag");
+        this->add("tcp.flags.cwr", "num", "TCP CWR flag");
+        this->add("tcp.window_size", "num", "TCP receive window");
+        this->add("tcp.checksum", "num", "TCP checksum");
+        this->add("tcp.urg_ptr", "num", "TCP urgent pointer");
+        this->add("tcp.len", "num", "TCP payload length");
+        this->add("tcp.options.mss", "num", "TCP maximum segment size option");
+        this->add("udp.srcport", "num", "UDP source port");
+        this->add("udp.dstport", "num", "UDP destination port");
+        this->add("udp.port", "num", "UDP source or destination port");
+        this->add("udp.length", "num", "UDP length field");
+        this->add("udp.checksum", "num", "UDP checksum");
+        this->add("udp.len", "num", "UDP payload length");
+        this->add("icmp.type", "num", "ICMP type");
+        this->add("icmp.code", "num", "ICMP code");
+        this->add("icmp.ident", "num", "ICMP echo identifier");
+        this->add("icmp.seq", "num", "ICMP echo sequence number");
+        this->add("icmpv6.type", "num", "ICMPv6 type");
+        this->add("icmpv6.code", "num", "ICMPv6 code");
+        this->add("dns.id", "num", "DNS transaction ID");
+        this->add("dns.flags.response", "num", "1 for a DNS response");
+        this->add("dns.flags.opcode", "num", "DNS opcode");
+        this->add("dns.flags.rcode", "num", "DNS response code");
+        this->add("dns.count.queries", "num", "DNS question count");
+        this->add("dns.count.answers", "num", "DNS answer count");
+        this->add("dns.qry.name", "str", "DNS question name");
+        this->add("dns.qry.type", "num", "DNS question type");
+        this->add("dns.answers", "str", "DNS answer summary");
+        this->add("dns.a", "str", "First IPv4 answer address");
+        this->add("http.request.method", "str", "HTTP request method");
+        this->add("http.request.uri", "str", "HTTP request URI");
+        this->add("http.request.version", "str", "HTTP version");
+        this->add("http.host", "str", "HTTP Host header");
+        this->add("http.user_agent", "str", "HTTP User-Agent header");
+        this->add("http.response.code", "num", "HTTP response status code");
+        this->add("http.response.phrase", "str", "HTTP response reason phrase");
+        this->add("http.server", "str", "HTTP Server header");
+        this->add("http.content_type", "str", "HTTP Content-Type header");
+        this->add("http.content_length", "num", "HTTP Content-Length header");
+        this->add("tls.record.content_type", "num", "TLS record content type");
+        this->add("tls.record.version", "num", "TLS record version");
+        this->add("tls.record.length", "num", "TLS record length");
+        this->add("tls.handshake.type", "num", "TLS handshake type");
+        this->add("tls.handshake.extensions_server_name", "str", "TLS ClientHello SNI");
+        this->add("tls.handshake.alpn", "str", "TLS ClientHello ALPN protocol");
+        this->add("tls.alert.level", "num", "TLS alert level");
+        this->add("tls.alert.description", "num", "TLS alert description");
+        this->add("data.len", "num", "Application payload length");
+        this->add("protocol", "str", "Protocol column (highest layer)");
+        this->add("info", "str", "Info column summary");
+        this->add("src", "str", "Source endpoint (IP or MAC address)");
+        this->add("dst", "str", "Destination endpoint (IP or MAC address)");
+    }
+
+    void add(const char *name, const char *type, const char *desc) {
+        if (this->count >= 192)
+            return;
+        this->items[this->count].name = name;
+        this->items[this->count].type = type;
+        this->items[this->count].desc = desc;
+        this->count++;
+    }
+
+    int known(const char *name) const {
+        const FieldRegistry *r = this;
+        size_t i;
+        for (i = 0; i < (size_t)r->count; i++) {
+            if (cw_caseeq(r->items[i].name, name))
+                return 1;
+        }
+        if (cw_caseeq(name, "port") || cw_caseeq(name, "srcport") || cw_caseeq(name, "dstport") ||
+            cw_caseeq(name, "host") || cw_caseeq(name, "srchost") || cw_caseeq(name, "dsthost"))
+            return 1;
+        return 0;
+    }
+
+    int size(void) const { return this->count; }
+    FieldDef at(int i) const { return this->items[i]; }
 };
 
 static int cw_field_known(const char *name) {
-    size_t i;
-    for (i = 0; i < sizeof(cw_fields) / sizeof(cw_fields[0]); i++) {
-        if (cw_caseeq(cw_fields[i].name, name))
-            return 1;
-    }
-    if (cw_caseeq(name, "port") || cw_caseeq(name, "srcport") || cw_caseeq(name, "dstport") ||
-        cw_caseeq(name, "host") || cw_caseeq(name, "srchost") || cw_caseeq(name, "dsthost"))
-        return 1;
-    return 0;
+    FieldRegistry reg = FieldRegistry();
+    return reg.known(name);
 }
 
-static void fv_set_num(FVal *v, int64_t n) {
-    v->type = FV_NUM;
-    v->num = n;
-    v->str[0] = '\0';
+static int cw_field_count(void) {
+    FieldRegistry reg = FieldRegistry();
+    return reg.size();
 }
 
-static void fv_set_str(FVal *v, const char *s) {
-    v->type = FV_STR;
-    v->num = 0;
-    snprintf(v->str, sizeof(v->str), "%s", s);
+static FieldDef cw_field_at(int i) {
+    FieldRegistry reg = FieldRegistry();
+    return reg.at(i);
 }
-
-/* Resolve a field name to its value(s) for one packet.
- * Returns the number of values written (0 when the field does not apply),
- * or -1 when the name is not a known field. */
-static int field_get_list(const FrameMeta *fm, const Dissect *d, const char *name, FVal *vals, int maxvals) {
-    int n = 0;
-    char a[64], b[64];
-    FVal v;
-#define F_ADD_NUM(x) do { fv_set_num(&v, (int64_t)(x)); if (n < maxvals) vals[n++] = v; } while (0)
-#define F_ADD_STR(x) do { fv_set_str(&v, (x)); if (n < maxvals) vals[n++] = v; } while (0)
-
-    if (cw_caseeq(name, "frame.number")) { F_ADD_NUM(fm->number); return n; }
-    if (cw_caseeq(name, "frame.len")) { F_ADD_NUM(fm->wirelen); return n; }
-    if (cw_caseeq(name, "frame.cap_len")) { F_ADD_NUM(fm->caplen); return n; }
-    if (cw_caseeq(name, "frame.time_epoch")) {
-        snprintf(a, CW_FBUF, "%llu.%09u", (unsigned long long)fm->ts_sec, fm->ts_nsec);
-        F_ADD_STR(a);
-        return n;
-    }
-    if (cw_caseeq(name, "frame.protocols")) {
-        int i;
-        a[0] = '\0';
-        {
-            size_t used = 0;
-            for (i = 0; i < d->nprotos && used + 20 < CW_FBUF; i++) {
-                if (i > 0)
-                    a[used++] = ':';
-                used += (size_t)snprintf(a + used, CW_FBUF - used, "%s", d->protos[i]);
-            }
-        }
-        F_ADD_STR(a);
-        return n;
-    }
-    if (cw_caseeq(name, "eth.src")) { if (!d->has_eth) return 0; cw_fmt_mac(a, CW_FBUF, d->eth_src); F_ADD_STR(a); return n; }
-    if (cw_caseeq(name, "eth.dst")) { if (!d->has_eth) return 0; cw_fmt_mac(a, CW_FBUF, d->eth_dst); F_ADD_STR(a); return n; }
-    if (cw_caseeq(name, "eth.type")) { if (!d->has_eth) return 0; F_ADD_NUM(d->eth_type); return n; }
-    if (cw_caseeq(name, "vlan.id")) {
-        int i;
-        if (!d->has_vlan) return 0;
-        for (i = 0; i < d->vlan_count; i++) { fv_set_num(&v, d->vlan_id[i]); if (n < maxvals) vals[n++] = v; }
-        return n;
-    }
-    if (cw_caseeq(name, "arp.opcode")) { if (!d->has_arp) return 0; F_ADD_NUM(d->arp_op); return n; }
-    if (cw_caseeq(name, "arp.src.hw_mac")) { if (!d->has_arp) return 0; cw_fmt_mac(a, CW_FBUF, d->arp_sha); F_ADD_STR(a); return n; }
-    if (cw_caseeq(name, "arp.dst.hw_mac")) { if (!d->has_arp) return 0; cw_fmt_mac(a, CW_FBUF, d->arp_tha); F_ADD_STR(a); return n; }
-    if (cw_caseeq(name, "arp.src.proto_ipv4")) { if (!d->has_arp) return 0; cw_fmt_ip4(a, CW_FBUF, d->arp_spa); F_ADD_STR(a); return n; }
-    if (cw_caseeq(name, "arp.dst.proto_ipv4")) { if (!d->has_arp) return 0; cw_fmt_ip4(a, CW_FBUF, d->arp_tpa); F_ADD_STR(a); return n; }
-    if (cw_caseeq(name, "ip.version")) { if (!d->has_ip) return 0; F_ADD_NUM(d->ip_version); return n; }
-    if (cw_caseeq(name, "ip.hdr_len")) { if (!d->has_ip || d->ip_is_v6) return 0; F_ADD_NUM(d->ip_hdr_len); return n; }
-    if (cw_caseeq(name, "ip.dsfield")) { if (!d->has_ip) return 0; F_ADD_NUM(d->ip_dsfield); return n; }
-    if (cw_caseeq(name, "ip.len")) { if (!d->has_ip) return 0; F_ADD_NUM(d->ip_total_len); return n; }
-    if (cw_caseeq(name, "ip.id")) { if (!d->has_ip || d->ip_is_v6) return 0; F_ADD_NUM(d->ip_id); return n; }
-    if (cw_caseeq(name, "ip.flags")) { if (!d->has_ip || d->ip_is_v6) return 0; F_ADD_NUM(d->ip_flags); return n; }
-    if (cw_caseeq(name, "ip.flags.df")) { if (!d->has_ip || d->ip_is_v6) return 0; F_ADD_NUM((d->ip_flags & 0x2u) ? 1 : 0); return n; }
-    if (cw_caseeq(name, "ip.flags.mf")) { if (!d->has_ip || d->ip_is_v6) return 0; F_ADD_NUM((d->ip_flags & 0x1u) ? 1 : 0); return n; }
-    if (cw_caseeq(name, "ip.frag_offset")) { if (!d->has_ip || d->ip_is_v6) return 0; F_ADD_NUM(d->ip_frag_off); return n; }
-    if (cw_caseeq(name, "ip.ttl")) { if (!d->has_ip) return 0; F_ADD_NUM(d->ip_ttl); return n; }
-    if (cw_caseeq(name, "ip.proto")) { if (!d->has_ip) return 0; F_ADD_NUM(d->ip_proto); return n; }
-    if (cw_caseeq(name, "ip.checksum")) { if (!d->has_ip || d->ip_is_v6) return 0; F_ADD_NUM(d->ip_checksum); return n; }
-    if (cw_caseeq(name, "ip.checksum.status")) { if (!d->has_ip || d->ip_is_v6) return 0; F_ADD_NUM(d->ip_checksum_status); return n; }
-    if (cw_caseeq(name, "ip.is_fragment")) { if (!d->has_ip) return 0; F_ADD_NUM(d->ip_is_fragment ? 1 : 0); return n; }
-    if (cw_caseeq(name, "ip.src")) { if (!d->has_ip || d->ip_is_v6) return 0; cw_fmt_ip4(a, CW_FBUF, d->ip_src); F_ADD_STR(a); return n; }
-    if (cw_caseeq(name, "ip.dst")) { if (!d->has_ip || d->ip_is_v6) return 0; cw_fmt_ip4(a, CW_FBUF, d->ip_dst); F_ADD_STR(a); return n; }
-    if (cw_caseeq(name, "ip.addr")) {
-        if (!d->has_ip || d->ip_is_v6) return 0;
-        cw_fmt_ip4(a, CW_FBUF, d->ip_src);
-        cw_fmt_ip4(b, CW_FBUF, d->ip_dst);
-        fv_set_str(&v, a); vals[n++] = v;
-        fv_set_str(&v, b); if (n < maxvals) vals[n++] = v;
-        return n;
-    }
-    if (cw_caseeq(name, "ipv6.tclass")) { if (!d->has_ip || !d->ip_is_v6) return 0; F_ADD_NUM(d->ip_dsfield); return n; }
-    if (cw_caseeq(name, "ipv6.flow")) { if (!d->has_ip || !d->ip_is_v6) return 0; F_ADD_NUM(d->ip_flow); return n; }
-    if (cw_caseeq(name, "ipv6.plen")) { if (!d->has_ip || !d->ip_is_v6) return 0; F_ADD_NUM(d->ip_total_len >= 40 ? d->ip_total_len - 40 : 0); return n; }
-    if (cw_caseeq(name, "ipv6.nxt")) { if (!d->has_ip || !d->ip_is_v6) return 0; F_ADD_NUM(d->ip_proto); return n; }
-    if (cw_caseeq(name, "ipv6.hlim")) { if (!d->has_ip || !d->ip_is_v6) return 0; F_ADD_NUM(d->ip_ttl); return n; }
-    if (cw_caseeq(name, "ipv6.src")) { if (!d->has_ip || !d->ip_is_v6) return 0; cw_fmt_ip6(a, CW_FBUF, d->ip_src); F_ADD_STR(a); return n; }
-    if (cw_caseeq(name, "ipv6.dst")) { if (!d->has_ip || !d->ip_is_v6) return 0; cw_fmt_ip6(a, CW_FBUF, d->ip_dst); F_ADD_STR(a); return n; }
-    if (cw_caseeq(name, "ipv6.addr")) {
-        if (!d->has_ip || !d->ip_is_v6) return 0;
-        cw_fmt_ip6(a, CW_FBUF, d->ip_src);
-        cw_fmt_ip6(b, CW_FBUF, d->ip_dst);
-        fv_set_str(&v, a); vals[n++] = v;
-        fv_set_str(&v, b); if (n < maxvals) vals[n++] = v;
-        return n;
-    }
-    if (cw_caseeq(name, "tcp.srcport")) { if (!d->has_tcp) return 0; F_ADD_NUM(d->tcp_sport); return n; }
-    if (cw_caseeq(name, "tcp.dstport")) { if (!d->has_tcp) return 0; F_ADD_NUM(d->tcp_dport); return n; }
-    if (cw_caseeq(name, "tcp.port")) {
-        if (!d->has_tcp) return 0;
-        fv_set_num(&v, d->tcp_sport); vals[n++] = v;
-        fv_set_num(&v, d->tcp_dport); if (n < maxvals) vals[n++] = v;
-        return n;
-    }
-    if (cw_caseeq(name, "tcp.seq")) { if (!d->has_tcp) return 0; F_ADD_NUM(d->tcp_seq); return n; }
-    if (cw_caseeq(name, "tcp.ack")) { if (!d->has_tcp) return 0; F_ADD_NUM(d->tcp_ack); return n; }
-    if (cw_caseeq(name, "tcp.hdr_len")) { if (!d->has_tcp) return 0; F_ADD_NUM(d->tcp_hdr_len); return n; }
-    if (cw_caseeq(name, "tcp.flags")) { if (!d->has_tcp) return 0; F_ADD_NUM(d->tcp_flags); return n; }
-    if (cw_caseeq(name, "tcp.flags.fin")) { if (!d->has_tcp) return 0; F_ADD_NUM((d->tcp_flags & 0x001u) ? 1 : 0); return n; }
-    if (cw_caseeq(name, "tcp.flags.syn")) { if (!d->has_tcp) return 0; F_ADD_NUM((d->tcp_flags & 0x002u) ? 1 : 0); return n; }
-    if (cw_caseeq(name, "tcp.flags.rst")) { if (!d->has_tcp) return 0; F_ADD_NUM((d->tcp_flags & 0x004u) ? 1 : 0); return n; }
-    if (cw_caseeq(name, "tcp.flags.psh")) { if (!d->has_tcp) return 0; F_ADD_NUM((d->tcp_flags & 0x008u) ? 1 : 0); return n; }
-    if (cw_caseeq(name, "tcp.flags.ack")) { if (!d->has_tcp) return 0; F_ADD_NUM((d->tcp_flags & 0x010u) ? 1 : 0); return n; }
-    if (cw_caseeq(name, "tcp.flags.urg")) { if (!d->has_tcp) return 0; F_ADD_NUM((d->tcp_flags & 0x020u) ? 1 : 0); return n; }
-    if (cw_caseeq(name, "tcp.flags.ece")) { if (!d->has_tcp) return 0; F_ADD_NUM((d->tcp_flags & 0x040u) ? 1 : 0); return n; }
-    if (cw_caseeq(name, "tcp.flags.cwr")) { if (!d->has_tcp) return 0; F_ADD_NUM((d->tcp_flags & 0x080u) ? 1 : 0); return n; }
-    if (cw_caseeq(name, "tcp.window_size")) { if (!d->has_tcp) return 0; F_ADD_NUM(d->tcp_window); return n; }
-    if (cw_caseeq(name, "tcp.checksum")) { if (!d->has_tcp) return 0; F_ADD_NUM(d->tcp_checksum); return n; }
-    if (cw_caseeq(name, "tcp.urg_ptr")) { if (!d->has_tcp) return 0; F_ADD_NUM(d->tcp_urg); return n; }
-    if (cw_caseeq(name, "tcp.len")) { if (!d->has_tcp) return 0; F_ADD_NUM(d->l4_payload_len); return n; }
-    if (cw_caseeq(name, "tcp.options.mss")) { if (!d->has_tcp || !d->tcp_has_mss) return 0; F_ADD_NUM(d->tcp_mss); return n; }
-    if (cw_caseeq(name, "udp.srcport")) { if (!d->has_udp) return 0; F_ADD_NUM(d->udp_sport); return n; }
-    if (cw_caseeq(name, "udp.dstport")) { if (!d->has_udp) return 0; F_ADD_NUM(d->udp_dport); return n; }
-    if (cw_caseeq(name, "udp.port")) {
-        if (!d->has_udp) return 0;
-        fv_set_num(&v, d->udp_sport); vals[n++] = v;
-        fv_set_num(&v, d->udp_dport); if (n < maxvals) vals[n++] = v;
-        return n;
-    }
-    if (cw_caseeq(name, "udp.length")) { if (!d->has_udp) return 0; F_ADD_NUM(d->udp_length); return n; }
-    if (cw_caseeq(name, "udp.checksum")) { if (!d->has_udp) return 0; F_ADD_NUM(d->udp_checksum); return n; }
-    if (cw_caseeq(name, "udp.len")) { if (!d->has_udp) return 0; F_ADD_NUM(d->l4_payload_len); return n; }
-    if (cw_caseeq(name, "icmp.type")) { if (!d->has_icmp) return 0; F_ADD_NUM(d->icmp_type); return n; }
-    if (cw_caseeq(name, "icmp.code")) { if (!d->has_icmp) return 0; F_ADD_NUM(d->icmp_code); return n; }
-    if (cw_caseeq(name, "icmp.ident")) { if (!d->has_icmp || !d->icmp_has_id) return 0; F_ADD_NUM(d->icmp_id); return n; }
-    if (cw_caseeq(name, "icmp.seq")) { if (!d->has_icmp || !d->icmp_has_id) return 0; F_ADD_NUM(d->icmp_seq); return n; }
-    if (cw_caseeq(name, "icmpv6.type")) { if (!d->has_icmp6) return 0; F_ADD_NUM(d->icmp_type); return n; }
-    if (cw_caseeq(name, "icmpv6.code")) { if (!d->has_icmp6) return 0; F_ADD_NUM(d->icmp_code); return n; }
-    if (cw_caseeq(name, "dns.id")) { if (!d->has_dns) return 0; F_ADD_NUM(d->dns_id); return n; }
-    if (cw_caseeq(name, "dns.flags.response")) { if (!d->has_dns) return 0; F_ADD_NUM(d->dns_is_response ? 1 : 0); return n; }
-    if (cw_caseeq(name, "dns.flags.opcode")) { if (!d->has_dns) return 0; F_ADD_NUM(d->dns_opcode); return n; }
-    if (cw_caseeq(name, "dns.flags.rcode")) { if (!d->has_dns) return 0; F_ADD_NUM(d->dns_rcode); return n; }
-    if (cw_caseeq(name, "dns.count.queries")) { if (!d->has_dns) return 0; F_ADD_NUM(d->dns_qdcount); return n; }
-    if (cw_caseeq(name, "dns.count.answers")) { if (!d->has_dns) return 0; F_ADD_NUM(d->dns_ancount); return n; }
-    if (cw_caseeq(name, "dns.qry.name")) { if (!d->has_dns) return 0; F_ADD_STR(d->dns_qname); return n; }
-    if (cw_caseeq(name, "dns.qry.type")) { if (!d->has_dns) return 0; F_ADD_NUM(d->dns_qtype); return n; }
-    if (cw_caseeq(name, "dns.answers")) {
-        int i;
-        size_t used = 0;
-        if (!d->has_dns || d->dns_answer_count == 0) return 0;
-        a[0] = '\0';
-        for (i = 0; i < d->dns_answer_count && used + 8 < CW_FBUF; i++)
-            used += (size_t)snprintf(a + used, CW_FBUF - used, "%s%s", i > 0 ? "; " : "", d->dns_answers[i]);
-        F_ADD_STR(a);
-        return n;
-    }
-    if (cw_caseeq(name, "dns.a")) { if (!d->has_dns || d->dns_first_a[0] == '\0') return 0; F_ADD_STR(d->dns_first_a); return n; }
-    if (cw_caseeq(name, "http.request.method")) { if (!d->has_http || !d->http_is_request) return 0; F_ADD_STR(d->http_method); return n; }
-    if (cw_caseeq(name, "http.request.uri")) { if (!d->has_http || !d->http_is_request) return 0; F_ADD_STR(d->http_uri); return n; }
-    if (cw_caseeq(name, "http.request.version")) { if (!d->has_http) return 0; F_ADD_STR(d->http_version); return n; }
-    if (cw_caseeq(name, "http.host")) { if (!d->has_http || d->http_host[0] == '\0') return 0; F_ADD_STR(d->http_host); return n; }
-    if (cw_caseeq(name, "http.user_agent")) { if (!d->has_http || d->http_user_agent[0] == '\0') return 0; F_ADD_STR(d->http_user_agent); return n; }
-    if (cw_caseeq(name, "http.response.code")) { if (!d->has_http || d->http_is_request) return 0; F_ADD_NUM(d->http_status); return n; }
-    if (cw_caseeq(name, "http.response.phrase")) { if (!d->has_http || d->http_is_request) return 0; F_ADD_STR(d->http_reason); return n; }
-    if (cw_caseeq(name, "http.server")) { if (!d->has_http || d->http_server[0] == '\0') return 0; F_ADD_STR(d->http_server); return n; }
-    if (cw_caseeq(name, "http.content_type")) { if (!d->has_http || d->http_content_type[0] == '\0') return 0; F_ADD_STR(d->http_content_type); return n; }
-    if (cw_caseeq(name, "http.content_length")) { if (!d->has_http || !d->http_has_length) return 0; F_ADD_NUM((int64_t)d->http_content_length); return n; }
-    if (cw_caseeq(name, "tls.record.content_type")) { if (!d->has_tls) return 0; F_ADD_NUM(d->tls_content_type); return n; }
-    if (cw_caseeq(name, "tls.record.version")) { if (!d->has_tls) return 0; F_ADD_NUM(d->tls_version); return n; }
-    if (cw_caseeq(name, "tls.record.length")) { if (!d->has_tls) return 0; F_ADD_NUM(d->tls_length); return n; }
-    if (cw_caseeq(name, "tls.handshake.type")) { if (!d->has_tls || d->tls_content_type != 22) return 0; F_ADD_NUM(d->tls_handshake_type); return n; }
-    if (cw_caseeq(name, "tls.handshake.extensions_server_name")) { if (!d->has_tls || d->tls_sni[0] == '\0') return 0; F_ADD_STR(d->tls_sni); return n; }
-    if (cw_caseeq(name, "tls.handshake.alpn")) { if (!d->has_tls || d->tls_alpn[0] == '\0') return 0; F_ADD_STR(d->tls_alpn); return n; }
-    if (cw_caseeq(name, "tls.alert.level")) { if (!d->has_tls || d->tls_content_type != 21) return 0; F_ADD_NUM(d->tls_alert_level); return n; }
-    if (cw_caseeq(name, "tls.alert.description")) { if (!d->has_tls || d->tls_content_type != 21) return 0; F_ADD_NUM(d->tls_alert_desc); return n; }
-    if (cw_caseeq(name, "data.len")) { if (!d->has_data) return 0; F_ADD_NUM(d->app_len); return n; }
-    if (cw_caseeq(name, "protocol")) { F_ADD_STR(d->protocol_col); return n; }
-    if (cw_caseeq(name, "info")) { F_ADD_STR(d->info); return n; }
-    if (cw_caseeq(name, "src")) { dissect_endpoint_str(d, 1, a, CW_FBUF); F_ADD_STR(a); return n; }
-    if (cw_caseeq(name, "dst")) { dissect_endpoint_str(d, 0, a, CW_FBUF); F_ADD_STR(a); return n; }
-#undef F_ADD_NUM
-#undef F_ADD_STR
-    return -1;
-}
-
-static int cw_proto_present(const Dissect *d, const char *name) {
-    if (cw_caseeq(name, "frame")) return 1;
-    if (cw_caseeq(name, "eth") || cw_caseeq(name, "ethertype")) return d->has_eth;
-    if (cw_caseeq(name, "vlan")) return d->has_vlan;
-    if (cw_caseeq(name, "arp")) return d->has_arp;
-    if (cw_caseeq(name, "ip")) return d->has_ip && !d->ip_is_v6;
-    if (cw_caseeq(name, "ipv6")) return d->has_ip && d->ip_is_v6;
-    if (cw_caseeq(name, "tcp")) return d->has_tcp;
-    if (cw_caseeq(name, "udp")) return d->has_udp;
-    if (cw_caseeq(name, "icmp")) return d->has_icmp;
-    if (cw_caseeq(name, "icmpv6")) return d->has_icmp6;
-    if (cw_caseeq(name, "dns")) return d->has_dns;
-    if (cw_caseeq(name, "http")) return d->has_http;
-    if (cw_caseeq(name, "tls") || cw_caseeq(name, "ssl")) return d->has_tls;
-    if (cw_caseeq(name, "data")) return d->has_data;
-    return 0;
-}
-
-/* ---------------- filter compiler ---------------- */
 
 enum {
     FN_OR = 1,
@@ -375,7 +226,7 @@ enum {
     FC_EXISTS
 };
 
-typedef struct FilterNode {
+class FilterNode {
     int kind;
     int left;
     int right;
@@ -384,7 +235,7 @@ typedef struct FilterNode {
     int is_num;
     int64_t num;
     char str[256];
-} FilterNode;
+};
 
 enum {
     FT_EOF = 0,
@@ -404,154 +255,14 @@ enum {
     FT_NOT
 };
 
-typedef struct FTok {
+class FTok {
     int type;
     char text[256];
     int64_t num;
     int pos;
-} FTok;
-
-static int cw_is_protocol_name(const char *name) {
-    return cw_caseeq(name, "frame") || cw_caseeq(name, "eth") || cw_caseeq(name, "ethertype") ||
-           cw_caseeq(name, "vlan") || cw_caseeq(name, "arp") || cw_caseeq(name, "ip") ||
-           cw_caseeq(name, "ipv6") || cw_caseeq(name, "tcp") || cw_caseeq(name, "udp") ||
-           cw_caseeq(name, "icmp") || cw_caseeq(name, "icmpv6") || cw_caseeq(name, "dns") ||
-           cw_caseeq(name, "http") || cw_caseeq(name, "tls") || cw_caseeq(name, "ssl") ||
-           cw_caseeq(name, "data");
-}
+};
 
 #define CW_FILTER_MAX_NODES 256
-
-static int filter_str_cmp(const char *a, const char *b) {
-    size_t i = 0;
-    for (;;) {
-        int ca = tolower((unsigned char)a[i]);
-        int cb = tolower((unsigned char)b[i]);
-        if (ca != cb)
-            return ca < cb ? -1 : 1;
-        if (ca == 0)
-            return 0;
-        i++;
-    }
-}
-
-static int filter_compare_value(const FVal *v, int op, int is_num, int64_t num, const char *str);
-
-static int filter_cmp_port(const FilterNode *nd, uint16_t port) {
-    FVal v;
-    v.type = FV_NUM;
-    v.num = (int64_t)port;
-    v.str[0] = '\0';
-    return filter_compare_value(&v, nd->op, nd->is_num, nd->num, nd->str);
-}
-
-static int filter_compare_value(const FVal *v, int op, int is_num, int64_t num, const char *str) {
-    int cmp;
-    if (op == FC_CONTAINS) {
-        if (v->type == FV_STR)
-            return cw_casestr(v->str, str);
-        {
-            char nb[32];
-            snprintf(nb, sizeof(nb), "%lld", (long long)v->num);
-            return cw_casestr(nb, str);
-        }
-    }
-    if (v->type == FV_NUM && is_num) {
-        if (v->num < num) cmp = -1;
-        else if (v->num > num) cmp = 1;
-        else cmp = 0;
-    } else if (v->type == FV_NUM) {
-        char nb[32];
-        snprintf(nb, sizeof(nb), "%lld", (long long)v->num);
-        cmp = filter_str_cmp(nb, str);
-    } else {
-        cmp = filter_str_cmp(v->str, str);
-    }
-    switch (op) {
-    case FC_EQ: return cmp == 0;
-    case FC_NE: return cmp != 0;
-    case FC_LT: return cmp < 0;
-    case FC_LE: return cmp <= 0;
-    case FC_GT: return cmp > 0;
-    case FC_GE: return cmp >= 0;
-    default: return 0;
-    }
-}
-
-static int filter_eval_pred(const FilterNode *nd, const FrameMeta *fm, const Dissect *d) {
-    FVal vals[4];
-    int n;
-    int i;
-    const char *f = nd->field;
-    if (strcmp(f, "port") == 0 || strcmp(f, "srcport") == 0 || strcmp(f, "dstport") == 0) {
-        int which = strcmp(f, "srcport") == 0 ? 0 : (strcmp(f, "dstport") == 0 ? 1 : 2);
-        int ok = 0;
-        if (d->has_tcp) {
-            if (which == 0) ok = filter_cmp_port(nd, d->tcp_sport);
-            else if (which == 1) ok = filter_cmp_port(nd, d->tcp_dport);
-            else ok = filter_cmp_port(nd, d->tcp_sport) || filter_cmp_port(nd, d->tcp_dport);
-        }
-        if (!ok && d->has_udp) {
-            if (which == 0) ok = filter_cmp_port(nd, d->udp_sport);
-            else if (which == 1) ok = filter_cmp_port(nd, d->udp_dport);
-            else ok = filter_cmp_port(nd, d->udp_sport) || filter_cmp_port(nd, d->udp_dport);
-        }
-        return ok;
-    }
-    if (strcmp(f, "host") == 0 || strcmp(f, "srchost") == 0 || strcmp(f, "dsthost") == 0) {
-        int which = strcmp(f, "srchost") == 0 ? 0 : (strcmp(f, "dsthost") == 0 ? 1 : 2);
-        const char *names[4];
-        int wn = 0;
-        int ok = 0;
-        if (which == 0) {
-            names[wn++] = "ip.src"; names[wn++] = "ipv6.src"; names[wn++] = "arp.src.proto_ipv4";
-        } else if (which == 1) {
-            names[wn++] = "ip.dst"; names[wn++] = "ipv6.dst"; names[wn++] = "arp.dst.proto_ipv4";
-        } else {
-            names[wn++] = "ip.addr"; names[wn++] = "ipv6.addr"; names[wn++] = "arp.src.proto_ipv4"; names[wn++] = "arp.dst.proto_ipv4";
-        }
-        for (i = 0; i < wn && !ok; i++) {
-            int k;
-            n = field_get_list(fm, d, names[i], vals, 4);
-            if (n <= 0)
-                continue;
-            for (k = 0; k < n; k++) {
-                if (filter_compare_value(&vals[k], nd->op, nd->is_num, nd->num, nd->str)) {
-                    ok = 1;
-                    break;
-                }
-            }
-        }
-        return ok;
-    }
-    if (nd->op == FC_EXISTS) {
-        if (cw_proto_present(d, f) || cw_caseeq(f, "ssl"))
-            return cw_proto_present(d, f);
-        n = field_get_list(fm, d, f, vals, 4);
-        if (n <= 0)
-            return 0;
-        for (i = 0; i < n; i++) {
-            if (vals[i].type == FV_NUM && vals[i].num != 0)
-                return 1;
-            if (vals[i].type == FV_STR && vals[i].str[0] != '\0')
-                return 1;
-        }
-        return 0;
-    }
-    n = field_get_list(fm, d, f, vals, 4);
-    if (n <= 0)
-        return 0;
-    for (i = 0; i < n; i++) {
-        if (nd->op == FC_NE) {
-            if (filter_compare_value(&vals[i], FC_EQ, nd->is_num, nd->num, nd->str))
-                return 0;
-        } else if (filter_compare_value(&vals[i], nd->op, nd->is_num, nd->num, nd->str)) {
-            return 1;
-        }
-    }
-    return nd->op == FC_NE;
-}
-
 
 class Filter {
     FilterNode nodes[CW_FILTER_MAX_NODES];
@@ -562,6 +273,10 @@ class Filter {
     size_t pos;
     char err[256];
     int failed;
+
+    Filter(void) {
+        this->reset();
+    }
 
     void reset(void) {
         this->count = 0;
@@ -580,7 +295,7 @@ class Filter {
     }
 
     FTok lex(void) {
-        FTok t;
+        FTok t = FTok();
         memset(&t, 0, sizeof(t));
         while (this->src[this->pos] != '\0' && (this->src[this->pos] == ' ' || this->src[this->pos] == '\t' ||
                                                  this->src[this->pos] == '\n' || this->src[this->pos] == '\r'))
@@ -740,7 +455,7 @@ class Filter {
                 return this->parse_shorthand(t.text, (const char *)0);
             }
             {
-                FTok op;
+                FTok op = FTok();
             (void)this->peek(&op);
                 int opcode = 0;
                 int node;
@@ -759,7 +474,7 @@ class Filter {
                 }
                 if (opcode == 0) {
                     /* bare identifier: protocol presence or boolean field */
-                    if (!cw_is_protocol_name(lower) && !cw_field_known(lower)) {
+                    if (!this->is_protocol_name(lower) && !cw_field_known(lower)) {
                         this->fail("unknown protocol or field");
                         return -1;
                     }
@@ -874,7 +589,7 @@ class Filter {
     }
 
     int parse_not(void) {
-        FTok t;
+        FTok t = FTok();
             (void)this->peek(&t);
         if (t.type == FT_NOT) {
             int child;
@@ -897,7 +612,7 @@ class Filter {
         if (left < 0)
             return -1;
         for (;;) {
-            FTok t;
+            FTok t = FTok();
             (void)this->peek(&t);
             int right;
             int node;
@@ -921,7 +636,7 @@ class Filter {
         if (left < 0)
             return -1;
         for (;;) {
-            FTok t;
+            FTok t = FTok();
             (void)this->peek(&t);
             int right;
             int node;
@@ -951,11 +666,11 @@ class Filter {
             return this->eval_node(nd->left, fm, d) && this->eval_node(nd->right, fm, d);
         if (nd->kind == FN_NOT)
             return !this->eval_node(nd->left, fm, d);
-        return filter_eval_pred(nd, fm, d);
+        return this->eval_pred(nd, fm, d);
     }
 
     int compile(const char *expr) {
-        FTok t;
+        FTok t = FTok();
         int result;
         this->reset();
         if (expr == (const char *)0)
@@ -992,6 +707,341 @@ class Filter {
 
     int ok(void) const { return !this->failed; }
     const char *error(void) const { return this->err; }
+
+    int field_get_list(const FrameMeta *fm, const Dissect *d, const char *name, FVal *vals, int maxvals) const {
+{
+        int n = 0;
+        char a[64], b[64];
+        FVal v = FVal();
+    #define F_ADD_NUM(x) do { v.set_num((int64_t)(x)); if (n < maxvals) vals[n++] = v; } while (0)
+    #define F_ADD_STR(x) do { v.set_str((x)); if (n < maxvals) vals[n++] = v; } while (0)
+    
+        if (cw_caseeq(name, "frame.number")) { F_ADD_NUM(fm->number); return n; }
+        if (cw_caseeq(name, "frame.len")) { F_ADD_NUM(fm->wirelen); return n; }
+        if (cw_caseeq(name, "frame.cap_len")) { F_ADD_NUM(fm->caplen); return n; }
+        if (cw_caseeq(name, "frame.time_epoch")) {
+            snprintf(a, CW_FBUF, "%llu.%09u", (unsigned long long)fm->ts_sec, fm->ts_nsec);
+            F_ADD_STR(a);
+            return n;
+        }
+        if (cw_caseeq(name, "frame.protocols")) {
+            int i;
+            a[0] = '\0';
+            {
+                size_t used = 0;
+                for (i = 0; i < d->nprotos && used + 20 < CW_FBUF; i++) {
+                    if (i > 0)
+                        a[used++] = ':';
+                    used += (size_t)snprintf(a + used, CW_FBUF - used, "%s", d->protos[i]);
+                }
+            }
+            F_ADD_STR(a);
+            return n;
+        }
+        if (cw_caseeq(name, "eth.src")) { if (!d->has_eth) return 0; cw_fmt_mac(a, CW_FBUF, d->eth_src); F_ADD_STR(a); return n; }
+        if (cw_caseeq(name, "eth.dst")) { if (!d->has_eth) return 0; cw_fmt_mac(a, CW_FBUF, d->eth_dst); F_ADD_STR(a); return n; }
+        if (cw_caseeq(name, "eth.type")) { if (!d->has_eth) return 0; F_ADD_NUM(d->eth_type); return n; }
+        if (cw_caseeq(name, "vlan.id")) {
+            int i;
+            if (!d->has_vlan) return 0;
+            for (i = 0; i < d->vlan_count; i++) { v.set_num(d->vlan_id[i]); if (n < maxvals) vals[n++] = v; }
+            return n;
+        }
+        if (cw_caseeq(name, "arp.opcode")) { if (!d->has_arp) return 0; F_ADD_NUM(d->arp_op); return n; }
+        if (cw_caseeq(name, "arp.src.hw_mac")) { if (!d->has_arp) return 0; cw_fmt_mac(a, CW_FBUF, d->arp_sha); F_ADD_STR(a); return n; }
+        if (cw_caseeq(name, "arp.dst.hw_mac")) { if (!d->has_arp) return 0; cw_fmt_mac(a, CW_FBUF, d->arp_tha); F_ADD_STR(a); return n; }
+        if (cw_caseeq(name, "arp.src.proto_ipv4")) { if (!d->has_arp) return 0; cw_fmt_ip4(a, CW_FBUF, d->arp_spa); F_ADD_STR(a); return n; }
+        if (cw_caseeq(name, "arp.dst.proto_ipv4")) { if (!d->has_arp) return 0; cw_fmt_ip4(a, CW_FBUF, d->arp_tpa); F_ADD_STR(a); return n; }
+        if (cw_caseeq(name, "ip.version")) { if (!d->has_ip) return 0; F_ADD_NUM(d->ip_version); return n; }
+        if (cw_caseeq(name, "ip.hdr_len")) { if (!d->has_ip || d->ip_is_v6) return 0; F_ADD_NUM(d->ip_hdr_len); return n; }
+        if (cw_caseeq(name, "ip.dsfield")) { if (!d->has_ip) return 0; F_ADD_NUM(d->ip_dsfield); return n; }
+        if (cw_caseeq(name, "ip.len")) { if (!d->has_ip) return 0; F_ADD_NUM(d->ip_total_len); return n; }
+        if (cw_caseeq(name, "ip.id")) { if (!d->has_ip || d->ip_is_v6) return 0; F_ADD_NUM(d->ip_id); return n; }
+        if (cw_caseeq(name, "ip.flags")) { if (!d->has_ip || d->ip_is_v6) return 0; F_ADD_NUM(d->ip_flags); return n; }
+        if (cw_caseeq(name, "ip.flags.df")) { if (!d->has_ip || d->ip_is_v6) return 0; F_ADD_NUM((d->ip_flags & 0x2u) ? 1 : 0); return n; }
+        if (cw_caseeq(name, "ip.flags.mf")) { if (!d->has_ip || d->ip_is_v6) return 0; F_ADD_NUM((d->ip_flags & 0x1u) ? 1 : 0); return n; }
+        if (cw_caseeq(name, "ip.frag_offset")) { if (!d->has_ip || d->ip_is_v6) return 0; F_ADD_NUM(d->ip_frag_off); return n; }
+        if (cw_caseeq(name, "ip.ttl")) { if (!d->has_ip) return 0; F_ADD_NUM(d->ip_ttl); return n; }
+        if (cw_caseeq(name, "ip.proto")) { if (!d->has_ip) return 0; F_ADD_NUM(d->ip_proto); return n; }
+        if (cw_caseeq(name, "ip.checksum")) { if (!d->has_ip || d->ip_is_v6) return 0; F_ADD_NUM(d->ip_checksum); return n; }
+        if (cw_caseeq(name, "ip.checksum.status")) { if (!d->has_ip || d->ip_is_v6) return 0; F_ADD_NUM(d->ip_checksum_status); return n; }
+        if (cw_caseeq(name, "ip.is_fragment")) { if (!d->has_ip) return 0; F_ADD_NUM(d->ip_is_fragment ? 1 : 0); return n; }
+        if (cw_caseeq(name, "ip.src")) { if (!d->has_ip || d->ip_is_v6) return 0; cw_fmt_ip4(a, CW_FBUF, d->ip_src); F_ADD_STR(a); return n; }
+        if (cw_caseeq(name, "ip.dst")) { if (!d->has_ip || d->ip_is_v6) return 0; cw_fmt_ip4(a, CW_FBUF, d->ip_dst); F_ADD_STR(a); return n; }
+        if (cw_caseeq(name, "ip.addr")) {
+            if (!d->has_ip || d->ip_is_v6) return 0;
+            cw_fmt_ip4(a, CW_FBUF, d->ip_src);
+            cw_fmt_ip4(b, CW_FBUF, d->ip_dst);
+            v.set_str(a); vals[n++] = v;
+            v.set_str(b); if (n < maxvals) vals[n++] = v;
+            return n;
+        }
+        if (cw_caseeq(name, "ipv6.tclass")) { if (!d->has_ip || !d->ip_is_v6) return 0; F_ADD_NUM(d->ip_dsfield); return n; }
+        if (cw_caseeq(name, "ipv6.flow")) { if (!d->has_ip || !d->ip_is_v6) return 0; F_ADD_NUM(d->ip_flow); return n; }
+        if (cw_caseeq(name, "ipv6.plen")) { if (!d->has_ip || !d->ip_is_v6) return 0; F_ADD_NUM(d->ip_total_len >= 40 ? d->ip_total_len - 40 : 0); return n; }
+        if (cw_caseeq(name, "ipv6.nxt")) { if (!d->has_ip || !d->ip_is_v6) return 0; F_ADD_NUM(d->ip_proto); return n; }
+        if (cw_caseeq(name, "ipv6.hlim")) { if (!d->has_ip || !d->ip_is_v6) return 0; F_ADD_NUM(d->ip_ttl); return n; }
+        if (cw_caseeq(name, "ipv6.src")) { if (!d->has_ip || !d->ip_is_v6) return 0; cw_fmt_ip6(a, CW_FBUF, d->ip_src); F_ADD_STR(a); return n; }
+        if (cw_caseeq(name, "ipv6.dst")) { if (!d->has_ip || !d->ip_is_v6) return 0; cw_fmt_ip6(a, CW_FBUF, d->ip_dst); F_ADD_STR(a); return n; }
+        if (cw_caseeq(name, "ipv6.addr")) {
+            if (!d->has_ip || !d->ip_is_v6) return 0;
+            cw_fmt_ip6(a, CW_FBUF, d->ip_src);
+            cw_fmt_ip6(b, CW_FBUF, d->ip_dst);
+            v.set_str(a); vals[n++] = v;
+            v.set_str(b); if (n < maxvals) vals[n++] = v;
+            return n;
+        }
+        if (cw_caseeq(name, "tcp.srcport")) { if (!d->has_tcp) return 0; F_ADD_NUM(d->tcp_sport); return n; }
+        if (cw_caseeq(name, "tcp.dstport")) { if (!d->has_tcp) return 0; F_ADD_NUM(d->tcp_dport); return n; }
+        if (cw_caseeq(name, "tcp.port")) {
+            if (!d->has_tcp) return 0;
+            v.set_num(d->tcp_sport); vals[n++] = v;
+            v.set_num(d->tcp_dport); if (n < maxvals) vals[n++] = v;
+            return n;
+        }
+        if (cw_caseeq(name, "tcp.seq")) { if (!d->has_tcp) return 0; F_ADD_NUM(d->tcp_seq); return n; }
+        if (cw_caseeq(name, "tcp.ack")) { if (!d->has_tcp) return 0; F_ADD_NUM(d->tcp_ack); return n; }
+        if (cw_caseeq(name, "tcp.hdr_len")) { if (!d->has_tcp) return 0; F_ADD_NUM(d->tcp_hdr_len); return n; }
+        if (cw_caseeq(name, "tcp.flags")) { if (!d->has_tcp) return 0; F_ADD_NUM(d->tcp_flags); return n; }
+        if (cw_caseeq(name, "tcp.flags.fin")) { if (!d->has_tcp) return 0; F_ADD_NUM((d->tcp_flags & 0x001u) ? 1 : 0); return n; }
+        if (cw_caseeq(name, "tcp.flags.syn")) { if (!d->has_tcp) return 0; F_ADD_NUM((d->tcp_flags & 0x002u) ? 1 : 0); return n; }
+        if (cw_caseeq(name, "tcp.flags.rst")) { if (!d->has_tcp) return 0; F_ADD_NUM((d->tcp_flags & 0x004u) ? 1 : 0); return n; }
+        if (cw_caseeq(name, "tcp.flags.psh")) { if (!d->has_tcp) return 0; F_ADD_NUM((d->tcp_flags & 0x008u) ? 1 : 0); return n; }
+        if (cw_caseeq(name, "tcp.flags.ack")) { if (!d->has_tcp) return 0; F_ADD_NUM((d->tcp_flags & 0x010u) ? 1 : 0); return n; }
+        if (cw_caseeq(name, "tcp.flags.urg")) { if (!d->has_tcp) return 0; F_ADD_NUM((d->tcp_flags & 0x020u) ? 1 : 0); return n; }
+        if (cw_caseeq(name, "tcp.flags.ece")) { if (!d->has_tcp) return 0; F_ADD_NUM((d->tcp_flags & 0x040u) ? 1 : 0); return n; }
+        if (cw_caseeq(name, "tcp.flags.cwr")) { if (!d->has_tcp) return 0; F_ADD_NUM((d->tcp_flags & 0x080u) ? 1 : 0); return n; }
+        if (cw_caseeq(name, "tcp.window_size")) { if (!d->has_tcp) return 0; F_ADD_NUM(d->tcp_window); return n; }
+        if (cw_caseeq(name, "tcp.checksum")) { if (!d->has_tcp) return 0; F_ADD_NUM(d->tcp_checksum); return n; }
+        if (cw_caseeq(name, "tcp.urg_ptr")) { if (!d->has_tcp) return 0; F_ADD_NUM(d->tcp_urg); return n; }
+        if (cw_caseeq(name, "tcp.len")) { if (!d->has_tcp) return 0; F_ADD_NUM(d->l4_payload_len); return n; }
+        if (cw_caseeq(name, "tcp.options.mss")) { if (!d->has_tcp || !d->tcp_has_mss) return 0; F_ADD_NUM(d->tcp_mss); return n; }
+        if (cw_caseeq(name, "udp.srcport")) { if (!d->has_udp) return 0; F_ADD_NUM(d->udp_sport); return n; }
+        if (cw_caseeq(name, "udp.dstport")) { if (!d->has_udp) return 0; F_ADD_NUM(d->udp_dport); return n; }
+        if (cw_caseeq(name, "udp.port")) {
+            if (!d->has_udp) return 0;
+            v.set_num(d->udp_sport); vals[n++] = v;
+            v.set_num(d->udp_dport); if (n < maxvals) vals[n++] = v;
+            return n;
+        }
+        if (cw_caseeq(name, "udp.length")) { if (!d->has_udp) return 0; F_ADD_NUM(d->udp_length); return n; }
+        if (cw_caseeq(name, "udp.checksum")) { if (!d->has_udp) return 0; F_ADD_NUM(d->udp_checksum); return n; }
+        if (cw_caseeq(name, "udp.len")) { if (!d->has_udp) return 0; F_ADD_NUM(d->l4_payload_len); return n; }
+        if (cw_caseeq(name, "icmp.type")) { if (!d->has_icmp) return 0; F_ADD_NUM(d->icmp_type); return n; }
+        if (cw_caseeq(name, "icmp.code")) { if (!d->has_icmp) return 0; F_ADD_NUM(d->icmp_code); return n; }
+        if (cw_caseeq(name, "icmp.ident")) { if (!d->has_icmp || !d->icmp_has_id) return 0; F_ADD_NUM(d->icmp_id); return n; }
+        if (cw_caseeq(name, "icmp.seq")) { if (!d->has_icmp || !d->icmp_has_id) return 0; F_ADD_NUM(d->icmp_seq); return n; }
+        if (cw_caseeq(name, "icmpv6.type")) { if (!d->has_icmp6) return 0; F_ADD_NUM(d->icmp_type); return n; }
+        if (cw_caseeq(name, "icmpv6.code")) { if (!d->has_icmp6) return 0; F_ADD_NUM(d->icmp_code); return n; }
+        if (cw_caseeq(name, "dns.id")) { if (!d->has_dns) return 0; F_ADD_NUM(d->dns_id); return n; }
+        if (cw_caseeq(name, "dns.flags.response")) { if (!d->has_dns) return 0; F_ADD_NUM(d->dns_is_response ? 1 : 0); return n; }
+        if (cw_caseeq(name, "dns.flags.opcode")) { if (!d->has_dns) return 0; F_ADD_NUM(d->dns_opcode); return n; }
+        if (cw_caseeq(name, "dns.flags.rcode")) { if (!d->has_dns) return 0; F_ADD_NUM(d->dns_rcode); return n; }
+        if (cw_caseeq(name, "dns.count.queries")) { if (!d->has_dns) return 0; F_ADD_NUM(d->dns_qdcount); return n; }
+        if (cw_caseeq(name, "dns.count.answers")) { if (!d->has_dns) return 0; F_ADD_NUM(d->dns_ancount); return n; }
+        if (cw_caseeq(name, "dns.qry.name")) { if (!d->has_dns) return 0; F_ADD_STR(d->dns_qname); return n; }
+        if (cw_caseeq(name, "dns.qry.type")) { if (!d->has_dns) return 0; F_ADD_NUM(d->dns_qtype); return n; }
+        if (cw_caseeq(name, "dns.answers")) {
+            int i;
+            size_t used = 0;
+            if (!d->has_dns || d->dns_answer_count == 0) return 0;
+            a[0] = '\0';
+            for (i = 0; i < d->dns_answer_count && used + 8 < CW_FBUF; i++)
+                used += (size_t)snprintf(a + used, CW_FBUF - used, "%s%s", i > 0 ? "; " : "", d->dns_answers[i]);
+            F_ADD_STR(a);
+            return n;
+        }
+        if (cw_caseeq(name, "dns.a")) { if (!d->has_dns || d->dns_first_a[0] == '\0') return 0; F_ADD_STR(d->dns_first_a); return n; }
+        if (cw_caseeq(name, "http.request.method")) { if (!d->has_http || !d->http_is_request) return 0; F_ADD_STR(d->http_method); return n; }
+        if (cw_caseeq(name, "http.request.uri")) { if (!d->has_http || !d->http_is_request) return 0; F_ADD_STR(d->http_uri); return n; }
+        if (cw_caseeq(name, "http.request.version")) { if (!d->has_http) return 0; F_ADD_STR(d->http_version); return n; }
+        if (cw_caseeq(name, "http.host")) { if (!d->has_http || d->http_host[0] == '\0') return 0; F_ADD_STR(d->http_host); return n; }
+        if (cw_caseeq(name, "http.user_agent")) { if (!d->has_http || d->http_user_agent[0] == '\0') return 0; F_ADD_STR(d->http_user_agent); return n; }
+        if (cw_caseeq(name, "http.response.code")) { if (!d->has_http || d->http_is_request) return 0; F_ADD_NUM(d->http_status); return n; }
+        if (cw_caseeq(name, "http.response.phrase")) { if (!d->has_http || d->http_is_request) return 0; F_ADD_STR(d->http_reason); return n; }
+        if (cw_caseeq(name, "http.server")) { if (!d->has_http || d->http_server[0] == '\0') return 0; F_ADD_STR(d->http_server); return n; }
+        if (cw_caseeq(name, "http.content_type")) { if (!d->has_http || d->http_content_type[0] == '\0') return 0; F_ADD_STR(d->http_content_type); return n; }
+        if (cw_caseeq(name, "http.content_length")) { if (!d->has_http || !d->http_has_length) return 0; F_ADD_NUM((int64_t)d->http_content_length); return n; }
+        if (cw_caseeq(name, "tls.record.content_type")) { if (!d->has_tls) return 0; F_ADD_NUM(d->tls_content_type); return n; }
+        if (cw_caseeq(name, "tls.record.version")) { if (!d->has_tls) return 0; F_ADD_NUM(d->tls_version); return n; }
+        if (cw_caseeq(name, "tls.record.length")) { if (!d->has_tls) return 0; F_ADD_NUM(d->tls_length); return n; }
+        if (cw_caseeq(name, "tls.handshake.type")) { if (!d->has_tls || d->tls_content_type != 22) return 0; F_ADD_NUM(d->tls_handshake_type); return n; }
+        if (cw_caseeq(name, "tls.handshake.extensions_server_name")) { if (!d->has_tls || d->tls_sni[0] == '\0') return 0; F_ADD_STR(d->tls_sni); return n; }
+        if (cw_caseeq(name, "tls.handshake.alpn")) { if (!d->has_tls || d->tls_alpn[0] == '\0') return 0; F_ADD_STR(d->tls_alpn); return n; }
+        if (cw_caseeq(name, "tls.alert.level")) { if (!d->has_tls || d->tls_content_type != 21) return 0; F_ADD_NUM(d->tls_alert_level); return n; }
+        if (cw_caseeq(name, "tls.alert.description")) { if (!d->has_tls || d->tls_content_type != 21) return 0; F_ADD_NUM(d->tls_alert_desc); return n; }
+        if (cw_caseeq(name, "data.len")) { if (!d->has_data) return 0; F_ADD_NUM(d->app_len); return n; }
+        if (cw_caseeq(name, "protocol")) { F_ADD_STR(d->protocol_col); return n; }
+        if (cw_caseeq(name, "info")) { F_ADD_STR(d->info); return n; }
+        if (cw_caseeq(name, "src")) { d->endpoint_str(1, a, CW_FBUF); F_ADD_STR(a); return n; }
+        if (cw_caseeq(name, "dst")) { d->endpoint_str(0, a, CW_FBUF); F_ADD_STR(a); return n; }
+    #undef F_ADD_NUM
+    #undef F_ADD_STR
+        return -1;
+    }
+    }
+
+    int proto_present(const Dissect *d, const char *name) const {
+{
+        if (cw_caseeq(name, "frame")) return 1;
+        if (cw_caseeq(name, "eth") || cw_caseeq(name, "ethertype")) return d->has_eth;
+        if (cw_caseeq(name, "vlan")) return d->has_vlan;
+        if (cw_caseeq(name, "arp")) return d->has_arp;
+        if (cw_caseeq(name, "ip")) return d->has_ip && !d->ip_is_v6;
+        if (cw_caseeq(name, "ipv6")) return d->has_ip && d->ip_is_v6;
+        if (cw_caseeq(name, "tcp")) return d->has_tcp;
+        if (cw_caseeq(name, "udp")) return d->has_udp;
+        if (cw_caseeq(name, "icmp")) return d->has_icmp;
+        if (cw_caseeq(name, "icmpv6")) return d->has_icmp6;
+        if (cw_caseeq(name, "dns")) return d->has_dns;
+        if (cw_caseeq(name, "http")) return d->has_http;
+        if (cw_caseeq(name, "tls") || cw_caseeq(name, "ssl")) return d->has_tls;
+        if (cw_caseeq(name, "data")) return d->has_data;
+        return 0;
+    }
+    }
+
+    int is_protocol_name(const char *name) const {
+{
+        return cw_caseeq(name, "frame") || cw_caseeq(name, "eth") || cw_caseeq(name, "ethertype") ||
+               cw_caseeq(name, "vlan") || cw_caseeq(name, "arp") || cw_caseeq(name, "ip") ||
+               cw_caseeq(name, "ipv6") || cw_caseeq(name, "tcp") || cw_caseeq(name, "udp") ||
+               cw_caseeq(name, "icmp") || cw_caseeq(name, "icmpv6") || cw_caseeq(name, "dns") ||
+               cw_caseeq(name, "http") || cw_caseeq(name, "tls") || cw_caseeq(name, "ssl") ||
+               cw_caseeq(name, "data");
+    }
+    }
+
+    int str_cmp(const char *a, const char *b) const {
+{
+        size_t i = 0;
+        for (;;) {
+            int ca = tolower((unsigned char)a[i]);
+            int cb = tolower((unsigned char)b[i]);
+            if (ca != cb)
+                return ca < cb ? -1 : 1;
+            if (ca == 0)
+                return 0;
+            i++;
+        }
+    }
+    }
+
+    int cmp_port(const FilterNode *nd, uint16_t port) const {
+        FVal v = FVal();
+        v.set_num((int64_t)port);
+        return this->compare_value(&v, nd->op, nd->is_num, nd->num, nd->str);
+    }
+
+    int compare_value(const FVal *v, int op, int is_num, int64_t num, const char *str) const {
+        int cmp;
+        if (op == FC_CONTAINS) {
+            if (v->type == FV_STR)
+                return cw_casestr(v->str, str);
+            {
+                char nb[32];
+                snprintf(nb, sizeof(nb), "%lld", (long long)v->num);
+                return cw_casestr(nb, str);
+            }
+        }
+        if (v->type == FV_NUM && is_num) {
+            if (v->num < num) cmp = -1;
+            else if (v->num > num) cmp = 1;
+            else cmp = 0;
+        } else if (v->type == FV_NUM) {
+            char nb[32];
+            snprintf(nb, sizeof(nb), "%lld", (long long)v->num);
+            cmp = this->str_cmp(nb, str);
+        } else {
+            cmp = this->str_cmp(v->str, str);
+        }
+        switch (op) {
+        case FC_EQ: return cmp == 0;
+        case FC_NE: return cmp != 0;
+        case FC_LT: return cmp < 0;
+        case FC_LE: return cmp <= 0;
+        case FC_GT: return cmp > 0;
+        case FC_GE: return cmp >= 0;
+        default: return 0;
+        }
+    }
+
+    int eval_pred(const FilterNode *nd, const FrameMeta *fm, const Dissect *d) const {
+{
+        FVal vals[4];
+        int n;
+        int i;
+        const char *f = nd->field;
+        if (strcmp(f, "port") == 0 || strcmp(f, "srcport") == 0 || strcmp(f, "dstport") == 0) {
+            int which = strcmp(f, "srcport") == 0 ? 0 : (strcmp(f, "dstport") == 0 ? 1 : 2);
+            int ok = 0;
+            if (d->has_tcp) {
+                if (which == 0) ok = this->cmp_port(nd, d->tcp_sport);
+                else if (which == 1) ok = this->cmp_port(nd, d->tcp_dport);
+                else ok = this->cmp_port(nd, d->tcp_sport) || this->cmp_port(nd, d->tcp_dport);
+            }
+            if (!ok && d->has_udp) {
+                if (which == 0) ok = this->cmp_port(nd, d->udp_sport);
+                else if (which == 1) ok = this->cmp_port(nd, d->udp_dport);
+                else ok = this->cmp_port(nd, d->udp_sport) || this->cmp_port(nd, d->udp_dport);
+            }
+            return ok;
+        }
+        if (strcmp(f, "host") == 0 || strcmp(f, "srchost") == 0 || strcmp(f, "dsthost") == 0) {
+            int which = strcmp(f, "srchost") == 0 ? 0 : (strcmp(f, "dsthost") == 0 ? 1 : 2);
+            const char *names[4];
+            int wn = 0;
+            int ok = 0;
+            if (which == 0) {
+                names[wn++] = "ip.src"; names[wn++] = "ipv6.src"; names[wn++] = "arp.src.proto_ipv4";
+            } else if (which == 1) {
+                names[wn++] = "ip.dst"; names[wn++] = "ipv6.dst"; names[wn++] = "arp.dst.proto_ipv4";
+            } else {
+                names[wn++] = "ip.addr"; names[wn++] = "ipv6.addr"; names[wn++] = "arp.src.proto_ipv4"; names[wn++] = "arp.dst.proto_ipv4";
+            }
+            for (i = 0; i < wn && !ok; i++) {
+                int k;
+                n = this->field_get_list(fm, d, names[i], vals, 4);
+                if (n <= 0)
+                    continue;
+                for (k = 0; k < n; k++) {
+                    if (this->compare_value(&vals[k], nd->op, nd->is_num, nd->num, nd->str)) {
+                        ok = 1;
+                        break;
+                    }
+                }
+            }
+            return ok;
+        }
+        if (nd->op == FC_EXISTS) {
+            if (this->proto_present(d, f) || cw_caseeq(f, "ssl"))
+                return this->proto_present(d, f);
+            n = this->field_get_list(fm, d, f, vals, 4);
+            if (n <= 0)
+                return 0;
+            for (i = 0; i < n; i++) {
+                if (vals[i].type == FV_NUM && vals[i].num != 0)
+                    return 1;
+                if (vals[i].type == FV_STR && vals[i].str[0] != '\0')
+                    return 1;
+            }
+            return 0;
+        }
+        n = this->field_get_list(fm, d, f, vals, 4);
+        if (n <= 0)
+            return 0;
+        for (i = 0; i < n; i++) {
+            if (nd->op == FC_NE) {
+                if (this->compare_value(&vals[i], FC_EQ, nd->is_num, nd->num, nd->str))
+                    return 0;
+            } else if (this->compare_value(&vals[i], nd->op, nd->is_num, nd->num, nd->str)) {
+                return 1;
+            }
+        }
+        return nd->op == FC_NE;
+    }
+    }
 };
+
 
 #endif

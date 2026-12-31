@@ -4,6 +4,10 @@
 
 #include "fleam_app.hp"
 
+static void st(int ok, const char *name);
+static void st_write(const char *path, const char *text);
+static int selftest_core(void);
+
 static int st_fails = 0;
 static int st_passes = 0;
 
@@ -26,126 +30,126 @@ static int selftest_core(void) {
     /* ---- buffer editing + undo/redo ---- */
     {
         Doc d;
-        doc_init(&d);
-        doc_set_text(&d, "hello", 5);
+        Doc_init(&d);
+        Doc_set_text(&d, "hello", 5);
         d.pos = 5;
-        doc_insert_edit(&d, " brave", 6);
+        Doc_insert_edit(&d, " brave", 6);
         st(!strcmp(d.text, "hello brave") && d.dirty && d.pos == 11, "insert appends at the cursor and marks dirty");
-        doc_move(&d, M_LEFT, 0, 0);
-        doc_move(&d, M_LEFT, 0, 0);
-        doc_backspace(&d);
+        Doc_move(&d, M_LEFT, 0, 0);
+        Doc_move(&d, M_LEFT, 0, 0);
+        Doc_backspace(&d);
         st(!strcmp(d.text, "hello brve") && d.pos == 8, "backspace deletes the character before the cursor");
-        doc_undo(&d);
+        Doc_undo(&d);
         st(!strcmp(d.text, "hello brave"), "undo step 1 restores the deleted character");
-        doc_undo(&d);
+        Doc_undo(&d);
         st(!strcmp(d.text, "hello") && d.pos == 5, "undo step 2 restores the original text");
-        doc_redo(&d);
+        Doc_redo(&d);
         st(!strcmp(d.text, "hello brave"), "redo re-applies the insert");
-        doc_move(&d, M_HOME, 0, 0);
-        doc_move(&d, M_WORDL, 0, 0);
+        Doc_move(&d, M_HOME, 0, 0);
+        Doc_move(&d, M_WORDL, 0, 0);
         st(d.pos == 0, "word-left at start stays at 0");
-        doc_move(&d, M_WORDR, 0, 0);
+        Doc_move(&d, M_WORDR, 0, 0);
         st(d.pos == 5, "word-right skips to the end of the first word");
-        doc_undo(&d);
-        doc_insert_edit(&d, "!", 1);
+        Doc_undo(&d);
+        Doc_insert_edit(&d, "!", 1);
         st(d.nredo == 0, "a new edit clears the redo stack");
-        doc_free(&d);
+        Doc_release(&d);
     }
 
     /* ---- selection, cut, copy, paste ---- */
     {
         Doc d;
-        doc_init(&d);
-        doc_set_text(&d, "alpha beta gamma", 16);
+        Doc_init(&d);
+        Doc_set_text(&d, "alpha beta gamma", 16);
         d.anchor = 0;
         d.pos = 5;
         Str clip;
-        sb_init(&clip);
-        doc_copy(&d, &clip);
+        Str_init(&clip);
+        Doc_copy(&d, &clip);
         st(clip.len == 5 && !strncmp(clip.p, "alpha", 5), "copy takes the selection");
-        doc_cut(&d, &clip);
+        Doc_cut(&d, &clip);
         st(!strcmp(d.text, " beta gamma") && clip.len == 5, "cut removes the selection into the clipboard");
-        doc_move(&d, M_DOCEND, 0, 0);
-        doc_insert_edit(&d, clip.p, clip.len);
+        Doc_move(&d, M_DOCEND, 0, 0);
+        Doc_insert_edit(&d, clip.p, clip.len);
         st(!strcmp(d.text, " beta gammaalpha"), "paste inserts the clipboard at the cursor");
-        doc_select_all(&d);
-        doc_delete(&d);
+        Doc_select_all(&d);
+        Doc_del(&d);
         st(d.len == 0 && d.ndiag == 0, "select-all + delete empties the document");
-        doc_undo(&d);
+        Doc_undo(&d);
         st(!strcmp(d.text, " beta gammaalpha"), "undo restores a deleted selection");
-        sb_free(&clip);
-        doc_free(&d);
+        Str_release(&clip);
+        Doc_release(&d);
     }
 
     /* ---- movement + newline indent + tab ---- */
     {
         Doc d;
-        doc_init(&d);
-        { const char *src = "int main(void) {\n    int x = 1;\n    return x;\n}\n"; doc_set_text(&d, src, (int)strlen(src)); }
+        Doc_init(&d);
+        { const char *src = "int main(void) {\n    int x = 1;\n    return x;\n}\n"; Doc_set_text(&d, src, (int)strlen(src)); }
         d.pos = line_col_to_pos(d.text, d.len, 1, 14);
-        doc_move(&d, M_UP, 0, 0);
-        st(doc_cur_line(&d) == 0 && doc_cur_col(&d) == 14, "move up keeps the column");
-        doc_move(&d, M_DOWN, 0, 0);
-        st(doc_cur_line(&d) == 1 && doc_cur_col(&d) == 14, "move down returns to the same column");
-        doc_move(&d, M_HOME, 0, 0);
-        st(doc_cur_col(&d) == 4, "home goes to the first non-blank");
-        doc_move(&d, M_HOME, 0, 0);
-        st(doc_cur_col(&d) == 0, "home again goes to column 0");
+        Doc_move(&d, M_UP, 0, 0);
+        st(Doc_cur_line(&d) == 0 && Doc_cur_col(&d) == 14, "move up keeps the column");
+        Doc_move(&d, M_DOWN, 0, 0);
+        st(Doc_cur_line(&d) == 1 && Doc_cur_col(&d) == 14, "move down returns to the same column");
+        Doc_move(&d, M_HOME, 0, 0);
+        st(Doc_cur_col(&d) == 4, "home goes to the first non-blank");
+        Doc_move(&d, M_HOME, 0, 0);
+        st(Doc_cur_col(&d) == 0, "home again goes to column 0");
         d.pos = d.len - 3;
-        doc_newline(&d);
-        st(doc_line_count(&d) == 6 && d.text[d.len - 2] == '}', "enter adds a line");
-        doc_free(&d);
+        Doc_newline(&d);
+        st(Doc_line_count(&d) == 6 && d.text[d.len - 2] == '}', "enter adds a line");
+        Doc_release(&d);
     }
     {
         Doc d;
-        doc_init(&d);
-        doc_set_text(&d, "a\nb\nc", 5);
+        Doc_init(&d);
+        Doc_set_text(&d, "a\nb\nc", 5);
         d.anchor = 0;
         d.pos = 5;
-        doc_tab(&d);
+        Doc_tab(&d);
         st(!strcmp(d.text, "    a\n    b\n    c"), "tab indents every selected line");
         d.anchor = 0;
         d.pos = d.len;
-        doc_shift_tab(&d);
+        Doc_shift_tab(&d);
         st(!strcmp(d.text, "a\nb\nc"), "shift-tab takes one level back out");
-        doc_undo(&d);
+        Doc_undo(&d);
         st(!strcmp(d.text, "    a\n    b\n    c"), "undo after shift-tab restores indentation");
-        doc_free(&d);
+        Doc_release(&d);
     }
     {
         Doc d;
-        doc_init(&d);
-        doc_set_text(&d, "int main(void) {", 16);
+        Doc_init(&d);
+        Doc_set_text(&d, "int main(void) {", 16);
         d.pos = 16;
-        doc_newline(&d);
+        Doc_newline(&d);
         st(d.len == 21 && !strcmp(d.text, "int main(void) {\n    "), "enter after '{' indents one level");
-        doc_free(&d);
+        Doc_release(&d);
     }
 
     /* ---- find / replace ---- */
     {
         Doc d;
-        doc_init(&d);
+        Doc_init(&d);
         const char *txt = "one two one two one\nTwo ONE\n";
-        doc_set_text(&d, txt, (int)strlen(txt));
-        st(doc_count_matches(&d, "one", 0) == 4, "case-insensitive match count");
-        st(doc_count_matches(&d, "one", 1) == 3, "case-sensitive match count");
-        st(doc_find(&d, "two", 0, 1, 1) && d.anchor == 4 && d.pos == 7, "find selects the first match");
-        st(doc_find(&d, "two", 0, 1, 1) && d.anchor == 12, "find_next advances to the next match");
-        st(doc_find(&d, "two", 0, -1, 1) && d.pos == 4 && d.anchor == 7, "find_prev goes back");
-        st(doc_find(&d, "nope", 0, 1, 1) == 0, "missing query reports no match");
-        st(doc_find(&d, "one", 1, 1, 1), "case-sensitive find jumps to lowercase one");
+        Doc_set_text(&d, txt, (int)strlen(txt));
+        st(Doc_count_matches(&d, "one", 0) == 4, "case-insensitive match count");
+        st(Doc_count_matches(&d, "one", 1) == 3, "case-sensitive match count");
+        st(Doc_find(&d, "two", 0, 1, 1) && d.anchor == 4 && d.pos == 7, "find selects the first match");
+        st(Doc_find(&d, "two", 0, 1, 1) && d.anchor == 12, "find_next advances to the next match");
+        st(Doc_find(&d, "two", 0, -1, 1) && d.pos == 4 && d.anchor == 7, "find_prev goes back");
+        st(Doc_find(&d, "nope", 0, 1, 1) == 0, "missing query reports no match");
+        st(Doc_find(&d, "one", 1, 1, 1), "case-sensitive find jumps to lowercase one");
         d.anchor = -1;
         d.pos = 0;
-        int n = doc_replace_all(&d, "two", "2", 0);
+        int n = Doc_replace_all(&d, "two", "2", 0);
         st(n == 3 && !strcmp(d.text, "one 2 one 2 one\n2 ONE\n"), "replace-all replaces every match (ignoring case)");
-        doc_undo(&d);
-        int n2 = doc_replace_all(&d, "two", "2", 1);
+        Doc_undo(&d);
+        int n2 = Doc_replace_all(&d, "two", "2", 1);
         st(n2 == 2 && !strcmp(d.text, "one 2 one 2 one\nTwo ONE\n"), "case-sensitive replace-all leaves the capitalised match");
-        doc_undo(&d);
+        Doc_undo(&d);
         st(!strcmp(d.text, txt), "replace-all is a single undo step");
-        st(doc_find(&d, "one", 0, 1, 1) && doc_replace_current(&d, "one", "1", 0) && !strncmp(d.text, "1 two", 5), "replace-one replaces the selected match");
-        doc_free(&d);
+        st(Doc_find(&d, "one", 0, 1, 1) && Doc_replace_current(&d, "one", "1", 0) && !strncmp(d.text, "1 two", 5), "replace-one replaces the selected match");
+        Doc_release(&d);
     }
 
     /* ---- syntax highlighting ---- */
@@ -185,29 +189,29 @@ static int selftest_core(void) {
         }
         st(b_str && b_kw, "Blood line highlights keywords and strings");
         Doc hd;
-        doc_init(&hd);
+        Doc_init(&hd);
         hd.lang = LANG_CPLUS;
         const char *multi = "int a; /* x\ny */ int b;\n";
-        doc_set_text(&hd, multi, (int)strlen(multi));
+        Doc_set_text(&hd, multi, (int)strlen(multi));
         int states[8];
-        hl_line_states(&hd, states);
+        Doc_line_states(&hd, states);
         st(states[0] == HL_ST_NORMAL && states[1] == HL_ST_COMMENT && states[2] == HL_ST_NORMAL, "line states mark the inside of a block comment");
-        doc_free(&hd);
+        Doc_release(&hd);
     }
 
     /* ---- diagnostics ---- */
     {
         Doc d;
-        doc_init(&d);
-        doc_set_text(&d, "int main(void) { return y; }\n", 29);
+        Doc_init(&d);
+        Doc_set_text(&d, "int main(void) { return y; }\n", 29);
         cpyn(d.path, sizeof(d.path), "/tmp/proj/main.cp");
         const char *out = "/tmp/proj/main.cp:1:24: error: use of undeclared identifier 'y'\n    1 | int main(void) { return y; }\n      |                        ^\n/tmp/other.cp:3:1: warning: unused variable\n";
-        int added = diag_parse_output(&d, out, "/tmp/proj");
+        int added = Doc_parse_diag_output(&d, out, "/tmp/proj");
         st(added == 1 && d.ndiag == 1 && d.diags[0].line == 1 && d.diags[0].col == 23 && d.diags[0].severity == 0, "compiler output is parsed into a diagnostic for the open file");
         st(strstr(d.diags[0].msg, "undeclared identifier") != (char *)0, "diagnostic keeps the compiler message");
-        Diag *g = doc_diag_at_line(&d, 1);
-        st(g != (Diag *)0 && g->line == 1 && doc_diag_at_line(&d, 2) == (Diag *)0, "diagnostic lookup by line");
-        doc_free(&d);
+        Diag *g = Doc_diag_at_line(&d, 1);
+        st(g != (Diag *)0 && g->line == 1 && Doc_diag_at_line(&d, 2) == (Diag *)0, "diagnostic lookup by line");
+        Doc_release(&d);
     }
 
     /* ---- project index, completion, hover, goto-def ---- */
@@ -236,18 +240,21 @@ static int selftest_core(void) {
                  "    return 0;\n"
                  "}\n");
         ProjIndex ix;
-        memset(&ix, 0, sizeof(ix));
-        proj_index_build(&ix, proj);
-        Sym *sp = proj_find_sym(&ix, "Point", f1);
-        Sym *sa = proj_find_sym(&ix, "add", f2);
-        Sym *sl = proj_find_sym(&ix, "LIMIT", f2);
-        st(ix.n >= 4 && sp != (Sym *)0 && strcmp(sp->kind, "struct") == 0 && strstr(sp->doc, "point in the plane") != (char *)0, "index: struct symbol with its doc comment");
+        ProjIndex_init(&ix);
+        ProjIndex_build(&ix, proj);
+        int spi = ProjIndex_find_sym(&ix, "Point", f1);
+        int sai = ProjIndex_find_sym(&ix, "add", f2);
+        int sli = ProjIndex_find_sym(&ix, "LIMIT", f2);
+        Sym *sp = spi >= 0 ? &ix.syms.items[spi] : (Sym *)0;
+        Sym *sa = sai >= 0 ? &ix.syms.items[sai] : (Sym *)0;
+        Sym *sl = sli >= 0 ? &ix.syms.items[sli] : (Sym *)0;
+        st(ix.syms.n >= 4 && sp != (Sym *)0 && strcmp(sp->kind, "struct") == 0 && strstr(sp->doc, "point in the plane") != (char *)0, "index: struct symbol with its doc comment");
         st(sa != (Sym *)0 && !strcmp(sa->kind, "fn") && sa->line == 6 && strcmp(sa->file, f1) == 0, "index: function symbol with file and line");
         st(sl != (Sym *)0 && !strcmp(sl->kind, "macro"), "index: macro symbol");
 
         Doc d;
-        doc_init(&d);
-        doc_load(&d, f2);
+        Doc_init(&d);
+        Doc_load(&d, f2);
         d.pos = line_col_to_pos(d.text, d.len, 3, 10); /* p.x */
         d.pos = line_col_to_pos(d.text, d.len, 3, 6);  /* after the dot: p.|x */
         Cand cands[CAND_MAX];
@@ -266,15 +273,15 @@ static int selftest_core(void) {
         st(has_add && !strcmp(prefix, "ad"), "completion filters by the typed prefix");
         d.pos = line_col_to_pos(d.text, d.len, 2, 4); /* Point */
         Str text;
-        sb_init(&text);
+        Str_init(&text);
         int found = 0;
         char tf[FLEAM_PATH];
         int tl = 0;
-        sym_lookup_at(&d, &ix, &text, &found, tf, sizeof(tf), &tl);
+        ProjIndex_lookup_at(&ix, &d, &text, &found, tf, sizeof(tf), &tl);
         st(found && tl == 2 && strstr(tf, "geom.hp") != (char *)0 && strstr(text.p, "A point in the plane") != (char *)0, "hover finds the declaration and its documentation");
-        sb_free(&text);
-        doc_free(&d);
-        proj_index_free(&ix);
+        Str_release(&text);
+        Doc_release(&d);
+        ProjIndex_clear(&ix);
     }
 
     /* ---- folder search + tree ---- */
@@ -303,20 +310,20 @@ static int selftest_core(void) {
         st(in_src == 1 && in_root == 1, "hits carry the relative file and 1-based line");
         Tree t;
         memset(&t, 0, sizeof(t));
-        tree_refresh(&t, proj, 0);
+        Tree_refresh(&t, proj, 0);
         int saw_src = 0, saw_b = 0;
         for (int i = 0; i < t.n; i++) {
             if (!strcmp(t.e[i].name, "src") && t.e[i].is_dir) saw_src = 1;
             if (!strcmp(t.e[i].name, "b.cp")) saw_b = 1;
         }
         st(saw_src && saw_b && t.e[0].is_dir, "tree lists folders before files");
-        tree_expand(&t, sub);
-        tree_refresh(&t, proj, 0);
+        Tree_expand(&t, sub);
+        Tree_refresh(&t, proj, 0);
         int saw_nested = 0;
         for (int i = 0; i < t.n; i++) if (!strcmp(t.e[i].name, "a.cp") && t.e[i].depth == 1) saw_nested = 1;
         st(saw_nested, "expanded folders show their children");
-        tree_collapse(&t, sub);
-        tree_refresh(&t, proj, 0);
+        Tree_collapse(&t, sub);
+        Tree_refresh(&t, proj, 0);
         int gone = 1;
         for (int i = 0; i < t.n; i++) if (!strcmp(t.e[i].name, "a.cp")) gone = 0;
         st(gone, "collapsed folders hide their children");
@@ -325,7 +332,7 @@ static int selftest_core(void) {
     /* ---- config, project kind, command expansion, i18n, keymap ---- */
     {
         Config c;
-        config_load(&c, "");
+        Config_load(&c, "");
         st(!strcmp(c.lang, "en") && c.live_errors == 1, "default config is English with live errors on");
         char proj[FLEAM_PATH];
         snprintf(proj, sizeof(proj), "%s/cfgproj", tmp);
@@ -333,7 +340,7 @@ static int selftest_core(void) {
         char cfgp[FLEAM_PATH];
         snprintf(cfgp, sizeof(cfgp), "%s/.fleam.json", proj);
         st_write(cfgp, "{\n  \"lang\": \"es\",\n  \"theme\": \"light\",\n  \"run\": \"python3 {file}\",\n  \"live_errors\": false\n}\n");
-        config_load(&c, proj);
+        Config_load(&c, proj);
         st(!strcmp(c.lang, "es") && !strcmp(c.theme, "light") && !strcmp(c.run_cmd, "python3 {file}") && c.live_errors == 0, "config file overrides lang, theme, run and live_errors");
         st(!strcmp(tr(&c, "save"), "Guardar") && !strcmp(tr(&c, "find"), "Buscar"), "strings switch to Spanish");
         c.lang[0] = 'e'; c.lang[1] = 'n';
@@ -361,12 +368,12 @@ static int selftest_core(void) {
         st_write(p2, "int main(void) { return 0; }\n");
         st(detect_kind(blood) == KIND_BLOOD && detect_kind(cpp) == KIND_CPLUS, "project kind is detected from file extensions");
         Config cb;
-        config_load(&cb, blood);
-        config_defaults(&cb, blood, KIND_BLOOD, "self");
+        Config_load(&cb, blood);
+        Config_defaults(&cb, blood, KIND_BLOOD, "self");
         st(!strcmp(cb.check_cmd, "blood check {root}") && !strcmp(cb.test_cmd, "blood test {root}") && !strcmp(cb.run_cmd, "blood run {file}"), "Blood defaults drive the blood CLI");
         Config cc;
-        config_load(&cc, cpp);
-        config_defaults(&cc, cpp, KIND_CPLUS, "self");
+        Config_load(&cc, cpp);
+        Config_defaults(&cc, cpp, KIND_CPLUS, "self");
         st(strstr(cc.check_cmd, "c+ check {file}") != (char *)0 && strstr(cc.run_cmd, "c+ run {file}") != (char *)0 && strstr(cc.lsp_cmd, "--lsp") != (char *)0, "C+ defaults drive c+ check / run and the built-in language server");
     }
 
@@ -374,41 +381,41 @@ static int selftest_core(void) {
     {
         const char *js = "{\"id\":7,\"result\":{\"items\":[{\"label\":\"add\",\"kind\":3},{\"label\":\"alpha\"}]},\"ok\":true,\"text\":\"a\\\"b\\n\"}";
         JVal *v = json_parse(js, (int)strlen(js));
-        st(v != (JVal *)0 && json_int(json_get(v, "id"), -1) == 7 && json_bool(json_get(v, "ok"), 0) == 1, "JSON parses ids and booleans");
-        JVal *res = json_get(v, "result");
-        JVal *items = json_get(res, "items");
-        st(items != (JVal *)0 && items->nitems == 2 && !strcmp(json_str(json_get(items->items[0], "label"), ""), "add") && json_int(json_get(items->items[0], "kind"), 0) == 3, "JSON nests arrays and objects");
-        st(!strcmp(json_str(json_get(v, "text"), ""), "a\"b\n"), "JSON unescapes quotes and newlines");
+        st(v != (JVal *)0 && JVal_as_int(JVal_get(v, "id"), -1) == 7 && JVal_as_bool(JVal_get(v, "ok"), 0) == 1, "JSON parses ids and booleans");
+        JVal *res = JVal_get(v, "result");
+        JVal *items = JVal_get(res, "items");
+        st(items != (JVal *)0 && items->nitems == 2 && !strcmp(JVal_as_str(JVal_get(items->items[0], "label"), ""), "add") && JVal_as_int(JVal_get(items->items[0], "kind"), 0) == 3, "JSON nests arrays and objects");
+        st(!strcmp(JVal_as_str(JVal_get(v, "text"), ""), "a\"b\n"), "JSON unescapes quotes and newlines");
         Str s;
-        sb_init(&s);
-        json_quote(&s, "x\"y\nz");
+        Str_init(&s);
+        Str_quote(&s, "x\"y\nz");
         st(!strcmp(s.p, "\"x\\\"y\\nz\""), "JSON quoting escapes special characters");
-        sb_free(&s);
-        jfree(v);
+        Str_release(&s);
+        JVal_free(v);
         Str uri;
-        sb_init(&uri);
-        json_file_uri(&uri, "/tmp/a b.cp");
+        Str_init(&uri);
+        Str_file_uri(&uri, "/tmp/a b.cp");
         char back[FLEAM_PATH];
         json_uri_path(back, sizeof(back), uri.p);
         st(!strcmp(uri.p, "file:///tmp/a%20b.cp") && !strcmp(back, "/tmp/a b.cp"), "file URIs round-trip spaces");
-        sb_free(&uri);
+        Str_release(&uri);
         Str buf;
-        sb_init(&buf);
+        Str_init(&buf);
         Str body;
-        sb_init(&body);
+        Str_init(&body);
         const char *msg = "{\"a\":1}";
-        sb_fmt(&buf, "Content-Length: %d\r\n\r\n%s", (int)strlen(msg), msg);
-        sb_add(&buf, "Content-Length: 2\r\n\r\n{}");
-        int got1 = frame_take(&buf, &body);
+        Str_fmt(&buf, "Content-Length: %d\r\n\r\n%s", (int)strlen(msg), msg);
+        Str_add(&buf, "Content-Length: 2\r\n\r\n{}");
+        int got1 = Str_take_frame(&buf, &body);
         int ok1 = got1 && !strcmp(body.p, "{\"a\":1}");
-        int got2 = frame_take(&buf, &body);
+        int got2 = Str_take_frame(&buf, &body);
         int ok2 = got2 && !strcmp(body.p, "{}");
         st(ok1 && ok2 && buf.len == 0, "Content-Length framing splits back-to-back messages");
-        sb_clear(&buf);
-        sb_add(&buf, "Content-Length: 9\r\n\r\n{\"x\"");
-        st(frame_take(&buf, &body) == 0 && buf.len > 0, "partial frames wait for more bytes");
-        sb_free(&buf);
-        sb_free(&body);
+        Str_clear(&buf);
+        Str_add(&buf, "Content-Length: 9\r\n\r\n{\"x\"");
+        st(Str_take_frame(&buf, &body) == 0 && buf.len > 0, "partial frames wait for more bytes");
+        Str_release(&buf);
+        Str_release(&body);
     }
 
     /* ---- paths ---- */
@@ -432,37 +439,37 @@ static int selftest_core(void) {
         App *a = (App *)calloc(1, sizeof(App));
         char self[FLEAM_PATH];
         snprintf(self, sizeof(self), "%s/self", tmp);
-        app_init(a, self);
-        app_set_root(a, proj);
+        App_init(a, self);
+        App_set_root(a, proj);
         a->cfg.live_errors = 0;
         st(a->kind == KIND_CPLUS && a->tree.n >= 1, "opening a folder detects the project and fills the tree");
-        app_open_tab(a, file, 0, 0);
-        st(a->ndocs == 1 && app_doc(a) != (Doc *)0 && app_doc(a)->len > 0, "open adds a tab with the file text");
-        app_action(a, "find");
+        App_open_tab(a, file, 0, 0);
+        st(a->ndocs == 1 && App_doc(a) != (Doc *)0 && App_doc(a)->len > 0, "open adds a tab with the file text");
+        App_action(a, "find");
         st(a->find_mode == FIND_QUERY, "find action opens the find bar");
-        sb_set(&a->find_q, "count");
-        app_find_refresh(a);
-        st(a->find_hits == 4 && doc_has_sel(app_doc(a)), "find highlights every match and selects the first");
-        app_action(a, "find_next");
-        st(doc_cur_line(app_doc(a)) == 2, "find_next moves to the next line");
-        sb_set(&a->find_rep, "total");
-        app_action(a, "replace_all");
-        st(doc_count_matches(app_doc(a), "count", 0) == 0 && doc_count_matches(app_doc(a), "total", 0) == 4, "replace-all rewrites the buffer");
-        app_action(a, "undo");
-        st(doc_count_matches(app_doc(a), "count", 0) == 4, "undo brings the replaced text back");
-        app_action(a, "save");
-        st(app_doc(a)->dirty == 0, "save clears the dirty flag");
-        int before = app_doc(a)->len;
-        doc_move(app_doc(a), M_DOCEND, 0, 0);
-        app_action(a, "complete");
-        app_accept_completion(a);
-        st(app_doc(a)->len >= before, "completion accept keeps the document valid");
-        app_action(a, "select_all");
-        app_action(a, "copy");
-        app_action(a, "undo");
-        app_close_tab(a);
+        Str_set(&a->find_q, "count");
+        App_find_refresh(a);
+        st(a->find_hits == 4 && Doc_has_sel(App_doc(a)), "find highlights every match and selects the first");
+        App_action(a, "find_next");
+        st(Doc_cur_line(App_doc(a)) == 2, "find_next moves to the next line");
+        Str_set(&a->find_rep, "total");
+        App_action(a, "replace_all");
+        st(Doc_count_matches(App_doc(a), "count", 0) == 0 && Doc_count_matches(App_doc(a), "total", 0) == 4, "replace-all rewrites the buffer");
+        App_action(a, "undo");
+        st(Doc_count_matches(App_doc(a), "count", 0) == 4, "undo brings the replaced text back");
+        App_action(a, "save");
+        st(App_doc(a)->dirty == 0, "save clears the dirty flag");
+        int before = App_doc(a)->len;
+        Doc_move(App_doc(a), M_DOCEND, 0, 0);
+        App_action(a, "complete");
+        App_accept_completion(a);
+        st(App_doc(a)->len >= before, "completion accept keeps the document valid");
+        App_action(a, "select_all");
+        App_action(a, "copy");
+        App_action(a, "undo");
+        App_close_tab(a);
         st(a->ndocs == 0 && a->active == -1, "closing the last tab leaves no active document");
-        app_free(a);
+        App_dispose(a);
         free(a);
     }
 
@@ -473,10 +480,10 @@ static int selftest_core(void) {
 
     /* cleanup */
     Str rm;
-    sb_init(&rm);
-    sb_fmt(&rm, "rm -rf '%s'", tmp);
+    Str_init(&rm);
+    Str_fmt(&rm, "rm -rf '%s'", tmp);
     proc_run_sync(rm.p, &rm, 2000);
-    sb_free(&rm);
+    Str_release(&rm);
 
     printf("{\"selftest\":{\"pass\":%d,\"fail\":%d}}\n", st_passes, st_fails);
     return st_fails == 0 ? 0 : 1;
