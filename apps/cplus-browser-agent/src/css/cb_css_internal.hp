@@ -58,7 +58,8 @@ enum {
     CB_TOK_DELIM = 20
 };
 
-typedef struct CbCssToken {
+/* One token slice into the source text. */
+class CbCssToken {
     uint32_t kind;
     uint32_t start;
     uint32_t len;
@@ -67,22 +68,60 @@ typedef struct CbCssToken {
     float number;
     unsigned char ch;
     unsigned char is_integer;
-} CbCssToken;
 
-typedef struct CbCssTokVec {
+    int is_delim(char c) {
+        return self->kind == CB_TOK_DELIM && self->ch == (unsigned char)c;
+    }
+
+    int is_ws() {
+        return self->kind == CB_TOK_WS;
+    }
+};
+
+/* Growable token vector returned by the tokenizer. */
+class CbCssTokVec {
     CbCssToken *items;
     uint32_t count;
     uint32_t capacity;
-} CbCssTokVec;
+
+    void reset() {
+        if (!self) return;
+        self->items = NULL;
+        self->count = 0;
+        self->capacity = 0;
+    }
+
+    int push(CbCssToken *t) {
+        if (!self) return -1;
+        if (self->count == self->capacity) {
+            uint32_t cap = self->capacity ? self->capacity * 2 : 64;
+            CbCssToken *grown =
+                (CbCssToken *)cb_realloc_mem(self->items, (size_t)cap * sizeof(CbCssToken));
+            if (!grown) return -1;
+            self->items = grown;
+            self->capacity = cap;
+        }
+        self->items[self->count++] = *t;
+        return 0;
+    }
+
+    void drop() {
+        if (!self) return;
+        cb_free_mem(self->items);
+        self->items = NULL;
+        self->count = 0;
+        self->capacity = 0;
+    }
+};
 
 int cb_css__tokenize(const char *text, size_t len, CbCssTokVec *out);
 void cb_css__tokvec_drop(CbCssTokVec *v);
 
 /* One value component: slice relative to the value text. */
-typedef struct CbCssSlice {
+class CbCssSlice {
     uint32_t start;
     uint32_t len;
-} CbCssSlice;
+};
 
 /* Splits on top-level whitespace outside parens/brackets/strings. Returns
  * the number of components written (up to max_out). */
@@ -117,19 +156,68 @@ int cb_css__color_name(const char *s, size_t len, CbColor *out);
 /* Public CbSelector.flags only uses the low two bits; the selector-text
  * intern id is stored above them so cb_css_selector_matches() can find the
  * selector text from the CbSelector alone (the frozen struct has no pointer
- * and offset is relative to whichever storage the caller used). */
-#define CB_SEL__FLAGS_MASK 3u
-#define CB_SEL__ID_SHIFT 2
+ * and offset is relative to whichever storage the caller used). The masks
+ * are defined in cb_css.hp so the inline stylesheet methods can use them. */
+
+/* Selector AST records (plain data owned by CbSelAst). */
+typedef struct CbSelAttrAst {
+    uint32_t name_off;
+    uint32_t name_len;
+    uint32_t val_off;
+    uint32_t val_len;
+    uint8_t op;   /* 0 exists, '=' '~' '|' '^' '$' '*' */
+    uint8_t fold; /* 1 == case-insensitive i flag */
+    uint8_t val_is_string;
+} CbSelAttrAst;
+
+typedef struct CbSelPseudoAst {
+    uint32_t kind;
+    int32_t a;
+    int32_t b;
+    uint32_t arg_off;
+    uint32_t arg_len;
+    struct CbSelComplex **subs;
+    uint32_t sub_count;
+    struct CbSelComplex **of_list;
+    uint32_t of_count;
+} CbSelPseudoAst;
+
+typedef struct CbSelCompound {
+    uint32_t tag_off;
+    uint32_t tag_len;
+    uint8_t has_tag;
+    uint8_t universal;
+    CbCssSlice *ids;
+    uint32_t id_count;
+    uint32_t id_cap;
+    CbCssSlice *classes;
+    uint32_t class_count;
+    uint32_t class_cap;
+    CbSelAttrAst *attrs;
+    uint32_t attr_count;
+    uint32_t attr_cap;
+    CbSelPseudoAst *pseudos;
+    uint32_t pseudo_count;
+    uint32_t pseudo_cap;
+} CbSelCompound;
+
+typedef struct CbSelComplex {
+    CbSelCompound *compounds;
+    uint32_t count;
+    uint32_t cap;
+    uint8_t *combs; /* combs[i] = combinator between compound i-1 and i */
+    uint8_t anchored;
+    uint8_t leading_comb;
+    uint32_t spec;
+    uint32_t flags;
+} CbSelComplex;
 
 typedef struct CbSelAst CbSelAst;
 
-typedef struct CbSelList {
-    CbSelAst **items;
-    uint32_t count;
-    uint32_t capacity;
-    uint32_t spec;
-    uint32_t flags;
-} CbSelList;
+void cb_css__sel_compound_clear(CbSelCompound *c);
+void cb_css__sel_pseudo_clear(CbSelPseudoAst *ps);
+void cb_css__sel_complex_clear(CbSelComplex *cx);
+void cb_css__sel_complex_free(CbSelComplex *cx);
 
 /* Compiles one selector-list entry (no top-level comma). Returns the AST or
  * NULL when invalid; *out_spec / *out_flags (public flags only) are filled. */
@@ -137,21 +225,89 @@ CPLUS_NULLABLE CbSelAst *cb_css__sel_compile_one(const char *text, size_t len, u
                                                  uint32_t *out_flags);
 /* Validates one selector and returns its specificity/flags; 0 ok, -1 invalid. */
 int cb_css__sel_validate(const char *text, size_t len, uint32_t *out_spec, uint32_t *out_flags);
-/* Compiles a comma-separated selector list. Any invalid entry makes the
- * whole list invalid (CSS rule semantics). Returns 0 on success, -1 else. */
-int cb_css__sel_compile_list(const char *text, size_t len, CbSelList *out);
-void cb_css__sel_list_clear(CbSelList *list);
-void cb_css__sel_free(CbSelAst *ast);
-/* Frees the selector's nested arrays only; caller releases the AST itself. */
-void cb_css__sel_clear(CbSelAst *ast);
-int cb_css__sel_match_ast(const CbDom *dom, uint32_t node, const CbSelAst *ast);
-uint32_t cb_css__sel_ast_spec(const CbSelAst *ast);
-uint32_t cb_css__sel_ast_flags(const CbSelAst *ast);
+int cb_css__sel_match_complex_at(const CbDom *dom, const char *text, uint32_t node,
+                                 const CbSelComplex *cx, uint32_t idx, uint32_t anchor);
 uint32_t cb_css__sel_intern_text(const char *text, size_t len);
 const char *cb_css__sel_text(uint32_t id, size_t *len);
 int cb_css__sel_match_cb(const CbDom *dom, uint32_t node, const CbSelector *sel);
 uint32_t cb_css__sel_flags_public(uint32_t flags);
 int cb_css__sel_has_top_comma(const char *text, size_t len);
+
+/* One compiled selector: AST plus specificity/flags. */
+class CbSelAst {
+    CbSelComplex cx;
+    uint32_t spec;
+    uint32_t flags;
+    uint32_t text_id;
+
+    void clear() {
+        if (!self) return;
+        cb_css__sel_complex_clear(&self->cx);
+    }
+
+    void free() {
+        if (!self) return;
+        cb_css__sel_complex_clear(&self->cx);
+        cb_free_mem(self);
+    }
+
+    uint32_t specificity() {
+        return self ? self->spec : 0;
+    }
+
+    uint32_t flagbits() {
+        return self ? self->flags : 0;
+    }
+
+    int match(const CbDom *dom, uint32_t node) {
+        const char *text;
+        size_t tlen = 0;
+        CbSelComplex *cx;
+        if (!dom || !self) return 0;
+        text = cb_css__sel_text(self->text_id, &tlen);
+        (void)tlen;
+        cx = &self->cx;
+        return cb_css__sel_match_complex_at(dom, text, node, cx, cx->count - 1, 0);
+    }
+};
+
+void cb_css__sel_free(CbSelAst *ast);
+void cb_css__sel_clear(CbSelAst *ast);
+int cb_css__sel_match_ast(const CbDom *dom, uint32_t node, const CbSelAst *ast);
+
+typedef struct CbSelList CbSelList;
+int cb_css__sel_list_compile_impl(CbSelList *out, const char *text, size_t len);
+
+/* A comma-separated selector list produced by the compiler. */
+class CbSelList {
+    CbSelAst **items;
+    uint32_t count;
+    uint32_t capacity;
+    uint32_t spec;
+    uint32_t flags;
+
+    void clear() {
+        uint32_t i;
+        if (!self) return;
+        if (self->items) {
+            for (i = 0; i < self->count; i++) {
+                CbSelAst *a = self->items[i];
+                a->free();
+            }
+            cb_free_mem(self->items);
+        }
+        memset(self, 0, sizeof(*self));
+    }
+
+    int compile(const char *text, size_t len) {
+        return cb_css__sel_list_compile_impl(self, text, len);
+    }
+};
+
+/* Compiles a comma-separated selector list. Any invalid entry makes the
+ * whole list invalid (CSS rule semantics). Returns 0 on success, -1 else. */
+int cb_css__sel_compile_list(const char *text, size_t len, CbSelList *out);
+void cb_css__sel_list_clear(CbSelList *list);
 
 /* ------------------------------------------------------------------ */
 /* Property definitions and computed values                            */
@@ -164,7 +320,8 @@ int cb_css__sel_has_top_comma(const char *text, size_t len);
 #define CB_VAL__HAS_COLOR 16u
 #define CB_VAL__UNITLESS 32u
 
-typedef struct CbCssValue {
+/* One computed property value: state and helpers live together. */
+class CbCssValue {
     uint32_t prop;
     uint32_t keyword;
     uint32_t raw;
@@ -173,7 +330,56 @@ typedef struct CbCssValue {
     float pct;
     CbColor color;
     uint32_t flags;
-} CbCssValue;
+
+    void clear() {
+        if (!self) return;
+        self->prop = 0;
+        self->keyword = 0;
+        self->raw = 0;
+        self->number = 0.0f;
+        self->px = 0.0f;
+        self->pct = 0.0f;
+        self->color.r = 0.0f;
+        self->color.g = 0.0f;
+        self->color.b = 0.0f;
+        self->color.a = 0.0f;
+        self->flags = 0;
+    }
+
+    void assign(const CbCssValue *src, uint32_t prop_id) {
+        if (!src) {
+            self->clear();
+            self->prop = prop_id;
+            return;
+        }
+        self->prop = src->prop;
+        self->keyword = src->keyword;
+        self->raw = src->raw;
+        self->number = src->number;
+        self->px = src->px;
+        self->pct = src->pct;
+        self->color = src->color;
+        self->flags = src->flags;
+        self->prop = prop_id;
+    }
+
+    void set_color(uint32_t prop_id, CbColor c, uint32_t raw_id, uint32_t keyword_id) {
+        self->clear();
+        self->prop = prop_id;
+        self->raw = raw_id;
+        self->color = c;
+        self->flags = CB_VAL__HAS_COLOR;
+        if (keyword_id != 0) {
+            self->keyword = keyword_id;
+            self->flags |= CB_VAL__HAS_KEYWORD;
+        }
+    }
+
+    float number_or(float fallback) {
+        if (self && (self->flags & CB_VAL__HAS_NUM)) return self->number;
+        return fallback;
+    }
+};
 
 typedef struct CbPropDef {
     const char *name;
@@ -191,14 +397,64 @@ int cb_css__prop_is_inherited(const char *name);
 int cb_css__parse_value(CbIntern *intern, const char *text, size_t len, float em, float root_em,
                         float vw, float vh, CbCssValue *out);
 
-/* Computed style table definition (opaque in the public header). */
-typedef struct CbCssNodeStyle {
+/* Computed values recorded for one node: a small growable property map. */
+class CbCssNodeStyle {
     CbCssValue *entries;
     uint32_t count;
     uint32_t capacity;
-} CbCssNodeStyle;
 
-struct CbStyleTable {
+    void clear() {
+        if (!self) return;
+        if (self->entries) cb_free_mem(self->entries);
+        self->entries = NULL;
+        self->count = 0;
+        self->capacity = 0;
+    }
+
+    void reset() {
+        if (!self) return;
+        self->count = 0;
+    }
+
+    const CbCssValue *find(uint32_t prop) {
+        uint32_t i;
+        if (!self) return NULL;
+        for (i = 0; i < self->count; i++) {
+            if (self->entries[i].prop == prop) return &self->entries[i];
+        }
+        return NULL;
+    }
+
+    int set(uint32_t prop, const CbCssValue *value) {
+        uint32_t i;
+        if (!self || !value) return -1;
+        for (i = 0; i < self->count; i++) {
+            if (self->entries[i].prop == prop) {
+                CbCssValue *e = &self->entries[i];
+                e->assign(value, prop);
+                return 0;
+            }
+        }
+        if (self->count == self->capacity) {
+            uint32_t cap = self->capacity ? self->capacity * 2 : 16;
+            CbCssValue *g =
+                (CbCssValue *)cb_realloc_mem(self->entries, (size_t)cap * sizeof(CbCssValue));
+            if (!g) return -1;
+            self->entries = g;
+            self->capacity = cap;
+        }
+        {
+            CbCssValue *e = &self->entries[self->count];
+            e->clear();
+            e->assign(value, prop);
+        }
+        self->count++;
+        return 0;
+    }
+};
+
+/* Computed style table definition (opaque in the public header). */
+class CbStyleTable {
     const CbDom *dom;
     CbIntern *intern;
     CbCssNodeStyle *nodes;
@@ -208,18 +464,214 @@ struct CbStyleTable {
     float root_font_px;
     float viewport_w;
     float viewport_h;
+
+    void clear_nodes() {
+        uint32_t i;
+        if (!self) return;
+        if (self->nodes) {
+            for (i = 0; i < self->node_count; i++) {
+                CbCssNodeStyle *ns = &self->nodes[i];
+                ns->clear();
+            }
+            cb_free_mem(self->nodes);
+        }
+        self->nodes = NULL;
+        self->node_count = 0;
+    }
+
+    int init(const CbDom *d) {
+        if (!self) return -1;
+        self->clear_nodes();
+        memset(self, 0, sizeof(*self));
+        if (d) {
+            self->dom = d;
+            self->intern = (CbIntern *)&d->intern;
+        }
+        cb_css_media_env_default(&self->env);
+        self->viewport_w = self->env.width;
+        self->viewport_h = self->env.height;
+        self->root_font_px = 16.0f;
+        return 0;
+    }
+
+    void drop() {
+        if (!self) return;
+        self->clear_nodes();
+        memset(self, 0, sizeof(*self));
+    }
+
+    const CbCssValue *node_value(uint32_t node, uint32_t prop) {
+        CbCssNodeStyle *ns;
+        if (!self || !self->nodes || node >= self->node_count) return NULL;
+        ns = &self->nodes[node];
+        return ns->find(prop);
+    }
+
+    int node_set(uint32_t node, uint32_t prop, const CbCssValue *value) {
+        CbCssNodeStyle *ns;
+        if (!self || !self->nodes || node >= self->node_count || !value) return -1;
+        ns = &self->nodes[node];
+        return ns->set(prop, value);
+    }
+
+    uint32_t prop_id(const char *name) {
+        CbIntern *in;
+        if (!self || !self->intern || !name) return 0;
+        in = self->intern;
+        return in->get(name);
+    }
+
+    int has(uint32_t node, uint32_t prop) {
+        const CbCssValue *v = self->node_value(node, prop);
+        if (!v) return 0;
+        return (v->flags != 0 || v->keyword != 0 || v->raw != 0) ? 1 : 0;
+    }
+
+    uint32_t keyword(uint32_t node, uint32_t prop) {
+        const CbCssValue *v = self->node_value(node, prop);
+        if (!v) return 0;
+        if (v->flags & CB_VAL__HAS_KEYWORD) return v->keyword;
+        return 0;
+    }
+
+    int keyword_is(uint32_t node, uint32_t prop, const char *keyword) {
+        const CbCssValue *v;
+        const char *kw;
+        CbIntern *in;
+        if (!self || !keyword) return 0;
+        v = self->node_value(node, prop);
+        if (!v) return 0;
+        if (!(v->flags & CB_VAL__HAS_KEYWORD) || v->keyword == 0) return 0;
+        in = self->intern;
+        kw = in->str(v->keyword);
+        if (!kw) return 0;
+        return cb_css__ieq(kw, strlen(kw), keyword);
+    }
+
+    float len(uint32_t node, uint32_t prop, float pct_base, float fallback) {
+        const CbCssValue *v = self->node_value(node, prop);
+        if (!v) return fallback;
+        if (v->flags & CB_VAL__HAS_PCT) {
+            if (pct_base > 0.0f) return v->px + pct_base * v->pct / 100.0f;
+            return fallback;
+        }
+        if (v->flags & CB_VAL__HAS_LEN) return v->px;
+        return fallback;
+    }
+
+    int number(uint32_t node, uint32_t prop, float fallback_num, float *out) {
+        const CbCssValue *v;
+        (void)fallback_num;
+        v = self->node_value(node, prop);
+        if (!v) return 0;
+        if (v->flags & CB_VAL__HAS_NUM) {
+            if (out) *out = v->number;
+            return 1;
+        }
+        return 0;
+    }
+
+    int color(uint32_t node, uint32_t prop, CbColor *out) {
+        CbIntern *in;
+        const CbCssValue *v;
+        if (!self) return 0;
+        in = self->intern;
+        v = self->node_value(node, prop);
+        if (!v && prop != 0) {
+            const char *name = in->str(prop);
+            if (name && strcmp(name, "background") == 0) {
+                uint32_t bg = in->get("background-color");
+                v = self->node_value(node, bg);
+            }
+        }
+        if (!v) return 0;
+        if (v->flags & CB_VAL__HAS_COLOR) {
+            if (out) *out = v->color;
+            return 1;
+        }
+        return 0;
+    }
+
+    const char *raw(uint32_t node, uint32_t prop) {
+        CbIntern *in;
+        const CbCssValue *v;
+        if (!self) return "";
+        in = self->intern;
+        v = self->node_value(node, prop);
+        if (!v || v->raw == 0) return "";
+        {
+            const char *s = in->str(v->raw);
+            return s ? s : "";
+        }
+    }
+
+    int display_none(uint32_t node) {
+        CbIntern *in;
+        if (!self || !self->intern) return 0;
+        in = self->intern;
+        {
+            uint32_t p = in->get("display");
+            return self->keyword_is(node, p, "none");
+        }
+    }
+
+    int visible(uint32_t node) {
+        CbIntern *in;
+        if (!self || !self->intern) return 0;
+        in = self->intern;
+        if (self->display_none(node)) return 0;
+        {
+            uint32_t p = in->get("visibility");
+            if (self->keyword_is(node, p, "hidden")) return 0;
+            if (self->keyword_is(node, p, "collapse")) return 0;
+        }
+        return 1;
+    }
 };
 
-const CbCssValue *cb_css__node_value(const CbStyleTable *table, uint32_t node, uint32_t prop);
 CbStyleTable *cb_css__resolve_table(const CbStyleTable *table);
+const CbCssValue *cb_css__node_value(const CbStyleTable *table, uint32_t node, uint32_t prop);
 int cb_css__node_set(CbStyleTable *table, uint32_t node, uint32_t prop, const CbCssValue *value);
 uint32_t cb_css__prop_id(CbStyleTable *table, const char *name);
 
 /* Inline declaration parsing used by the cascade for `style` attributes. */
-typedef struct CbDeclList {
+typedef struct CbDeclList CbDeclList;
+int cb_css__parse_decl_list_raw(const char *s, size_t len, CbIntern *intern, CbDeclList *out);
+
+class CbDeclList {
     CbCssDecl *items;
     uint32_t count;
-} CbDeclList;
+    uint32_t cap;
+
+    void clear() {
+        if (!self) return;
+        if (self->items) cb_free_mem(self->items);
+        self->items = NULL;
+        self->count = 0;
+        self->cap = 0;
+    }
+
+    int push(uint32_t prop, uint32_t value, uint32_t flags) {
+        if (!self) return -1;
+        if (self->count == self->cap) {
+            uint32_t ncap = self->cap ? self->cap * 2 : 8;
+            CbCssDecl *g =
+                (CbCssDecl *)cb_realloc_mem(self->items, (size_t)ncap * sizeof(CbCssDecl));
+            if (!g) return -1;
+            self->items = g;
+            self->cap = ncap;
+        }
+        self->items[self->count].prop = prop;
+        self->items[self->count].value = value;
+        self->items[self->count].flags = flags;
+        self->count++;
+        return 0;
+    }
+
+    int parse(const char *text, size_t len, CbIntern *intern) {
+        return cb_css__parse_decl_list_raw(text, len, intern, self);
+    }
+};
 
 int cb_css__parse_inline_decls(const char *text, size_t len, CbIntern *intern, CbDeclList *out);
 void cb_css__free_decls(CbCssDecl *decls);
@@ -230,18 +682,809 @@ typedef struct CbLonghand {
     uint32_t value;
 } CbLonghand;
 
-typedef struct CbLonghandVec {
+typedef struct CbLonghandVec CbLonghandVec;
+int cb_css__expand_decl(CbIntern *intern, uint32_t prop, const char *value, size_t len,
+                        CbLonghandVec *out);
+
+class CbLonghandVec {
     CbLonghand *items;
     uint32_t count;
     uint32_t capacity;
-} CbLonghandVec;
 
-int cb_css__expand_decl(CbIntern *intern, uint32_t prop, const char *value, size_t len,
-                        CbLonghandVec *out);
+    void clear() {
+        if (!self) return;
+        self->count = 0;
+    }
+
+    void drop() {
+        if (!self) return;
+        if (self->items) cb_free_mem(self->items);
+        self->items = NULL;
+        self->count = 0;
+        self->capacity = 0;
+    }
+
+    int push(uint32_t prop, uint32_t value) {
+        if (!self) return -1;
+        if (self->count == self->capacity) {
+            uint32_t ncap = self->capacity ? self->capacity * 2 : 16;
+            CbLonghand *g =
+                (CbLonghand *)cb_realloc_mem(self->items, (size_t)ncap * sizeof(CbLonghand));
+            if (!g) return -1;
+            self->items = g;
+            self->capacity = ncap;
+        }
+        self->items[self->count].prop = prop;
+        self->items[self->count].value = value;
+        self->count++;
+        return 0;
+    }
+
+    int emit(CbIntern *intern, const char *prop, const char *value, size_t vlen) {
+        uint32_t pid;
+        uint32_t vid;
+        uint32_t a = 0;
+        uint32_t l = 0;
+        cb_css__trim_range(value, vlen, &a, &l);
+        pid = intern->get(prop);
+        vid = l > 0 ? intern->getn(value + a, l) : intern->get("");
+        return self->push(pid, vid);
+    }
+
+    int emit_slice(CbIntern *intern, const char *prop, const char *vbase, const CbCssSlice *sl) {
+        return self->emit(intern, prop, vbase + sl->start, sl->len);
+    }
+
+    int expand(CbIntern *intern, uint32_t prop, const char *value, size_t len) {
+        return cb_css__expand_decl(intern, prop, value, len, self);
+    }
+};
 
 /* Internal helpers shared between parse.cp/values.cp. */
 uint32_t cb_css__intern_slice(CbIntern *intern, const char *s, size_t len);
 uint32_t cb_css__intern_lower_slice(CbIntern *intern, const char *s, size_t len);
 int cb_css__keyword_eq(const char *s, size_t len, const char *kw);
+
+/* ------------------------------------------------------------------ */
+/* Cascade state (cb_css_cascade.cp)                                   */
+/* ------------------------------------------------------------------ */
+
+typedef struct CbSelCompiled {
+    CbSelAst *ast;
+    uint32_t spec;
+    uint8_t skip;
+} CbSelCompiled;
+
+/* A stylesheet plus its per-selector ASTs and per-rule media state. */
+class CbSheetCompiled {
+    const CbStylesheet *sheet;
+    CbSelCompiled *sels;
+    uint32_t sel_count;
+    uint8_t *rule_active;
+    uint32_t rule_count;
+
+    void clear() {
+        uint32_t i;
+        if (!self) return;
+        if (self->sels) {
+            for (i = 0; i < self->sel_count; i++) {
+                if (self->sels[i].ast) cb_css__sel_free(self->sels[i].ast);
+            }
+            cb_free_mem(self->sels);
+        }
+        cb_free_mem(self->rule_active);
+        self->sheet = NULL;
+        self->sels = NULL;
+        self->sel_count = 0;
+        self->rule_active = NULL;
+        self->rule_count = 0;
+    }
+
+    int build(const CbStylesheet *sheet_in, const CbMediaEnv *env) {
+        uint32_t i;
+        CbIntern *intern;
+        if (!self) return -1;
+        memset(self, 0, sizeof(*self));
+        if (!sheet_in) return 0;
+        self->sheet = sheet_in;
+        intern = sheet_in->intern;
+        self->sel_count = sheet_in->selector_count;
+        if (self->sel_count > 0) {
+            self->sels = (CbSelCompiled *)cb_alloc0(self->sel_count, sizeof(CbSelCompiled));
+            if (!self->sels) return -1;
+        }
+        for (i = 0; i < self->sel_count; i++) {
+            const CbSelector *sel = &sheet_in->selectors[i];
+            const char *text;
+            CbSelAst *ast;
+            uint32_t spec = sel->specificity;
+            uint32_t flags = 0;
+            uint8_t skip = 0;
+            ast = NULL;
+            if (sel->flags & CB_SEL_INVALID) {
+                skip = 1;
+            } else if (!sheet_in->arena.data) {
+                skip = 1;
+            } else {
+                text = (const char *)sheet_in->arena.data + sel->offset;
+                ast = cb_css__sel_compile_one(text, sel->length, &spec, &flags);
+                if (!ast) {
+                    skip = 1;
+                } else if (flags & (CB_SEL_PSEUDO_ELEMENT | CB_SEL_INVALID)) {
+                    skip = 1;
+                    cb_css__sel_free(ast);
+                    ast = NULL;
+                }
+            }
+            self->sels[i].ast = ast;
+            self->sels[i].spec = sel->specificity;
+            self->sels[i].skip = skip;
+        }
+        self->rule_count = sheet_in->rule_count;
+        if (self->rule_count > 0) {
+            self->rule_active = (uint8_t *)cb_alloc0(self->rule_count, 1);
+            if (!self->rule_active) {
+                self->clear();
+                return -1;
+            }
+        }
+        for (i = 0; i < self->rule_count; i++) {
+            const CbCssRule *rule = &sheet_in->rules[i];
+            uint8_t active = 1;
+            if (rule->origin == CB_ORIGIN_INLINE) active = 0;
+            if (active && rule->media != 0) {
+                const char *mq = intern ? intern->str(rule->media) : NULL;
+                uint32_t ml = intern ? intern->length_of(rule->media) : 0;
+                if (!mq || !cb_css_media_matches(mq, ml, env)) active = 0;
+            }
+            self->rule_active[i] = active;
+        }
+        return 0;
+    }
+};
+
+/* One declaration candidate: the winning declaration per property. */
+class CbWin {
+    uint32_t prop;
+    uint32_t raw;
+    uint32_t tier;
+    uint32_t spec;
+    uint32_t order;
+    uint32_t index;
+
+    int beats(uint32_t tier_in, uint32_t spec_in, uint32_t order_in, uint32_t index_in) {
+        if (tier_in != self->tier) return tier_in > self->tier;
+        if (spec_in != self->spec) return spec_in > self->spec;
+        if (order_in != self->order) return order_in > self->order;
+        return index_in > self->index;
+    }
+};
+
+typedef struct CbCascadeCtx CbCascadeCtx;
+
+CPLUS_NULLABLE const char *cb_css__dom_attr_local(const CbDom *dom, uint32_t node,
+                                                  const char *name, size_t *out_len);
+int cb_css__is_wide_keyword(const char *s, size_t len, const char *kw);
+uint32_t cb_css__keyword_of_raw(CbIntern *intern, const char *s, size_t len);
+int cb_css__is_root_el(const CbDom *dom, uint32_t node);
+void cb_css__make_initial(CbCascadeCtx *ctx, uint32_t prop, const CbPropDef *def, float font_px,
+                          CbColor current_color, CbCssValue *out);
+
+/* State shared by one cascade computation: the compiled sheets, the
+ * winner map per node and the computed-node walk. */
+class CbCascadeCtx {
+    CbStyleTable *table;
+    const CbDom *dom;
+    CbIntern *intern;
+    const CbSheetCompiled *sheets;
+    uint32_t sheet_count;
+    float vw;
+    float vh;
+    CbWin *wins;
+    uint32_t win_count;
+    uint32_t win_cap;
+    CbLonghandVec lhs;
+
+    uint32_t prop_id_of(const char *name) {
+        CbIntern *in = self->intern;
+        return in->get(name);
+    }
+
+    const char *raw_text(uint32_t id) {
+        CbIntern *in = self->intern;
+        return in->str(id);
+    }
+
+    size_t raw_len(uint32_t id) {
+        CbIntern *in = self->intern;
+        return in->length_of(id);
+    }
+
+    const CbCssValue *parent_prop(uint32_t parent, uint32_t prop) {
+        if (parent == 0 || parent >= self->table->node_count) return NULL;
+        {
+            CbStyleTable *t = self->table;
+            return t->node_value(parent, prop);
+        }
+    }
+
+    int win_consider(uint32_t prop, uint32_t raw, uint32_t tier, uint32_t spec, uint32_t order,
+                     uint32_t index) {
+        uint32_t i;
+        CbWin *w;
+        for (i = 0; i < self->win_count; i++) {
+            w = &self->wins[i];
+            if (w->prop == prop) {
+                if (w->beats(tier, spec, order, index)) {
+                    w->raw = raw;
+                    w->tier = tier;
+                    w->spec = spec;
+                    w->order = order;
+                    w->index = index;
+                }
+                return 0;
+            }
+        }
+        if (self->win_count == self->win_cap) {
+            uint32_t cap = self->win_cap ? self->win_cap * 2 : 32;
+            CbWin *g = (CbWin *)cb_realloc_mem(self->wins, (size_t)cap * sizeof(CbWin));
+            if (!g) return -1;
+            self->wins = g;
+            self->win_cap = cap;
+        }
+        w = &self->wins[self->win_count];
+        w->prop = prop;
+        w->raw = raw;
+        w->tier = tier;
+        w->spec = spec;
+        w->order = order;
+        w->index = index;
+        self->win_count++;
+        return 0;
+    }
+
+    const CbWin *win_find(uint32_t prop) {
+        uint32_t i;
+        for (i = 0; i < self->win_count; i++) {
+            if (self->wins[i].prop == prop) return &self->wins[i];
+        }
+        return NULL;
+    }
+
+    int gather_candidates(uint32_t node) {
+        uint32_t s;
+        uint32_t r;
+        self->win_count = 0;
+        for (s = 0; s < self->sheet_count; s++) {
+            const CbSheetCompiled *cs = &self->sheets[s];
+            const CbStylesheet *sheet = cs->sheet;
+            if (!sheet) continue;
+            for (r = 0; r < cs->rule_count; r++) {
+                const CbCssRule *rule;
+                uint32_t k;
+                uint32_t best_spec = 0;
+                int matched = 0;
+                uint32_t d;
+                if (!cs->rule_active[r]) continue;
+                rule = &sheet->rules[r];
+                for (k = 0; k < rule->selector_count; k++) {
+                    uint32_t si = rule->selector_offset + k;
+                    const CbSelCompiled *sc;
+                    if (si >= cs->sel_count) continue;
+                    sc = &cs->sels[si];
+                    if (sc->skip || !sc->ast) continue;
+                    if (cb_css__sel_match_ast(self->dom, node, sc->ast)) {
+                        matched = 1;
+                        if (sc->spec > best_spec) best_spec = sc->spec;
+                    }
+                }
+                if (!matched) continue;
+                for (d = 0; d < rule->decl_count; d++) {
+                    const CbCssDecl *decl = &sheet->decls[rule->decl_offset + d];
+                    const char *val;
+                    size_t vlen;
+                    uint32_t tier;
+                    uint32_t i;
+                    CbLonghandVec *lhs;
+                    if (decl->flags & CB_DECL_INVALID) continue;
+                    tier = (decl->flags & CB_DECL_IMPORTANT) ? (7u + rule->origin) : rule->origin;
+                    val = self->raw_text(decl->value);
+                    vlen = self->raw_len(decl->value);
+                    if (!val) continue;
+                    lhs = &self->lhs;
+                    lhs->count = 0;
+                    if (cb_css__expand_decl(self->intern, decl->prop, val, vlen, lhs) != 0) continue;
+                    for (i = 0; i < lhs->count; i++) {
+                        self->win_consider(lhs->items[i].prop, lhs->items[i].value, tier, best_spec,
+                                           rule->order, d);
+                    }
+                }
+            }
+        }
+        {
+            size_t sl_len = 0;
+            const char *st = cb_css__dom_attr_local(self->dom, node, "style", &sl_len);
+            if (st && sl_len > 0) {
+                CbDeclList decls;
+                uint32_t d;
+                decls.items = NULL;
+                decls.count = 0;
+                decls.cap = 0;
+                if (cb_css__parse_inline_decls(st, sl_len, self->intern, &decls) == 0) {
+                    for (d = 0; d < decls.count; d++) {
+                        const char *val = self->raw_text(decls.items[d].value);
+                        size_t vlen = self->raw_len(decls.items[d].value);
+                        uint32_t tier = (decls.items[d].flags & CB_DECL_IMPORTANT) ? 10u : 3u;
+                        uint32_t i;
+                        CbLonghandVec *lhs;
+                        if (!val) continue;
+                        lhs = &self->lhs;
+                        lhs->count = 0;
+                        if (cb_css__expand_decl(self->intern, decls.items[d].prop, val, vlen, lhs) !=
+                            0)
+                            continue;
+                        for (i = 0; i < lhs->count; i++) {
+                            self->win_consider(lhs->items[i].prop, lhs->items[i].value, tier,
+                                               0xFFFFFu, 0xFFFFFFFu, d);
+                        }
+                    }
+                    cb_css__free_decls(decls.items);
+                }
+            }
+        }
+        return 0;
+    }
+
+    void compute_font_size(uint32_t node, uint32_t parent, float parent_fs) {
+        uint32_t prop = self->prop_id_of("font-size");
+        const CbWin *w = self->win_find(prop);
+        const CbCssValue *pv = self->parent_prop(parent, prop);
+        CbCssValue out;
+        float px = 16.0f;
+        int have = 0;
+        CbStyleTable *t = self->table;
+
+        if (!w) {
+            if (pv) {
+                out.assign(pv, prop);
+                t->node_set(node, prop, &out);
+                return;
+            }
+            out.clear();
+            out.prop = prop;
+            out.px = 16.0f;
+            out.number = 16.0f;
+            out.flags = CB_VAL__HAS_LEN | CB_VAL__HAS_NUM;
+            t->node_set(node, prop, &out);
+            return;
+        }
+        {
+            const char *s = self->raw_text(w->raw);
+            size_t l = self->raw_len(w->raw);
+            if (!s) s = "";
+            if (cb_css__is_wide_keyword(s, l, "initial")) {
+                px = 16.0f;
+                have = 1;
+            } else if (cb_css__is_wide_keyword(s, l, "inherit") ||
+                       cb_css__is_wide_keyword(s, l, "unset") ||
+                       cb_css__is_wide_keyword(s, l, "revert")) {
+                if (pv) {
+                    out.assign(pv, prop);
+                    t->node_set(node, prop, &out);
+                    return;
+                }
+                px = 16.0f;
+                have = 1;
+            } else if (cb_css__is_wide_keyword(s, l, "xx-small")) { px = 9.0f; have = 1; }
+            else if (cb_css__is_wide_keyword(s, l, "x-small")) { px = 10.0f; have = 1; }
+            else if (cb_css__is_wide_keyword(s, l, "small")) { px = 13.0f; have = 1; }
+            else if (cb_css__is_wide_keyword(s, l, "medium")) { px = 16.0f; have = 1; }
+            else if (cb_css__is_wide_keyword(s, l, "large")) { px = 18.0f; have = 1; }
+            else if (cb_css__is_wide_keyword(s, l, "x-large")) { px = 24.0f; have = 1; }
+            else if (cb_css__is_wide_keyword(s, l, "xx-large")) { px = 32.0f; have = 1; }
+            else if (cb_css__is_wide_keyword(s, l, "xxx-large")) { px = 48.0f; have = 1; }
+            else if (cb_css__is_wide_keyword(s, l, "smaller")) { px = parent_fs / 1.2f; have = 1; }
+            else if (cb_css__is_wide_keyword(s, l, "larger")) { px = parent_fs * 1.2f; have = 1; }
+            else {
+                float len_px = 0.0f;
+                float pct = 0.0f;
+                float num = 0.0f;
+                if (cb_css__parse_len(s, l, parent_fs, t->root_font_px, self->vw, self->vh,
+                                      &len_px, &pct, &num)) {
+                    if (pct != 0.0f) {
+                        px = parent_fs * pct / 100.0f + len_px;
+                    } else {
+                        px = len_px;
+                    }
+                    have = 1;
+                } else if (pct != 0.0f) {
+                    px = parent_fs * pct / 100.0f;
+                    have = 1;
+                }
+            }
+            if (!have) {
+                if (pv) {
+                    out.assign(pv, prop);
+                    t->node_set(node, prop, &out);
+                    return;
+                }
+                px = 16.0f;
+            }
+        }
+        out.clear();
+        out.prop = prop;
+        out.raw = w->raw;
+        out.px = px;
+        out.number = px;
+        out.flags = CB_VAL__HAS_LEN | CB_VAL__HAS_NUM;
+        {
+            uint32_t k = cb_css__keyword_of_raw(self->intern, self->raw_text(w->raw),
+                                                self->raw_len(w->raw));
+            if (k) {
+                out.keyword = k;
+                out.flags |= CB_VAL__HAS_KEYWORD;
+            }
+        }
+        t->node_set(node, prop, &out);
+    }
+
+    void compute_font_weight(uint32_t node, uint32_t parent) {
+        uint32_t prop = self->prop_id_of("font-weight");
+        const CbWin *w = self->win_find(prop);
+        const CbCssValue *pv = self->parent_prop(parent, prop);
+        CbCssValue out;
+        float parent_w = pv ? pv->number_or(400.0f) : 400.0f;
+        float weight = parent_w;
+        uint32_t keyword = 0;
+        CbStyleTable *t = self->table;
+
+        if (!w) {
+            if (pv) {
+                out.assign(pv, prop);
+                t->node_set(node, prop, &out);
+                return;
+            }
+            weight = 400.0f;
+        } else {
+            const char *s = self->raw_text(w->raw);
+            size_t l = self->raw_len(w->raw);
+            if (!s) s = "";
+            if (cb_css__is_wide_keyword(s, l, "initial")) {
+                weight = 400.0f;
+            } else if (cb_css__is_wide_keyword(s, l, "inherit") ||
+                       cb_css__is_wide_keyword(s, l, "unset") ||
+                       cb_css__is_wide_keyword(s, l, "revert")) {
+                if (pv) {
+                    out.assign(pv, prop);
+                    t->node_set(node, prop, &out);
+                    return;
+                }
+                weight = 400.0f;
+            } else if (cb_css__is_wide_keyword(s, l, "normal")) {
+                weight = 400.0f;
+                keyword = cb_css__intern_lower_slice(self->intern, s, l);
+            } else if (cb_css__is_wide_keyword(s, l, "bold")) {
+                weight = 700.0f;
+                keyword = cb_css__intern_lower_slice(self->intern, s, l);
+            } else if (cb_css__is_wide_keyword(s, l, "bolder")) {
+                weight = parent_w < 350.0f ? 400.0f : (parent_w < 550.0f ? 700.0f : 900.0f);
+                keyword = cb_css__intern_lower_slice(self->intern, s, l);
+            } else if (cb_css__is_wide_keyword(s, l, "lighter")) {
+                weight = parent_w > 750.0f ? 700.0f : (parent_w > 550.0f ? 400.0f : 100.0f);
+                keyword = cb_css__intern_lower_slice(self->intern, s, l);
+            } else {
+                size_t used = 0;
+                float n = 0.0f;
+                if (cb_css__scan_number(s, l, &n, &used) && used == l) {
+                    weight = n < 1.0f ? 1.0f : (n > 1000.0f ? 1000.0f : n);
+                }
+            }
+        }
+        out.clear();
+        out.prop = prop;
+        out.raw = w ? w->raw : 0;
+        out.number = weight;
+        out.flags = CB_VAL__HAS_NUM;
+        if (keyword) {
+            out.keyword = keyword;
+            out.flags |= CB_VAL__HAS_KEYWORD;
+        }
+        t->node_set(node, prop, &out);
+    }
+
+    void compute_color(uint32_t node, uint32_t parent) {
+        uint32_t prop = self->prop_id_of("color");
+        const CbWin *w = self->win_find(prop);
+        const CbCssValue *pv = self->parent_prop(parent, prop);
+        CbCssValue out;
+        CbColor color = cb_color_rgba8(0, 0, 0, 255);
+        uint32_t keyword = 0;
+        uint32_t raw = 0;
+        CbStyleTable *t = self->table;
+
+        if (pv && (pv->flags & CB_VAL__HAS_COLOR)) color = pv->color;
+        if (!w) {
+            if (pv) {
+                out.assign(pv, prop);
+                t->node_set(node, prop, &out);
+                return;
+            }
+            out.set_color(prop, color, 0, 0);
+            t->node_set(node, prop, &out);
+            return;
+        }
+        raw = w->raw;
+        {
+            const char *s = self->raw_text(w->raw);
+            size_t l = self->raw_len(w->raw);
+            CbColor parsed;
+            if (!s) s = "";
+            if (cb_css__is_wide_keyword(s, l, "inherit") ||
+                cb_css__is_wide_keyword(s, l, "unset") ||
+                cb_css__is_wide_keyword(s, l, "revert") ||
+                cb_css__is_wide_keyword(s, l, "currentcolor")) {
+                if (pv) {
+                    out.assign(pv, prop);
+                    out.raw = raw;
+                    t->node_set(node, prop, &out);
+                    return;
+                }
+            } else if (cb_css__is_wide_keyword(s, l, "initial")) {
+                color = cb_color_rgba8(0, 0, 0, 255);
+            } else if (cb_css__parse_color(s, l, &parsed)) {
+                color = parsed;
+                keyword = cb_css__keyword_of_raw(self->intern, s, l);
+            }
+        }
+        out.set_color(prop, color, raw, keyword);
+        t->node_set(node, prop, &out);
+    }
+
+    void compute_line_height(uint32_t node, uint32_t parent, float font_px) {
+        uint32_t prop = self->prop_id_of("line-height");
+        const CbWin *w = self->win_find(prop);
+        const CbCssValue *pv = self->parent_prop(parent, prop);
+        CbCssValue out;
+        CbStyleTable *t = self->table;
+
+        if (!w) {
+            if (pv) {
+                out.assign(pv, prop);
+                if (out.flags & CB_VAL__UNITLESS) {
+                    out.px = out.number * font_px;
+                    out.flags |= CB_VAL__HAS_LEN;
+                }
+                t->node_set(node, prop, &out);
+                return;
+            }
+            out.clear();
+            out.prop = prop;
+            out.number = 1.2f;
+            out.px = 1.2f * font_px;
+            out.flags = CB_VAL__HAS_LEN | CB_VAL__HAS_NUM;
+            out.keyword = self->prop_id_of("normal");
+            out.flags |= CB_VAL__HAS_KEYWORD;
+            t->node_set(node, prop, &out);
+            return;
+        }
+        {
+            const char *s = self->raw_text(w->raw);
+            size_t l = self->raw_len(w->raw);
+            if (!s) s = "";
+            if (cb_css__is_wide_keyword(s, l, "inherit") ||
+                cb_css__is_wide_keyword(s, l, "unset") ||
+                cb_css__is_wide_keyword(s, l, "revert")) {
+                if (pv) {
+                    out.assign(pv, prop);
+                    out.raw = w->raw;
+                    if (out.flags & CB_VAL__UNITLESS) {
+                        out.px = out.number * font_px;
+                        out.flags |= CB_VAL__HAS_LEN;
+                    }
+                    t->node_set(node, prop, &out);
+                    return;
+                }
+            } else if (cb_css__is_wide_keyword(s, l, "initial") ||
+                       cb_css__is_wide_keyword(s, l, "normal")) {
+                out.clear();
+                out.prop = prop;
+                out.raw = w->raw;
+                out.number = 1.2f;
+                out.px = 1.2f * font_px;
+                out.flags = CB_VAL__HAS_LEN | CB_VAL__HAS_NUM | CB_VAL__HAS_KEYWORD;
+                out.keyword = self->prop_id_of("normal");
+                t->node_set(node, prop, &out);
+                return;
+            } else {
+                float px = 0.0f;
+                float pct = 0.0f;
+                float num = 0.0f;
+                if (cb_css__parse_len(s, l, font_px, t->root_font_px, self->vw, self->vh, &px,
+                                      &pct, &num)) {
+                    out.clear();
+                    out.prop = prop;
+                    out.raw = w->raw;
+                    if (pct != 0.0f) {
+                        px = font_px * pct / 100.0f + px;
+                    }
+                    out.px = px;
+                    out.number = px;
+                    out.flags = CB_VAL__HAS_LEN | CB_VAL__HAS_NUM;
+                    t->node_set(node, prop, &out);
+                    return;
+                }
+                {
+                    size_t used = 0;
+                    float numeric = 0.0f;
+                    if (cb_css__scan_number(s, l, &numeric, &used) && used == l) {
+                        if (numeric < 0.0f) numeric = 0.0f;
+                        out.clear();
+                        out.prop = prop;
+                        out.raw = w->raw;
+                        out.number = numeric;
+                        out.px = numeric * font_px;
+                        out.flags = CB_VAL__HAS_NUM | CB_VAL__HAS_LEN | CB_VAL__UNITLESS;
+                        t->node_set(node, prop, &out);
+                        return;
+                    }
+                }
+            }
+        }
+        if (pv) {
+            out.assign(pv, prop);
+            t->node_set(node, prop, &out);
+        } else {
+            out.clear();
+            out.prop = prop;
+            out.raw = w->raw;
+            out.number = 1.2f;
+            out.px = 1.2f * font_px;
+            out.flags = CB_VAL__HAS_LEN | CB_VAL__HAS_NUM;
+            t->node_set(node, prop, &out);
+        }
+    }
+
+    void compute_generic(uint32_t node, uint32_t parent, uint32_t prop, const CbPropDef *def,
+                         float font_px, CbColor current_color) {
+        const CbWin *w = self->win_find(prop);
+        const CbCssValue *pv = self->parent_prop(parent, prop);
+        CbCssValue out;
+        int inherited = def ? def->inherited : 0;
+        CbStyleTable *t = self->table;
+
+        if (!w) {
+            if (inherited && pv) {
+                out.assign(pv, prop);
+                t->node_set(node, prop, &out);
+                return;
+            }
+            cb_css__make_initial(self, prop, def, font_px, current_color, &out);
+            t->node_set(node, prop, &out);
+            return;
+        }
+        {
+            const char *s = self->raw_text(w->raw);
+            size_t l = self->raw_len(w->raw);
+            if (!s) s = "";
+            if (cb_css__is_wide_keyword(s, l, "inherit")) {
+                if (pv) {
+                    out.assign(pv, prop);
+                    out.raw = w->raw;
+                    t->node_set(node, prop, &out);
+                    return;
+                }
+                cb_css__make_initial(self, prop, def, font_px, current_color, &out);
+                t->node_set(node, prop, &out);
+                return;
+            }
+            if (cb_css__is_wide_keyword(s, l, "initial")) {
+                cb_css__make_initial(self, prop, def, font_px, current_color, &out);
+                out.raw = w->raw;
+                t->node_set(node, prop, &out);
+                return;
+            }
+            if (cb_css__is_wide_keyword(s, l, "unset") ||
+                cb_css__is_wide_keyword(s, l, "revert")) {
+                if (inherited && pv) {
+                    out.assign(pv, prop);
+                    out.raw = w->raw;
+                } else {
+                    cb_css__make_initial(self, prop, def, font_px, current_color, &out);
+                    out.raw = w->raw;
+                }
+                t->node_set(node, prop, &out);
+                return;
+            }
+            if (cb_css__is_wide_keyword(s, l, "currentcolor")) {
+                out.set_color(prop, current_color, w->raw, 0);
+                t->node_set(node, prop, &out);
+                return;
+            }
+            cb_css__parse_value(self->intern, s, l, font_px, t->root_font_px, self->vw, self->vh,
+                                &out);
+            out.prop = prop;
+            out.raw = w->raw;
+            t->node_set(node, prop, &out);
+        }
+    }
+
+    int compute_node(uint32_t node, uint32_t parent) {
+        const CbPropDef *defs;
+        int def_count = 0;
+        int i;
+        float parent_fs = 16.0f;
+        float elem_font = 16.0f;
+        CbColor color = cb_color_rgba8(0, 0, 0, 255);
+        uint32_t color_prop;
+        uint32_t fs_prop;
+        const CbCssValue *pv;
+        CbStyleTable *t = self->table;
+
+        if (parent != 0 && parent < t->node_count) {
+            pv = t->node_value(parent, self->prop_id_of("font-size"));
+            if (pv && (pv->flags & CB_VAL__HAS_LEN)) parent_fs = pv->px;
+        }
+        self->gather_candidates(node);
+
+        self->compute_font_size(node, parent, parent_fs);
+        fs_prop = self->prop_id_of("font-size");
+        pv = t->node_value(node, fs_prop);
+        if (pv && (pv->flags & CB_VAL__HAS_LEN)) elem_font = pv->px;
+
+        self->compute_font_weight(node, parent);
+        self->compute_color(node, parent);
+        color_prop = self->prop_id_of("color");
+        pv = t->node_value(node, color_prop);
+        if (pv && (pv->flags & CB_VAL__HAS_COLOR)) color = pv->color;
+
+        self->compute_line_height(node, parent, elem_font);
+
+        defs = cb_css__prop_defs(&def_count);
+        for (i = 0; i < def_count; i++) {
+            const char *name = defs[i].name;
+            if (strcmp(name, "font-size") == 0 || strcmp(name, "font-weight") == 0 ||
+                strcmp(name, "color") == 0 || strcmp(name, "line-height") == 0)
+                continue;
+            self->compute_generic(node, parent, self->prop_id_of(name), &defs[i], elem_font,
+                                  color);
+        }
+        for (i = 0; i < (int)self->win_count; i++) {
+            uint32_t prop = self->wins[i].prop;
+            const char *name = self->raw_text(prop);
+            const char *s;
+            size_t l;
+            CbCssValue out;
+            if (!name) continue;
+            if (cb_css__find_prop_def(name)) continue;
+            s = self->raw_text(self->wins[i].raw);
+            l = self->raw_len(self->wins[i].raw);
+            if (!s) continue;
+            if (cb_css__is_wide_keyword(s, l, "inherit") ||
+                cb_css__is_wide_keyword(s, l, "unset")) {
+                const CbCssValue *pp = self->parent_prop(parent, prop);
+                if (pp) {
+                    out.assign(pp, prop);
+                    out.raw = self->wins[i].raw;
+                    t->node_set(node, prop, &out);
+                    continue;
+                }
+            }
+            if (cb_css__is_wide_keyword(s, l, "initial")) {
+                out.clear();
+                out.prop = prop;
+                out.raw = self->wins[i].raw;
+                t->node_set(node, prop, &out);
+                continue;
+            }
+            cb_css__parse_value(self->intern, s, l, elem_font, t->root_font_px, self->vw, self->vh,
+                                &out);
+            out.prop = prop;
+            out.raw = self->wins[i].raw;
+            t->node_set(node, prop, &out);
+        }
+        if (cb_css__is_root_el(self->dom, node)) t->root_font_px = elem_font;
+        return 0;
+    }
+};
 
 #endif /* CB_CSS_INTERNAL_HP */

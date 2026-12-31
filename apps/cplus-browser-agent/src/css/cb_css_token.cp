@@ -27,24 +27,9 @@ static int is_ident_char(unsigned char c) {
 
 static int is_digit(unsigned char c) { return c >= '0' && c <= '9'; }
 
-static int tok_push(CbCssTokVec *v, CbCssToken *t) {
-    if (v->count == v->capacity) {
-        uint32_t cap = v->capacity ? v->capacity * 2 : 64;
-        CbCssToken *grown = (CbCssToken *)realloc(v->items, (size_t)cap * sizeof(CbCssToken));
-        if (!grown) return -1;
-        v->items = grown;
-        v->capacity = cap;
-    }
-    v->items[v->count++] = *t;
-    return 0;
-}
-
 void cb_css__tokvec_drop(CbCssTokVec *v) {
     if (!v) return;
-    free(v->items);
-    v->items = NULL;
-    v->count = 0;
-    v->capacity = 0;
+    v->drop();
 }
 
 /* Scans a number at s[off..len). Returns bytes consumed (0 when no number). */
@@ -148,9 +133,7 @@ int cb_css__tokenize(const char *text, size_t len, CbCssTokVec *out) {
     size_t i = 0;
     CbCssToken t;
     if (!out) return -1;
-    out->items = NULL;
-    out->count = 0;
-    out->capacity = 0;
+    out->reset();
     if (!text) len = 0;
     while (i < len) {
         unsigned char c = (unsigned char)text[i];
@@ -313,8 +296,8 @@ int cb_css__tokenize(const char *text, size_t len, CbCssTokVec *out) {
             t.ch = c;
             i++;
         }
-        if (tok_push(out, &t) != 0) {
-            cb_css__tokvec_drop(out);
+        if (out->push(&t) != 0) {
+            out->drop();
             return -1;
         }
     }
