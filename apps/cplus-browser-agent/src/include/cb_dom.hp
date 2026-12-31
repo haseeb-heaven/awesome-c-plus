@@ -86,7 +86,7 @@ class CbDom {
     int init() {
         uint32_t root_id;
         if (!self) return -1;
-        self->nodes = (CbNode *)calloc(64, sizeof(CbNode));
+        self->nodes = (CbNode *) cplus_register_allocation(calloc(64, sizeof(CbNode)), (size_t)(64) * (size_t)(sizeof(CbNode)), __FILE__, __LINE__);
         if (!self->nodes) return -1;
         self->node_capacity = 64;
         self->node_count = 1;
@@ -97,7 +97,7 @@ class CbDom {
         self->source_url = NULL;
         self->parsing = 0;
         if (self->intern.init(1024) != 0) {
-            free(self->nodes);
+            cplus_free_registered(self->nodes, __FILE__, __LINE__);
             self->nodes = NULL;
             self->node_capacity = 0;
             self->node_count = 0;
@@ -106,7 +106,7 @@ class CbDom {
         root_id = self->new_node(CB_NT_DOCUMENT);
         if (root_id == CB_NODE_NONE) {
             self->intern.drop();
-            free(self->nodes);
+            cplus_free_registered(self->nodes, __FILE__, __LINE__);
             self->nodes = NULL;
             self->node_capacity = 0;
             self->node_count = 0;
@@ -131,8 +131,8 @@ class CbDom {
 
     void drop() {
         if (!self) return;
-        if (self->nodes) free(self->nodes);
-        if (self->attrs) free(self->attrs);
+        if (self->nodes) cplus_free_registered(self->nodes, __FILE__, __LINE__);
+        if (self->attrs) cplus_free_registered(self->attrs, __FILE__, __LINE__);
         self->intern.drop();
         self->nodes = NULL;
         self->attrs = NULL;
@@ -507,7 +507,7 @@ class CbDom {
         size_t cap = 64;
         const CbNode *n;
         if (!self || !out || node == CB_NODE_NONE || node >= self->node_count) return;
-        stack = (uint32_t *)malloc(cap * sizeof(uint32_t));
+        stack = (uint32_t *) cplus_register_allocation(malloc(cap * sizeof(uint32_t)), (size_t)(cap * sizeof(uint32_t)), __FILE__, __LINE__);
         if (!stack) return;
         stack[sp++] = node;
         while (sp > 0) {
@@ -530,7 +530,7 @@ class CbDom {
                     uint32_t *grown;
                     size_t ncap = cap;
                     while (ncap < sp + count) ncap *= 2;
-                    grown = (uint32_t *)realloc(stack, ncap * sizeof(uint32_t));
+                    grown = (uint32_t *) cplus_realloc_registered(stack, realloc(stack, ncap * sizeof(uint32_t)), (size_t)(ncap * sizeof(uint32_t)), __FILE__, __LINE__);
                     if (!grown) break;
                     stack = grown;
                     cap = ncap;
@@ -543,7 +543,7 @@ class CbDom {
                 }
             }
         }
-        free(stack);
+        cplus_free_registered(stack, __FILE__, __LINE__);
     }
 
     uint32_t find_first_tag(uint32_t root, const char *tag) {
@@ -552,7 +552,7 @@ class CbDom {
         size_t cap = 64;
         uint32_t found = CB_NODE_NONE;
         if (!self || !tag || root == CB_NODE_NONE || root >= self->node_count) return CB_NODE_NONE;
-        stack = (uint32_t *)malloc(cap * sizeof(uint32_t));
+        stack = (uint32_t *) cplus_register_allocation(malloc(cap * sizeof(uint32_t)), (size_t)(cap * sizeof(uint32_t)), __FILE__, __LINE__);
         if (!stack) return CB_NODE_NONE;
         stack[sp++] = root;
         while (sp > 0) {
@@ -569,7 +569,7 @@ class CbDom {
                     uint32_t *grown;
                     size_t ncap = cap;
                     while (ncap < sp + count) ncap *= 2;
-                    grown = (uint32_t *)realloc(stack, ncap * sizeof(uint32_t));
+                    grown = (uint32_t *) cplus_realloc_registered(stack, realloc(stack, ncap * sizeof(uint32_t)), (size_t)(ncap * sizeof(uint32_t)), __FILE__, __LINE__);
                     if (!grown) break;
                     stack = grown;
                     cap = ncap;
@@ -580,7 +580,7 @@ class CbDom {
                 }
             }
         }
-        free(stack);
+        cplus_free_registered(stack, __FILE__, __LINE__);
         return found;
     }
 
@@ -590,7 +590,7 @@ class CbDom {
         size_t cap = 64;
         uint32_t found = CB_NODE_NONE;
         if (!self || !id || root == CB_NODE_NONE || root >= self->node_count) return CB_NODE_NONE;
-        stack = (uint32_t *)malloc(cap * sizeof(uint32_t));
+        stack = (uint32_t *) cplus_register_allocation(malloc(cap * sizeof(uint32_t)), (size_t)(cap * sizeof(uint32_t)), __FILE__, __LINE__);
         if (!stack) return CB_NODE_NONE;
         stack[sp++] = root;
         while (sp > 0) {
@@ -613,7 +613,7 @@ class CbDom {
                     uint32_t *grown;
                     size_t ncap = cap;
                     while (ncap < sp + count) ncap *= 2;
-                    grown = (uint32_t *)realloc(stack, ncap * sizeof(uint32_t));
+                    grown = (uint32_t *) cplus_realloc_registered(stack, realloc(stack, ncap * sizeof(uint32_t)), (size_t)(ncap * sizeof(uint32_t)), __FILE__, __LINE__);
                     if (!grown) break;
                     stack = grown;
                     cap = ncap;
@@ -624,7 +624,7 @@ class CbDom {
                 }
             }
         }
-        free(stack);
+        cplus_free_registered(stack, __FILE__, __LINE__);
         return found;
     }
 
@@ -640,7 +640,7 @@ class CbDom {
             }
             ncap *= 2;
         }
-        grown = (CbNode *)realloc(self->nodes, (size_t)ncap * sizeof(CbNode));
+        grown = (CbNode *) cplus_realloc_registered(self->nodes, realloc(self->nodes, (size_t)ncap * sizeof(CbNode)), (size_t)((size_t)ncap * sizeof(CbNode)), __FILE__, __LINE__);
         if (!grown) return -1;
         memset(grown + self->node_capacity, 0,
                (size_t)(ncap - self->node_capacity) * sizeof(CbNode));
@@ -684,7 +684,7 @@ class CbDom {
             }
             ncap *= 2;
         }
-        grown = (CbAttr *)realloc(self->attrs, (size_t)ncap * sizeof(CbAttr));
+        grown = (CbAttr *) cplus_realloc_registered(self->attrs, realloc(self->attrs, (size_t)ncap * sizeof(CbAttr)), (size_t)((size_t)ncap * sizeof(CbAttr)), __FILE__, __LINE__);
         if (!grown) return -1;
         memset(grown + self->attr_capacity, 0, (size_t)(ncap - self->attr_capacity) * sizeof(CbAttr));
         self->attrs = grown;
@@ -727,7 +727,7 @@ class CbNodeList {
 
     void drop() {
         if (!self) return;
-        if (self->items) free(self->items);
+        if (self->items) cplus_free_registered(self->items, __FILE__, __LINE__);
         self->items = NULL;
         self->count = 0;
         self->capacity = 0;
@@ -737,7 +737,7 @@ class CbNodeList {
         if (!self) return -1;
         if (self->count >= self->capacity) {
             uint32_t ncap = self->capacity ? self->capacity * 2 : 16;
-            uint32_t *grown = (uint32_t *)realloc(self->items, (size_t)ncap * sizeof(uint32_t));
+            uint32_t *grown = (uint32_t *) cplus_realloc_registered(self->items, realloc(self->items, (size_t)ncap * sizeof(uint32_t)), (size_t)((size_t)ncap * sizeof(uint32_t)), __FILE__, __LINE__);
             if (!grown) return -1;
             self->items = grown;
             self->capacity = ncap;

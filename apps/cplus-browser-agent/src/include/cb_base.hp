@@ -182,7 +182,7 @@ class CbArena {
     int init(size_t initial_capacity) {
         if (!self) return -1;
         if (initial_capacity < 256) initial_capacity = 256;
-        self->data = (unsigned char *)malloc(initial_capacity);
+        self->data = (unsigned char *) cplus_register_allocation(malloc(initial_capacity), (size_t)(initial_capacity), __FILE__, __LINE__);
         if (!self->data) {
             self->capacity = 0;
             self->used = 0;
@@ -217,7 +217,7 @@ class CbArena {
                 }
                 ncap *= 2;
             }
-            grown = (unsigned char *)realloc(self->data, ncap);
+            grown = (unsigned char *) cplus_realloc_registered(self->data, realloc(self->data, ncap), (size_t)(ncap), __FILE__, __LINE__);
             if (!grown) return NULL;
             self->data = grown;
             self->capacity = ncap;
@@ -237,7 +237,7 @@ class CbArena {
 
     void drop(void) {
         if (!self) return;
-        if (self->data) free(self->data);
+        if (self->data) cplus_free_registered(self->data, __FILE__, __LINE__);
         self->data = NULL;
         self->capacity = 0;
         self->used = 0;
@@ -299,12 +299,12 @@ class CbIntern {
         self->count = 0;
         if (self->bytes.init(initial_bytes) != 0) return -1;
         self->slot_capacity = 64;
-        self->slots = (CbInternSlot *)calloc(self->slot_capacity, sizeof(CbInternSlot));
+        self->slots = (CbInternSlot *) cplus_register_allocation(calloc(self->slot_capacity, sizeof(CbInternSlot)), (size_t)(self->slot_capacity) * (size_t)(sizeof(CbInternSlot)), __FILE__, __LINE__);
         self->entry_capacity = 64;
-        self->entries = (uint32_t *)calloc(self->entry_capacity + 1, sizeof(uint32_t));
+        self->entries = (uint32_t *) cplus_register_allocation(calloc(self->entry_capacity + 1, sizeof(uint32_t)), (size_t)(self->entry_capacity + 1) * (size_t)(sizeof(uint32_t)), __FILE__, __LINE__);
         if (!self->slots || !self->entries) {
-            if (self->slots) free(self->slots);
-            if (self->entries) free(self->entries);
+            if (self->slots) cplus_free_registered(self->slots, __FILE__, __LINE__);
+            if (self->entries) cplus_free_registered(self->entries, __FILE__, __LINE__);
             self->slots = NULL;
             self->entries = NULL;
             self->slot_capacity = 0;
@@ -326,8 +326,8 @@ class CbIntern {
 
     void drop(void) {
         if (!self) return;
-        if (self->slots) free(self->slots);
-        if (self->entries) free(self->entries);
+        if (self->slots) cplus_free_registered(self->slots, __FILE__, __LINE__);
+        if (self->entries) cplus_free_registered(self->entries, __FILE__, __LINE__);
         self->slots = NULL;
         self->entries = NULL;
         self->slot_capacity = 0;
@@ -339,7 +339,7 @@ class CbIntern {
 
     int grow_slots(void) {
         uint32_t newcap = self->slot_capacity ? self->slot_capacity * 2 : 64;
-        CbInternSlot *next = (CbInternSlot *)calloc(newcap, sizeof(CbInternSlot));
+        CbInternSlot *next = (CbInternSlot *) cplus_register_allocation(calloc(newcap, sizeof(CbInternSlot)), (size_t)(newcap) * (size_t)(sizeof(CbInternSlot)), __FILE__, __LINE__);
         uint32_t i;
         if (!next) return -1;
         for (i = 0; i < self->slot_capacity; i++) {
@@ -349,7 +349,7 @@ class CbIntern {
                 next[pos] = self->slots[i];
             }
         }
-        free(self->slots);
+        cplus_free_registered(self->slots, __FILE__, __LINE__);
         self->slots = next;
         self->slot_capacity = newcap;
         return 0;
@@ -360,7 +360,7 @@ class CbIntern {
         uint32_t *next;
         while (newcap < wanted) newcap *= 2;
         if (newcap == self->entry_capacity) return 0;
-        next = (uint32_t *)realloc(self->entries, ((size_t)newcap + 1) * sizeof(uint32_t));
+        next = (uint32_t *) cplus_realloc_registered(self->entries, realloc(self->entries, ((size_t)newcap + 1) * sizeof(uint32_t)), (size_t)(((size_t)newcap + 1) * sizeof(uint32_t)), __FILE__, __LINE__);
         if (!next) return -1;
         memset(next + self->entry_capacity + 1, 0,
                ((size_t)newcap - self->entry_capacity) * sizeof(uint32_t));
@@ -435,7 +435,7 @@ class CbIntern {
         if (len < sizeof(stack)) {
             tmp = stack;
         } else {
-            tmp = (char *)malloc(len + 1);
+            tmp = (char *) cplus_register_allocation(malloc(len + 1), (size_t)(len + 1), __FILE__, __LINE__);
             if (!tmp) return CB_INTERN_NONE;
         }
         for (i = 0; i < len; i++) {
@@ -445,7 +445,7 @@ class CbIntern {
         }
         tmp[len] = 0;
         id = self->getn(tmp, len);
-        if (tmp != stack) free(tmp);
+        if (tmp != stack) cplus_free_registered(tmp, __FILE__, __LINE__);
         return id;
     }
 };
@@ -471,7 +471,7 @@ class CbBuf {
 
     void drop(void) {
         if (!self) return;
-        if (self->data) free(self->data);
+        if (self->data) cplus_free_registered(self->data, __FILE__, __LINE__);
         self->data = NULL;
         self->len = 0;
         self->cap = 0;
@@ -498,7 +498,7 @@ class CbBuf {
             }
             ncap *= 2;
         }
-        grown = (char *)realloc(self->data, ncap);
+        grown = (char *) cplus_realloc_registered(self->data, realloc(self->data, ncap), (size_t)(ncap), __FILE__, __LINE__);
         if (!grown) return -1;
         self->data = grown;
         self->cap = ncap;
