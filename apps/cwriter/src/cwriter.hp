@@ -1,0 +1,942 @@
+/*
+ * cwriter.hp — document model classes of the cwriter core: text runs, blocks,
+ * the document (editing, selection, search, statistics) and the geometry
+ * value types shared with the layout engine. Importers/exporters live in
+ * cwriter_io.hp, layout in cwriter_layout.hp, SDL3 output in cwriter_render.cp.
+ */
+#ifndef CWRITER_HP
+#define CWRITER_HP
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+#include <ctype.h>
+#include <stdbool.h>
+#include "cplus/cplus.h"
+#include "stdlib/arena.hp"
+#include "stdlib/ctl/vector.hp"
+#include "stdlib/ctl/string.hp"
+
+/* allocation helpers (cwriter_mem.cp) */
+void *cw_mem_alloc(size_t n);
+void *cw_mem_alloc0(size_t n);
+void cw_mem_free(void *p);
+
+enum {
+    CW_STYLE_BOLD = 1,
+    CW_STYLE_ITALIC = 2,
+    CW_STYLE_UNDERLINE = 4
+};
+
+enum {
+    CW_KIND_PARA = 0,
+    CW_KIND_HEADING = 1,
+    CW_KIND_BULLET = 2,
+    CW_KIND_NUMBERED = 3,
+    CW_KIND_TABLE = 4,
+    CW_KIND_IMAGE = 5
+};
+
+enum {
+    CW_ALIGN_LEFT = 0,
+    CW_ALIGN_CENTER = 1,
+    CW_ALIGN_RIGHT = 2
+};
+
+enum {
+    CW_PAGE_W = 794,
+    CW_PAGE_H = 1123,
+    CW_MARGIN = 72,
+    CW_MAX_UNDO = 200
+};
+
+static CPLUS_NULLABLE char *cw_dup(const char *s) {
+    if (s == NULL) return NULL;
+    size_t n = strlen(s);
+    char *p = (char *)cw_mem_alloc(n + 1);
+    if (p == NULL) return NULL;
+    memcpy(p, s, n + 1);
+    return p;
+}
+
+/* ---------- growable output buffer backed by a CTL string ---------- */
+
+class CwOutBuf {
+    string<arena> data;
+
+    CwOutBuf(void) {
+    }
+
+    void drop(void) {
+        this->data.drop();
+    }
+
+    void clear(void) {
+        this->data.clear();
+    }
+
+    void putn(const char *s, int n) {
+        if (n <= 0) return;
+        for (int i = 0; i < n; i++) this->data.push(s[i]);
+    }
+
+    void puts(const char *s) {
+        if (s == NULL) return;
+        this->data.append(s);
+    }
+
+    void putc(char c) {
+        this->data.push(c);
+    }
+
+    void putint(long long v) {
+        char tmp[32];
+        int n = snprintf(tmp, sizeof(tmp), "%lld", v);
+        if (n > 0) this->putn(tmp, n);
+    }
+
+    char *take(void) {
+        const char *p = this->data.c_str();
+        char *out = cw_dup(p != NULL ? p : "");
+        this->data.clear();
+        return out;
+    }
+
+    int length(void) {
+        return (int)this->data.length();
+    }
+
+    const char *c_str(void) {
+        const char *p = this->data.c_str();
+        return p != NULL ? p : "";
+    }
+};
+
+/* ---------- text run: characters + per-character style flags ---------- */
+
+class CwText {
+    char *text;
+    unsigned char *style;
+    int len;
+    int cap;
+
+    CwText(void) {
+        this->text = NULL;
+        this->style = NULL;
+        this->len = 0;
+        this->cap = 0;
+    }
+
+    void drop(void) {
+        cw_mem_free(this->text);
+        cw_mem_free(this->style);
+        this->text = NULL;
+        this->style = NULL;
+        this->len = 0;
+        this->cap = 0;
+    }
+
+    int reserve(int need) {
+        if (need + 1 <= this->cap) return 1;
+        int newcap = this->cap > 0 ? this->cap : 32;
+        while (newcap < need + 1) newcap *= 2;
+        char *nt = (char *)cw_mem_alloc((size_t)newcap);
+        unsigned char *ns = (unsigned char *)cw_mem_alloc((size_t)newcap);
+        if (nt == NULL || ns == NULL) {
+            cw_mem_free(nt);
+            cw_mem_free(ns);
+            return 0;
+        }
+        if (this->text != NULL) memcpy(nt, this->text, (size_t)this->len + 1);
+        if (this->style != NULL) memcpy(ns, this->style, (size_t)this->len + 1);
+        cw_mem_free(this->text);
+        cw_mem_free(this->style);
+        this->text = nt;
+        this->style = ns;
+        this->cap = newcap;
+        if (this->len == 0) {
+            this->text[0] = '\0';
+            this->style[0] = 0;
+        } else {
+            this->text[this->len] = '\0';
+            this->style[this->len] = 0;
+        }
+        return 1;
+    }
+
+    int insert(int pos, const char *s, int n, unsigned char st) {
+        if (pos < 0) pos = 0;
+        if (pos > this->len) pos = this->len;
+        if (n < 0) n = 0;
+        if (!this->reserve(this->len + n)) return 0;
+        if (pos < this->len) {
+            memmove(this->text + pos + n, this->text + pos, (size_t)(this->len - pos));
+            memmove(this->style + pos + n, this->style + pos, (size_t)(this->len - pos));
+        }
+        for (int i = 0; i < n; i++) {
+            this->text[pos + i] = s[i];
+            this->style[pos + i] = st;
+        }
+        this->len += n;
+        this->text[this->len] = '\0';
+        this->style[this->len] = 0;
+        return 1;
+    }
+
+    void erase(int start, int end) {
+        if (start < 0) start = 0;
+        if (end > this->len) end = this->len;
+        if (start >= end) return;
+        int rest = this->len - end;
+        if (rest > 0) {
+            memmove(this->text + start, this->text + end, (size_t)rest);
+            memmove(this->style + start, this->style + end, (size_t)rest);
+        }
+        this->len -= (end - start);
+        this->text[this->len] = '\0';
+        this->style[this->len] = 0;
+    }
+
+    int set_flag(int start, int end, unsigned char flag, int on) {
+        if (start < 0) start = 0;
+        if (end > this->len) end = this->len;
+        if (start >= end) return 0;
+        for (int i = start; i < end; i++) {
+            if (on) this->style[i] |= flag;
+            else this->style[i] &= (unsigned char)((~flag) & 0xFF);
+        }
+        return 1;
+    }
+
+    int span_has_flag(int start, int end, unsigned char flag) {
+        if (start < 0) start = 0;
+        if (end > this->len) end = this->len;
+        if (start >= end) return 0;
+        for (int i = start; i < end; i++) {
+            if ((this->style[i] & flag) == 0) return 0;
+        }
+        return 1;
+    }
+
+    void copy_fields_from(CwText *other) {
+        this->text = other->text;
+        this->style = other->style;
+        this->len = other->len;
+        this->cap = other->cap;
+        other->text = NULL;
+        other->style = NULL;
+        other->len = 0;
+        other->cap = 0;
+    }
+};
+
+/* ---------- block: paragraph, heading, list item, table or image ---------- */
+
+class CwBlock {
+    int kind;
+    int level;
+    int align;
+    CwText text;
+    int rows;
+    int cols;
+    CwText *cells;
+    int cells_cap;
+    char *src;
+    int img_width;
+
+    CwBlock(void) {
+        this->kind = CW_KIND_PARA;
+        this->level = 0;
+        this->align = CW_ALIGN_LEFT;
+        this->rows = 0;
+        this->cols = 0;
+        this->cells = NULL;
+        this->cells_cap = 0;
+        this->src = NULL;
+        this->img_width = 0;
+    }
+
+    void drop(void) {
+        this->clear();
+    }
+
+    void clear(void) {
+        this->text.drop();
+        if (this->cells != NULL) {
+            for (int i = 0; i < this->rows * this->cols; i++) {
+                CwText *ct = &this->cells[i];
+                ct->drop();
+            }
+            cw_mem_free(this->cells);
+        }
+        cw_mem_free(this->src);
+        this->cells = NULL;
+        this->cells_cap = 0;
+        this->src = NULL;
+        this->rows = 0;
+        this->cols = 0;
+        this->kind = CW_KIND_PARA;
+        this->level = 0;
+        this->align = CW_ALIGN_LEFT;
+        this->img_width = 0;
+    }
+
+    int cell_index(int row, int col) {
+        if (row < 0 || col < 0 || row >= this->rows || col >= this->cols) return -1;
+        return row * this->cols + col;
+    }
+
+    int ensure_cells(int rows, int cols) {
+        if (rows < 1) rows = 1;
+        if (cols < 1) cols = 1;
+        if (cols > 6) cols = 6;
+        if (rows > 200) rows = 200;
+        int total = rows * cols;
+        if (total <= this->cells_cap && this->rows == rows && this->cols == cols) return 1;
+        CwText *old = this->cells;
+        int old_rows = this->rows;
+        int old_cols = this->cols;
+        CwText *nc = (CwText *)cw_mem_alloc((size_t)total * sizeof(CwText));
+        if (nc == NULL) return 0;
+        memset(nc, 0, (size_t)total * sizeof(CwText));
+        for (int i = 0; i < total; i++) {
+            CwText *nt = &nc[i];
+            nt->reserve(0);
+        }
+        for (int r = 0; r < rows; r++) {
+            for (int c = 0; c < cols; c++) {
+                if (r < old_rows && c < old_cols && old != NULL) {
+                    int oi = r * old_cols + c;
+                    int ni = r * cols + c;
+                    CwText *dst = &nc[ni];
+                    dst->copy_fields_from(&old[oi]);
+                }
+            }
+        }
+        if (old != NULL) {
+            for (int i = 0; i < old_rows * old_cols; i++) {
+                CwText *ot = &old[i];
+                ot->drop();
+            }
+            cw_mem_free(old);
+        }
+        this->cells = nc;
+        this->cells_cap = total;
+        this->rows = rows;
+        this->cols = cols;
+        return 1;
+    }
+
+    int append_text(const char *s, int n, unsigned char st) {
+        return this->text.insert(this->text.len, s, n, st);
+    }
+
+    int set_cell(int row, int col, const char *txt, unsigned char st) {
+        int idx = this->cell_index(row, col);
+        if (idx < 0) return 0;
+        CwText *t = &this->cells[idx];
+        t->erase(0, t->len);
+        return t->insert(0, txt, (int)strlen(txt), st);
+    }
+};
+
+/* ---------- document ---------- */
+
+class CwPos {
+    int block;
+    int cell;
+    int pos;
+
+    CwPos(void) {
+        this->block = 0;
+        this->cell = -1;
+        this->pos = 0;
+    }
+
+    int compare(CwPos b) {
+        if (this->block != b.block) return this->block < b.block ? -1 : 1;
+        if (this->cell != b.cell) return this->cell < b.cell ? -1 : 1;
+        if (this->pos != b.pos) return this->pos < b.pos ? -1 : 1;
+        return 0;
+    }
+};
+
+class CwMatch {
+    int block;
+    int cell;
+    int pos;
+    int len;
+
+    CwMatch(void) {
+        this->block = 0;
+        this->cell = -1;
+        this->pos = 0;
+        this->len = 0;
+    }
+};
+
+class CwStats {
+    int blocks;
+    int headings;
+    int paragraphs;
+    int bullets;
+    int numbered;
+    int tables;
+    int images;
+    int words;
+    int chars;
+    int pages;
+
+    CwStats(void) {
+        this->blocks = 0;
+        this->headings = 0;
+        this->paragraphs = 0;
+        this->bullets = 0;
+        this->numbered = 0;
+        this->tables = 0;
+        this->images = 0;
+        this->words = 0;
+        this->chars = 0;
+        this->pages = 0;
+    }
+};
+
+class CwDoc {
+    CwBlock *blocks;
+    int nblocks;
+    int cap;
+    char path[1024];
+    int dirty;
+    vector<char *, arena> undo;
+    vector<char *, arena> redo;
+
+    CwDoc(void) {
+        this->blocks = NULL;
+        this->nblocks = 0;
+        this->cap = 0;
+        memset(this->path, 0, sizeof(this->path));
+        this->dirty = 0;
+        CwBlock *b = this->new_block(-1, CW_KIND_PARA);
+        if (b != NULL) b->text.reserve(0);
+    }
+
+    void drop(void) {
+        this->clear();
+        for (int i = 0; i < (int)this->undo.length(); i++) cw_mem_free(this->undo.at((size_t)i));
+        for (int i = 0; i < (int)this->redo.length(); i++) cw_mem_free(this->redo.at((size_t)i));
+        this->undo.clear();
+        this->redo.clear();
+        this->undo.drop();
+        this->redo.drop();
+        this->dirty = 0;
+    }
+
+    void clear(void) {
+        if (this->blocks != NULL) {
+            for (int i = 0; i < this->nblocks; i++) {
+                CwBlock *bp = &this->blocks[i];
+                bp->drop();
+            }
+            cw_mem_free(this->blocks);
+        }
+        this->blocks = NULL;
+        this->nblocks = 0;
+        this->cap = 0;
+    }
+
+    int undo_len(void) {
+        return (int)this->undo.length();
+    }
+
+    int redo_len(void) {
+        return (int)this->redo.length();
+    }
+
+    void undo_drop_oldest(void) {
+        if (this->undo.length() > 0) {
+            cw_mem_free(this->undo.at(0));
+            this->undo.erase(0);
+        }
+    }
+
+    int undo_push(const char *snap) {
+        char *copy = cw_dup(snap);
+        if (copy == NULL) return 0;
+        if (this->undo.push(copy) != 0) {
+            cw_mem_free(copy);
+            return 0;
+        }
+        return 1;
+    }
+
+    int redo_push(const char *snap) {
+        char *copy = cw_dup(snap);
+        if (copy == NULL) return 0;
+        if (this->redo.push(copy) != 0) {
+            cw_mem_free(copy);
+            return 0;
+        }
+        return 1;
+    }
+
+    void redo_clear(void) {
+        for (int i = 0; i < (int)this->redo.length(); i++) cw_mem_free(this->redo.at((size_t)i));
+        this->redo.clear();
+    }
+
+    void undo_clear(void) {
+        for (int i = 0; i < (int)this->undo.length(); i++) cw_mem_free(this->undo.at((size_t)i));
+        this->undo.clear();
+    }
+
+    char *undo_take_last(void) {
+        if (this->undo.length() <= 0) return NULL;
+        int last = (int)this->undo.length() - 1;
+        char *snap = this->undo.at((size_t)last);
+        this->undo.erase((size_t)last);
+        return snap;
+    }
+
+    char *redo_take_last(void) {
+        if (this->redo.length() <= 0) return NULL;
+        int last = (int)this->redo.length() - 1;
+        char *snap = this->redo.at((size_t)last);
+        this->redo.erase((size_t)last);
+        return snap;
+    }
+
+    void reset(void) {
+        this->clear();
+        this->undo_clear();
+        this->redo_clear();
+        memset(this->path, 0, sizeof(this->path));
+        this->dirty = 0;
+        CwBlock *b = this->new_block(-1, CW_KIND_PARA);
+        if (b != NULL) b->text.reserve(0);
+    }
+
+    CwBlock *new_block(int at, int kind) {
+        if (at < 0) at = this->nblocks;
+        if (at > this->nblocks) at = this->nblocks;
+        if (this->nblocks + 1 > this->cap) {
+            int newcap = this->cap > 0 ? this->cap : 16;
+            while (newcap < this->nblocks + 1) newcap *= 2;
+            CwBlock *nb = (CwBlock *)cw_mem_alloc((size_t)newcap * sizeof(CwBlock));
+            if (nb == NULL) return NULL;
+            if (this->blocks != NULL) {
+                memcpy(nb, this->blocks, (size_t)this->nblocks * sizeof(CwBlock));
+                cw_mem_free(this->blocks);
+            }
+            this->blocks = nb;
+            this->cap = newcap;
+        }
+        if (at < this->nblocks) {
+            memmove(&this->blocks[at + 1], &this->blocks[at], (size_t)(this->nblocks - at) * sizeof(CwBlock));
+        }
+        CwBlock *b = &this->blocks[at];
+        memset(b, 0, sizeof(*b));
+        b->kind = kind;
+        b->align = CW_ALIGN_LEFT;
+        b->level = (kind == CW_KIND_HEADING) ? 1 : 0;
+        b->text.reserve(0);
+        this->nblocks++;
+        this->dirty = 1;
+        return b;
+    }
+
+    CwText *text(int block, int cell) {
+        if (block < 0 || block >= this->nblocks) return NULL;
+        CwBlock *b = &this->blocks[block];
+        if (cell < 0) return &b->text;
+        if (b->kind != CW_KIND_TABLE) return &b->text;
+        if (cell >= b->rows * b->cols) return NULL;
+        return &b->cells[cell];
+    }
+
+    int ensure_cells(int block, int rows, int cols) {
+        if (block < 0 || block >= this->nblocks) return 0;
+        CwBlock *b = &this->blocks[block];
+        return b->ensure_cells(rows, cols);
+    }
+
+    int insert(int block, int cell, int pos, const char *s, int n, unsigned char st) {
+        CwText *t = this->text(block, cell);
+        if (t == NULL) return 0;
+        int ok = t->insert(pos, s, n, st);
+        if (ok) this->dirty = 1;
+        return ok;
+    }
+
+    int delete_range(int block, int cell, int start, int end) {
+        CwText *t = this->text(block, cell);
+        if (t == NULL) return 0;
+        if (start > end) {
+            int tmp = start;
+            start = end;
+            end = tmp;
+        }
+        t->erase(start, end);
+        this->dirty = 1;
+        return 1;
+    }
+
+    int enter(int block, int cell, int pos) {
+        if (block < 0 || block >= this->nblocks) return -1;
+        if (cell >= 0) {
+            CwText *t = this->text(block, cell);
+            if (t == NULL) return -1;
+            t->erase(pos, t->len);
+            this->dirty = 1;
+            return block;
+        }
+        CwBlock *b = &this->blocks[block];
+        int kind = CW_KIND_PARA;
+        int level = 0;
+        int align = b->align;
+        if (b->kind == CW_KIND_BULLET || b->kind == CW_KIND_NUMBERED) kind = b->kind;
+        if (b->kind == CW_KIND_HEADING) {
+            CwBlock *nb = this->new_block(block + 1, CW_KIND_PARA);
+            if (nb == NULL) return -1;
+            nb->align = align;
+            return block + 1;
+        }
+        CwBlock *nb = this->new_block(block + 1, kind);
+        if (nb == NULL) return -1;
+        nb->level = level;
+        nb->align = align;
+        if (kind == CW_KIND_BULLET || kind == CW_KIND_NUMBERED) nb->align = CW_ALIGN_LEFT;
+        b = &this->blocks[block];
+        int rest = b->text.len - pos;
+        if (rest > 0) {
+            nb->text.insert(0, b->text.text + pos, rest, 0);
+            for (int i = 0; i < rest; i++) nb->text.style[i] = b->text.style[pos + i];
+            b->text.erase(pos, b->text.len);
+        }
+        return block + 1;
+    }
+
+    int backspace_block(int block) {
+        if (block <= 0 || block >= this->nblocks) return block;
+        CwBlock *cur = &this->blocks[block];
+        if (cur->kind == CW_KIND_TABLE || cur->kind == CW_KIND_IMAGE) return block;
+        CwBlock *prev = &this->blocks[block - 1];
+        if (prev->kind == CW_KIND_TABLE) {
+            if (prev->rows * prev->cols > 0) {
+                CwText *last = &prev->cells[prev->rows * prev->cols - 1];
+                last->insert(last->len, cur->text.text, cur->text.len, 0);
+                for (int i = 0; i < cur->text.len; i++) last->style[last->len - cur->text.len + i] = cur->text.style[i];
+            }
+            cur->clear();
+            if (block + 1 < this->nblocks) {
+                memmove(&this->blocks[block], &this->blocks[block + 1], (size_t)(this->nblocks - block - 1) * sizeof(CwBlock));
+            }
+            this->nblocks--;
+            this->dirty = 1;
+            return block - 1;
+        }
+        if (prev->kind == CW_KIND_IMAGE) {
+            cur->clear();
+            if (block + 1 < this->nblocks) {
+                memmove(&this->blocks[block], &this->blocks[block + 1], (size_t)(this->nblocks - block - 1) * sizeof(CwBlock));
+            }
+            this->nblocks--;
+            this->dirty = 1;
+            return block - 1;
+        }
+        prev->text.insert(prev->text.len, cur->text.text, cur->text.len, 0);
+        for (int i = 0; i < cur->text.len; i++) prev->text.style[prev->text.len - cur->text.len + i] = cur->text.style[i];
+        cur->clear();
+        if (block + 1 < this->nblocks) {
+            memmove(&this->blocks[block], &this->blocks[block + 1], (size_t)(this->nblocks - block - 1) * sizeof(CwBlock));
+        }
+        this->nblocks--;
+        this->dirty = 1;
+        return block - 1;
+    }
+
+    int toggle_style(int block, int cell, int start, int end, int flag) {
+        CwText *t = this->text(block, cell);
+        if (t == NULL) return 0;
+        if (start > end) {
+            int tmp = start;
+            start = end;
+            end = tmp;
+        }
+        if (start >= end) return 0;
+        int all_on = t->span_has_flag(start, end, (unsigned char)(flag & 0xFF));
+        t->set_flag(start, end, (unsigned char)(flag & 0xFF), all_on ? 0 : 1);
+        this->dirty = 1;
+        return 1;
+    }
+
+    int set_align(int block, int align) {
+        if (block < 0 || block >= this->nblocks) return 0;
+        if (align < 0 || align > 2) return 0;
+        this->blocks[block].align = align;
+        this->dirty = 1;
+        return 1;
+    }
+
+    int set_kind(int block, int kind, int level) {
+        if (block < 0 || block >= this->nblocks) return 0;
+        CwBlock *b = &this->blocks[block];
+        if (b->kind == CW_KIND_TABLE || b->kind == CW_KIND_IMAGE) return 0;
+        if (kind != CW_KIND_PARA && kind != CW_KIND_HEADING && kind != CW_KIND_BULLET && kind != CW_KIND_NUMBERED) return 0;
+        b->kind = kind;
+        if (kind == CW_KIND_HEADING) {
+            if (level < 1) level = 1;
+            if (level > 4) level = 4;
+            b->level = level;
+        } else {
+            b->level = 0;
+        }
+        this->dirty = 1;
+        return 1;
+    }
+
+    int insert_table(int after, int rows, int cols) {
+        if (rows < 1) rows = 1;
+        if (cols < 1) cols = 1;
+        if (cols > 6) cols = 6;
+        if (rows > 100) rows = 100;
+        int at = after < 0 ? this->nblocks : after + 1;
+        if (at > this->nblocks) at = this->nblocks;
+        CwBlock *b = this->new_block(at, CW_KIND_TABLE);
+        if (b == NULL) return -1;
+        if (!this->ensure_cells(at, rows, cols)) return -1;
+        b = &this->blocks[at];
+        b->set_cell(0, 0, "Header 1", CW_STYLE_BOLD);
+        if (cols > 1) b->set_cell(0, 1, "Header 2", CW_STYLE_BOLD);
+        return at;
+    }
+
+    int insert_image(int after, const char *src, int width) {
+        int at = after < 0 ? this->nblocks : after + 1;
+        if (at > this->nblocks) at = this->nblocks;
+        CwBlock *b = this->new_block(at, CW_KIND_IMAGE);
+        if (b == NULL) return -1;
+        b->src = cw_dup(src != NULL ? src : "");
+        b->img_width = width;
+        b->align = CW_ALIGN_CENTER;
+        return at;
+    }
+
+    void clamp_pos(CwPos *p) {
+        if (p->block < 0) p->block = 0;
+        if (p->block >= this->nblocks) p->block = this->nblocks > 0 ? this->nblocks - 1 : 0;
+        if (p->block < 0) {
+            p->cell = -1;
+            p->pos = 0;
+            return;
+        }
+        CwBlock *b = &this->blocks[p->block];
+        if (b->kind == CW_KIND_TABLE) {
+            int n = b->rows * b->cols;
+            if (n <= 0) {
+                p->cell = -1;
+                p->pos = 0;
+                return;
+            }
+            if (p->cell < 0) p->cell = 0;
+            if (p->cell >= n) p->cell = n - 1;
+            if (p->pos > b->cells[p->cell].len) p->pos = b->cells[p->cell].len;
+        } else {
+            p->cell = -1;
+            if (p->pos > b->text.len) p->pos = b->text.len;
+        }
+        if (p->pos < 0) p->pos = 0;
+    }
+
+    int delete_selection(CwPos a, CwPos b) {
+        if (a.compare(b) > 0) {
+            CwPos tmp = a;
+            a = b;
+            b = tmp;
+        }
+        this->clamp_pos(&a);
+        this->clamp_pos(&b);
+        if (a.compare(b) == 0) return 0;
+        if (a.block == b.block) {
+            CwText *t = this->text(a.block, a.cell);
+            if (t == NULL) {
+                int startc = a.cell < b.cell ? a.cell : b.cell;
+                int endc = a.cell < b.cell ? b.cell : a.cell;
+                for (int c = startc; c <= endc; c++) {
+                    CwText *ct = this->text(a.block, c);
+                    if (ct == NULL) continue;
+                    int s = (c == startc) ? a.pos : 0;
+                    int e = (c == endc) ? b.pos : ct->len;
+                    ct->erase(s, e);
+                }
+                this->dirty = 1;
+                return 1;
+            }
+            t->erase(a.pos, b.pos);
+            this->dirty = 1;
+            return 1;
+        }
+        CwBlock *bb = &this->blocks[b.block];
+        CwText *bt = this->text(b.block, b.cell);
+        CwBlock *ab = &this->blocks[a.block];
+        CwText *at = this->text(a.block, a.cell);
+        if (at != NULL) at->erase(a.pos, at->len);
+        if (bt != NULL) bt->erase(0, b.pos);
+        if (ab->kind == CW_KIND_TABLE && at != NULL) {
+            for (int c = a.cell + 1; c < ab->rows * ab->cols; c++) {
+                CwText *ct = &ab->cells[c];
+                ct->erase(0, ct->len);
+            }
+            for (int blk = a.block + 1; blk < b.block; blk++) {
+                CwBlock *mb = &this->blocks[blk];
+                if (mb->kind == CW_KIND_TABLE) {
+                    for (int c = 0; c < mb->rows * mb->cols; c++) {
+                        CwText *ct = &mb->cells[c];
+                        ct->erase(0, ct->len);
+                    }
+                } else if (mb->kind != CW_KIND_IMAGE) {
+                    mb->text.erase(0, mb->text.len);
+                }
+            }
+            this->dirty = 1;
+            return 1;
+        }
+        if (bb->kind == CW_KIND_TABLE && bt != NULL) {
+            for (int c = b.cell + 1; c < bb->rows * bb->cols; c++) {
+                CwText *ct = &bb->cells[c];
+                ct->erase(0, ct->len);
+            }
+        } else if (bb->kind != CW_KIND_TABLE && bb->kind != CW_KIND_IMAGE) {
+            at->insert(at->len, bb->text.text, bb->text.len, 0);
+            for (int i = 0; i < bb->text.len; i++) at->style[at->len - bb->text.len + i] = bb->text.style[i];
+        }
+        for (int blk = a.block + 1; blk < b.block; blk++) {
+            CwBlock *mb = &this->blocks[blk];
+            if (mb->kind == CW_KIND_TABLE) {
+                for (int c = 0; c < mb->rows * mb->cols; c++) {
+                    CwText *ct = &mb->cells[c];
+                    ct->erase(0, ct->len);
+                }
+            } else if (mb->kind != CW_KIND_IMAGE) {
+                mb->text.erase(0, mb->text.len);
+            }
+        }
+        bb->clear();
+        if (b.block + 1 < this->nblocks) {
+            memmove(&this->blocks[b.block], &this->blocks[b.block + 1], (size_t)(this->nblocks - b.block - 1) * sizeof(CwBlock));
+        }
+        this->nblocks--;
+        this->dirty = 1;
+        return 1;
+    }
+
+    int ci_find(const char *hay, int hlen, const char *needle, int nlen, int from) {
+        if (nlen <= 0 || hlen < nlen) return -1;
+        for (int i = from; i + nlen <= hlen; i++) {
+            int ok = 1;
+            for (int k = 0; k < nlen; k++) {
+                if (tolower((unsigned char)hay[i + k]) != tolower((unsigned char)needle[k])) {
+                    ok = 0;
+                    break;
+                }
+            }
+            if (ok) return i;
+        }
+        return -1;
+    }
+
+    int find(const char *needle, int from_block, int from_cell, int from_pos, CwMatch *out, int max) {
+        if (needle == NULL) return 0;
+        int nlen = (int)strlen(needle);
+        if (nlen <= 0) return 0;
+        int count = 0;
+        int start_block = from_block < 0 ? 0 : from_block;
+        for (int bi = start_block; bi < this->nblocks && count < max; bi++) {
+            CwBlock *b = &this->blocks[bi];
+            if (b->kind == CW_KIND_IMAGE) continue;
+            int ncells = (b->kind == CW_KIND_TABLE) ? b->rows * b->cols : 1;
+            for (int c = 0; c < ncells && count < max; c++) {
+                CwText *t = (b->kind == CW_KIND_TABLE) ? &b->cells[c] : &b->text;
+                int cell_sel = (b->kind == CW_KIND_TABLE) ? c : -1;
+                int pos = 0;
+                if (bi == from_block) {
+                    if (cell_sel < from_cell) continue;
+                    if (cell_sel == from_cell) pos = from_pos > 0 ? from_pos : 0;
+                }
+                while (count < max) {
+                    int found = this->ci_find(t->text, t->len, needle, nlen, pos);
+                    if (found < 0) break;
+                    out[count].block = bi;
+                    out[count].cell = cell_sel;
+                    out[count].pos = found;
+                    out[count].len = nlen;
+                    count++;
+                    pos = found + nlen;
+                }
+            }
+        }
+        return count;
+    }
+
+    int replace_all(const char *needle, const char *repl, int *count) {
+        if (count != NULL) *count = 0;
+        if (needle == NULL || repl == NULL) return 0;
+        int nlen = (int)strlen(needle);
+        int rlen = (int)strlen(repl);
+        if (nlen <= 0) return 0;
+        int total = 0;
+        for (int bi = 0; bi < this->nblocks; bi++) {
+            CwBlock *b = &this->blocks[bi];
+            if (b->kind == CW_KIND_IMAGE) continue;
+            int ncells = (b->kind == CW_KIND_TABLE) ? b->rows * b->cols : 1;
+            for (int c = 0; c < ncells; c++) {
+                CwText *t = (b->kind == CW_KIND_TABLE) ? &b->cells[c] : &b->text;
+                int pos = 0;
+                while (pos <= t->len - nlen) {
+                    int found = this->ci_find(t->text, t->len, needle, nlen, pos);
+                    if (found < 0) break;
+                    unsigned char st = t->style[found];
+                    t->erase(found, found + nlen);
+                    t->insert(found, repl, rlen, st);
+                    total++;
+                    pos = found + rlen;
+                }
+            }
+        }
+        if (total > 0) this->dirty = 1;
+        if (count != NULL) *count = total;
+        return total;
+    }
+
+    void stats(CwStats *st) {
+        st->blocks = this->nblocks;
+        for (int bi = 0; bi < this->nblocks; bi++) {
+            CwBlock *b = &this->blocks[bi];
+            switch (b->kind) {
+                case CW_KIND_HEADING: st->headings++; break;
+                case CW_KIND_PARA: st->paragraphs++; break;
+                case CW_KIND_BULLET: st->bullets++; break;
+                case CW_KIND_NUMBERED: st->numbered++; break;
+                case CW_KIND_TABLE: st->tables++; break;
+                case CW_KIND_IMAGE: st->images++; break;
+            }
+            int ncells = (b->kind == CW_KIND_TABLE) ? b->rows * b->cols : 1;
+            for (int c = 0; c < ncells; c++) {
+                CwText *t = (b->kind == CW_KIND_TABLE) ? &b->cells[c] : &b->text;
+                if (b->kind == CW_KIND_IMAGE) continue;
+                st->chars += t->len;
+                int in_word = 0;
+                for (int i = 0; i < t->len; i++) {
+                    if (isspace((unsigned char)t->text[i])) {
+                        in_word = 0;
+                    } else if (!in_word) {
+                        in_word = 1;
+                        st->words++;
+                    }
+                }
+            }
+        }
+    }
+};
+
+#endif
