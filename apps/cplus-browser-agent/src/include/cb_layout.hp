@@ -87,7 +87,12 @@ typedef struct CbBox {
     uint32_t text_run_count;
 } CbBox;
 
-typedef struct CbLayout {
+/* CbLayout is the layout state: the box arena, text runs and the DOM-node
+ * to box index. Value records (CbViewport, CbBox, CbTextRun) stay POD
+ * structs — they are stored in flat arrays and copied by value — while the
+ * state container with its operations is a C+ class. The public cb_layout_*
+ * entry points below are thin wrappers that delegate to its methods. */
+class CbLayout {
     CbBox *boxes;
     uint32_t box_count;
     uint32_t box_capacity;
@@ -101,7 +106,96 @@ typedef struct CbLayout {
     float page_height;
     float full_height; /* document height for --full-page */
     CbViewport viewport;
-} CbLayout;
+
+    void init() {
+        if (!self) return;
+        memset(self, 0, sizeof(*self));
+        self->root = CB_INDEX_NONE;
+    }
+
+    void drop() {
+        if (!self) return;
+        cb_free_mem(self->boxes);
+        cb_free_mem(self->runs);
+        cb_free_mem(self->node_box);
+        memset(self, 0, sizeof(*self));
+        self->root = CB_INDEX_NONE;
+    }
+
+    void clear() {
+        if (!self) return;
+        self->box_count = 0;
+        self->run_count = 0;
+        self->root = CB_INDEX_NONE;
+        self->node_box_count = 0;
+        self->page_width = 0.0f;
+        self->page_height = 0.0f;
+        self->full_height = 0.0f;
+    }
+
+    CPLUS_NULLABLE const CbBox * box(uint32_t box_index) {
+        if (!self || box_index == 0 || box_index >= self->box_count) return NULL;
+        return &self->boxes[box_index];
+    }
+
+    uint32_t box_index_for_node(uint32_t node) {
+        if (!self || !self->node_box || node >= self->node_box_count) return CB_INDEX_NONE;
+        return self->node_box[node];
+    }
+
+    CPLUS_NULLABLE const CbBox * box_for_node(uint32_t node) {
+        uint32_t idx = self->box_index_for_node(node);
+        return self->box(idx);
+    }
+
+    CPLUS_NULLABLE const CbTextRun * run(uint32_t index) {
+        if (!self || index >= self->run_count) return NULL;
+        return &self->runs[index];
+    }
+
+    float full_height() {
+        if (!self) return 0.0f;
+        return self->full_height;
+    }
+
+    uint32_t hit_rec(uint32_t idx, float x, float y) {
+        const CbBox *b;
+        uint32_t c;
+        if (idx == 0 || idx >= self->box_count) return CB_INDEX_NONE;
+        b = &self->boxes[idx];
+        if (b->rect.w <= 0.0f || b->rect.h <= 0.0f) return CB_INDEX_NONE;
+        if (!cb_rect_contains(&(b->rect), x, y)) return CB_INDEX_NONE;
+        /* Children are painted in order; later siblings sit on top. */
+        c = b->last_child;
+        while (c != CB_INDEX_NONE) {
+            const CbBox *cb = &self->boxes[c];
+            uint32_t hit = self->hit_rec(c, x, y);
+            if (hit != CB_INDEX_NONE) return hit;
+            c = cb->prev_sibling;
+        }
+        if (b->node != CB_NODE_NONE) return idx;
+        return CB_INDEX_NONE;
+    }
+
+    uint32_t hit_test(float x, float y) {
+        uint32_t i;
+        if (!self) return CB_INDEX_NONE;
+        if (self->root != CB_INDEX_NONE) {
+            uint32_t hit = self->hit_rec(self->root, x, y);
+            if (hit != CB_INDEX_NONE) return hit;
+        }
+        /* Fall back to scanning for positioned boxes outside the root's content
+         * box (e.g. fixed elements below the fold). */
+        for (i = self->box_count; i > 1; i--) {
+            const CbBox *b = &self->boxes[i - 1];
+            if (b->flags & CB_BOX_F_OUT_OF_FLOW) {
+                uint32_t hit = self->hit_rec(i - 1, x, y);
+                if (hit != CB_INDEX_NONE) return hit;
+            }
+        }
+        return CB_INDEX_NONE;
+    }
+};
 
 void cb_viewport_init(CbViewport *vp, float width, float height, float dpr);
 

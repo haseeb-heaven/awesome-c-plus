@@ -1,6 +1,15 @@
 /* cb_layout_internal.hp — private contract shared by the Wave 1 layout
  * translation units (box, block, inline, flex, pos). Not a public header:
  * only src/layout/*.cp include it.
+ *
+ * CbLayoutCtx is the layout engine state: it owns the box tree under
+ * construction, the computed box styles, text runs and positioned-box
+ * worklists, and every layout algorithm (box tree build, block flow, inline
+ * formatting, flex, positioned boxes) is a method on it. All method bodies
+ * are inline here, so allocations made from them use the registered helpers
+ * from cb_base.hp (cb_alloc / cb_alloc0 / cb_realloc_mem / cb_free_mem).
+ * Value records (CbProps, CbBoxStyle, CbFlexItem, CbInlineItem) stay POD
+ * structs because they are allocated as flat arrays.
  */
 #ifndef CB_LAYOUT_INTERNAL_HP
 #define CB_LAYOUT_INTERNAL_HP
@@ -190,7 +199,225 @@ typedef struct CbBoxStyle {
     uint8_t is_inline_box;
 } CbBoxStyle;
 
-typedef struct CbLayoutCtx {
+/* ---- free parsing helpers (implemented in cb_layout_box.cp) ---- */
+int cb_lay_parse_number(const char *raw, float *out);
+void cb_lay_trim_copy(const char *raw, char *dst, size_t cap);
+
+/* ---- small pure algorithms shared by the inline methods ---- */
+static int cb_lay_num_prefix(const char *buf, float *out, const char **rest) {
+    char *endp = (char *)buf;
+    double v;
+    if (!buf || buf[0] == '\0') return 0;
+    v = strtod(buf, &endp);
+    if (endp == (char *)buf) return 0;
+    if (out) *out = (float)v;
+    if (rest) *rest = endp;
+    return 1;
+}
+
+static int cb_lay_default_disp(const char *tag) {
+    static const char *block_tags[] = {
+        "html", "body", "div", "p", "h1", "h2", "h3", "h4", "h5", "h6",
+        "ul", "ol", "li", "dl", "dt", "dd", "section", "article", "header",
+        "footer", "nav", "main", "aside", "form", "blockquote", "pre", "hr",
+        "figure", "figcaption", "table", "thead", "tbody", "tfoot", "tr",
+        "caption", "fieldset", "address", "details", "summary", NULL};
+    int i;
+    if (!tag) return CB_DISP_INLINE;
+    if (strcmp(tag, "img") == 0) return CB_DISP_IMAGE;
+    for (i = 0; block_tags[i] != NULL; i++) {
+        if (strcmp(tag, block_tags[i]) == 0) return CB_DISP_BLOCK;
+    }
+    return CB_DISP_INLINE;
+}
+
+static void cb_lay_metric_fallback(float size, CbFontMetrics *fm) {
+    fm->ascent = 0.8f * size;
+    fm->descent = 0.2f * size;
+    fm->line_gap = 0.0f;
+    fm->x_height = 0.5f * size;
+    fm->cap_height = 0.7f * size;
+    fm->underline_position = -0.1f * size;
+    fm->underline_thickness = size * 0.06f;
+    fm->strikeout_position = 0.3f * size;
+    fm->strikeout_thickness = size * 0.06f;
+}
+
+static int cb_lay_has_non_ws(const char *s) {
+    size_t i;
+    if (!s) return 0;
+    for (i = 0; s[i] != '\0'; i++) {
+        char c = s[i];
+        if (c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != '\f' && c != '\v') return 1;
+    }
+    return 0;
+}
+
+static uint32_t cb_lay_box_type_for(uint8_t disp, uint8_t position) {
+    if (position == CB_POS_ABSOLUTE) return CB_BOX_ABSOLUTE;
+    if (position == CB_POS_FIXED) return CB_BOX_FIXED;
+    switch (disp) {
+        case CB_DISP_BLOCK: return CB_BOX_BLOCK;
+        case CB_DISP_INLINE: return CB_BOX_INLINE;
+        case CB_DISP_INLINE_BLOCK: return CB_BOX_INLINE_BLOCK;
+        case CB_DISP_FLEX: return CB_BOX_FLEX;
+        case CB_DISP_IMAGE: return CB_BOX_IMAGE;
+        case CB_DISP_TEXT: return CB_BOX_TEXT;
+        default: return CB_BOX_INLINE;
+    }
+}
+
+static float cb_collapse_margins(float a, float b) {
+    if (a >= 0.0f && b >= 0.0f) return a > b ? a : b;
+    if (a <= 0.0f && b <= 0.0f) return a < b ? a : b;
+    return a + b;
+}
+
+static float cb_flex_clamp_len(float v, float lo, float hi) {
+    if (v < lo) v = lo;
+    if (v > hi) v = hi;
+    return v;
+}
+
+static void cb_flex_justify(CbBoxStyle *st, uint32_t n, float leftover, float *out_off,
+                            float *out_gap) {
+    float off = 0.0f, gap = 0.0f;
+    if (n == 0) {
+        *out_off = 0.0f;
+        *out_gap = 0.0f;
+        return;
+    }
+    if (leftover < 0.0f && st->justify != CB_JUSTIFY_END && st->justify != CB_JUSTIFY_CENTER) {
+        leftover = 0.0f;
+    }
+    switch (st->justify) {
+        case CB_JUSTIFY_END:
+            off = leftover;
+            break;
+        case CB_JUSTIFY_CENTER:
+            off = leftover * 0.5f;
+            break;
+        case CB_JUSTIFY_SPACE_BETWEEN:
+            if (leftover > 0.0f && n > 1) gap = leftover / (float)(n - 1);
+            break;
+        case CB_JUSTIFY_SPACE_AROUND:
+            if (leftover > 0.0f) {
+                gap = leftover / (float)n;
+                off = gap * 0.5f;
+            }
+            break;
+        case CB_JUSTIFY_SPACE_EVENLY:
+            if (leftover > 0.0f) {
+                gap = leftover / (float)(n + 1);
+                off = gap;
+            }
+            break;
+        default:
+            off = 0.0f;
+            break;
+    }
+    *out_off = off;
+    *out_gap = gap;
+}
+
+static int cb_is_collapsible_ws(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+}
+
+/* ---- flex / inline scratch value records ---- */
+typedef struct CbFlexItem {
+    uint32_t box;
+    float m0; /* top */
+    float m1; /* right */
+    float m2; /* bottom */
+    float m3; /* left */
+    uint8_t has_align;
+    float pad_main;  /* padding + border on main axis (both sides) */
+    float pad_cross;
+    float pad_l, pad_r, pad_t, pad_b; /* border + padding per side */
+    float base_main;
+    float main_size;
+    float content_cross;
+    int has_cross;
+    float outer_main;
+    float outer_cross;
+    uint8_t align;
+    uint8_t stretch;
+} CbFlexItem;
+
+static void cb_flex_resolve_margins(CbBoxStyle *st, CbFlexItem *it) {
+    int i;
+    float m;
+    for (i = 0; i < 4; i++) {
+        m = (st->margin_auto[i] && st->position < CB_POS_ABSOLUTE) ? 0.0f : st->margin[i];
+        if (i == 0) it->m0 = m;
+        else if (i == 1) it->m1 = m;
+        else if (i == 2) it->m2 = m;
+        else it->m3 = m;
+    }
+}
+
+enum {
+    CB_ITEM_WORD = 0,
+    CB_ITEM_SPACE = 1, /* collapsible */
+    CB_ITEM_PSPACE = 2, /* preserved */
+    CB_ITEM_ATOMIC = 3,
+    CB_ITEM_BREAK = 4,
+    CB_ITEM_PAD = 5
+};
+
+typedef struct CbInlineItem {
+    uint8_t kind;
+    uint8_t no_wrap;
+    uint32_t box;
+    const char *text;
+    uint32_t len;
+    float width;
+    float ascent; /* effective ascent contribution (with half-leading) */
+    float descent;
+    float font_ascent;
+    float font_descent;
+    float outer_h;
+    float margin_l;
+    float margin_t;
+    float border_w;
+    float border_h;
+    CbFontId font;
+    float size_px;
+    float x;
+} CbInlineItem;
+
+/* Growable inline-item list used while collecting one inline formatting
+ * context. Inline methods (in this header) allocate through cb_realloc_mem. */
+class CbItemList {
+    CbInlineItem *items;
+    uint32_t count;
+    uint32_t cap;
+
+    CPLUS_NULLABLE CbInlineItem * push() {
+        uint32_t ncap;
+        CbInlineItem *ni;
+        if (self->count >= self->cap) {
+            ncap = self->cap ? self->cap * 2 : 64;
+            ni = (CbInlineItem *)cb_realloc_mem(self->items, (size_t)ncap * sizeof(CbInlineItem));
+            if (!ni) return NULL;
+            self->items = ni;
+            self->cap = ncap;
+        }
+        memset(&self->items[self->count], 0, sizeof(CbInlineItem));
+        return &self->items[self->count++];
+    }
+
+    void free_items() {
+        if (self->items) cb_free_mem(self->items);
+        self->items = NULL;
+        self->count = 0;
+        self->cap = 0;
+    }
+};
+
+/* Layout engine state and algorithms. */
+class CbLayoutCtx {
     CbLayout *layout;
     const CbDom *dom;
     const CbStyleTable *styles;
@@ -210,61 +437,2672 @@ typedef struct CbLayoutCtx {
     uint8_t *laid_out;
     uint32_t laid_out_capacity;
     int in_measure;
-} CbLayoutCtx;
 
-/* Resolve length properties. */
-float cb_lay_style_len(CbLayoutCtx *ctx, uint32_t node, uint32_t prop, float pct_base,
-                       float fallback);
-int cb_lay_parse_number(const char *raw, float *out);
-void cb_lay_trim_copy(const char *raw, char *dst, size_t cap);
+    /* ---- property lookup ---- */
 
-/* Box arena. */
-uint32_t cb_lay_new_box(CbLayoutCtx *ctx, uint32_t type, uint32_t node, uint32_t parent);
-void cb_lay_append_box(CbLayoutCtx *ctx, uint32_t parent, uint32_t child);
-CPLUS_NULLABLE CbBox *cb_lay_box(CbLayoutCtx *ctx, uint32_t idx);
-CPLUS_NULLABLE CbBoxStyle *cb_lay_bstyle(CbLayoutCtx *ctx, uint32_t idx);
+    uint32_t prop_id(const char *name) {
+        CbIntern *in;
+        if (!self || !self->dom) return 0;
+        CbDom *dom_mut = (CbDom *)self->dom;
+        in = dom_mut->intern_table();
+        if (!in) return 0;
+        return in->get(name);
+    }
 
-/* Styles. */
-void cb_lay_style_from_node(CbLayoutCtx *ctx, CbBoxStyle *st, uint32_t style_node);
-void cb_lay_style_inherit_text(CbLayoutCtx *ctx, CbBoxStyle *st, uint32_t parent_box);
-uint8_t cb_lay_style_node_for(CbLayoutCtx *ctx, uint32_t node);
+    int kw(uint32_t node, uint32_t prop, const char *word) {
+        if (!self || !self->styles || prop == 0) return 0;
+        return cb_style_keyword_is(self->styles, node, prop, word);
+    }
 
-/* Text measurement and runs. */
-float cb_lay_measure_text(CbLayoutCtx *ctx, CbFontId font, float size, const char *s, int len);
-void cb_lay_add_run(CbLayoutCtx *ctx, const CbTextRun *run);
+    int is_auto_kw(uint32_t node, uint32_t prop) {
+        char buf[64];
+        const char *raw;
+        if (!self || !self->styles || prop == 0) return 0;
+        if (cb_style_keyword_is(self->styles, node, prop, "auto")) return 1;
+        raw = cb_style_raw(self->styles, node, prop);
+        cb_lay_trim_copy(raw, buf, sizeof(buf));
+        return strcmp(buf, "auto") == 0;
+    }
 
-/* Geometry helpers. */
-void cb_lay_set_skeleton(CbLayoutCtx *ctx, uint32_t box, float border_x, float border_y,
-                         float content_w, float content_h);
-void cb_lay_shift_subtree(CbLayoutCtx *ctx, uint32_t box, float dx, float dy);
-void cb_lay_resolve_replaced(CbLayoutCtx *ctx, uint32_t box, float cb_w, float *out_content_w,
-                             float *out_content_h);
+    float style_len(uint32_t node, uint32_t prop, float pct_base, float fallback) {
+        char buf[64];
+        const char *raw;
+        float num = 0.0f;
+        const char *rest = buf;
+        if (!self || !self->styles || prop == 0) return fallback;
+        raw = cb_style_raw(self->styles, node, prop);
+        cb_lay_trim_copy(raw, buf, sizeof(buf));
+        if (buf[0] == '\0') {
+            return cb_style_len(self->styles, node, prop, pct_base, fallback);
+        }
+        if (cb_lay_num_prefix(buf, &num, &rest)) {
+            if (rest && *rest == '%') return pct_base * num / 100.0f;
+            if (rest && (strncmp(rest, "px", 2) == 0 || *rest == '\0')) return num;
+        }
+        return cb_style_len(self->styles, node, prop, pct_base, fallback);
+    }
 
-/* Flow layout (cb_layout_block.cp). */
-void cb_lay_layout_box_at(CbLayoutCtx *ctx, uint32_t box, float x, float y, float cb_w);
-void cb_lay_layout_forced(CbLayoutCtx *ctx, uint32_t box, float border_x, float border_y,
-                          float content_w, int force_h, float content_h);
-void cb_lay_layout_contents(CbLayoutCtx *ctx, uint32_t box, int force_h, float forced_h);
-void cb_lay_block_children(CbLayoutCtx *ctx, uint32_t box, int height_fixed);
-float cb_lay_eff_mt(CbLayoutCtx *ctx, uint32_t box);
-float cb_lay_eff_mb(CbLayoutCtx *ctx, uint32_t box);
-float cb_lay_intrinsic_width(CbLayoutCtx *ctx, uint32_t box, float avail);
-float cb_lay_outer_h(CbLayoutCtx *ctx, uint32_t box);
+    float pct_factor(uint32_t node, uint32_t prop) {
+        char buf[64];
+        const char *raw;
+        float num = 0.0f;
+        const char *rest = buf;
+        if (!self || !self->styles || prop == 0) return 0.0f;
+        raw = cb_style_raw(self->styles, node, prop);
+        cb_lay_trim_copy(raw, buf, sizeof(buf));
+        if (!cb_lay_num_prefix(buf, &num, &rest)) return 0.0f;
+        if (rest && *rest == '%') return num / 100.0f;
+        return 0.0f;
+    }
 
-/* Inline formatting (cb_layout_inline.cp). */
-void cb_lay_inline_context(CbLayoutCtx *ctx, uint32_t box);
-float cb_lay_inline_max_content(CbLayoutCtx *ctx, uint32_t box);
-void cb_lay_finalize_inline_boxes(CbLayoutCtx *ctx, uint32_t box);
+    /* ---- box arena ---- */
 
-/* Flex (cb_layout_flex.cp). */
-void cb_lay_flex_container(CbLayoutCtx *ctx, uint32_t box);
+    CPLUS_NULLABLE CbBox * box(uint32_t idx) {
+        if (!self || !self->layout || idx == 0 || idx >= self->layout->box_count) return NULL;
+        return &self->layout->boxes[idx];
+    }
 
-/* Positioned boxes (cb_layout_pos.cp). */
-void cb_lay_abspos_pass(CbLayoutCtx *ctx);
-void cb_lay_apply_relative(CbLayoutCtx *ctx, uint32_t box);
-void cb_lay_record_abspos(CbLayoutCtx *ctx, uint32_t box);
+    CPLUS_NULLABLE CbBoxStyle * bstyle(uint32_t idx) {
+        if (!self || idx == 0 || idx >= self->bstyle_capacity) return NULL;
+        return &self->bstyles[idx];
+    }
 
-/* Scroll bounds (cb_layout_block.cp). */
-float cb_lay_compute_scroll(CbLayoutCtx *ctx, uint32_t box);
+    int reserve_boxes(uint32_t need) {
+        CbLayout *lay = self->layout;
+        uint32_t cap;
+        CbBox *nb;
+        CbBoxStyle *ns;
+        if (need < lay->box_capacity && need < self->bstyle_capacity) return 0;
+        cap = lay->box_capacity ? lay->box_capacity : 16;
+        while (cap <= need) cap *= 2;
+        nb = (CbBox *)cb_realloc_mem(lay->boxes, (size_t)cap * sizeof(CbBox));
+        if (!nb) return -1;
+        lay->boxes = nb;
+        lay->box_capacity = cap;
+        ns = (CbBoxStyle *)cb_realloc_mem(self->bstyles, (size_t)cap * sizeof(CbBoxStyle));
+        if (!ns) return -1;
+        self->bstyles = ns;
+        memset(self->bstyles + self->bstyle_capacity, 0,
+               (size_t)(cap - self->bstyle_capacity) * sizeof(CbBoxStyle));
+        self->bstyle_capacity = cap;
+        return 0;
+    }
+
+    void clear_children(uint32_t parent) {
+        CbBox *p = self->box(parent);
+        uint32_t c;
+        if (!p) return;
+        c = p->first_child;
+        while (c != CB_INDEX_NONE) {
+            CbBox *cb = self->box(c);
+            uint32_t next = cb ? cb->next_sibling : CB_INDEX_NONE;
+            if (cb) {
+                cb->parent = CB_INDEX_NONE;
+                cb->next_sibling = CB_INDEX_NONE;
+                cb->prev_sibling = CB_INDEX_NONE;
+            }
+            c = next;
+        }
+        p->first_child = CB_INDEX_NONE;
+        p->last_child = CB_INDEX_NONE;
+        p->child_count = 0;
+    }
+
+    void append_box(uint32_t parent, uint32_t child) {
+        CbBox *p = self->box(parent);
+        CbBox *c = self->box(child);
+        if (!p || !c) return;
+        c->parent = parent;
+        c->next_sibling = CB_INDEX_NONE;
+        if (p->last_child != CB_INDEX_NONE) {
+            CbBox *last = self->box(p->last_child);
+            if (last) {
+                last->next_sibling = child;
+                c->prev_sibling = p->last_child;
+            }
+        } else {
+            p->first_child = child;
+            c->prev_sibling = CB_INDEX_NONE;
+        }
+        p->last_child = child;
+        p->child_count++;
+        c->parent = parent;
+    }
+
+    uint32_t new_box(uint32_t type, uint32_t node, uint32_t parent) {
+        CbLayout *lay;
+        uint32_t idx;
+        if (!self || !self->layout) return CB_INDEX_NONE;
+        lay = self->layout;
+        if (lay->box_count == 0) {
+            if (self->reserve_boxes(1) != 0) return CB_INDEX_NONE;
+            memset(&lay->boxes[0], 0, sizeof(CbBox));
+            memset(&self->bstyles[0], 0, sizeof(CbBoxStyle));
+            lay->box_count = 1;
+        }
+        idx = lay->box_count;
+        if (self->reserve_boxes(idx) != 0) return CB_INDEX_NONE;
+        memset(&lay->boxes[idx], 0, sizeof(CbBox));
+        memset(&self->bstyles[idx], 0, sizeof(CbBoxStyle));
+        lay->boxes[idx].type = type;
+        lay->boxes[idx].node = node;
+        lay->boxes[idx].parent = CB_INDEX_NONE;
+        lay->boxes[idx].first_child = CB_INDEX_NONE;
+        lay->boxes[idx].last_child = CB_INDEX_NONE;
+        lay->boxes[idx].next_sibling = CB_INDEX_NONE;
+        lay->boxes[idx].prev_sibling = CB_INDEX_NONE;
+        lay->boxes[idx].text_run_offset = 0;
+        lay->boxes[idx].text_run_count = 0;
+        lay->box_count++;
+        if (parent != CB_INDEX_NONE) self->append_box(parent, idx);
+        return idx;
+    }
+
+    /* ---- computed style intake ---- */
+
+    float line_height_raw(uint32_t node, float font_size) {
+        char buf[64];
+        const char *raw;
+        float num = 0.0f;
+        const char *rest = buf;
+        if (!self || !self->styles || self->props.line_height == 0) return 1.2f * font_size;
+        raw = cb_style_raw(self->styles, node, self->props.line_height);
+        cb_lay_trim_copy(raw, buf, sizeof(buf));
+        if (buf[0] == '\0' || strcmp(buf, "normal") == 0) return 1.2f * font_size;
+        if (cb_lay_num_prefix(buf, &num, &rest)) {
+            if (rest && *rest == '%') return font_size * num / 100.0f;
+            if (rest && strncmp(rest, "px", 2) == 0) return num;
+            if (rest && *rest == '\0') return num * font_size;
+        }
+        if (num > 0.0f) return self->style_len(node, self->props.line_height, font_size,
+                                              1.2f * font_size);
+        return 1.2f * font_size;
+    }
+
+    int weight_raw(uint32_t node) {
+        char buf[64];
+        const char *raw;
+        float num = 0.0f;
+        if (!self || !self->styles || self->props.font_weight == 0) return 400;
+        raw = cb_style_raw(self->styles, node, self->props.font_weight);
+        cb_lay_trim_copy(raw, buf, sizeof(buf));
+        if (strcmp(buf, "bold") == 0) return 700;
+        if (strcmp(buf, "normal") == 0) return 400;
+        if (cb_lay_parse_number(buf, &num)) return (int)num;
+        return 400;
+    }
+
+    void resolve_font(uint32_t node, CbBoxStyle *st) {
+        CbFontDesc desc;
+        CbFontMetrics fm;
+        const char *family = "sans-serif";
+        const char *matched = "";
+        char buf[128];
+        if (!self || !self->styles) {
+            cb_lay_metric_fallback(st->font_size, &st->fm);
+            return;
+        }
+        if (self->props.font_family != 0) {
+            const char *raw = cb_style_raw(self->styles, node, self->props.font_family);
+            cb_lay_trim_copy(raw, buf, sizeof(buf));
+            if (buf[0] != '\0') family = buf;
+        }
+        desc.family = family;
+        desc.size_px = st->font_size;
+        desc.weight = st->font_weight;
+        desc.style = CB_FONT_STYLE_NORMAL;
+        if (self->kw(node, self->props.font_style, "italic")) desc.style = CB_FONT_STYLE_ITALIC;
+        if (self->kw(node, self->props.font_style, "oblique")) desc.style = CB_FONT_STYLE_OBLIQUE;
+        desc.monospace = 0;
+        st->font = 0;
+        if (self->fonts) {
+            st->font = cb_font_match(self->fonts, &desc, &matched);
+        }
+        if (self->fonts && st->font != 0 &&
+            cb_font_metrics(self->fonts, st->font, st->font_size, &fm) == 0) {
+            st->fm = fm;
+        } else {
+            cb_lay_metric_fallback(st->font_size, &st->fm);
+        }
+    }
+
+    uint8_t keyword_or_default(uint32_t node, uint32_t prop, const char *const *names,
+                               const uint8_t *vals, uint8_t n, uint8_t dflt) {
+        uint8_t i;
+        if (!self || !self->styles || prop == 0) return dflt;
+        for (i = 0; i < n; i++) {
+            if (self->kw(node, prop, names[i])) return vals[i];
+        }
+        return dflt;
+    }
+
+    void style_inherit_text(CbBoxStyle *st, uint32_t parent_box) {
+        CbBoxStyle *p;
+        if (!self || !st) return;
+        p = self->bstyle(parent_box);
+        if (!p) return;
+        st->font_size = p->font_size;
+        st->font_weight = p->font_weight;
+        st->font = p->font;
+        st->fm = p->fm;
+        st->line_height = p->line_height;
+        st->white_space = p->white_space;
+        st->text_align = p->text_align;
+        st->vertical_align = p->vertical_align;
+    }
+
+    void style_from_node(CbBoxStyle *st, uint32_t node) {
+        uint32_t i;
+        static const char *const ws_names[5] = {"normal", "nowrap", "pre", "pre-wrap", "pre-line"};
+        static const uint8_t ws_vals[5] = {CB_WS_NORMAL, CB_WS_NOWRAP, CB_WS_PRE, CB_WS_PRE_WRAP,
+                                           CB_WS_PRE_LINE};
+        static const char *const ta_names[6] = {"left", "start", "center", "right", "end", "justify"};
+        static const uint8_t ta_vals[6] = {CB_TA_LEFT, CB_TA_LEFT, CB_TA_CENTER, CB_TA_RIGHT,
+                                           CB_TA_RIGHT, CB_TA_JUSTIFY};
+        static const char *const va_names[4] = {"top", "middle", "bottom", "baseline"};
+        static const uint8_t va_vals[4] = {CB_VA_TOP, CB_VA_MIDDLE, CB_VA_BOTTOM, CB_VA_BASELINE};
+        static const char *const fd_names[4] = {"row", "row-reverse", "column", "column-reverse"};
+        static const uint8_t fd_vals[4] = {CB_FLEX_ROW, CB_FLEX_ROW_REVERSE, CB_FLEX_COLUMN,
+                                           CB_FLEX_COLUMN_REVERSE};
+        static const char *const jc_names[6] = {"flex-start", "flex-end", "center", "space-between",
+                                                "space-around", "space-evenly"};
+        static const uint8_t jc_vals[6] = {CB_JUSTIFY_START, CB_JUSTIFY_END, CB_JUSTIFY_CENTER,
+                                           CB_JUSTIFY_SPACE_BETWEEN, CB_JUSTIFY_SPACE_AROUND,
+                                           CB_JUSTIFY_SPACE_EVENLY};
+        static const char *const ai_names[5] = {"stretch", "flex-start", "flex-end", "center",
+                                                "baseline"};
+        static const uint8_t ai_vals[5] = {CB_ALIGN_STRETCH, CB_ALIGN_START, CB_ALIGN_END,
+                                           CB_ALIGN_CENTER, CB_ALIGN_BASELINE};
+        static const char *const pos_names[4] = {"static", "relative", "absolute", "fixed"};
+        static const uint8_t pos_vals[4] = {CB_POS_STATIC, CB_POS_RELATIVE, CB_POS_ABSOLUTE,
+                                            CB_POS_FIXED};
+        float v = 0.0f;
+        if (!self || !st) return;
+        memset(st, 0, sizeof(*st));
+        st->width = CB_LEN_AUTO;
+        st->height = CB_LEN_AUTO;
+        st->min_w = 0.0f;
+        st->max_w = CB_LEN_HUGE;
+        st->min_h = 0.0f;
+        st->max_h = CB_LEN_HUGE;
+        st->top = CB_LEN_AUTO;
+        st->right = CB_LEN_AUTO;
+        st->bottom = CB_LEN_AUTO;
+        st->left = CB_LEN_AUTO;
+        st->align_self = 255;
+        st->flex_grow = 0.0f;
+        st->flex_shrink = 1.0f;
+        st->flex_basis = CB_LEN_AUTO;
+        st->font_size = 16.0f;
+        st->font_weight = 400;
+        st->white_space = CB_WS_NORMAL;
+        st->text_align = CB_TA_LEFT;
+        st->vertical_align = CB_VA_BASELINE;
+        st->flex_direction = CB_FLEX_ROW;
+        st->justify = CB_JUSTIFY_START;
+        st->align_items = CB_ALIGN_STRETCH;
+        cb_lay_metric_fallback(st->font_size, &st->fm);
+        st->line_height = 1.2f * st->font_size;
+        if (!self->styles) return;
+
+        /* Display / position. */
+        st->position = self->keyword_or_default(node, self->props.position, pos_names, pos_vals, 4,
+                                                CB_POS_STATIC);
+        {
+            uint8_t disp = CB_DISP_INLINE;
+            if (self->kw(node, self->props.display, "none")) disp = CB_DISP_NONE;
+            else if (self->kw(node, self->props.display, "block")) disp = CB_DISP_BLOCK;
+            else if (self->kw(node, self->props.display, "list-item")) disp = CB_DISP_BLOCK;
+            else if (self->kw(node, self->props.display, "flow-root")) disp = CB_DISP_BLOCK;
+            else if (self->kw(node, self->props.display, "inline-block")) disp = CB_DISP_INLINE_BLOCK;
+            else if (self->kw(node, self->props.display, "inline")) disp = CB_DISP_INLINE;
+            else if (self->kw(node, self->props.display, "flex")) disp = CB_DISP_FLEX;
+            else if (self->kw(node, self->props.display, "inline-flex")) disp = CB_DISP_FLEX;
+            else if (self->kw(node, self->props.display, "table")) disp = CB_DISP_BLOCK;
+            else if (self->kw(node, self->props.display, "table-row")) disp = CB_DISP_BLOCK;
+            else if (self->kw(node, self->props.display, "table-cell")) disp = CB_DISP_BLOCK;
+            else if (self->kw(node, self->props.display, "grid")) disp = CB_DISP_BLOCK;
+            st->disp = disp;
+        }
+        st->inline_level = 0;
+        if (st->disp == CB_DISP_INLINE || st->disp == CB_DISP_INLINE_BLOCK ||
+            st->disp == CB_DISP_IMAGE || st->disp == CB_DISP_TEXT) {
+            st->inline_level = 1;
+        } else if (st->disp == CB_DISP_FLEX && self->kw(node, self->props.display, "inline-flex")) {
+            st->inline_level = 1;
+        }
+
+        /* Box sizing. */
+        st->box_sizing = self->kw(node, self->props.box_sizing, "border-box") ? 1 : 0;
+
+        /* Margins. */
+        {
+            uint32_t props[4] = {self->props.margin_top, self->props.margin_right,
+                                 self->props.margin_bottom, self->props.margin_left};
+            for (i = 0; i < 4; i++) {
+                if (self->is_auto_kw(node, props[i])) {
+                    st->margin[i] = 0.0f;
+                    st->margin_auto[i] = 1;
+                } else {
+                    st->margin[i] = self->style_len(node, props[i], 0.0f, 0.0f);
+                    if (st->margin[i] <= -1.0e20f) st->margin[i] = 0.0f;
+                    st->margin_auto[i] = 0;
+                }
+            }
+        }
+        /* Padding. */
+        {
+            uint32_t props[4] = {self->props.padding_top, self->props.padding_right,
+                                 self->props.padding_bottom, self->props.padding_left};
+            for (i = 0; i < 4; i++) {
+                v = self->style_len(node, props[i], 0.0f, 0.0f);
+                st->padding[i] = v > 0.0f ? v : 0.0f;
+            }
+        }
+        /* Borders. */
+        {
+            uint32_t props[4] = {self->props.border_top_width, self->props.border_right_width,
+                                 self->props.border_bottom_width, self->props.border_left_width};
+            for (i = 0; i < 4; i++) {
+                v = self->style_len(node, props[i], 0.0f, 0.0f);
+                st->border[i] = v > 0.0f ? v : 0.0f;
+            }
+        }
+
+        /* Width / height. */
+        st->width_pct = self->pct_factor(node, self->props.width);
+        if (st->width_pct > 0.0f) {
+            st->width = CB_LEN_AUTO;
+        } else if (self->is_auto_kw(node, self->props.width)) {
+            st->width = CB_LEN_AUTO;
+        } else {
+            st->width = self->style_len(node, self->props.width, 0.0f, CB_LEN_AUTO);
+            if (st->width < -1.0e20f) st->width = CB_LEN_AUTO;
+            else if (st->width < 0.0f) st->width = 0.0f;
+        }
+        st->height_pct = self->pct_factor(node, self->props.height);
+        if (st->height_pct > 0.0f) {
+            st->height = CB_LEN_AUTO;
+        } else if (self->is_auto_kw(node, self->props.height)) {
+            st->height = CB_LEN_AUTO;
+        } else {
+            st->height = self->style_len(node, self->props.height, 0.0f, CB_LEN_AUTO);
+            if (st->height < -1.0e20f) st->height = CB_LEN_AUTO;
+            else if (st->height < 0.0f) st->height = 0.0f;
+        }
+        v = self->style_len(node, self->props.min_width, 0.0f, 0.0f);
+        if (v > 0.0f) st->min_w = v;
+        v = self->style_len(node, self->props.max_width, 0.0f, CB_LEN_HUGE);
+        if (v > 0.0f && self->props.max_width != 0 &&
+            !self->kw(node, self->props.max_width, "none")) {
+            st->max_w = v;
+        }
+        v = self->style_len(node, self->props.min_height, 0.0f, 0.0f);
+        if (v > 0.0f) st->min_h = v;
+        v = self->style_len(node, self->props.max_height, 0.0f, CB_LEN_HUGE);
+        if (v > 0.0f && self->props.max_height != 0 &&
+            !self->kw(node, self->props.max_height, "none")) {
+            st->max_h = v;
+        }
+
+        /* Insets. */
+        st->top_pct = self->pct_factor(node, self->props.top);
+        st->right_pct = self->pct_factor(node, self->props.right);
+        st->bottom_pct = self->pct_factor(node, self->props.bottom);
+        st->left_pct = self->pct_factor(node, self->props.left);
+        if (st->top_pct <= 0.0f && !self->is_auto_kw(node, self->props.top))
+            st->top = self->style_len(node, self->props.top, 0.0f, CB_LEN_AUTO);
+        if (st->right_pct <= 0.0f && !self->is_auto_kw(node, self->props.right))
+            st->right = self->style_len(node, self->props.right, 0.0f, CB_LEN_AUTO);
+        if (st->bottom_pct <= 0.0f && !self->is_auto_kw(node, self->props.bottom))
+            st->bottom = self->style_len(node, self->props.bottom, 0.0f, CB_LEN_AUTO);
+        if (st->left_pct <= 0.0f && !self->is_auto_kw(node, self->props.left))
+            st->left = self->style_len(node, self->props.left, 0.0f, CB_LEN_AUTO);
+
+        /* Overflow. */
+        {
+            uint8_t ovx = 0, ovy = 0;
+            if (self->kw(node, self->props.overflow_x, "hidden")) ovx = 1;
+            else if (self->kw(node, self->props.overflow_x, "scroll") ||
+                     self->kw(node, self->props.overflow_x, "auto")) ovx = 2;
+            if (self->kw(node, self->props.overflow_y, "hidden")) ovy = 1;
+            else if (self->kw(node, self->props.overflow_y, "scroll") ||
+                     self->kw(node, self->props.overflow_y, "auto")) ovy = 2;
+            if (ovx == 0 && ovy == 0) {
+                if (self->kw(node, self->props.overflow, "hidden")) { ovx = 1; ovy = 1; }
+                else if (self->kw(node, self->props.overflow, "scroll") ||
+                         self->kw(node, self->props.overflow, "auto")) { ovx = 2; ovy = 2; }
+            }
+            st->overflow_x = ovx;
+            st->overflow_y = ovy;
+        }
+
+        /* Text styling. */
+        st->font_size = self->style_len(node, self->props.font_size, 16.0f, 16.0f);
+        if (st->font_size <= 0.0f) st->font_size = 16.0f;
+        st->font_weight = self->weight_raw(node);
+        self->resolve_font(node, st);
+        st->line_height = self->line_height_raw(node, st->font_size);
+        st->white_space = self->keyword_or_default(node, self->props.white_space, ws_names,
+                                                   ws_vals, 5, CB_WS_NORMAL);
+        st->text_align = self->keyword_or_default(node, self->props.text_align, ta_names, ta_vals,
+                                                  6, CB_TA_LEFT);
+        st->vertical_align = self->keyword_or_default(node, self->props.vertical_align, va_names,
+                                                      va_vals, 4, CB_VA_BASELINE);
+
+        /* Flex. */
+        st->flex_direction = self->keyword_or_default(node, self->props.flex_direction, fd_names,
+                                                      fd_vals, 4, CB_FLEX_ROW);
+        st->justify = self->keyword_or_default(node, self->props.justify_content, jc_names,
+                                               jc_vals, 6, CB_JUSTIFY_START);
+        st->align_items = self->keyword_or_default(node, self->props.align_items, ai_names,
+                                                   ai_vals, 5, CB_ALIGN_STRETCH);
+        if (self->kw(node, self->props.align_self, "auto")) st->align_self = 255;
+        else st->align_self = self->keyword_or_default(node, self->props.align_self, ai_names,
+                                                       ai_vals, 5, 255);
+        if (cb_lay_parse_number(cb_style_raw(self->styles, node, self->props.flex_grow), &v)) {
+            st->flex_grow = v < 0.0f ? 0.0f : v;
+        }
+        if (cb_lay_parse_number(cb_style_raw(self->styles, node, self->props.flex_shrink), &v)) {
+            st->flex_shrink = v < 0.0f ? 0.0f : v;
+        }
+        if (self->props.flex_basis != 0) {
+            if (self->kw(node, self->props.flex_basis, "auto") ||
+                self->kw(node, self->props.flex_basis, "content")) {
+                st->flex_basis = CB_LEN_AUTO;
+            } else {
+                float pb = self->style_len(node, self->props.flex_basis, 0.0f, CB_LEN_AUTO);
+                if (pb > -1.0e20f) st->flex_basis = pb;
+                if (self->kw(node, self->props.flex_basis, "0") ||
+                    strcmp(cb_style_raw(self->styles, node, self->props.flex_basis), "0") == 0) {
+                    st->flex_basis = 0.0f;
+                }
+            }
+        }
+        {
+            float g = self->style_len(node, self->props.gap, 0.0f, 0.0f);
+            float rg = self->style_len(node, self->props.row_gap, 0.0f, g);
+            float cg = self->style_len(node, self->props.column_gap, 0.0f, g);
+            st->row_gap = rg > 0.0f ? rg : 0.0f;
+            st->column_gap = cg > 0.0f ? cg : 0.0f;
+        }
+        st->is_bfc = (st->disp == CB_DISP_INLINE_BLOCK || st->disp == CB_DISP_FLEX ||
+                      st->disp == CB_DISP_IMAGE || st->overflow_x != 0 || st->overflow_y != 0 ||
+                      st->position >= CB_POS_ABSOLUTE)
+                         ? 1
+                         : 0;
+    }
+
+    uint8_t style_node_for(uint32_t node) {
+        const CbDom *dom = self->dom;
+        const CbNode *n;
+        if (!self || !self->dom || node == CB_NODE_NONE) return 0;
+        n = dom->node_const(node);
+        if (!n) return 0;
+        if (n->type == CB_NT_TEXT && n->parent != CB_NODE_NONE) return (uint8_t)0;
+        return (uint8_t)0;
+    }
+
+    /* ---- text measurement and run storage ---- */
+
+    float measure_text(CbFontId font, float size, const char *s, int len) {
+        if (!s || len <= 0) return 0.0f;
+        if (self && self->fonts && font != 0) {
+            return cb_font_text_width(self->fonts, font, s, (size_t)len, size);
+        }
+        return 0.5f * size * (float)len;
+    }
+
+    void add_run(const CbTextRun *run) {
+        uint32_t cap;
+        CbTextRun *nr;
+        if (!self || !run) return;
+        if (self->run_count >= self->run_capacity) {
+            cap = self->run_capacity ? self->run_capacity * 2 : 32;
+            nr = (CbTextRun *)cb_realloc_mem(self->runs, (size_t)cap * sizeof(CbTextRun));
+            if (!nr) return;
+            self->runs = nr;
+            self->run_capacity = cap;
+        }
+        self->runs[self->run_count++] = *run;
+    }
+
+    /* ---- box tree construction ---- */
+
+    uint32_t box_is_inline_level(uint32_t idx) {
+        CbBoxStyle *st = self->bstyle(idx);
+        if (!st) return 0;
+        return st->inline_level;
+    }
+
+    void resolve_image_intrinsic(uint32_t dnode, CbBoxStyle *st) {
+        const CbDom *dom = self->dom;
+        const char *url;
+        const char *aw;
+        const char *ah;
+        float awf = 0.0f, ahf = 0.0f;
+        CbImage img;
+        uint32_t w = 0, h = 0;
+        int loaded = 0;
+        memset(&img, 0, sizeof(img));
+        st->has_img_intrinsic = 0;
+        st->img_w = 300.0f;
+        st->img_h = 150.0f;
+        aw = dom->attr(dnode, "width");
+        ah = dom->attr(dnode, "height");
+        if (aw && cb_lay_parse_number(aw, &awf) && awf > 0.0f) st->img_attr_w = awf;
+        if (ah && cb_lay_parse_number(ah, &ahf) && ahf > 0.0f) st->img_attr_h = ahf;
+        url = dom->attr(dnode, "src");
+        if (self->load_image && url && url[0] != '\0') {
+            if (self->load_image(self->loader_ctx, url, &img, &w, &h) == 0 && w > 0 && h > 0) {
+                loaded = 1;
+                st->img_w = (float)w;
+                st->img_h = (float)h;
+            }
+            if (img.pixels) cb_image_free(&img);
+        }
+        if (!loaded && st->img_attr_w > 0.0f && st->img_attr_h > 0.0f) {
+            st->img_w = st->img_attr_w;
+            st->img_h = st->img_attr_h;
+        }
+        st->has_img_intrinsic = 1;
+    }
+
+    void copy_inherited_into_new(uint32_t parent_box, CbBoxStyle *st) {
+        CbBoxStyle *p = self->bstyle(parent_box);
+        st->width = CB_LEN_AUTO;
+        st->height = CB_LEN_AUTO;
+        st->min_w = 0.0f;
+        st->max_w = CB_LEN_HUGE;
+        st->min_h = 0.0f;
+        st->max_h = CB_LEN_HUGE;
+        st->top = CB_LEN_AUTO;
+        st->right = CB_LEN_AUTO;
+        st->bottom = CB_LEN_AUTO;
+        st->left = CB_LEN_AUTO;
+        st->align_self = 255;
+        st->flex_grow = 0.0f;
+        st->flex_shrink = 1.0f;
+        st->flex_basis = CB_LEN_AUTO;
+        st->disp = CB_DISP_BLOCK;
+        st->position = CB_POS_STATIC;
+        if (p) {
+            st->font_size = p->font_size;
+            st->font_weight = p->font_weight;
+            st->font = p->font;
+            st->fm = p->fm;
+            st->line_height = p->line_height;
+            st->white_space = p->white_space;
+            st->text_align = p->text_align;
+            st->vertical_align = p->vertical_align;
+        } else {
+            st->font_size = 16.0f;
+            cb_lay_metric_fallback(16.0f, &st->fm);
+            st->line_height = 19.2f;
+        }
+    }
+
+    void wrap_inline_runs(uint32_t parent) {
+        CbBox *p = self->box(parent);
+        uint32_t *ids = NULL;
+        uint32_t *run = NULL;
+        uint32_t count = 0, i = 0, run_count = 0;
+        uint32_t c;
+        if (!p) return;
+        count = p->child_count;
+        if (count == 0) return;
+        ids = (uint32_t *)cb_alloc((size_t)count * sizeof(uint32_t));
+        run = (uint32_t *)cb_alloc((size_t)count * sizeof(uint32_t));
+        if (!ids || !run) {
+            if (ids) cb_free_mem(ids);
+            if (run) cb_free_mem(run);
+            return;
+        }
+        c = p->first_child;
+        while (c != CB_INDEX_NONE && i < count) {
+            CbBox *cb = self->box(c);
+            if (!cb) break;
+            ids[i++] = c;
+            c = cb->next_sibling;
+        }
+        count = i;
+        /* Check if any inline-level in-flow child exists; otherwise keep as-is. */
+        {
+            int any_inline = 0;
+            for (i = 0; i < count; i++) {
+                CbBox *cb = self->box(ids[i]);
+                if (!cb) continue;
+                if (cb->flags & CB_BOX_F_OUT_OF_FLOW) continue;
+                if (self->box_is_inline_level(ids[i])) { any_inline = 1; break; }
+            }
+            if (!any_inline) {
+                cb_free_mem(ids);
+                cb_free_mem(run);
+                return;
+            }
+        }
+        self->clear_children(parent);
+        i = 0;
+        while (i < count) {
+            uint32_t id = ids[i];
+            CbBox *cb = self->box(id);
+            if (cb && !(cb->flags & CB_BOX_F_OUT_OF_FLOW) && self->box_is_inline_level(id)) {
+                uint32_t anon;
+                uint32_t j;
+                run_count = 0;
+                while (i < count) {
+                    CbBox *rc = self->box(ids[i]);
+                    if (!rc) break;
+                    if ((rc->flags & CB_BOX_F_OUT_OF_FLOW) || !self->box_is_inline_level(ids[i]))
+                        break;
+                    run[run_count++] = ids[i];
+                    i++;
+                }
+                anon = self->new_box(CB_BOX_ANONYMOUS, CB_NODE_NONE, CB_INDEX_NONE);
+                if (anon != CB_INDEX_NONE) {
+                    CbBoxStyle *ast = self->bstyle(anon);
+                    memset(ast, 0, sizeof(*ast));
+                    self->copy_inherited_into_new(parent, ast);
+                    self->append_box(parent, anon);
+                    for (j = 0; j < run_count; j++) self->append_box(anon, run[j]);
+                }
+            } else {
+                if (cb) self->append_box(parent, id);
+                i++;
+            }
+        }
+        cb_free_mem(ids);
+        cb_free_mem(run);
+    }
+
+    uint32_t build_node(uint32_t dnode, uint32_t parent_box, int parent_flex) {
+        const CbDom *dom = self->dom;
+        const CbNode *n = dom->node_const(dnode);
+        uint32_t idx;
+        CbBoxStyle st;
+        const char *tag;
+        uint32_t c;
+        if (!n) return CB_INDEX_NONE;
+
+        if (n->type == CB_NT_TEXT) {
+            uint32_t text;
+            const char *s = dom->text(dnode);
+            uint8_t parent_style_node = n->parent;
+            if (!s || s[0] == '\0') return CB_INDEX_NONE;
+            if (parent_flex) {
+                if (!cb_lay_has_non_ws(s)) return CB_INDEX_NONE;
+                {
+                    uint32_t anon = self->new_box(CB_BOX_FLEX_ITEM, CB_NODE_NONE, parent_box);
+                    CbBoxStyle *ast;
+                    if (anon == CB_INDEX_NONE) return CB_INDEX_NONE;
+                    ast = self->bstyle(anon);
+                    memset(ast, 0, sizeof(*ast));
+                    self->copy_inherited_into_new(parent_box, ast);
+                    ast->is_bfc = 1;
+                    text = self->new_box(CB_BOX_TEXT, dnode, anon);
+                    if (text != CB_INDEX_NONE) {
+                        CbBoxStyle *tst = self->bstyle(text);
+                        memset(tst, 0, sizeof(*tst));
+                        self->style_from_node(tst, parent_style_node != CB_NODE_NONE ? parent_style_node : dnode);
+                        tst->disp = CB_DISP_TEXT;
+                        tst->inline_level = 1;
+                        tst->is_bfc = 0;
+                        if (self->layout->node_box && dnode < self->layout->node_box_count &&
+                            self->layout->node_box[dnode] == CB_INDEX_NONE) {
+                            self->layout->node_box[dnode] = text;
+                        }
+                    }
+                    if (anon != CB_INDEX_NONE) self->wrap_inline_runs(anon);
+                    return anon;
+                }
+            }
+            idx = self->new_box(CB_BOX_TEXT, dnode, parent_box);
+            if (idx == CB_INDEX_NONE) return CB_INDEX_NONE;
+            {
+                CbBoxStyle *tst = self->bstyle(idx);
+                memset(tst, 0, sizeof(*tst));
+                self->style_from_node(tst, parent_style_node != CB_NODE_NONE ? parent_style_node : dnode);
+                tst->disp = CB_DISP_TEXT;
+                tst->inline_level = 1;
+                tst->is_bfc = 0;
+            }
+            if (self->layout->node_box && dnode < self->layout->node_box_count &&
+                self->layout->node_box[dnode] == CB_INDEX_NONE) {
+                self->layout->node_box[dnode] = idx;
+            }
+            return idx;
+        }
+
+        if (n->type != CB_NT_ELEMENT) return CB_INDEX_NONE;
+
+        if (self->styles && cb_style_display_none(self->styles, dnode)) return CB_INDEX_NONE;
+
+        memset(&st, 0, sizeof(st));
+        self->style_from_node(&st, dnode);
+        if (st.disp == CB_DISP_NONE) return CB_INDEX_NONE;
+        tag = dom->tag(dnode);
+        /* When the cascade has no explicit display for an element, infer from tag. */
+        if (st.disp == CB_DISP_INLINE && self->styles) {
+            if (cb_style_raw(self->styles, dnode, self->props.display) &&
+                cb_style_raw(self->styles, dnode, self->props.display)[0] == '\0') {
+                st.disp = (uint8_t)cb_lay_default_disp(tag);
+                st.inline_level = (st.disp == CB_DISP_BLOCK) ? 0 : 1;
+            }
+        }
+        if (strcmp(tag, "img") == 0) {
+            st.disp = CB_DISP_IMAGE;
+            st.inline_level = 1;
+        }
+        if (strcmp(tag, "br") == 0) {
+            st.disp = CB_DISP_INLINE;
+            st.inline_level = 1;
+        }
+        if (st.position >= CB_POS_ABSOLUTE) {
+            st.inline_level = 0;
+        }
+        {
+            uint32_t type = cb_lay_box_type_for(st.disp, st.position);
+            if (parent_flex && st.position < CB_POS_ABSOLUTE) type = CB_BOX_FLEX_ITEM;
+            idx = self->new_box(type, dnode, parent_box);
+            if (idx == CB_INDEX_NONE) return CB_INDEX_NONE;
+            self->bstyles[idx] = st;
+            if (st.position >= CB_POS_ABSOLUTE) {
+                self->layout->boxes[idx].flags |= CB_BOX_F_OUT_OF_FLOW;
+            }
+            if (parent_flex) self->bstyles[idx].is_bfc = 1;
+            if (st.position >= CB_POS_ABSOLUTE) self->bstyles[idx].is_bfc = 1;
+        }
+        if (self->layout->node_box && dnode < self->layout->node_box_count &&
+            self->layout->node_box[dnode] == CB_INDEX_NONE) {
+            self->layout->node_box[dnode] = idx;
+        }
+        if (st.disp == CB_DISP_IMAGE) {
+            self->resolve_image_intrinsic(dnode, &self->bstyles[idx]);
+            return idx;
+        }
+        if (strcmp(tag, "br") == 0) return idx;
+
+        if (self->bstyles[idx].disp == CB_DISP_FLEX) {
+            c = n->first_child;
+            while (c != CB_NODE_NONE) {
+                const CbNode *cn = dom->node_const(c);
+                if (cn && cn->type == CB_NT_ELEMENT) {
+                    self->build_node(c, idx, 1);
+                } else if (cn && cn->type == CB_NT_TEXT) {
+                    self->build_node(c, idx, 1);
+                }
+                c = cn ? cn->next : CB_NODE_NONE;
+            }
+            return idx;
+        }
+
+        c = n->first_child;
+        while (c != CB_NODE_NONE) {
+            const CbNode *cn = dom->node_const(c);
+            self->build_node(c, idx, 0);
+            c = cn ? cn->next : CB_NODE_NONE;
+        }
+        if (self->bstyles[idx].disp == CB_DISP_BLOCK ||
+            self->bstyles[idx].disp == CB_DISP_INLINE_BLOCK ||
+            self->layout->boxes[idx].type == CB_BOX_FLEX_ITEM) {
+            self->wrap_inline_runs(idx);
+        }
+        return idx;
+    }
+
+    /* ---- compute entry helpers ---- */
+
+    void init_props() {
+        CbProps *p = &self->props;
+        p->display = self->prop_id("display");
+        p->position = self->prop_id("position");
+        p->width = self->prop_id("width");
+        p->height = self->prop_id("height");
+        p->min_width = self->prop_id("min-width");
+        p->max_width = self->prop_id("max-width");
+        p->min_height = self->prop_id("min-height");
+        p->max_height = self->prop_id("max-height");
+        p->margin_top = self->prop_id("margin-top");
+        p->margin_right = self->prop_id("margin-right");
+        p->margin_bottom = self->prop_id("margin-bottom");
+        p->margin_left = self->prop_id("margin-left");
+        p->padding_top = self->prop_id("padding-top");
+        p->padding_right = self->prop_id("padding-right");
+        p->padding_bottom = self->prop_id("padding-bottom");
+        p->padding_left = self->prop_id("padding-left");
+        p->border_top_width = self->prop_id("border-top-width");
+        p->border_right_width = self->prop_id("border-right-width");
+        p->border_bottom_width = self->prop_id("border-bottom-width");
+        p->border_left_width = self->prop_id("border-left-width");
+        p->box_sizing = self->prop_id("box-sizing");
+        p->font_family = self->prop_id("font-family");
+        p->font_size = self->prop_id("font-size");
+        p->font_weight = self->prop_id("font-weight");
+        p->font_style = self->prop_id("font-style");
+        p->line_height = self->prop_id("line-height");
+        p->white_space = self->prop_id("white-space");
+        p->text_align = self->prop_id("text-align");
+        p->vertical_align = self->prop_id("vertical-align");
+        p->flex_direction = self->prop_id("flex-direction");
+        p->flex_wrap = self->prop_id("flex-wrap");
+        p->justify_content = self->prop_id("justify-content");
+        p->align_items = self->prop_id("align-items");
+        p->align_content = self->prop_id("align-content");
+        p->flex_grow = self->prop_id("flex-grow");
+        p->flex_shrink = self->prop_id("flex-shrink");
+        p->flex_basis = self->prop_id("flex-basis");
+        p->align_self = self->prop_id("align-self");
+        p->order = self->prop_id("order");
+        p->gap = self->prop_id("gap");
+        p->row_gap = self->prop_id("row-gap");
+        p->column_gap = self->prop_id("column-gap");
+        p->top = self->prop_id("top");
+        p->right = self->prop_id("right");
+        p->bottom = self->prop_id("bottom");
+        p->left = self->prop_id("left");
+        p->overflow = self->prop_id("overflow");
+        p->overflow_x = self->prop_id("overflow-x");
+        p->overflow_y = self->prop_id("overflow-y");
+    }
+
+    void compact_runs() {
+        CbLayout *lay = self->layout;
+        uint32_t b;
+        lay->run_count = 0;
+        for (b = 1; b < lay->box_count; b++) {
+            CbBox *box = &lay->boxes[b];
+            uint32_t i;
+            uint32_t start;
+            uint32_t count = 0;
+            if (box->type != CB_BOX_TEXT) continue;
+            start = lay->run_count;
+            for (i = 0; i < self->run_count; i++) {
+                if (self->runs[i].box == b) {
+                    if (lay->run_count >= lay->run_capacity) {
+                        uint32_t cap = lay->run_capacity ? lay->run_capacity * 2 : 64;
+                        CbTextRun *nr = (CbTextRun *)cb_realloc_mem(lay->runs, (size_t)cap * sizeof(CbTextRun));
+                        if (!nr) return;
+                        lay->runs = nr;
+                        lay->run_capacity = cap;
+                    }
+                    lay->runs[lay->run_count++] = self->runs[i];
+                    count++;
+                }
+            }
+            box->text_run_offset = start;
+            box->text_run_count = count;
+            if (count > 1) box->flags |= CB_BOX_F_TEXT_WRAPPED;
+        }
+    }
+
+    int compute(CbLayout *layout, const CbDom *dom, const CbStyleTable *styles,
+                const CbViewport *viewport, CbFontDb *fonts, CbImageLoader load_image,
+                void *loader_ctx) {
+        CbViewport vp;
+        uint32_t root;
+        const CbNode *doc;
+        if (!layout || !dom) return -1;
+        cb_viewport_init(&vp, viewport ? viewport->width : 0.0f,
+                         viewport ? viewport->height : 0.0f, viewport ? viewport->dpr : 1.0f);
+        /* Preserve capacities, reset counters. */
+        layout->box_count = 0;
+        layout->run_count = 0;
+        layout->root = CB_INDEX_NONE;
+        layout->page_width = vp.width;
+        layout->page_height = vp.height;
+        layout->full_height = vp.height;
+        layout->viewport = vp;
+
+        memset(self, 0, sizeof(*self));
+        self->layout = layout;
+        self->dom = dom;
+        self->styles = styles;
+        self->fonts = fonts;
+        self->viewport = vp;
+        self->load_image = load_image;
+        self->loader_ctx = loader_ctx;
+
+        if (dom->node_count > 0) {
+            if (layout->node_box_count < dom->node_count) {
+                uint32_t *nb = (uint32_t *)cb_realloc_mem(
+                    layout->node_box, (size_t)dom->node_count * sizeof(uint32_t));
+                if (!nb) return -1;
+                layout->node_box = nb;
+            }
+            layout->node_box_count = dom->node_count;
+            memset(layout->node_box, 0, (size_t)layout->node_box_count * sizeof(uint32_t));
+        } else {
+            layout->node_box_count = 0;
+        }
+
+        self->init_props();
+
+        doc = dom->node_const(dom->root);
+        if (!doc) {
+            self->free_scratch();
+            return 0;
+        }
+        root = self->new_box(CB_BOX_BLOCK, dom->root, CB_INDEX_NONE);
+        if (root == CB_INDEX_NONE) {
+            self->free_scratch();
+            return -1;
+        }
+        memset(&self->bstyles[root], 0, sizeof(CbBoxStyle));
+        self->copy_inherited_into_new(CB_INDEX_NONE, &self->bstyles[root]);
+        self->bstyles[root].disp = CB_DISP_BLOCK;
+        self->bstyles[root].is_bfc = 1;
+        self->bstyles[root].width = CB_LEN_AUTO;
+        self->bstyles[root].height = CB_LEN_AUTO;
+        self->bstyles[root].font_size = 16.0f;
+        cb_lay_metric_fallback(16.0f, &self->bstyles[root].fm);
+        self->bstyles[root].line_height = 19.2f;
+        layout->root = root;
+        if (layout->node_box && dom->root < layout->node_box_count)
+            layout->node_box[dom->root] = root;
+
+        {
+            uint32_t c = doc->first_child;
+            while (c != CB_NODE_NONE) {
+                const CbNode *cn = dom->node_const(c);
+                self->build_node(c, root, 0);
+                c = cn ? cn->next : CB_NODE_NONE;
+            }
+            self->wrap_inline_runs(root);
+        }
+
+        /* Lay out the root content box. */
+        {
+            CbBox *rb = self->box(root);
+            rb->rect = cb_rect_make(0.0f, 0.0f, vp.width, 0.0f);
+            rb->content = cb_rect_make(0.0f, 0.0f, vp.width, 0.0f);
+            self->layout_contents(root, 0, 0.0f);
+        }
+
+        self->abspos_pass();
+
+        {
+            CbBox *rb = self->box(root);
+            if (rb) {
+                float scroll = self->compute_scroll(root);
+                rb->scroll_height = scroll;
+                layout->full_height = vp.height;
+                if (rb->content.y + scroll > layout->full_height)
+                    layout->full_height = rb->content.y + scroll;
+            }
+        }
+
+        self->compact_runs();
+        self->free_scratch();
+        return 0;
+    }
+
+    void free_scratch() {
+        if (self->bstyles) cb_free_mem(self->bstyles);
+        if (self->runs) cb_free_mem(self->runs);
+        if (self->abspos) cb_free_mem(self->abspos);
+        if (self->laid_out) cb_free_mem(self->laid_out);
+        self->bstyles = NULL;
+        self->runs = NULL;
+        self->abspos = NULL;
+        self->laid_out = NULL;
+        self->bstyle_capacity = 0;
+        self->run_capacity = 0;
+        self->run_count = 0;
+        self->abspos_capacity = 0;
+        self->abspos_count = 0;
+        self->laid_out_capacity = 0;
+    }
+
+    /* ---- block flow ---- */
+
+    void record_abspos(uint32_t box) {
+        uint32_t cap;
+        uint32_t *na;
+        uint32_t i;
+        if (!self) return;
+        for (i = 0; i < self->abspos_count; i++) {
+            if (self->abspos[i] == box) return;
+        }
+        if (self->abspos_count >= self->abspos_capacity) {
+            cap = self->abspos_capacity ? self->abspos_capacity * 2 : 16;
+            na = (uint32_t *)cb_realloc_mem(self->abspos, (size_t)cap * sizeof(uint32_t));
+            if (!na) return;
+            self->abspos = na;
+            self->abspos_capacity = cap;
+        }
+        self->abspos[self->abspos_count++] = box;
+    }
+
+    void set_skeleton(uint32_t box, float border_x, float border_y, float content_w,
+                      float content_h) {
+        CbBox *b = self->box(box);
+        CbBoxStyle *st = self->bstyle(box);
+        float pl, pr, pt, pb, bl, br, bt, bb;
+        if (!b || !st) return;
+        if (content_w < 0.0f) content_w = 0.0f;
+        if (content_h < 0.0f) content_h = 0.0f;
+        b->margin.top = st->margin[0];
+        b->margin.right = st->margin[1];
+        b->margin.bottom = st->margin[2];
+        b->margin.left = st->margin[3];
+        b->border.top = st->border[0];
+        b->border.right = st->border[1];
+        b->border.bottom = st->border[2];
+        b->border.left = st->border[3];
+        b->padding.top = st->padding[0];
+        b->padding.right = st->padding[1];
+        b->padding.bottom = st->padding[2];
+        b->padding.left = st->padding[3];
+        bl = b->border.left;
+        br = b->border.right;
+        bt = b->border.top;
+        bb = b->border.bottom;
+        pl = b->padding.left;
+        pr = b->padding.right;
+        pt = b->padding.top;
+        pb = b->padding.bottom;
+        b->rect = cb_rect_make(border_x, border_y, content_w + bl + br + pl + pr,
+                               content_h + bt + bb + pt + pb);
+        b->content = cb_rect_make(border_x + bl + pl, border_y + bt + pt, content_w, content_h);
+    }
+
+    void shift_subtree(uint32_t box, float dx, float dy) {
+        CbBox *b;
+        uint32_t c;
+        uint32_t i;
+        if (!self || box == CB_INDEX_NONE) return;
+        b = self->box(box);
+        if (!b) return;
+        b->rect.x += dx;
+        b->rect.y += dy;
+        b->content.x += dx;
+        b->content.y += dy;
+        for (i = 0; i < self->run_count; i++) {
+            if (self->runs[i].box == box) {
+                self->runs[i].x += dx;
+                self->runs[i].y += dy;
+            }
+        }
+        c = b->first_child;
+        while (c != CB_INDEX_NONE) {
+            CbBox *cb = self->box(c);
+            self->shift_subtree(c, dx, dy);
+            c = cb ? cb->next_sibling : CB_INDEX_NONE;
+        }
+    }
+
+    void replaced_sizes(uint32_t box, float cb_w, float *out_w, float *out_h, int *out_has_h) {
+        CbBoxStyle *st = self->bstyle(box);
+        float intr_w = 300.0f, intr_h = 150.0f;
+        float w_spec = CB_LEN_AUTO, h_spec = CB_LEN_AUTO;
+        float cw, ch;
+        *out_has_h = 0;
+        if (!st) {
+            *out_w = 300.0f;
+            *out_h = 150.0f;
+            *out_has_h = 1;
+            return;
+        }
+        if (st->has_img_intrinsic) {
+            intr_w = st->img_w > 0.0f ? st->img_w : 300.0f;
+            intr_h = st->img_h > 0.0f ? st->img_h : 150.0f;
+        }
+        if (st->width_pct > 0.0f) w_spec = cb_w * st->width_pct;
+        else if (st->width != CB_LEN_AUTO) w_spec = st->width;
+        else if (st->img_attr_w > 0.0f) w_spec = st->img_attr_w;
+        if (st->height_pct > 0.0f) h_spec = CB_LEN_AUTO; /* containing height unknown */
+        else if (st->height != CB_LEN_AUTO) h_spec = st->height;
+        else if (st->img_attr_h > 0.0f) h_spec = st->img_attr_h;
+        if (st->box_sizing == 1) {
+            float hb = st->border[1] + st->border[3] + st->padding[1] + st->padding[3];
+            float vb = st->border[0] + st->border[2] + st->padding[0] + st->padding[2];
+            if (w_spec != CB_LEN_AUTO) w_spec = w_spec - hb;
+            if (h_spec != CB_LEN_AUTO) h_spec = h_spec - vb;
+        }
+        if (w_spec == CB_LEN_AUTO && h_spec == CB_LEN_AUTO) {
+            cw = intr_w;
+            ch = intr_h;
+        } else if (w_spec != CB_LEN_AUTO && h_spec == CB_LEN_AUTO) {
+            cw = w_spec;
+            ch = intr_w > 0.0f ? cw * intr_h / intr_w : intr_h;
+        } else if (w_spec == CB_LEN_AUTO && h_spec != CB_LEN_AUTO) {
+            ch = h_spec;
+            cw = intr_h > 0.0f ? ch * intr_w / intr_h : intr_w;
+        } else {
+            cw = w_spec;
+            ch = h_spec;
+        }
+        if (cw < 0.0f) cw = 0.0f;
+        if (ch < 0.0f) ch = 0.0f;
+        *out_w = cw;
+        *out_h = ch;
+        *out_has_h = 1;
+    }
+
+    void resolve_replaced(uint32_t box, float cb_w, float *out_content_w, float *out_content_h) {
+        int has_h = 0;
+        self->replaced_sizes(box, cb_w, out_content_w, out_content_h, &has_h);
+    }
+
+    int top_collapse_allowed(uint32_t box) {
+        CbBoxStyle *st = self->bstyle(box);
+        if (!st) return 0;
+        if (st->is_bfc) return 0;
+        if (st->border[0] > 0.0f || st->padding[0] > 0.0f) return 0;
+        return 1;
+    }
+
+    int bottom_collapse_allowed(uint32_t box) {
+        CbBoxStyle *st = self->bstyle(box);
+        if (!st) return 0;
+        if (st->is_bfc) return 0;
+        if (st->border[2] > 0.0f || st->padding[2] > 0.0f) return 0;
+        if (!(st->height == CB_LEN_AUTO && st->height_pct <= 0.0f)) return 0;
+        return 1;
+    }
+
+    uint32_t first_inflow_child(uint32_t box) {
+        CbBox *b = self->box(box);
+        uint32_t c;
+        if (!b) return CB_INDEX_NONE;
+        c = b->first_child;
+        while (c != CB_INDEX_NONE) {
+            CbBox *cb = self->box(c);
+            CbBoxStyle *cs = self->bstyle(c);
+            if (cb && cs && !(cb->flags & CB_BOX_F_OUT_OF_FLOW) && !cs->inline_level &&
+                cs->disp != CB_DISP_TEXT) {
+                return c;
+            }
+            c = cb ? cb->next_sibling : CB_INDEX_NONE;
+        }
+        return CB_INDEX_NONE;
+    }
+
+    uint32_t last_inflow_child(uint32_t box) {
+        CbBox *b = self->box(box);
+        uint32_t c;
+        if (!b) return CB_INDEX_NONE;
+        c = b->last_child;
+        while (c != CB_INDEX_NONE) {
+            CbBox *cb = self->box(c);
+            CbBoxStyle *cs = self->bstyle(c);
+            if (cb && cs && !(cb->flags & CB_BOX_F_OUT_OF_FLOW) && !cs->inline_level &&
+                cs->disp != CB_DISP_TEXT) {
+                return c;
+            }
+            c = cb ? cb->prev_sibling : CB_INDEX_NONE;
+        }
+        return CB_INDEX_NONE;
+    }
+
+    float eff_mt(uint32_t box) {
+        CbBoxStyle *st = self->bstyle(box);
+        uint32_t first;
+        if (!st) return 0.0f;
+        if (!self->top_collapse_allowed(box)) return st->margin[0];
+        first = self->first_inflow_child(box);
+        if (first == CB_INDEX_NONE) return st->margin[0];
+        return cb_collapse_margins(st->margin[0], self->eff_mt(first));
+    }
+
+    float eff_mb(uint32_t box) {
+        CbBoxStyle *st = self->bstyle(box);
+        uint32_t last;
+        if (!st) return 0.0f;
+        if (!self->bottom_collapse_allowed(box)) return st->margin[2];
+        last = self->last_inflow_child(box);
+        if (last == CB_INDEX_NONE) return st->margin[2];
+        return cb_collapse_margins(st->margin[2], self->eff_mb(last));
+    }
+
+    float child_outer_intrinsic(uint32_t child, float avail) {
+        CbBoxStyle *cs = self->bstyle(child);
+        float w;
+        if (!cs) return 0.0f;
+        w = self->intrinsic_width(child, avail);
+        w += cs->border[1] + cs->border[3] + cs->padding[1] + cs->padding[3];
+        w += cs->margin[1] + cs->margin[3];
+        return w;
+    }
+
+    float intrinsic_width(uint32_t box, float avail) {
+        CbBox *b = self->box(box);
+        CbBoxStyle *st = self->bstyle(box);
+        uint32_t c;
+        float best = 0.0f;
+        if (!b || !st) return 0.0f;
+        if (st->width_pct > 0.0f) return avail * st->width_pct;
+        if (st->width != CB_LEN_AUTO) {
+            float w = st->width;
+            if (st->box_sizing == 1)
+                w -= st->border[1] + st->border[3] + st->padding[1] + st->padding[3];
+            return w > 0.0f ? w : 0.0f;
+        }
+        if (st->disp == CB_DISP_IMAGE) {
+            if (st->img_attr_w > 0.0f) return st->img_attr_w;
+            return st->img_w;
+        }
+        if (st->disp == CB_DISP_TEXT || b->type == CB_BOX_TEXT) {
+            return self->inline_max_content(box);
+        }
+        if (b->type == CB_BOX_ANONYMOUS || st->disp == CB_DISP_INLINE) {
+            /* Sum inline children without wrapping. */
+            float sum = 0.0f;
+            c = b->first_child;
+            while (c != CB_INDEX_NONE) {
+                CbBox *cb = self->box(c);
+                CbBoxStyle *cs = self->bstyle(c);
+                if (cb && cs) {
+                    if (cs->disp == CB_DISP_TEXT || cb->type == CB_BOX_TEXT) {
+                        sum += self->inline_max_content(c);
+                    } else if (cs->disp == CB_DISP_INLINE) {
+                        sum += self->intrinsic_width(c, avail) + cs->border[1] + cs->border[3] +
+                               cs->padding[1] + cs->padding[3];
+                    } else {
+                        sum += self->child_outer_intrinsic(c, avail);
+                    }
+                }
+                c = cb ? cb->next_sibling : CB_INDEX_NONE;
+            }
+            return sum;
+        }
+        if (st->disp == CB_DISP_FLEX) {
+            int row = (st->flex_direction == CB_FLEX_ROW || st->flex_direction == CB_FLEX_ROW_REVERSE);
+            c = b->first_child;
+            while (c != CB_INDEX_NONE) {
+                CbBox *cb = self->box(c);
+                CbBoxStyle *cs = self->bstyle(c);
+                if (cb && cs && !(cb->flags & CB_BOX_F_OUT_OF_FLOW)) {
+                    float cw = self->child_outer_intrinsic(c, avail);
+                    if (row) {
+                        best += cw + st->column_gap;
+                    } else if (cw > best) {
+                        best = cw;
+                    }
+                }
+                c = cb ? cb->next_sibling : CB_INDEX_NONE;
+            }
+            if (row) {
+                /* subtract the trailing gap */
+                if (best > 0.0f && st->column_gap > 0.0f && b->child_count > 0)
+                    best -= st->column_gap;
+                return best;
+            }
+            return best;
+        }
+        c = b->first_child;
+        while (c != CB_INDEX_NONE) {
+            CbBox *cb = self->box(c);
+            CbBoxStyle *cs = self->bstyle(c);
+            if (cb && cs && !(cb->flags & CB_BOX_F_OUT_OF_FLOW) && !cs->inline_level) {
+                float cw = self->child_outer_intrinsic(c, avail);
+                if (cw > best) best = cw;
+            }
+            c = cb ? cb->next_sibling : CB_INDEX_NONE;
+        }
+        return best;
+    }
+
+    float outer_h(uint32_t box) {
+        CbBox *b = self->box(box);
+        CbBoxStyle *st = self->bstyle(box);
+        if (!b || !st) return 0.0f;
+        return b->rect.h + st->margin[0] + st->margin[2];
+    }
+
+    void layout_box_at(uint32_t box, float x, float y, float cb_w) {
+        CbBox *b = self->box(box);
+        CbBoxStyle *st = self->bstyle(box);
+        float ml, mr, bl, br, pl, pr, vb, hb, noncontent;
+        float content_w = 0.0f, content_h = 0.0f;
+        int has_h = 0;
+        int shrink = 0;
+        float border_x, border_y;
+        if (!b || !st) return;
+
+        ml = st->margin_auto[3] ? 0.0f : st->margin[3];
+        mr = st->margin_auto[1] ? 0.0f : st->margin[1];
+        bl = st->border[3];
+        br = st->border[1];
+        pl = st->padding[3];
+        pr = st->padding[1];
+        vb = st->border[0] + st->border[2] + st->padding[0] + st->padding[2];
+        hb = bl + br + pl + pr;
+        noncontent = ml + mr + hb;
+
+        if (st->disp == CB_DISP_IMAGE) {
+            self->replaced_sizes(box, cb_w, &content_w, &content_h, &has_h);
+        } else if (st->disp == CB_DISP_INLINE_BLOCK || (st->disp == CB_DISP_FLEX && st->inline_level)) {
+            shrink = 1;
+        } else if (st->width_pct > 0.0f || st->width != CB_LEN_AUTO) {
+            shrink = 0;
+        }
+
+        if (st->disp != CB_DISP_IMAGE) {
+            float spec = CB_LEN_AUTO;
+            if (st->width_pct > 0.0f) spec = cb_w * st->width_pct;
+            else if (st->width != CB_LEN_AUTO) spec = st->width;
+            if (spec != CB_LEN_AUTO) {
+                content_w = spec;
+                if (st->box_sizing == 1) content_w -= hb;
+                if (content_w < 0.0f) content_w = 0.0f;
+            } else if (shrink) {
+                float avail = cb_w - noncontent;
+                float intr;
+                if (avail < 0.0f) avail = 0.0f;
+                intr = self->intrinsic_width(box, cb_w);
+                content_w = intr > avail ? avail : intr;
+                if (content_w < 0.0f) content_w = 0.0f;
+            } else {
+                content_w = cb_w - noncontent;
+                if (content_w < 0.0f) content_w = 0.0f;
+            }
+        }
+
+        /* min/max width (content box). */
+        {
+            float max_w = st->max_w;
+            float min_w = st->min_w;
+            if (st->box_sizing == 1) {
+                if (max_w < CB_LEN_HUGE * 0.5f) max_w -= hb;
+                min_w -= hb;
+            }
+            if (max_w < 0.0f) max_w = 0.0f;
+            if (min_w < 0.0f) min_w = 0.0f;
+            if (content_w > max_w) content_w = max_w;
+            if (content_w < min_w) content_w = min_w;
+        }
+
+        /* Horizontal auto margins: centre / right-align a sized box. */
+        {
+            int auto_l = st->margin_auto[3];
+            int auto_r = st->margin_auto[1];
+            float fixed_spec = (st->width_pct > 0.0f || st->width != CB_LEN_AUTO ||
+                                st->disp == CB_DISP_IMAGE);
+            if (auto_l || auto_r) {
+                if (fixed_spec || shrink) {
+                    float leftover = cb_w - (content_w + hb) - (auto_l ? 0.0f : st->margin[3]) -
+                                     (auto_r ? 0.0f : st->margin[1]);
+                    if (leftover < 0.0f) leftover = 0.0f;
+                    if (auto_l && auto_r) {
+                        ml = leftover * 0.5f;
+                        mr = leftover - ml;
+                    } else if (auto_l) {
+                        ml = leftover;
+                    } else {
+                        mr = leftover;
+                    }
+                } else {
+                    ml = auto_l ? 0.0f : st->margin[3];
+                    mr = auto_r ? 0.0f : st->margin[1];
+                }
+            }
+        }
+
+        border_x = x + ml;
+        border_y = y;
+
+        if (st->disp != CB_DISP_IMAGE) {
+            if (st->height_pct > 0.0f) {
+                has_h = 0;
+            } else if (st->height != CB_LEN_AUTO) {
+                content_h = st->height;
+                if (st->box_sizing == 1) content_h -= vb;
+                if (content_h < 0.0f) content_h = 0.0f;
+                has_h = 1;
+            }
+        }
+
+        self->set_skeleton(box, border_x, border_y, content_w, has_h ? content_h : 0.0f);
+        /* Preserve resolved used margins on the box (auto margins resolved). */
+        b->margin.left = ml;
+        b->margin.right = mr;
+        self->layout_contents(box, has_h, content_h);
+    }
+
+    void layout_forced(uint32_t box, float border_x, float border_y, float content_w,
+                       int force_h, float content_h) {
+        CbBox *b = self->box(box);
+        if (!b) return;
+        if (content_w < 0.0f) content_w = 0.0f;
+        self->set_skeleton(box, border_x, border_y, content_w, force_h ? content_h : 0.0f);
+        self->layout_contents(box, force_h, content_h);
+    }
+
+    void apply_height_limits(uint32_t box, float *content_h) {
+        CbBoxStyle *st = self->bstyle(box);
+        float vb = st->border[0] + st->border[2] + st->padding[0] + st->padding[2];
+        float min_h = st->min_h;
+        float max_h = st->max_h;
+        if (st->box_sizing == 1) {
+            min_h -= vb;
+            if (max_h < CB_LEN_HUGE * 0.5f) max_h -= vb;
+        }
+        if (min_h < 0.0f) min_h = 0.0f;
+        if (max_h < 0.0f) max_h = 0.0f;
+        if (*content_h < min_h) *content_h = min_h;
+        if (*content_h > max_h) *content_h = max_h;
+    }
+
+    void layout_contents(uint32_t box, int force_h, float forced_h) {
+        CbBox *b = self->box(box);
+        CbBoxStyle *st = self->bstyle(box);
+        float content_h;
+        float vb;
+        if (!b || !st) return;
+        vb = b->border.top + b->border.bottom + b->padding.top + b->padding.bottom;
+
+        if (b->type == CB_BOX_ANONYMOUS) {
+            self->inline_context(box);
+            content_h = b->content.h;
+        } else if (st->disp == CB_DISP_IMAGE) {
+            if (force_h) {
+                content_h = forced_h;
+            } else {
+                float intr_w = st->img_w > 0.0f ? st->img_w : 300.0f;
+                float intr_h = st->img_h > 0.0f ? st->img_h : 150.0f;
+                content_h = intr_w > 0.0f ? b->content.w * intr_h / intr_w : intr_h;
+            }
+        } else if (st->disp == CB_DISP_FLEX) {
+            self->flex_container(box);
+            content_h = b->content.h;
+            if (force_h) content_h = forced_h;
+        } else {
+            self->block_children(box, force_h || (st->height != CB_LEN_AUTO && st->height_pct <= 0.0f));
+            content_h = b->content.h;
+            if (force_h) content_h = forced_h;
+        }
+
+        self->apply_height_limits(box, &content_h);
+        b->content.h = content_h;
+        b->rect.h = content_h + vb;
+
+        if (st->position == CB_POS_RELATIVE) self->apply_relative(box);
+    }
+
+    void block_children(uint32_t box, int height_fixed) {
+        CbBox *b = self->box(box);
+        CbBoxStyle *st = self->bstyle(box);
+        uint32_t c;
+        uint32_t last_inflow = CB_INDEX_NONE;
+        int have_prev = 0;
+        float prev_bottom = 0.0f;
+        float prev_mb = 0.0f;
+        float cursor_y;
+        float used;
+        int first = 1;
+        int parent_collapse_top;
+        int parent_collapse_bottom;
+        if (!b || !st) return;
+
+        parent_collapse_top = !st->is_bfc && st->border[0] == 0.0f && st->padding[0] == 0.0f;
+        parent_collapse_bottom = parent_collapse_top && st->border[2] == 0.0f &&
+                                 st->padding[2] == 0.0f && !height_fixed;
+
+        if (parent_collapse_bottom) last_inflow = self->last_inflow_child(box);
+
+        cursor_y = b->content.y;
+        c = b->first_child;
+        while (c != CB_INDEX_NONE) {
+            CbBox *cb = self->box(c);
+            CbBoxStyle *cs = self->bstyle(c);
+            uint32_t next_c;
+            if (!cb || !cs) break;
+            next_c = cb->next_sibling;
+            if (cb->flags & CB_BOX_F_OUT_OF_FLOW) {
+                cs->static_x = b->content.x;
+                cs->static_y = cursor_y;
+                self->record_abspos(c);
+                c = next_c;
+                continue;
+            }
+            if (cs->inline_level) {
+                /* Should have been wrapped in an anonymous block; skip defensively. */
+                c = next_c;
+                continue;
+            }
+            {
+                float mt = self->eff_mt(c);
+                float mb = self->eff_mb(c);
+                float y;
+                if (first && parent_collapse_top) mt = 0.0f;
+                if (!have_prev) {
+                    y = b->content.y + mt;
+                } else {
+                    y = prev_bottom + cb_collapse_margins(prev_mb, mt);
+                }
+                if (c == last_inflow && parent_collapse_bottom) mb = 0.0f;
+                self->layout_box_at(c, b->content.x, y, b->content.w);
+                {
+                    CbBox *laid = self->box(c);
+                    prev_bottom = y + (laid ? laid->rect.h : 0.0f);
+                }
+                prev_mb = mb;
+                have_prev = 1;
+                first = 0;
+            }
+            c = next_c;
+        }
+        used = have_prev ? (prev_bottom + prev_mb - b->content.y) : 0.0f;
+        if (used < 0.0f) used = 0.0f;
+        if (!height_fixed) {
+            b->content.h = used;
+            b->rect.h = used + b->border.top + b->border.bottom + b->padding.top + b->padding.bottom;
+        }
+    }
+
+    float compute_scroll(uint32_t box) {
+        CbBox *b = self->box(box);
+        uint32_t c;
+        float bottom;
+        float scroll;
+        if (!b) return 0.0f;
+        bottom = b->content.y + b->content.h;
+        c = b->first_child;
+        while (c != CB_INDEX_NONE) {
+            CbBox *cb = self->box(c);
+            self->compute_scroll(c);
+            if (cb) {
+                float cb_bottom = cb->rect.y + cb->rect.h + cb->margin.bottom;
+                if (cb_bottom > bottom) bottom = cb_bottom;
+            }
+            c = cb ? cb->next_sibling : CB_INDEX_NONE;
+        }
+        scroll = bottom - b->content.y;
+        if (scroll < b->content.h) scroll = b->content.h;
+        if (scroll < 0.0f) scroll = 0.0f;
+        b->scroll_height = scroll;
+        return scroll;
+    }
+
+    /* ---- inline formatting ---- */
+
+    float text_measure(uint32_t box) {
+        const CbDom *dom = self->dom;
+        CbBoxStyle *st = self->bstyle(box);
+        CbBox *b = self->box(box);
+        const char *raw;
+        size_t len;
+        if (!st || !b) return 0.0f;
+        raw = dom->text(b->node);
+        if (!raw || raw[0] == '\0') return 0.0f;
+        len = strlen(raw);
+        if (st->white_space == CB_WS_PRE || st->white_space == CB_WS_PRE_WRAP) {
+            float best = 0.0f;
+            size_t i, start = 0;
+            for (i = 0; i <= len; i++) {
+                if (i == len || raw[i] == '\n') {
+                    float w = self->measure_text(st->font, st->font_size, raw + start,
+                                                 (int)(i - start));
+                    if (w > best) best = w;
+                    start = i + 1;
+                }
+            }
+            return best;
+        }
+        {
+            char *tmp = (char *)cb_alloc(len + 1);
+            size_t o = 0, i = 0;
+            float w;
+            if (!tmp) return 0.0f;
+            while (i < len) {
+                if (cb_is_collapsible_ws(raw[i])) {
+                    while (i < len && cb_is_collapsible_ws(raw[i])) i++;
+                    if (o > 0 && i < len) tmp[o++] = ' ';
+                } else {
+                    tmp[o++] = raw[i++];
+                }
+            }
+            w = self->measure_text(st->font, st->font_size, tmp, (int)o);
+            cb_free_mem(tmp);
+            return w;
+        }
+    }
+
+    float inline_max_content(uint32_t box) {
+        CbBox *b = self->box(box);
+        if (!b) return 0.0f;
+        if (b->type == CB_BOX_TEXT) return self->text_measure(box);
+        return self->intrinsic_width(box, CB_LEN_HUGE);
+    }
+
+    void push_text_item(CbItemList *list, uint32_t box, CbBoxStyle *st, uint8_t kind,
+                        const char *s, uint32_t len) {
+        CbInlineItem *it = list->push();
+        float asc, desc, half;
+        if (!it) return;
+        it->kind = kind;
+        it->box = box;
+        it->text = s;
+        it->len = len;
+        it->width = self->measure_text(st->font, st->font_size, s, (int)len);
+        asc = st->fm.ascent;
+        desc = st->fm.descent;
+        half = (st->line_height - (asc + desc)) * 0.5f;
+        it->ascent = asc + half;
+        it->descent = desc + half;
+        if (it->ascent < 0.0f) it->ascent = 0.0f;
+        if (it->descent < 0.0f) it->descent = 0.0f;
+        it->font_ascent = asc;
+        it->font_descent = desc;
+        it->font = st->font;
+        it->size_px = st->font_size;
+        it->no_wrap = (st->white_space == CB_WS_NOWRAP || st->white_space == CB_WS_PRE) ? 1 : 0;
+    }
+
+    void tokenize_text(CbItemList *list, uint32_t box, CbBoxStyle *st, const char *raw) {
+        size_t len;
+        size_t i = 0;
+        if (!raw) return;
+        len = strlen(raw);
+        if (st->white_space == CB_WS_PRE || st->white_space == CB_WS_PRE_WRAP) {
+            size_t start = 0;
+            while (i < len) {
+                if (raw[i] == '\n') {
+                    CbInlineItem *br;
+                    if (i > start)
+                        self->push_text_item(list, box, st, CB_ITEM_PSPACE, raw + start,
+                                             (uint32_t)(i - start));
+                    br = list->push();
+                    if (br) br->kind = CB_ITEM_BREAK;
+                    start = i + 1;
+                }
+                i++;
+            }
+            if (len > start) {
+                self->push_text_item(list, box, st, CB_ITEM_PSPACE, raw + start,
+                                     (uint32_t)(len - start));
+            }
+            return;
+        }
+        /* Collapsible whitespace; PRE_LINE also breaks on newlines. */
+        while (i < len) {
+            if (cb_is_collapsible_ws(raw[i])) {
+                size_t j = i;
+                int has_nl = 0;
+                while (j < len && cb_is_collapsible_ws(raw[j])) {
+                    if (raw[j] == '\n') has_nl = 1;
+                    j++;
+                }
+                if (st->white_space == CB_WS_PRE_LINE && has_nl) {
+                    CbInlineItem *br = list->push();
+                    if (br) br->kind = CB_ITEM_BREAK;
+                    /* whitespace around the newline collapses away */
+                    if (j < len && raw[j] != '\n') {
+                        CbInlineItem *sp = list->push();
+                        if (sp) {
+                            sp->kind = CB_ITEM_SPACE;
+                            sp->box = box;
+                        }
+                    }
+                }
+                {
+                    CbInlineItem *prev = list->count > 0 ? &list->items[list->count - 1] : NULL;
+                    if (!(st->white_space == CB_WS_PRE_LINE && has_nl)) {
+                        if (!prev || prev->kind != CB_ITEM_SPACE) {
+                            CbInlineItem *sp = list->push();
+                            if (sp) {
+                                sp->kind = CB_ITEM_SPACE;
+                                sp->box = box;
+                                {
+                                    CbBoxStyle *tst = self->bstyle(box);
+                                    sp->width = self->measure_text(tst->font, tst->font_size, " ", 1);
+                                    sp->font = tst->font;
+                                    sp->size_px = tst->font_size;
+                                    sp->ascent = tst->fm.ascent;
+                                    sp->descent = tst->fm.descent;
+                                }
+                            }
+                        }
+                    }
+                }
+                i = j;
+            } else {
+                size_t start = i;
+                while (i < len && !cb_is_collapsible_ws(raw[i])) i++;
+                self->push_text_item(list, box, st, CB_ITEM_WORD, raw + start,
+                                     (uint32_t)(i - start));
+            }
+        }
+    }
+
+    void collect_inline(uint32_t container, uint32_t box, CbItemList *list, float avail) {
+        CbBox *b = self->box(box);
+        CbBoxStyle *st = self->bstyle(box);
+        uint32_t c;
+        const CbDom *dom = self->dom;
+        if (!b || !st) return;
+
+        if (b->type == CB_BOX_TEXT || st->disp == CB_DISP_TEXT) {
+            self->tokenize_text(list, box, st, dom->text(b->node));
+            return;
+        }
+        if (st->disp == CB_DISP_INLINE) {
+            const char *tag = dom->tag(b->node);
+            if (strcmp(tag, "br") == 0) {
+                CbInlineItem *br = list->push();
+                if (br) br->kind = CB_ITEM_BREAK;
+                return;
+            }
+            if (st->border[3] + st->padding[3] > 0.0f) {
+                CbInlineItem *pad = list->push();
+                if (pad) {
+                    pad->kind = CB_ITEM_PAD;
+                    pad->width = st->border[3] + st->padding[3];
+                }
+            }
+            c = b->first_child;
+            while (c != CB_INDEX_NONE) {
+                CbBox *cb = self->box(c);
+                self->collect_inline(container, c, list, avail);
+                c = cb ? cb->next_sibling : CB_INDEX_NONE;
+            }
+            if (st->border[1] + st->padding[1] > 0.0f) {
+                CbInlineItem *pad = list->push();
+                if (pad) {
+                    pad->kind = CB_ITEM_PAD;
+                    pad->width = st->border[1] + st->padding[1];
+                }
+            }
+            return;
+        }
+        if (b->flags & CB_BOX_F_OUT_OF_FLOW) {
+            CbBox *cb0 = self->box(container);
+            st->static_x = cb0 ? cb0->content.x : 0.0f;
+            st->static_y = cb0 ? cb0->content.y : 0.0f;
+            self->record_abspos(box);
+            return;
+        }
+        if (st->disp == CB_DISP_INLINE_BLOCK || st->disp == CB_DISP_IMAGE ||
+            st->disp == CB_DISP_FLEX) {
+            CbInlineItem *it;
+            CbBox *cb;
+            /* Lay the atomic box out once so its size is known for line breaking. */
+            self->layout_box_at(box, 0.0f, 0.0f, avail > 0.0f ? avail : 0.0f);
+            cb = self->box(box);
+            it = list->push();
+            if (!it || !cb) return;
+            it->kind = CB_ITEM_ATOMIC;
+            it->box = box;
+            it->margin_l = cb->margin.left;
+            it->margin_t = cb->margin.top;
+            it->border_w = cb->rect.w;
+            it->border_h = cb->rect.h;
+            it->width = cb->margin.left + cb->rect.w + cb->margin.right;
+            it->outer_h = cb->margin.top + cb->rect.h + cb->margin.bottom;
+            it->ascent = it->outer_h;
+            it->descent = 0.0f;
+            return;
+        }
+        /* A block-level child inside an inline context: layout as an inline-block
+         * atomic to keep the tree intact. */
+        {
+            CbInlineItem *it;
+            CbBox *cb;
+            self->layout_box_at(box, 0.0f, 0.0f, avail > 0.0f ? avail : 0.0f);
+            cb = self->box(box);
+            it = list->push();
+            if (!it || !cb) return;
+            it->kind = CB_ITEM_ATOMIC;
+            it->box = box;
+            it->margin_l = cb->margin.left;
+            it->margin_t = cb->margin.top;
+            it->border_w = cb->rect.w;
+            it->border_h = cb->rect.h;
+            it->width = cb->margin.left + cb->rect.w + cb->margin.right;
+            it->outer_h = cb->margin.top + cb->rect.h + cb->margin.bottom;
+            it->ascent = it->outer_h;
+            it->descent = 0.0f;
+        }
+    }
+
+    void textbox_union(uint32_t box, float x, float y, float w, float h) {
+        CbBox *b = self->box(box);
+        float x0, y0, x1, y1;
+        if (!b) return;
+        if (b->rect.x > CB_LEN_HUGE * 0.5f) {
+            b->rect = cb_rect_make(x, y, w, h);
+            return;
+        }
+        x0 = b->rect.x < x ? b->rect.x : x;
+        y0 = b->rect.y < y ? b->rect.y : y;
+        x1 = (b->rect.x + b->rect.w) > (x + w) ? (b->rect.x + b->rect.w) : (x + w);
+        y1 = (b->rect.y + b->rect.h) > (y + h) ? (b->rect.y + b->rect.h) : (y + h);
+        b->rect = cb_rect_make(x0, y0, x1 - x0, y1 - y0);
+    }
+
+    float emit_line(uint32_t anon_box, CbInlineItem *items, uint32_t *line_idx, uint32_t n,
+                    float line_top, float avail) {
+        CbBox *ab = self->box(anon_box);
+        CbBoxStyle *ast = self->bstyle(anon_box);
+        float trail_start = n;
+        float used_w = 0.0f;
+        float line_ascent = 0.0f;
+        float line_descent = 0.0f;
+        float align_off = 0.0f;
+        float baseline_y;
+        float cursor;
+        uint32_t i;
+        if (!ab || !ast || n == 0) return 0.0f;
+
+        /* Drop trailing collapsible spaces from layout. */
+        while (trail_start > 0 &&
+               items[line_idx[(uint32_t)trail_start - 1]].kind == CB_ITEM_SPACE)
+            trail_start--;
+        if (trail_start == 0) return 0.0f;
+
+        for (i = 0; i < (uint32_t)trail_start; i++) {
+            CbInlineItem *it = &items[line_idx[i]];
+            used_w += it->width;
+            if (it->kind == CB_ITEM_ATOMIC) {
+                if (it->outer_h > line_ascent) line_ascent = it->outer_h;
+            } else if (it->kind == CB_ITEM_WORD || it->kind == CB_ITEM_PSPACE) {
+                if (it->ascent > line_ascent) line_ascent = it->ascent;
+                if (it->descent > line_descent) line_descent = it->descent;
+            }
+        }
+        {
+            float leftover = avail - used_w;
+            if (ast->text_align == CB_TA_CENTER) align_off = leftover * 0.5f;
+            else if (ast->text_align == CB_TA_RIGHT) align_off = leftover;
+            if (align_off < 0.0f) align_off = 0.0f;
+        }
+        baseline_y = line_top + line_ascent;
+        cursor = align_off;
+
+        /* 1) Place text items and atomics. */
+        for (i = 0; i < (uint32_t)trail_start; i++) {
+            CbInlineItem *it = &items[line_idx[i]];
+            if (it->kind == CB_ITEM_ATOMIC) {
+                CbBox *cb = self->box(it->box);
+                float target_x = ab->content.x + cursor + it->margin_l;
+                float target_y = line_top + (line_ascent - it->outer_h) + it->margin_t;
+                if (cb) {
+                    float dx = target_x - cb->rect.x;
+                    float dy = target_y - cb->rect.y;
+                    if (dx != 0.0f || dy != 0.0f) self->shift_subtree(it->box, dx, dy);
+                }
+                it->x = ab->content.x + cursor;
+            } else {
+                it->x = ab->content.x + cursor;
+            }
+            cursor += it->width;
+            (void)baseline_y;
+        }
+
+        /* 2) Emit grouped text runs. */
+        {
+            uint32_t i2 = 0;
+            uint32_t tcount = (uint32_t)trail_start;
+            while (i2 < tcount) {
+                CbInlineItem *first = &items[line_idx[i2]];
+                uint32_t j;
+                if (first->kind != CB_ITEM_WORD && first->kind != CB_ITEM_PSPACE) {
+                    i2++;
+                    continue;
+                }
+                j = i2;
+                {
+                    float start_x = first->x;
+                    float end_x = first->x + first->width;
+                    uint32_t box = first->box;
+                    CbTextRun run;
+                    CbBox *tb;
+                    while (j + 1 < tcount) {
+                        CbInlineItem *next = &items[line_idx[j + 1]];
+                        if ((next->kind != CB_ITEM_WORD && next->kind != CB_ITEM_PSPACE &&
+                             next->kind != CB_ITEM_SPACE) ||
+                            next->box != box)
+                            break;
+                        end_x = next->x + next->width;
+                        j++;
+                    }
+                    /* Do not include a trailing collapsible space in the run. */
+                    while (j > i2 && items[line_idx[j]].kind == CB_ITEM_SPACE) {
+                        end_x = items[line_idx[j - 1]].x + items[line_idx[j - 1]].width;
+                        j--;
+                    }
+                    tb = self->box(box);
+                    memset(&run, 0, sizeof(run));
+                    run.box = box;
+                    run.node = tb ? tb->node : CB_NODE_NONE;
+                    run.text = 0;
+                    run.x = start_x;
+                    run.y = baseline_y;
+                    run.width = end_x - start_x;
+                    run.height = first->font_ascent + first->font_descent;
+                    run.baseline = first->font_ascent;
+                    run.font = first->font;
+                    run.size_px = first->size_px;
+                    {
+                        const CbDom *dom = self->dom;
+                        const CbNode *tn = tb ? dom->node_const(tb->node) : NULL;
+                        run.color_prop_node = tn ? tn->parent : (tb ? tb->node : CB_NODE_NONE);
+                    }
+                    self->add_run(&run);
+                    self->textbox_union(box, start_x, baseline_y - first->font_ascent,
+                                        end_x - start_x,
+                                        first->font_ascent + first->font_descent);
+                    i2 = j + 1;
+                }
+            }
+        }
+        return line_ascent + line_descent;
+    }
+
+    void inline_bounds(uint32_t box) {
+        CbBox *b = self->box(box);
+        CbBoxStyle *st = self->bstyle(box);
+        uint32_t c;
+        if (!b || !st) return;
+        if (b->type == CB_BOX_TEXT) {
+            if (b->rect.x > CB_LEN_HUGE * 0.5f) {
+                /* zero-size text box: position at the container content origin */
+                CbBox *pb = self->box(b->parent);
+                b->rect = cb_rect_make(pb ? pb->content.x : 0.0f,
+                                       pb ? pb->content.y : 0.0f, 0.0f, 0.0f);
+            }
+            b->content = b->rect;
+            return;
+        }
+        if (st->disp == CB_DISP_INLINE) {
+            float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+            int have = 0;
+            c = b->first_child;
+            while (c != CB_INDEX_NONE) {
+                CbBox *cb;
+                self->inline_bounds(c);
+                cb = self->box(c);
+                if (cb) {
+                    if (!have) {
+                        x0 = cb->rect.x;
+                        y0 = cb->rect.y;
+                        x1 = cb->rect.x + cb->rect.w;
+                        y1 = cb->rect.y + cb->rect.h;
+                        have = 1;
+                    } else {
+                        if (cb->rect.x < x0) x0 = cb->rect.x;
+                        if (cb->rect.y < y0) y0 = cb->rect.y;
+                        if (cb->rect.x + cb->rect.w > x1) x1 = cb->rect.x + cb->rect.w;
+                        if (cb->rect.y + cb->rect.h > y1) y1 = cb->rect.y + cb->rect.h;
+                    }
+                }
+                c = cb ? cb->next_sibling : CB_INDEX_NONE;
+            }
+            if (!have) {
+                x0 = 0.0f;
+                y0 = 0.0f;
+                x1 = 0.0f;
+                y1 = 0.0f;
+            }
+            b->rect = cb_rect_make(x0, y0, x1 - x0, y1 - y0);
+            b->content = cb_rect_make(
+                x0 + b->border.left + b->padding.left, y0 + b->border.top + b->padding.top,
+                b->rect.w - b->border.left - b->border.right - b->padding.left - b->padding.right,
+                b->rect.h - b->border.top - b->border.bottom - b->padding.top - b->padding.bottom);
+            if (b->content.w < 0.0f) b->content.w = 0.0f;
+            if (b->content.h < 0.0f) b->content.h = 0.0f;
+        }
+    }
+
+    void finalize_inline_boxes(uint32_t box) {
+        CbBox *b = self->box(box);
+        uint32_t c;
+        if (!b) return;
+        c = b->first_child;
+        while (c != CB_INDEX_NONE) {
+            CbBox *cb = self->box(c);
+            self->inline_bounds(c);
+            c = cb ? cb->next_sibling : CB_INDEX_NONE;
+        }
+    }
+
+    void mark_text_pending(uint32_t box) {
+        CbBox *b = self->box(box);
+        uint32_t c;
+        if (!b) return;
+        if (b->type == CB_BOX_TEXT) {
+            b->rect = cb_rect_make(CB_LEN_HUGE, CB_LEN_HUGE, 0.0f, 0.0f);
+            return;
+        }
+        c = b->first_child;
+        while (c != CB_INDEX_NONE) {
+            CbBox *cb = self->box(c);
+            self->mark_text_pending(c);
+            c = cb ? cb->next_sibling : CB_INDEX_NONE;
+        }
+    }
+
+    void inline_context(uint32_t box) {
+        CbBox *b = self->box(box);
+        CbBoxStyle *st = self->bstyle(box);
+        CbItemList list;
+        uint32_t *line_idx;
+        uint32_t line_cap;
+        uint32_t line_n = 0;
+        float line_top;
+        float avail;
+        uint32_t c;
+        uint32_t i;
+        int no_wrap;
+        if (!b || !st) return;
+        list.items = NULL;
+        list.count = 0;
+        list.cap = 0;
+        line_idx = (uint32_t *)cb_alloc(32 * sizeof(uint32_t));
+        if (!line_idx) return;
+        line_cap = 32;
+        avail = b->content.w;
+        self->mark_text_pending(box);
+
+        c = b->first_child;
+        while (c != CB_INDEX_NONE) {
+            CbBox *cb = self->box(c);
+            self->collect_inline(box, c, &list, avail);
+            c = cb ? cb->next_sibling : CB_INDEX_NONE;
+        }
+
+        no_wrap = (st->white_space == CB_WS_NOWRAP || st->white_space == CB_WS_PRE);
+
+        line_top = b->content.y;
+        if (list.count > 0) {
+            for (i = 0; i < list.count; i++) {
+                CbInlineItem *it = &list.items[i];
+                int can_wrap;
+                if (it->kind == CB_ITEM_BREAK) {
+                    if (line_n > 0) {
+                        float lh = self->emit_line(box, list.items, line_idx, line_n, line_top,
+                                                   avail);
+                        line_top += lh;
+                        line_n = 0;
+                    }
+                    continue;
+                }
+                if (it->kind == CB_ITEM_SPACE) {
+                    if (line_n == 0) continue;
+                    if (list.items[line_idx[line_n - 1]].kind == CB_ITEM_SPACE) continue;
+                    if (line_n >= line_cap) {
+                        uint32_t ncap = line_cap ? line_cap * 2 : 32;
+                        uint32_t *nl = (uint32_t *)cb_realloc_mem(
+                            line_idx, (size_t)ncap * sizeof(uint32_t));
+                        if (!nl) break;
+                        line_idx = nl;
+                        line_cap = ncap;
+                    }
+                    line_idx[line_n++] = i;
+                    continue;
+                }
+                can_wrap = !no_wrap && !it->no_wrap;
+                {
+                    float line_w = 0.0f;
+                    uint32_t k;
+                    for (k = 0; k < line_n; k++) line_w += list.items[line_idx[k]].width;
+                    if (can_wrap && line_n > 0 && line_w + it->width > avail + 0.01f) {
+                        /* Drop trailing spaces before breaking. */
+                        while (line_n > 0 &&
+                               list.items[line_idx[line_n - 1]].kind == CB_ITEM_SPACE)
+                            line_n--;
+                        if (line_n > 0) {
+                            float lh = self->emit_line(box, list.items, line_idx, line_n,
+                                                       line_top, avail);
+                            line_top += lh;
+                            line_n = 0;
+                        }
+                        /* Also drop leading collapsible space. */
+                        if (it->kind == CB_ITEM_SPACE) continue;
+                    }
+                }
+                if (line_n >= line_cap) {
+                    uint32_t ncap = line_cap ? line_cap * 2 : 32;
+                    uint32_t *nl = (uint32_t *)cb_realloc_mem(line_idx,
+                                                              (size_t)ncap * sizeof(uint32_t));
+                    if (!nl) break;
+                    line_idx = nl;
+                    line_cap = ncap;
+                }
+                line_idx[line_n++] = i;
+            }
+            if (line_n > 0) {
+                float lh = self->emit_line(box, list.items, line_idx, line_n, line_top, avail);
+                line_top += lh;
+                line_n = 0;
+            }
+        }
+
+        /* Finalize text box rects and content heights. */
+        self->finalize_inline_boxes(box);
+        {
+            float content_h = line_top - b->content.y;
+            if (content_h < 0.0f) content_h = 0.0f;
+            b->content.h = content_h;
+            b->rect.h =
+                content_h + b->border.top + b->border.bottom + b->padding.top + b->padding.bottom;
+        }
+        cb_free_mem(line_idx);
+        list.free_items();
+    }
+
+    void inline_fix_empty_text(uint32_t box) {
+        CbBox *b = self->box(box);
+        uint32_t c;
+        if (!b) return;
+        if (b->type == CB_BOX_TEXT) {
+            if (b->rect.x < 1.0f && b->rect.w == 0.0f && b->rect.h == 0.0f) {
+                b->rect.x = 0.0f;
+                b->rect.y = 0.0f;
+            }
+            return;
+        }
+        c = b->first_child;
+        while (c != CB_INDEX_NONE) {
+            CbBox *cb = self->box(c);
+            self->inline_fix_empty_text(c);
+            c = cb ? cb->next_sibling : CB_INDEX_NONE;
+        }
+    }
+
+    /* ---- flex ---- */
+
+    float flex_main_len(uint32_t box, CbBoxStyle *st, int row, float base) {
+        float hb = st->border[1] + st->border[3] + st->padding[1] + st->padding[3];
+        float vb = st->border[0] + st->border[2] + st->padding[0] + st->padding[2];
+        float spec = CB_LEN_AUTO;
+        if (row) {
+            if (st->width_pct > 0.0f) spec = base * st->width_pct;
+            else if (st->width != CB_LEN_AUTO) spec = st->width;
+            if (spec == CB_LEN_AUTO && st->flex_basis != CB_LEN_AUTO) spec = st->flex_basis;
+            if (spec != CB_LEN_AUTO) return spec - (st->box_sizing == 1 ? hb : 0.0f);
+            return self->intrinsic_width(box, base);
+        }
+        if (st->height != CB_LEN_AUTO && st->height_pct <= 0.0f) {
+            spec = st->height;
+        } else if (st->flex_basis != CB_LEN_AUTO) {
+            spec = st->flex_basis;
+        }
+        if (spec != CB_LEN_AUTO) return spec - (st->box_sizing == 1 ? vb : 0.0f);
+        return -1.0f; /* needs content measurement */
+    }
+
+    uint8_t flex_item_align(CbFlexItem *it, CbBoxStyle *container_st) {
+        CbBoxStyle *is = self->bstyle(it->box);
+        if (is && is->align_self != 255) return is->align_self;
+        return container_st->align_items;
+    }
+
+    void flex_container(uint32_t box) {
+        CbBox *b = self->box(box);
+        CbBoxStyle *st = self->bstyle(box);
+        uint32_t n = 0;
+        uint32_t cap = 0;
+        uint32_t c;
+        uint32_t i;
+        int row;
+        int reverse;
+        int h_def;
+        float cont_w, cont_h;
+        float gap_main;
+        float total_outer;
+        float free_space;
+        float grow_sum = 0.0f, shrink_sum = 0.0f;
+        CbFlexItem *fitems;
+        if (!b || !st) return;
+        cap = b->child_count + 1;
+        fitems = (CbFlexItem *)cb_alloc((size_t)cap * sizeof(CbFlexItem));
+        if (!fitems) return;
+
+        row = (st->flex_direction == CB_FLEX_ROW || st->flex_direction == CB_FLEX_ROW_REVERSE);
+        reverse = (st->flex_direction == CB_FLEX_ROW_REVERSE ||
+                   st->flex_direction == CB_FLEX_COLUMN_REVERSE);
+        cont_w = b->content.w;
+        cont_h = b->content.h;
+        h_def = ((st->height != CB_LEN_AUTO && st->height_pct <= 0.0f) || cont_h > 0.0f) ? 1 : 0;
+        gap_main = row ? st->column_gap : st->row_gap;
+
+        c = b->first_child;
+        while (c != CB_INDEX_NONE) {
+            CbBox *cb = self->box(c);
+            CbBoxStyle *cs = self->bstyle(c);
+            uint32_t next_c;
+            if (!cb || !cs) break;
+            next_c = cb->next_sibling;
+            if (cb->flags & CB_BOX_F_OUT_OF_FLOW) {
+                cs->static_x = b->content.x;
+                cs->static_y = b->content.y;
+                self->record_abspos(c);
+            } else {
+                if (n >= cap) {
+                    c = next_c;
+                    continue;
+                }
+                memset(&fitems[n], 0, sizeof(CbFlexItem));
+                fitems[n].box = c;
+                cb_flex_resolve_margins(cs, &fitems[n]);
+                fitems[n].pad_l = cs->border[3] + cs->padding[3];
+                fitems[n].pad_r = cs->border[1] + cs->padding[1];
+                fitems[n].pad_t = cs->border[0] + cs->padding[0];
+                fitems[n].pad_b = cs->border[2] + cs->padding[2];
+                fitems[n].pad_main = row ? fitems[n].pad_l + fitems[n].pad_r
+                                         : fitems[n].pad_t + fitems[n].pad_b;
+                fitems[n].pad_cross = row ? fitems[n].pad_t + fitems[n].pad_b
+                                          : fitems[n].pad_l + fitems[n].pad_r;
+                fitems[n].align = self->flex_item_align(&fitems[n], st);
+                n++;
+            }
+            c = next_c;
+        }
+
+        if (row) {
+            /* 1) base main sizes (content width). */
+            for (i = 0; i < n; i++) {
+                CbBoxStyle *cs = self->bstyle(fitems[i].box);
+                float base = self->flex_main_len(fitems[i].box, cs, 1, cont_w);
+                float hb = fitems[i].pad_main;
+                if (base < 0.0f) base = 0.0f;
+                (void)hb;
+                fitems[i].base_main = base;
+                fitems[i].main_size = base;
+                fitems[i].outer_main = base + hb + fitems[i].m1 + fitems[i].m3;
+                grow_sum += cs->flex_grow;
+                shrink_sum += cs->flex_shrink * base;
+            }
+            total_outer = 0.0f;
+            for (i = 0; i < n; i++) total_outer += fitems[i].outer_main;
+            if (n > 1) total_outer += gap_main * (float)(n - 1);
+            free_space = cont_w - total_outer;
+            if (free_space > 0.0f && grow_sum > 0.0f) {
+                for (i = 0; i < n; i++) {
+                    CbBoxStyle *cs = self->bstyle(fitems[i].box);
+                    fitems[i].main_size += free_space * (cs->flex_grow / grow_sum);
+                }
+            } else if (free_space < 0.0f && shrink_sum > 0.0f) {
+                for (i = 0; i < n; i++) {
+                    CbBoxStyle *cs = self->bstyle(fitems[i].box);
+                    float scaled = cs->flex_shrink * fitems[i].base_main;
+                    fitems[i].main_size += free_space * (scaled / shrink_sum);
+                    if (fitems[i].main_size < 0.0f) fitems[i].main_size = 0.0f;
+                }
+            }
+            for (i = 0; i < n; i++) {
+                fitems[i].outer_main =
+                    fitems[i].main_size + fitems[i].pad_main + fitems[i].m1 + fitems[i].m3;
+            }
+            total_outer = 0.0f;
+            for (i = 0; i < n; i++) total_outer += fitems[i].outer_main;
+            if (n > 1) total_outer += gap_main * (float)(n - 1);
+            free_space = cont_w - total_outer;
+            {
+                float off = 0.0f, extra_gap = 0.0f;
+                float cursor;
+                float max_cross = 0.0f;
+                cb_flex_justify(st, n, free_space, &off, &extra_gap);
+                cursor = off;
+                for (i = 0; i < n; i++) {
+                    CbBoxStyle *cs = self->bstyle(fitems[i].box);
+                    CbBox *cb = self->box(fitems[i].box);
+                    float content_cross = 0.0f;
+                    int has_cross = 0;
+                    float border_x, border_y, outer_cross, dy;
+                    if (h_def && fitems[i].align == CB_ALIGN_STRETCH) {
+                        content_cross = cont_h - fitems[i].pad_cross - fitems[i].m0 - fitems[i].m2;
+                        if (content_cross < 0.0f) content_cross = 0.0f;
+                        has_cross = 1;
+                    } else if (cs->height_pct > 0.0f && h_def) {
+                        content_cross = cont_h * cs->height_pct -
+                                        (cs->box_sizing == 1 ? fitems[i].pad_cross : 0.0f);
+                        if (content_cross < 0.0f) content_cross = 0.0f;
+                        has_cross = 1;
+                    } else if (cs->height != CB_LEN_AUTO && cs->height_pct <= 0.0f) {
+                        content_cross = cs->height - (cs->box_sizing == 1 ? fitems[i].pad_cross : 0.0f);
+                        if (content_cross < 0.0f) content_cross = 0.0f;
+                        has_cross = 1;
+                    }
+                    if (reverse) {
+                        border_x = b->content.x + cont_w - (cursor + fitems[i].outer_main) +
+                                   fitems[i].m3;
+                    } else {
+                        border_x = b->content.x + cursor + fitems[i].m3;
+                    }
+                    border_y = b->content.y + fitems[i].m0;
+                    self->layout_forced(fitems[i].box, border_x, border_y, fitems[i].main_size,
+                                        has_cross, content_cross);
+                    cb = self->box(fitems[i].box);
+                    if (!cb) {
+                        cursor += fitems[i].outer_main + gap_main + extra_gap;
+                        continue;
+                    }
+                    outer_cross = fitems[i].m0 + cb->rect.h + fitems[i].m2;
+                    dy = 0.0f;
+                    if (!has_cross && h_def) {
+                        if (fitems[i].align == CB_ALIGN_END) {
+                            dy = (cont_h - outer_cross) - fitems[i].m0;
+                        } else if (fitems[i].align == CB_ALIGN_CENTER) {
+                            dy = (cont_h - outer_cross) * 0.5f;
+                        }
+                    } else if (!h_def && fitems[i].align == CB_ALIGN_CENTER) {
+                        /* cross container size not known yet; align to start */
+                        dy = 0.0f;
+                    }
+                    if (dy != 0.0f) self->shift_subtree(fitems[i].box, 0.0f, dy);
+                    if (outer_cross > max_cross) max_cross = outer_cross;
+                    cursor += fitems[i].outer_main + gap_main + extra_gap;
+                }
+                if (!h_def) {
+                    b->content.h = max_cross;
+                    b->rect.h = max_cross + b->border.top + b->border.bottom + b->padding.top +
+                                b->padding.bottom;
+                }
+            }
+        } else {
+            /* Column direction. */
+            for (i = 0; i < n; i++) {
+                CbBoxStyle *cs = self->bstyle(fitems[i].box);
+                float cross_spec = CB_LEN_AUTO;
+                float content_w;
+                float main_len;
+                if (fitems[i].align == CB_ALIGN_STRETCH && cs->width == CB_LEN_AUTO &&
+                    cs->width_pct <= 0.0f) {
+                    content_w = cont_w - fitems[i].pad_l - fitems[i].pad_r - fitems[i].m1 -
+                                fitems[i].m3;
+                    if (content_w < 0.0f) content_w = 0.0f;
+                } else if (cs->width_pct > 0.0f) {
+                    content_w = cont_w * cs->width_pct -
+                                (cs->box_sizing == 1 ? fitems[i].pad_l + fitems[i].pad_r : 0.0f);
+                } else if (cs->width != CB_LEN_AUTO) {
+                    cross_spec = cs->width;
+                    content_w = cross_spec -
+                                (cs->box_sizing == 1 ? fitems[i].pad_l + fitems[i].pad_r : 0.0f);
+                } else {
+                    content_w = self->intrinsic_width(fitems[i].box, cont_w);
+                    {
+                        float lim = cont_w - fitems[i].pad_l - fitems[i].pad_r - fitems[i].m1 -
+                                    fitems[i].m3;
+                        if (lim < 0.0f) lim = 0.0f;
+                        if (content_w > lim) content_w = lim;
+                    }
+                }
+                if (content_w < 0.0f) content_w = 0.0f;
+                fitems[i].content_cross = content_w;
+                fitems[i].outer_cross = content_w + fitems[i].pad_l + fitems[i].pad_r +
+                                        fitems[i].m1 + fitems[i].m3;
+                main_len = self->flex_main_len(fitems[i].box, cs, 0, cont_w);
+                if (main_len < 0.0f) {
+                    float cbx = b->content.x + fitems[i].m3;
+                    int saved_measure = self->in_measure;
+                    self->in_measure = 1;
+                    self->layout_forced(fitems[i].box, cbx, b->content.y, content_w, 0, 0.0f);
+                    self->in_measure = saved_measure;
+                    {
+                        CbBox *cb = self->box(fitems[i].box);
+                        main_len = cb ? (cb->rect.h - fitems[i].pad_t - fitems[i].pad_b) : 0.0f;
+                    }
+                    if (main_len < 0.0f) main_len = 0.0f;
+                }
+                fitems[i].base_main = main_len;
+                fitems[i].main_size = main_len;
+                fitems[i].outer_main =
+                    main_len + fitems[i].pad_main + fitems[i].m0 + fitems[i].m2;
+                grow_sum += cs->flex_grow;
+                shrink_sum += cs->flex_shrink * main_len;
+            }
+            total_outer = 0.0f;
+            for (i = 0; i < n; i++) total_outer += fitems[i].outer_main;
+            if (n > 1) total_outer += gap_main * (float)(n - 1);
+            free_space = (h_def ? cont_h : total_outer) - total_outer;
+            if (free_space > 0.0f && grow_sum > 0.0f) {
+                for (i = 0; i < n; i++) {
+                    CbBoxStyle *cs = self->bstyle(fitems[i].box);
+                    fitems[i].main_size += free_space * (cs->flex_grow / grow_sum);
+                }
+            } else if (free_space < 0.0f && shrink_sum > 0.0f) {
+                for (i = 0; i < n; i++) {
+                    CbBoxStyle *cs = self->bstyle(fitems[i].box);
+                    float scaled = cs->flex_shrink * fitems[i].base_main;
+                    fitems[i].main_size += free_space * (scaled / shrink_sum);
+                    if (fitems[i].main_size < 0.0f) fitems[i].main_size = 0.0f;
+                }
+            }
+            for (i = 0; i < n; i++) {
+                fitems[i].outer_main =
+                    fitems[i].main_size + fitems[i].pad_main + fitems[i].m0 + fitems[i].m2;
+            }
+            total_outer = 0.0f;
+            for (i = 0; i < n; i++) total_outer += fitems[i].outer_main;
+            if (n > 1) total_outer += gap_main * (float)(n - 1);
+            free_space = (h_def ? cont_h : total_outer) - total_outer;
+            {
+                float off = 0.0f, extra_gap = 0.0f;
+                float cursor;
+                float max_cross = 0.0f;
+                cb_flex_justify(st, n, free_space, &off, &extra_gap);
+                cursor = off;
+                for (i = 0; i < n; i++) {
+                    float border_x, border_y;
+                    if (reverse) {
+                        border_y = b->content.y + (h_def ? cont_h : total_outer) -
+                                   (cursor + fitems[i].outer_main) + fitems[i].m0;
+                    } else {
+                        border_y = b->content.y + cursor + fitems[i].m0;
+                    }
+                    if (fitems[i].align == CB_ALIGN_END) {
+                        border_x = b->content.x + cont_w - fitems[i].m1 -
+                                   (fitems[i].content_cross + fitems[i].pad_l + fitems[i].pad_r);
+                    } else if (fitems[i].align == CB_ALIGN_CENTER) {
+                        border_x = b->content.x + (cont_w - fitems[i].outer_cross) * 0.5f +
+                                   fitems[i].m3;
+                    } else {
+                        border_x = b->content.x + fitems[i].m3;
+                    }
+                    self->layout_forced(fitems[i].box, border_x, border_y,
+                                        fitems[i].content_cross, 1, fitems[i].main_size);
+                    if (fitems[i].outer_cross > max_cross) max_cross = fitems[i].outer_cross;
+                    cursor += fitems[i].outer_main + gap_main + extra_gap;
+                }
+                if (!h_def) {
+                    b->content.h = total_outer;
+                    b->rect.h = total_outer + b->border.top + b->border.bottom + b->padding.top +
+                                b->padding.bottom;
+                }
+            }
+        }
+
+        cb_free_mem(fitems);
+    }
+
+    /* ---- positioned boxes ---- */
+
+    void pos_containing_block(uint32_t box, CbRect *out) {
+        CbBoxStyle *st = self->bstyle(box);
+        CbBox *b = self->box(box);
+        uint32_t p;
+        if (!st || !b) {
+            *out = cb_rect_make(0.0f, 0.0f, self->viewport.width, self->viewport.height);
+            return;
+        }
+        if (st->position == CB_POS_FIXED) {
+            *out = cb_rect_make(0.0f, 0.0f, self->viewport.width, self->viewport.height);
+            return;
+        }
+        p = b->parent;
+        while (p != CB_INDEX_NONE) {
+            CbBox *pb = self->box(p);
+            CbBoxStyle *ps = self->bstyle(p);
+            if (!pb || !ps) break;
+            if (ps->position != CB_POS_STATIC) {
+                *out = cb_rect_make(pb->rect.x + pb->border.left,
+                                    pb->rect.y + pb->border.top,
+                                    pb->rect.w - pb->border.left - pb->border.right,
+                                    pb->rect.h - pb->border.top - pb->border.bottom);
+                return;
+            }
+            p = pb->parent;
+        }
+        *out = cb_rect_make(0.0f, 0.0f, self->viewport.width, self->viewport.height);
+    }
+
+    float pos_inset(uint32_t node, float px, float pct_factor, float base) {
+        (void)self;
+        (void)node;
+        if (pct_factor > 0.0f) return base * pct_factor;
+        return px;
+    }
+
+    void apply_relative(uint32_t box) {
+        CbBox *b = self->box(box);
+        CbBoxStyle *st = self->bstyle(box);
+        CbRect cb;
+        float dx = 0.0f, dy = 0.0f;
+        if (!b || !st) return;
+        if (self->in_measure) return;
+        self->pos_containing_block(box, &cb);
+        if (st->left_pct > 0.0f) dx = cb.w * st->left_pct;
+        else if (st->left != CB_LEN_AUTO) dx = st->left;
+        else if (st->right_pct > 0.0f) dx = -cb.w * st->right_pct;
+        else if (st->right != CB_LEN_AUTO) dx = -st->right;
+        if (st->top_pct > 0.0f) dy = cb.h * st->top_pct;
+        else if (st->top != CB_LEN_AUTO) dy = st->top;
+        else if (st->bottom_pct > 0.0f) dy = -cb.h * st->bottom_pct;
+        else if (st->bottom != CB_LEN_AUTO) dy = -st->bottom;
+        if (dx != 0.0f || dy != 0.0f) self->shift_subtree(box, dx, dy);
+    }
+
+    void pos_mark_laid(uint32_t box) {
+        if (box >= self->laid_out_capacity) {
+            uint32_t ncap = self->laid_out_capacity ? self->laid_out_capacity * 2 : 32;
+            uint8_t *nl;
+            while (ncap <= box) ncap *= 2;
+            nl = (uint8_t *)cb_realloc_mem(self->laid_out, (size_t)ncap * sizeof(uint8_t));
+            if (!nl) return;
+            memset(nl + self->laid_out_capacity, 0,
+                   (size_t)(ncap - self->laid_out_capacity));
+            self->laid_out = nl;
+            self->laid_out_capacity = ncap;
+        }
+        self->laid_out[box] = 1;
+    }
+
+    int pos_is_laid(uint32_t box) {
+        if (box >= self->laid_out_capacity) return 0;
+        return self->laid_out[box] != 0;
+    }
+
+    void abspos_box(uint32_t box) {
+        CbBox *b = self->box(box);
+        CbBoxStyle *st = self->bstyle(box);
+        CbRect cb;
+        float left, right, top, bottom;
+        int has_left, has_right, has_top, has_bottom;
+        float ml, mr, mt, mb, hb, vb;
+        float content_w = 0.0f, content_h = 0.0f;
+        int has_h = 0;
+        float total_w;
+        float border_x, border_y;
+        if (!b || !st) return;
+        self->pos_containing_block(box, &cb);
+        has_left = (st->left_pct > 0.0f || st->left != CB_LEN_AUTO);
+        has_right = (st->right_pct > 0.0f || st->right != CB_LEN_AUTO);
+        has_top = (st->top_pct > 0.0f || st->top != CB_LEN_AUTO);
+        has_bottom = (st->bottom_pct > 0.0f || st->bottom != CB_LEN_AUTO);
+        left = self->pos_inset(b->node, st->left, st->left_pct, cb.w);
+        right = self->pos_inset(b->node, st->right, st->right_pct, cb.w);
+        top = self->pos_inset(b->node, st->top, st->top_pct, cb.h);
+        bottom = self->pos_inset(b->node, st->bottom, st->bottom_pct, cb.h);
+        ml = st->margin_auto[3] ? 0.0f : st->margin[3];
+        mr = st->margin_auto[1] ? 0.0f : st->margin[1];
+        mt = st->margin_auto[0] ? 0.0f : st->margin[0];
+        mb = st->margin_auto[2] ? 0.0f : st->margin[2];
+        hb = st->border[1] + st->border[3] + st->padding[1] + st->padding[3];
+        vb = st->border[0] + st->border[2] + st->padding[0] + st->padding[2];
+
+        if (st->disp == CB_DISP_IMAGE) {
+            self->resolve_replaced(box, cb.w, &content_w, &content_h);
+            has_h = 1;
+        } else {
+            if (st->width_pct > 0.0f) {
+                content_w = cb.w * st->width_pct;
+                if (st->box_sizing == 1) content_w -= hb;
+            } else if (st->width != CB_LEN_AUTO) {
+                content_w = st->width;
+                if (st->box_sizing == 1) content_w -= hb;
+            } else if (has_left && has_right) {
+                content_w = cb.w - left - right - ml - mr - hb;
+            } else {
+                float avail = cb.w - ml - mr - hb;
+                float intr;
+                if (has_left) avail -= left;
+                if (has_right) avail -= right;
+                if (avail < 0.0f) avail = 0.0f;
+                intr = self->intrinsic_width(box, avail);
+                content_w = intr > avail ? avail : intr;
+            }
+            {
+                float min_w = st->min_w, max_w = st->max_w;
+                if (st->box_sizing == 1) {
+                    min_w -= hb;
+                    if (max_w < CB_LEN_HUGE * 0.5f) max_w -= hb;
+                }
+                if (min_w < 0.0f) min_w = 0.0f;
+                if (max_w < 0.0f) max_w = 0.0f;
+                if (content_w < min_w) content_w = min_w;
+                if (content_w > max_w) content_w = max_w;
+            }
+            if (content_w < 0.0f) content_w = 0.0f;
+            if (st->height_pct > 0.0f && cb.h > 0.0f) {
+                content_h = cb.h * st->height_pct;
+                if (st->box_sizing == 1) content_h -= vb;
+                has_h = 1;
+            } else if (st->height != CB_LEN_AUTO && st->height_pct <= 0.0f) {
+                content_h = st->height;
+                if (st->box_sizing == 1) content_h -= vb;
+                has_h = 1;
+            } else if (has_top && has_bottom) {
+                content_h = cb.h - top - bottom - mt - mb - vb;
+                has_h = 1;
+            }
+            if (content_h < 0.0f) content_h = 0.0f;
+        }
+
+        total_w = content_w + hb;
+        if (has_left) {
+            border_x = cb.x + left + ml;
+        } else if (has_right) {
+            border_x = cb.x + cb.w - right - mr - total_w;
+        } else {
+            border_x = st->static_x + ml;
+        }
+        if (has_top) {
+            border_y = cb.y + top + mt;
+        } else if (has_bottom) {
+            if (has_h) {
+                border_y = cb.y + cb.h - bottom - mb - (content_h + vb);
+            } else {
+                border_y = st->static_y + mt;
+            }
+        } else {
+            border_y = st->static_y + mt;
+        }
+
+        self->set_skeleton(box, border_x, border_y, content_w, has_h ? content_h : 0.0f);
+        b = self->box(box);
+        if (b) {
+            b->margin.left = ml;
+            b->margin.right = mr;
+            b->margin.top = mt;
+            b->margin.bottom = mb;
+        }
+        self->layout_contents(box, has_h, content_h);
+        self->pos_mark_laid(box);
+    }
+
+    void abspos_pass() {
+        uint32_t i = 0;
+        if (!self) return;
+        while (i < self->abspos_count) {
+            uint32_t box = self->abspos[i];
+            i++;
+            if (self->pos_is_laid(box)) continue;
+            self->abspos_box(box);
+        }
+    }
+};
 
 #endif /* CB_LAYOUT_INTERNAL_HP */
