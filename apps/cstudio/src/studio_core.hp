@@ -8,9 +8,552 @@
 #include <dirent.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <fcntl.h>
 #include <time.h>
 #include "cplus/cplus.h"
-#include "studio.h"
+#include "studio.hp"
+
+static int studio_char_lower(int c);
+static int studio_file_exists(const char *path);
+static int studio_dir_exists(const char *path);
+
+CPLUS_NULLABLE char *studio_slurp(const char *path, int *out_len);
+static int studio_write_file(const char *path, const char *data, int len);
+const char *studio_basename(const char *path);
+
+class StudioDoc {
+public:
+    char *data;
+    int len;
+    int cap;
+    int cursor;
+    int dirty;
+    int view_top;
+    int undo_n;
+    int redo_n;
+    char *undo[CSA_UNDO_DEPTH];
+    int undo_len[CSA_UNDO_DEPTH];
+    char *redo[CSA_UNDO_DEPTH];
+    int redo_len[CSA_UNDO_DEPTH];
+    char path[CSA_MAX_PATH];
+    char name[160];
+
+    StudioDoc() {
+        this->data = (char *)0;
+        this->len = 0;
+        this->cap = 0;
+        this->cursor = 0;
+        this->dirty = 0;
+        this->view_top = 0;
+        this->undo_n = 0;
+        this->redo_n = 0;
+        this->path[0] = 0;
+        this->name[0] = 0;
+    }
+
+    void init() {
+        this->data = (char *)malloc(1024);
+        this->cap = 1024;
+        this->len = 0;
+        this->cursor = 0;
+        this->dirty = 0;
+        this->view_top = 0;
+        this->undo_n = 0;
+        this->redo_n = 0;
+        this->path[0] = 0;
+        this->name[0] = 0;
+        if (this->data != NULL) this->data[0] = '\0';
+    }
+
+    void snapshot() {
+    if (this->undo_n == CSA_UNDO_DEPTH) {
+        free(this->undo[0]);
+        for (int i = 1; i < CSA_UNDO_DEPTH; i++) {
+            this->undo[i - 1] = this->undo[i];
+            this->undo_len[i - 1] = this->undo_len[i];
+        }
+        this->undo_n--;
+    }
+    CPLUS_NULLABLE char *copy = (CPLUS_NULLABLE char *)malloc((size_t)this->len + 1);
+    if (copy == NULL) return;
+    if (this->len > 0) memcpy(copy, this->data, (size_t)this->len);
+    copy[this->len] = '\0';
+    this->undo[this->undo_n] = copy;
+    this->undo_len[this->undo_n] = this->len;
+    this->undo_n++;
+    for (int i = 0; i < this->redo_n; i++) free(this->redo[i]);
+    this->redo_n = 0;
+}
+
+    void dispose() {
+    for (int i = 0; i < this->undo_n; i++) free(this->undo[i]);
+    for (int i = 0; i < this->redo_n; i++) free(this->redo[i]);
+    free(this->data);
+}
+
+    int reserve(int need) {
+    if (need + 1 <= this->cap) return 1;
+    int cap = this->cap;
+    while (cap < need + 1) cap *= 2;
+    CPLUS_NULLABLE char *nb = (CPLUS_NULLABLE char *)realloc(this->data, (size_t)cap);
+    if (nb == NULL) return 0;
+    this->data = nb;
+    this->cap = cap;
+    return 1;
+}
+
+    int set_text(const char *text, int len) {
+    if (len < 0) len = text != NULL ? (int)strlen(text) : 0;
+    if (!this->reserve(len)) return 0;
+    if (text != NULL && len > 0) memcpy(this->data, text, (size_t)len);
+    this->data[len] = '\0';
+    this->len = len;
+    this->cursor = 0;
+    this->view_top = 0;
+    return 1;
+}
+
+    int load(const char *path) {
+    if (path == NULL) return 0;
+    int len = 0;
+    CPLUS_NULLABLE char *buf = studio_slurp(path, &len);
+    if (buf == NULL) return 0;
+    if (!this->set_text(buf, len)) {
+        free(buf);
+        return 0;
+    }
+    free(buf);
+    snprintf(this->path, sizeof this->path, "%s", path);
+    snprintf(this->name, sizeof this->name, "%s", studio_basename(path));
+    this->dirty = 0;
+    for (int i = 0; i < this->undo_n; i++) free(this->undo[i]);
+    for (int i = 0; i < this->redo_n; i++) free(this->redo[i]);
+    this->undo_n = 0;
+    this->redo_n = 0;
+    return 1;
+}
+
+    int save_as(const char *path) {
+    if (path == NULL) return 0;
+    if (!studio_write_file(path, this->data, this->len)) return 0;
+    snprintf(this->path, sizeof this->path, "%s", path);
+    snprintf(this->name, sizeof this->name, "%s", studio_basename(path));
+    this->dirty = 0;
+    return 1;
+}
+
+    int save() {
+    if (this->path[0] == '\0') return 0;
+    return this->save_as(this->path);
+}
+
+    int insert_text(const char *text, int len) {
+    if (text == NULL || len <= 0) return 0;
+    if (this->cursor < 0) this->cursor = 0;
+    if (this->cursor > this->len) this->cursor = this->len;
+    this->snapshot();
+    if (!this->reserve(this->len + len)) return 0;
+    memmove(this->data + this->cursor + len, this->data + this->cursor, (size_t)(this->len - this->cursor + 1));
+    memcpy(this->data + this->cursor, text, (size_t)len);
+    this->cursor += len;
+    this->len += len;
+    this->dirty = 1;
+    return 1;
+}
+
+    int delete_range(int at, int count) {
+    if (count <= 0) return 0;
+    if (at < 0) at = 0;
+    if (at >= this->len) return 0;
+    if (at + count > this->len) count = this->len - at;
+    this->snapshot();
+    memmove(this->data + at, this->data + at + count, (size_t)(this->len - at - count + 1));
+    this->len -= count;
+    if (this->cursor > at) {
+        this->cursor -= count;
+        if (this->cursor < at) this->cursor = at;
+    }
+    this->dirty = 1;
+    return 1;
+}
+
+    int backspace() {
+    if (this->cursor <= 0) return 0;
+    int at = this->cursor - 1;
+    if (!this->delete_range(at, 1)) return 0;
+    this->cursor = at;
+    return 1;
+}
+
+    int delete_fwd() {
+    if (this->cursor >= this->len) return 0;
+    return this->delete_range(this->cursor, 1);
+}
+
+    int undo() {
+    if (this->undo_n <= 0) return 0;
+    CPLUS_NULLABLE char *cur = (CPLUS_NULLABLE char *)malloc((size_t)this->len + 1);
+    if (cur == NULL) return 0;
+    if (this->len > 0) memcpy(cur, this->data, (size_t)this->len);
+    cur[this->len] = '\0';
+    if (this->redo_n < CSA_UNDO_DEPTH) {
+        this->redo[this->redo_n] = cur;
+        this->redo_len[this->redo_n] = this->len;
+        this->redo_n++;
+    } else {
+        free(cur);
+    }
+    this->undo_n--;
+    if (!this->reserve(this->undo_len[this->undo_n])) return 0;
+    memcpy(this->data, this->undo[this->undo_n], (size_t)this->undo_len[this->undo_n]);
+    this->len = this->undo_len[this->undo_n];
+    this->data[this->len] = '\0';
+    free(this->undo[this->undo_n]);
+    if (this->cursor > this->len) this->cursor = this->len;
+    this->dirty = 1;
+    return 1;
+}
+
+    int redo() {
+    if (this->redo_n <= 0) return 0;
+    CPLUS_NULLABLE char *cur = (CPLUS_NULLABLE char *)malloc((size_t)this->len + 1);
+    if (cur == NULL) return 0;
+    if (this->len > 0) memcpy(cur, this->data, (size_t)this->len);
+    cur[this->len] = '\0';
+    if (this->undo_n < CSA_UNDO_DEPTH) {
+        this->undo[this->undo_n] = cur;
+        this->undo_len[this->undo_n] = this->len;
+        this->undo_n++;
+    } else {
+        free(cur);
+    }
+    this->redo_n--;
+    if (!this->reserve(this->redo_len[this->redo_n])) return 0;
+    memcpy(this->data, this->redo[this->redo_n], (size_t)this->redo_len[this->redo_n]);
+    this->len = this->redo_len[this->redo_n];
+    this->data[this->len] = '\0';
+    free(this->redo[this->redo_n]);
+    if (this->cursor > this->len) this->cursor = this->len;
+    this->dirty = 1;
+    return 1;
+}
+
+    void cursor_line_col(int offset, int *line, int *col) {
+    if (line != NULL) *line = 0;
+    if (col != NULL) *col = 0;
+    if (offset > this->len) offset = this->len;
+    if (offset < 0) offset = 0;
+    int ln = 0;
+    int last_nl = -1;
+    for (int i = 0; i < offset; i++) {
+        if (this->data[i] == '\n') {
+            ln++;
+            last_nl = i;
+        }
+    }
+    if (line != NULL) *line = ln;
+    if (col != NULL) *col = offset - last_nl - 1;
+}
+
+    int offset_of(int line, int col) {
+    if (line < 0) line = 0;
+    int ln = 0;
+    int i = 0;
+    while (i < this->len && ln < line) {
+        if (this->data[i] == '\n') ln++;
+        i++;
+    }
+    int start = i;
+    while (i < this->len && this->data[i] != '\n') i++;
+    int end = i;
+    if (col < 0) col = 0;
+    if (start + col > end) return end;
+    return start + col;
+}
+
+    int line_count() {
+    int lines = 1;
+    for (int i = 0; i < this->len; i++) {
+        if (this->data[i] == '\n') lines++;
+    }
+    return lines;
+}
+
+    void line_bounds(int line, int *start, int *end) {
+    if (start != NULL) *start = 0;
+    if (end != NULL) *end = 0;
+    if (line < 0) line = 0;
+    int ln = 0;
+    int i = 0;
+    while (i < this->len && ln < line) {
+        if (this->data[i] == '\n') ln++;
+        i++;
+    }
+    int s = i;
+    while (i < this->len && this->data[i] != '\n') i++;
+    if (start != NULL) *start = s;
+    if (end != NULL) *end = i;
+}
+
+    int line_len(int line) {
+    int s = 0;
+    int e = 0;
+    this->line_bounds(line, &s, &e);
+    return e - s;
+}
+
+    void move_vertical(int dir) {
+    int line = 0;
+    int col = 0;
+    this->cursor_line_col(this->cursor, &line, &col);
+    int target = line + dir;
+    if (target < 0) target = 0;
+    if (target >= this->line_count()) target = this->line_count() - 1;
+    this->cursor = this->offset_of(target, col);
+}
+
+    void move_home() {
+    int line = 0;
+    int col = 0;
+    this->cursor_line_col(this->cursor, &line, &col);
+    this->cursor = this->offset_of(line, 0);
+}
+
+    void move_end() {
+    int line = 0;
+    int col = 0;
+    this->cursor_line_col(this->cursor, &line, &col);
+    this->cursor = this->offset_of(line, 65535);
+}
+
+    int find(const char *needle, int from, int *out_pos, int wrap) {
+    if (out_pos != NULL) *out_pos = 0;
+    if (needle == NULL) return 0;
+    int nl = (int)strlen(needle);
+    if (nl <= 0 || nl > this->len) return 0;
+    if (from < 0) from = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        int start = pass == 0 ? from : 0;
+        int stop = pass == 0 ? this->len - nl : from;
+        if (stop > this->len - nl) stop = this->len - nl;
+        for (int i = start; i <= stop; i++) {
+            int k = 0;
+            while (k < nl && studio_char_lower((unsigned char)this->data[i + k]) == studio_char_lower((unsigned char)needle[k])) k++;
+            if (k == nl) {
+                if (out_pos != NULL) *out_pos = i;
+                return 1;
+            }
+        }
+        if (!wrap) break;
+    }
+    return 0;
+}
+
+    int replace_one(const char *needle, const char *repl, int from, int *out_pos) {
+    if (needle == NULL || repl == NULL) return 0;
+    int at = 0;
+    if (!this->find(needle, from, &at, 1)) return 0;
+    int nl = (int)strlen(needle);
+    int rl = (int)strlen(repl);
+    this->snapshot();
+    if (rl > nl) {
+        if (!this->reserve(this->len + (rl - nl))) return 0;
+    }
+    memmove(this->data + at + rl, this->data + at + nl, (size_t)(this->len - at - nl + 1));
+    if (rl > 0) memcpy(this->data + at, repl, (size_t)rl);
+    this->len += rl - nl;
+    this->cursor = at + rl;
+    this->dirty = 1;
+    if (out_pos != NULL) *out_pos = at;
+    return 1;
+}
+
+    int replace_all(const char *needle, const char *repl) {
+    if (needle == NULL || repl == NULL) return 0;
+    if (needle[0] == '\0') return 0;
+    int count = 0;
+    int at = 0;
+    if (!this->find(needle, 0, &at, 0)) return 0;
+    /* one snapshot for the whole batch */
+    this->snapshot();
+    while (this->find(needle, at, &at, 0)) {
+        int nl = (int)strlen(needle);
+        int rl = (int)strlen(repl);
+        if (rl > nl) {
+            if (!this->reserve(this->len + (rl - nl))) break;
+        }
+        memmove(this->data + at + rl, this->data + at + nl, (size_t)(this->len - at - nl + 1));
+        if (rl > 0) memcpy(this->data + at, repl, (size_t)rl);
+        this->len += rl - nl;
+        at += rl;
+        count++;
+    }
+    if (count > 0) this->dirty = 1;
+    return count;
+}
+};
+
+class StudioDiag {
+public:
+    char file[CSA_MAX_PATH];
+    int line;
+    int col;
+    int severity;
+    char message[512];
+
+    StudioDiag() {
+        this->reset();
+    }
+
+    void reset() {
+        this->file[0] = 0;
+        this->line = 0;
+        this->col = 0;
+        this->severity = 0;
+        this->message[0] = 0;
+    }
+
+    void show(int json) {
+    const char *sev = this->severity == 1 ? "error" : (this->severity == 2 ? "warning" : "note");
+    if (json) {
+        char ef[CSA_MAX_PATH * 2];
+        char em[1024];
+        studio_json_escape(this->file, ef, (int)sizeof ef);
+        studio_json_escape(this->message, em, (int)sizeof em);
+        printf("{\"file\":\"%s\",\"line\":%d,\"col\":%d,\"severity\":\"%s\",\"message\":\"%s\"}\n",
+               ef, this->line, this->col, sev, em);
+    } else {
+        printf("%s:%d:%d: %s: %s\n", this->file, this->line, this->col, sev, this->message);
+    }
+}
+};
+
+class StudioTheme {
+public:
+    char name[32];
+    unsigned char bg[3];
+    unsigned char panel[3];
+    unsigned char panel2[3];
+    unsigned char border[3];
+    unsigned char text[3];
+    unsigned char dim[3];
+    unsigned char accent[3];
+    unsigned char accent2[3];
+    unsigned char sel[3];
+    unsigned char cursor[3];
+    unsigned char syn_kw[3];
+    unsigned char syn_type[3];
+    unsigned char syn_str[3];
+    unsigned char syn_num[3];
+    unsigned char syn_com[3];
+    unsigned char syn_pre[3];
+    unsigned char syn_fn[3];
+    unsigned char syn_punct[3];
+    unsigned char err[3];
+    unsigned char warn[3];
+    unsigned char ok[3];
+
+    void show() {
+    printf("theme=%s\n", this->name);
+    printf("bg=%d,%d,%d panel=%d,%d,%d text=%d,%d,%d accent=%d,%d,%d\n",
+           this->bg[0], this->bg[1], this->bg[2], this->panel[0], this->panel[1], this->panel[2],
+           this->text[0], this->text[1], this->text[2], this->accent[0], this->accent[1], this->accent[2]);
+    printf("syntax=keyword:%d,%d,%d type:%d,%d,%d string:%d,%d,%d number:%d,%d,%d comment:%d,%d,%d preproc:%d,%d,%d function:%d,%d,%d\n",
+           this->syn_kw[0], this->syn_kw[1], this->syn_kw[2], this->syn_type[0], this->syn_type[1], this->syn_type[2],
+           this->syn_str[0], this->syn_str[1], this->syn_str[2], this->syn_num[0], this->syn_num[1], this->syn_num[2],
+           this->syn_com[0], this->syn_com[1], this->syn_com[2], this->syn_pre[0], this->syn_pre[1], this->syn_pre[2],
+           this->syn_fn[0], this->syn_fn[1], this->syn_fn[2]);
+    printf("status=error:%d,%d,%d warning:%d,%d,%d ok:%d,%d,%d\n",
+           this->err[0], this->err[1], this->err[2], this->warn[0], this->warn[1], this->warn[2], this->ok[0], this->ok[1], this->ok[2]);
+}
+};
+
+class StudioConfig {
+public:
+    char name[96];
+    char dir[CSA_MAX_PATH];
+    char entry[256];
+    char build_cmd[512];
+    char test_cmd[512];
+    char lsp_cmd[256];
+    char theme[32];
+
+    StudioConfig() {
+        this->reset();
+    }
+
+    void reset() {
+        this->name[0] = 0;
+        this->dir[0] = 0;
+        this->entry[0] = 0;
+        this->build_cmd[0] = 0;
+        this->test_cmd[0] = 0;
+        this->lsp_cmd[0] = 0;
+        this->theme[0] = 0;
+    }
+
+    int load(const char *dir) {
+    if (dir == NULL) dir = ".";
+    snprintf(this->dir, sizeof this->dir, "%s", dir);
+    snprintf(this->name, sizeof this->name, "%s", studio_basename(dir));
+    snprintf(this->theme, sizeof this->theme, "dark");
+    char path[CSA_MAX_PATH];
+    studio_join_path(path, (int)sizeof path, dir, ".cstudio.json");
+    int found = 0;
+    if (studio_file_exists(path)) found = 1;
+    else {
+        studio_join_path(path, (int)sizeof path, dir, ".cstudio/config");
+        if (studio_file_exists(path)) found = 1;
+    }
+    if (found) {
+        int len = 0;
+        CPLUS_NULLABLE char *buf = studio_slurp(path, &len);
+        if (buf != NULL) {
+            studio_json_get_string(buf, "name", this->name, (int)sizeof this->name);
+            studio_json_get_string(buf, "entry", this->entry, (int)sizeof this->entry);
+            studio_json_get_string(buf, "build", this->build_cmd, (int)sizeof this->build_cmd);
+            studio_json_get_string(buf, "test", this->test_cmd, (int)sizeof this->test_cmd);
+            studio_json_get_string(buf, "lsp", this->lsp_cmd, (int)sizeof this->lsp_cmd);
+            studio_json_get_string(buf, "theme", this->theme, (int)sizeof this->theme);
+            free(buf);
+        }
+    }
+    if (this->entry[0] == '\0') {
+        studio_join_path(path, (int)sizeof path, dir, "src/main.cp");
+        if (studio_file_exists(path)) snprintf(this->entry, sizeof this->entry, "src/main.cp");
+        else {
+            studio_join_path(path, (int)sizeof path, dir, "main.cp");
+            if (studio_file_exists(path)) snprintf(this->entry, sizeof this->entry, "main.cp");
+        }
+    }
+    if (this->build_cmd[0] == '\0') {
+        studio_join_path(path, (int)sizeof path, dir, "build.sh");
+        if (studio_file_exists(path)) snprintf(this->build_cmd, sizeof this->build_cmd, "./build.sh");
+        else if (this->entry[0] != '\0') snprintf(this->build_cmd, sizeof this->build_cmd, "c+ %s -o bin/app", this->entry);
+        else snprintf(this->build_cmd, sizeof this->build_cmd, "true");
+    }
+    if (this->test_cmd[0] == '\0') {
+        studio_join_path(path, (int)sizeof path, dir, "test.sh");
+        if (studio_file_exists(path)) snprintf(this->test_cmd, sizeof this->test_cmd, "./test.sh");
+        else {
+            studio_join_path(path, (int)sizeof path, dir, "tests");
+            if (studio_dir_exists(path)) snprintf(this->test_cmd, sizeof this->test_cmd, "python3 -m unittest discover -s tests");
+            else snprintf(this->test_cmd, sizeof this->test_cmd, "true");
+        }
+    }
+    return 1;
+}
+
+    void show() {
+    printf("name=%s\n", this->name);
+    printf("dir=%s\n", this->dir);
+    printf("entry=%s\n", this->entry);
+    printf("build=%s\n", this->build_cmd);
+    printf("test=%s\n", this->test_cmd);
+    printf("lsp=%s\n", this->lsp_cmd[0] != '\0' ? this->lsp_cmd : "(built-in)");
+    printf("theme=%s\n", this->theme);
+}
+};
 
 /* ================= misc ================= */
 
@@ -52,9 +595,9 @@ void studio_sanitize_line(char *s) {
     if (s == NULL) return;
     size_t n = strlen(s);
     while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r' || s[n - 1] == '\t')) {
-        s[n - 1] = ' ';
         n--;
     }
+    s[n] = '\0';
     while (n > 0 && s[n - 1] == ' ') {
         s[n - 1] = '\0';
         n--;
@@ -63,395 +606,105 @@ void studio_sanitize_line(char *s) {
 
 CPLUS_NULLABLE char *studio_slurp(const char *path, int *out_len) {
     if (out_len != NULL) *out_len = 0;
-    CPLUS_NULLABLE FILE *f = fopen(path, "rb");
-    if (f == NULL) return NULL;
-    if (fseek(f, 0, SEEK_END) != 0) {
-        fclose(f);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return NULL;
+    struct stat stbuf;
+    if (fstat(fd, &stbuf) != 0) {
+        close(fd);
         return NULL;
     }
-    long sz = ftell(f);
-    if (sz < 0) {
-        fclose(f);
-        return NULL;
-    }
-    rewind(f);
+    long sz = (long)stbuf.st_size;
     CPLUS_NULLABLE char *buf = (CPLUS_NULLABLE char *)malloc((size_t)sz + 1);
     if (buf == NULL) {
-        fclose(f);
+        close(fd);
         return NULL;
     }
-    size_t got = fread(buf, 1, (size_t)sz, f);
+    size_t got = 0;
+    while (got < (size_t)sz) {
+        ssize_t r = read(fd, buf + got, (size_t)sz - got);
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
     buf[got] = '\0';
-    fclose(f);
+    close(fd);
     if (out_len != NULL) *out_len = (int)got;
     return buf;
 }
 
 static int studio_write_file(const char *path, const char *data, int len) {
-    CPLUS_NULLABLE FILE *f = fopen(path, "wb");
-    if (f == NULL) return 0;
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return 0;
     size_t wrote = 0;
-    if (len > 0) wrote = fwrite(data, 1, (size_t)len, f);
-    int ok = fclose(f) == 0 && (int)wrote == len;
-    return ok;
+    while (wrote < (size_t)len) {
+        ssize_t w = write(fd, data + wrote, (size_t)len - wrote);
+        if (w <= 0) break;
+        wrote += (size_t)w;
+    }
+    int closed = close(fd);
+    return closed == 0 && (int)wrote == len;
 }
 
 /* ================= text buffer ================= */
 
-static void studio_doc_snapshot(StudioDoc *d) {
-    if (d == NULL) return;
-    if (d->undo_n == CSA_UNDO_DEPTH) {
-        free(d->undo[0]);
-        for (int i = 1; i < CSA_UNDO_DEPTH; i++) {
-            d->undo[i - 1] = d->undo[i];
-            d->undo_len[i - 1] = d->undo_len[i];
-        }
-        d->undo_n--;
-    }
-    CPLUS_NULLABLE char *copy = (CPLUS_NULLABLE char *)malloc((size_t)d->len + 1);
-    if (copy == NULL) return;
-    if (d->len > 0) memcpy(copy, d->data, (size_t)d->len);
-    copy[d->len] = '\0';
-    d->undo[d->undo_n] = copy;
-    d->undo_len[d->undo_n] = d->len;
-    d->undo_n++;
-    for (int i = 0; i < d->redo_n; i++) free(d->redo[i]);
-    d->redo_n = 0;
-}
+
 
 CPLUS_NULLABLE StudioDoc *studio_doc_new(void) {
-    CPLUS_NULLABLE StudioDoc *d = (CPLUS_NULLABLE StudioDoc *)calloc(1, sizeof(StudioDoc));
-    if (d == NULL) return NULL;
-    d->cap = 1024;
-    d->data = (CPLUS_NULLABLE char *)malloc(1024);
-    if (d->data == NULL) {
-        return NULL;
-    }
-    d->data[0] = '\0';
+    StudioDoc *d = (StudioDoc *)calloc(1, sizeof(StudioDoc));
+    d->init();
+    if (d->data == NULL) return NULL;
     return d;
 }
 
-void studio_doc_free(CPLUS_NULLABLE StudioDoc *d) {
-    if (d == NULL) return;
-    for (int i = 0; i < d->undo_n; i++) free(d->undo[i]);
-    for (int i = 0; i < d->redo_n; i++) free(d->redo[i]);
-    free(d->data);
-    free(d);
-}
 
-static int studio_doc_reserve(StudioDoc *d, int need) {
-    if (need + 1 <= d->cap) return 1;
-    int cap = d->cap;
-    while (cap < need + 1) cap *= 2;
-    CPLUS_NULLABLE char *nb = (CPLUS_NULLABLE char *)realloc(d->data, (size_t)cap);
-    if (nb == NULL) return 0;
-    d->data = nb;
-    d->cap = cap;
-    return 1;
-}
 
-int studio_doc_set_text(StudioDoc *d, const char *text, int len) {
-    if (d == NULL) return 0;
-    if (len < 0) len = text != NULL ? (int)strlen(text) : 0;
-    if (!studio_doc_reserve(d, len)) return 0;
-    if (text != NULL && len > 0) memcpy(d->data, text, (size_t)len);
-    d->data[len] = '\0';
-    d->len = len;
-    d->cursor = 0;
-    d->view_top = 0;
-    return 1;
-}
 
-int studio_doc_load(StudioDoc *d, const char *path) {
-    if (d == NULL || path == NULL) return 0;
-    int len = 0;
-    CPLUS_NULLABLE char *buf = studio_slurp(path, &len);
-    if (buf == NULL) return 0;
-    if (!studio_doc_set_text(d, buf, len)) {
-        free(buf);
-        return 0;
-    }
-    free(buf);
-    snprintf(d->path, sizeof d->path, "%s", path);
-    snprintf(d->name, sizeof d->name, "%s", studio_basename(path));
-    d->dirty = 0;
-    for (int i = 0; i < d->undo_n; i++) free(d->undo[i]);
-    for (int i = 0; i < d->redo_n; i++) free(d->redo[i]);
-    d->undo_n = 0;
-    d->redo_n = 0;
-    return 1;
-}
 
-int studio_doc_save_as(StudioDoc *d, const char *path) {
-    if (d == NULL || path == NULL) return 0;
-    if (!studio_write_file(path, d->data, d->len)) return 0;
-    snprintf(d->path, sizeof d->path, "%s", path);
-    snprintf(d->name, sizeof d->name, "%s", studio_basename(path));
-    d->dirty = 0;
-    return 1;
-}
 
-int studio_doc_save(StudioDoc *d) {
-    if (d == NULL || d->path[0] == '\0') return 0;
-    return studio_doc_save_as(d, d->path);
-}
 
-int studio_insert_text(StudioDoc *d, const char *text, int len) {
-    if (d == NULL || text == NULL || len <= 0) return 0;
-    if (d->cursor < 0) d->cursor = 0;
-    if (d->cursor > d->len) d->cursor = d->len;
-    studio_doc_snapshot(d);
-    if (!studio_doc_reserve(d, d->len + len)) return 0;
-    memmove(d->data + d->cursor + len, d->data + d->cursor, (size_t)(d->len - d->cursor + 1));
-    memcpy(d->data + d->cursor, text, (size_t)len);
-    d->cursor += len;
-    d->len += len;
-    d->dirty = 1;
-    return 1;
-}
 
-static int studio_delete_range(StudioDoc *d, int at, int count) {
-    if (d == NULL || count <= 0) return 0;
-    if (at < 0) at = 0;
-    if (at >= d->len) return 0;
-    if (at + count > d->len) count = d->len - at;
-    studio_doc_snapshot(d);
-    memmove(d->data + at, d->data + at + count, (size_t)(d->len - at - count + 1));
-    d->len -= count;
-    if (d->cursor > at) {
-        d->cursor -= count;
-        if (d->cursor < at) d->cursor = at;
-    }
-    d->dirty = 1;
-    return 1;
-}
 
-int studio_backspace(StudioDoc *d) {
-    if (d == NULL || d->cursor <= 0) return 0;
-    int at = d->cursor - 1;
-    if (!studio_delete_range(d, at, 1)) return 0;
-    d->cursor = at;
-    return 1;
-}
 
-int studio_delete_fwd(StudioDoc *d) {
-    if (d == NULL || d->cursor >= d->len) return 0;
-    return studio_delete_range(d, d->cursor, 1);
-}
 
-int studio_undo(StudioDoc *d) {
-    if (d == NULL || d->undo_n <= 0) return 0;
-    CPLUS_NULLABLE char *cur = (CPLUS_NULLABLE char *)malloc((size_t)d->len + 1);
-    if (cur == NULL) return 0;
-    if (d->len > 0) memcpy(cur, d->data, (size_t)d->len);
-    cur[d->len] = '\0';
-    if (d->redo_n < CSA_UNDO_DEPTH) {
-        d->redo[d->redo_n] = cur;
-        d->redo_len[d->redo_n] = d->len;
-        d->redo_n++;
-    } else {
-        free(cur);
-    }
-    d->undo_n--;
-    if (!studio_doc_reserve(d, d->undo_len[d->undo_n])) return 0;
-    memcpy(d->data, d->undo[d->undo_n], (size_t)d->undo_len[d->undo_n]);
-    d->len = d->undo_len[d->undo_n];
-    d->data[d->len] = '\0';
-    free(d->undo[d->undo_n]);
-    if (d->cursor > d->len) d->cursor = d->len;
-    d->dirty = 1;
-    return 1;
-}
 
-int studio_redo(StudioDoc *d) {
-    if (d == NULL || d->redo_n <= 0) return 0;
-    CPLUS_NULLABLE char *cur = (CPLUS_NULLABLE char *)malloc((size_t)d->len + 1);
-    if (cur == NULL) return 0;
-    if (d->len > 0) memcpy(cur, d->data, (size_t)d->len);
-    cur[d->len] = '\0';
-    if (d->undo_n < CSA_UNDO_DEPTH) {
-        d->undo[d->undo_n] = cur;
-        d->undo_len[d->undo_n] = d->len;
-        d->undo_n++;
-    } else {
-        free(cur);
-    }
-    d->redo_n--;
-    if (!studio_doc_reserve(d, d->redo_len[d->redo_n])) return 0;
-    memcpy(d->data, d->redo[d->redo_n], (size_t)d->redo_len[d->redo_n]);
-    d->len = d->redo_len[d->redo_n];
-    d->data[d->len] = '\0';
-    free(d->redo[d->redo_n]);
-    if (d->cursor > d->len) d->cursor = d->len;
-    d->dirty = 1;
-    return 1;
-}
 
-void studio_cursor_line_col(const StudioDoc *d, int offset, int *line, int *col) {
-    if (line != NULL) *line = 0;
-    if (col != NULL) *col = 0;
-    if (d == NULL) return;
-    if (offset > d->len) offset = d->len;
-    if (offset < 0) offset = 0;
-    int ln = 0;
-    int last_nl = -1;
-    for (int i = 0; i < offset; i++) {
-        if (d->data[i] == '\n') {
-            ln++;
-            last_nl = i;
-        }
-    }
-    if (line != NULL) *line = ln;
-    if (col != NULL) *col = offset - last_nl - 1;
-}
 
-int studio_offset_of(const StudioDoc *d, int line, int col) {
-    if (d == NULL) return 0;
-    if (line < 0) line = 0;
-    int ln = 0;
-    int i = 0;
-    while (i < d->len && ln < line) {
-        if (d->data[i] == '\n') ln++;
-        i++;
-    }
-    int start = i;
-    while (i < d->len && d->data[i] != '\n') i++;
-    int end = i;
-    if (col < 0) col = 0;
-    if (start + col > end) return end;
-    return start + col;
-}
 
-int studio_line_count(const StudioDoc *d) {
-    if (d == NULL) return 0;
-    int lines = 1;
-    for (int i = 0; i < d->len; i++) {
-        if (d->data[i] == '\n') lines++;
-    }
-    return lines;
-}
 
-void studio_line_bounds(const StudioDoc *d, int line, int *start, int *end) {
-    if (start != NULL) *start = 0;
-    if (end != NULL) *end = 0;
-    if (d == NULL) return;
-    if (line < 0) line = 0;
-    int ln = 0;
-    int i = 0;
-    while (i < d->len && ln < line) {
-        if (d->data[i] == '\n') ln++;
-        i++;
-    }
-    int s = i;
-    while (i < d->len && d->data[i] != '\n') i++;
-    if (start != NULL) *start = s;
-    if (end != NULL) *end = i;
-}
 
-int studio_line_len(const StudioDoc *d, int line) {
-    int s = 0;
-    int e = 0;
-    studio_line_bounds(d, line, &s, &e);
-    return e - s;
-}
 
-void studio_move_vertical(StudioDoc *d, int dir) {
-    if (d == NULL) return;
-    int line = 0;
-    int col = 0;
-    studio_cursor_line_col(d, d->cursor, &line, &col);
-    int target = line + dir;
-    if (target < 0) target = 0;
-    if (target >= studio_line_count(d)) target = studio_line_count(d) - 1;
-    d->cursor = studio_offset_of(d, target, col);
-}
 
-void studio_move_home(StudioDoc *d) {
-    if (d == NULL) return;
-    int line = 0;
-    int col = 0;
-    studio_cursor_line_col(d, d->cursor, &line, &col);
-    d->cursor = studio_offset_of(d, line, 0);
-}
 
-void studio_move_end(StudioDoc *d) {
-    if (d == NULL) return;
-    int line = 0;
-    int col = 0;
-    studio_cursor_line_col(d, d->cursor, &line, &col);
-    d->cursor = studio_offset_of(d, line, 65535);
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 static int studio_char_lower(int c) {
     if (c >= 'A' && c <= 'Z') return c - 'A' + 'a';
     return c;
 }
 
-int studio_find(const StudioDoc *d, const char *needle, int from, int *out_pos, int wrap) {
-    if (out_pos != NULL) *out_pos = 0;
-    if (d == NULL || needle == NULL) return 0;
-    int nl = (int)strlen(needle);
-    if (nl <= 0 || nl > d->len) return 0;
-    if (from < 0) from = 0;
-    for (int pass = 0; pass < 2; pass++) {
-        int start = pass == 0 ? from : 0;
-        int stop = pass == 0 ? d->len - nl : from;
-        if (stop > d->len - nl) stop = d->len - nl;
-        for (int i = start; i <= stop; i++) {
-            int k = 0;
-            while (k < nl && studio_char_lower((unsigned char)d->data[i + k]) == studio_char_lower((unsigned char)needle[k])) k++;
-            if (k == nl) {
-                if (out_pos != NULL) *out_pos = i;
-                return 1;
-            }
-        }
-        if (!wrap) break;
-    }
-    return 0;
-}
 
-int studio_replace_one(StudioDoc *d, const char *needle, const char *repl, int from, int *out_pos) {
-    if (d == NULL || needle == NULL || repl == NULL) return 0;
-    int at = 0;
-    if (!studio_find(d, needle, from, &at, 1)) return 0;
-    int nl = (int)strlen(needle);
-    int rl = (int)strlen(repl);
-    studio_doc_snapshot(d);
-    if (rl > nl) {
-        if (!studio_doc_reserve(d, d->len + (rl - nl))) return 0;
-    }
-    memmove(d->data + at + rl, d->data + at + nl, (size_t)(d->len - at - nl + 1));
-    if (rl > 0) memcpy(d->data + at, repl, (size_t)rl);
-    d->len += rl - nl;
-    d->cursor = at + rl;
-    d->dirty = 1;
-    if (out_pos != NULL) *out_pos = at;
-    return 1;
-}
 
-int studio_replace_all(StudioDoc *d, const char *needle, const char *repl) {
-    if (d == NULL || needle == NULL || repl == NULL) return 0;
-    if (needle[0] == '\0') return 0;
-    int count = 0;
-    int at = 0;
-    if (!studio_find(d, needle, 0, &at, 0)) return 0;
-    /* one snapshot for the whole batch */
-    studio_doc_snapshot(d);
-    while (studio_find(d, needle, at, &at, 0)) {
-        int nl = (int)strlen(needle);
-        int rl = (int)strlen(repl);
-        if (rl > nl) {
-            if (!studio_doc_reserve(d, d->len + (rl - nl))) break;
-        }
-        memmove(d->data + at + rl, d->data + at + nl, (size_t)(d->len - at - nl + 1));
-        if (rl > 0) memcpy(d->data + at, repl, (size_t)rl);
-        d->len += rl - nl;
-        at += rl;
-        count++;
-    }
-    if (count > 0) d->dirty = 1;
-    return count;
-}
+
+
+
 
 /* ================= lexer ================= */
 
@@ -706,7 +959,7 @@ int studio_symbols(const char *src, int len, StudioSymbol *out, int max_syms) {
             int nt = studio_lex(t, (int)strlen(t), toks, 96);
             if (nt > 0) {
                 StudioSymbol sym;
-                memset(&sym, 0, sizeof sym);
+                sym.reset();
                 int found = 0;
                 if (depth == 0) {
                     /* top-level declaration */
@@ -788,9 +1041,9 @@ int studio_symbols(const char *src, int len, StudioSymbol *out, int max_syms) {
                                     const char *q = same + 1;
                                     while (*q == ' ' || *q == '\t') q++;
                                     int k2 = 0;
-                                    while (studio_ident_char((unsigned char)q[k2])) k2++;
+                                    while (q[k2] != '\0' && studio_ident_char((unsigned char)q[k2])) k2++;
                                     if (k2 > 0) {
-                                        char nm2[96];
+                                        char nm2[256];
                                         int c2 = k2 < 95 ? k2 : 95;
                                         memcpy(nm2, q, (size_t)c2);
                                         nm2[c2] = '\0';
@@ -810,36 +1063,38 @@ int studio_symbols(const char *src, int len, StudioSymbol *out, int max_syms) {
                                     int ls2 = j;
                                     while (j < len && src[j] != '\n') j++;
                                     int ll2 = j - ls2;
-                                    char lbuf[512];
+                                    CPLUS_NULLABLE char *lbuf = (CPLUS_NULLABLE char *)malloc(1024);
                                     int t2 = ll2 < 511 ? ll2 : 511;
-                                    memcpy(lbuf, src + ls2, (size_t)t2);
-                                    lbuf[t2] = '\0';
-                                    char *q = lbuf;
-                                    while (*q == ' ' || *q == '\t') q++;
-                                    if (*q == '}') {
-                                        q++;
-                                        while (*q == ' ' || *q == '\t') q++;
-                                        int k2 = 0;
-                                        while (studio_ident_char((unsigned char)q[k2])) k2++;
-                                        if (k2 > 0) {
-                                            char nm2[96];
-                                            int c2 = k2 < 95 ? k2 : 95;
-                                            memcpy(nm2, q, (size_t)c2);
-                                            nm2[c2] = '\0';
-                                            snprintf(sym.name, sizeof sym.name, "%s", nm2);
-                                            snprintf(sym.signature, sizeof sym.signature, "%s %s", kwbuf, nm2);
-                                            sym.kind = kind;
-                                            sym.line = line_no;
-                                            sym.col = p + 1;
-                                            found = 1;
+                                    if (lbuf != NULL) {
+                                        memcpy(lbuf, src + ls2, (size_t)t2);
+                                        lbuf[t2] = '\0';
+                                        const char *qq = strchr(lbuf, '}');
+                                        if (qq != NULL) {
+                                            qq++;
+                                            while (*qq == ' ' || *qq == '\t') qq++;
+                                            int k2 = 0;
+                                            while (k2 < 95 && qq[k2] != '\0' && studio_ident_char((unsigned char)qq[k2])) {
+                                                sym.name[k2] = qq[k2];
+                                                k2++;
+                                            }
+                                            if (k2 > 0) {
+                                                sym.name[k2] = '\0';
+                                                snprintf(sym.signature, sizeof sym.signature, "%s %s", kwbuf, sym.name);
+                                                sym.kind = kind;
+                                                sym.line = line_no;
+                                                sym.col = p + 1;
+                                                found = 1;
+                                                free(lbuf);
+                                                break;
+                                            }
                                         }
-                                        break;
+                                        free(lbuf);
                                     }
                                     j++;
                                     guard++;
                                 }
                             } else if (nlen > 0) {
-                                char nm2[96];
+                                char nm2[256];
                                 int c2 = nlen < 95 ? nlen : 95;
                                 memcpy(nm2, t + nstart, (size_t)c2);
                                 nm2[c2] = '\0';
@@ -881,7 +1136,7 @@ int studio_symbols(const char *src, int len, StudioSymbol *out, int max_syms) {
                 while (studio_ident_char((unsigned char)q[k])) k++;
                 if (k > 0 && n < max_syms) {
                     StudioSymbol sym;
-                    memset(&sym, 0, sizeof sym);
+                sym.reset();
                     int c = k < 95 ? k : 95;
                     memcpy(sym.name, q, (size_t)c);
                     sym.name[c] = '\0';
@@ -972,7 +1227,7 @@ int studio_parse_diagnostics(const char *out, const char *base_dir, StudioDiag *
                 sev = 1;
                 if (n < max_diags) {
                     StudioDiag dg;
-                    memset(&dg, 0, sizeof dg);
+                    dg.reset();
                     snprintf(dg.file, sizeof dg.file, "%s", base_dir != NULL ? base_dir : "");
                     dg.line = 0;
                     dg.col = 0;
@@ -1027,7 +1282,7 @@ int studio_parse_diagnostics(const char *out, const char *base_dir, StudioDiag *
         }
         if (!ok_loc) continue;
         StudioDiag dg;
-        memset(&dg, 0, sizeof dg);
+                    dg.reset();
         if (file[0] == '/') snprintf(dg.file, sizeof dg.file, "%s", file);
         else studio_join_path(dg.file, (int)sizeof dg.file, base_dir != NULL ? base_dir : "", file);
         dg.line = line_no;
@@ -1044,20 +1299,7 @@ int studio_parse_diagnostics(const char *out, const char *base_dir, StudioDiag *
     return n;
 }
 
-void studio_diag_print(const StudioDiag *d, int json) {
-    if (d == NULL) return;
-    const char *sev = d->severity == 1 ? "error" : (d->severity == 2 ? "warning" : "note");
-    if (json) {
-        char ef[CSA_MAX_PATH * 2];
-        char em[1024];
-        studio_json_escape(d->file, ef, (int)sizeof ef);
-        studio_json_escape(d->message, em, (int)sizeof em);
-        printf("{\"file\":\"%s\",\"line\":%d,\"col\":%d,\"severity\":\"%s\",\"message\":\"%s\"}\n",
-               ef, d->line, d->col, sev, em);
-    } else {
-        printf("%s:%d:%d: %s: %s\n", d->file, d->line, d->col, sev, d->message);
-    }
-}
+
 
 int studio_run_check(const char *file_or_dir, const char *base_dir, StudioDiag *diags, int max_diags, char *raw, int raw_cap) {
     if (diags == NULL) return 0;
@@ -1067,7 +1309,7 @@ int studio_run_check(const char *file_or_dir, const char *base_dir, StudioDiag *
     const char *cplus = studio_cplus();
     if (stat(file_or_dir, &st) == 0 && S_ISDIR(st.st_mode)) {
         StudioConfig cfg;
-        studio_config_load(file_or_dir, &cfg);
+        cfg.load(file_or_dir);
         snprintf(cmd, sizeof cmd, "cd '%s' && %s 2>&1", file_or_dir, cfg.build_cmd);
     } else {
         char cwd[CSA_MAX_PATH];
@@ -1288,20 +1530,7 @@ int studio_theme_find(const char *name) {
     return -1;
 }
 
-void studio_theme_print(const StudioTheme *t) {
-    if (t == NULL) return;
-    printf("theme=%s\n", t->name);
-    printf("bg=%d,%d,%d panel=%d,%d,%d text=%d,%d,%d accent=%d,%d,%d\n",
-           t->bg[0], t->bg[1], t->bg[2], t->panel[0], t->panel[1], t->panel[2],
-           t->text[0], t->text[1], t->text[2], t->accent[0], t->accent[1], t->accent[2]);
-    printf("syntax=keyword:%d,%d,%d type:%d,%d,%d string:%d,%d,%d number:%d,%d,%d comment:%d,%d,%d preproc:%d,%d,%d function:%d,%d,%d\n",
-           t->syn_kw[0], t->syn_kw[1], t->syn_kw[2], t->syn_type[0], t->syn_type[1], t->syn_type[2],
-           t->syn_str[0], t->syn_str[1], t->syn_str[2], t->syn_num[0], t->syn_num[1], t->syn_num[2],
-           t->syn_com[0], t->syn_com[1], t->syn_com[2], t->syn_pre[0], t->syn_pre[1], t->syn_pre[2],
-           t->syn_fn[0], t->syn_fn[1], t->syn_fn[2]);
-    printf("status=error:%d,%d,%d warning:%d,%d,%d ok:%d,%d,%d\n",
-           t->err[0], t->err[1], t->err[2], t->warn[0], t->warn[1], t->warn[2], t->ok[0], t->ok[1], t->ok[2]);
-}
+
 
 /* ================= project config ================= */
 
@@ -1315,70 +1544,9 @@ static int studio_dir_exists(const char *path) {
     return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
-int studio_config_load(const char *dir, StudioConfig *cfg) {
-    if (cfg == NULL) return 0;
-    memset(cfg, 0, sizeof(StudioConfig));
-    if (dir == NULL) dir = ".";
-    snprintf(cfg->dir, sizeof cfg->dir, "%s", dir);
-    snprintf(cfg->name, sizeof cfg->name, "%s", studio_basename(dir));
-    snprintf(cfg->theme, sizeof cfg->theme, "dark");
-    char path[CSA_MAX_PATH];
-    studio_join_path(path, (int)sizeof path, dir, ".cstudio.json");
-    int found = 0;
-    if (studio_file_exists(path)) found = 1;
-    else {
-        studio_join_path(path, (int)sizeof path, dir, ".cstudio/config");
-        if (studio_file_exists(path)) found = 1;
-    }
-    if (found) {
-        int len = 0;
-        CPLUS_NULLABLE char *buf = studio_slurp(path, &len);
-        if (buf != NULL) {
-            studio_json_get_string(buf, "name", cfg->name, (int)sizeof cfg->name);
-            studio_json_get_string(buf, "entry", cfg->entry, (int)sizeof cfg->entry);
-            studio_json_get_string(buf, "build", cfg->build_cmd, (int)sizeof cfg->build_cmd);
-            studio_json_get_string(buf, "test", cfg->test_cmd, (int)sizeof cfg->test_cmd);
-            studio_json_get_string(buf, "lsp", cfg->lsp_cmd, (int)sizeof cfg->lsp_cmd);
-            studio_json_get_string(buf, "theme", cfg->theme, (int)sizeof cfg->theme);
-            free(buf);
-        }
-    }
-    if (cfg->entry[0] == '\0') {
-        studio_join_path(path, (int)sizeof path, dir, "src/main.cp");
-        if (studio_file_exists(path)) snprintf(cfg->entry, sizeof cfg->entry, "src/main.cp");
-        else {
-            studio_join_path(path, (int)sizeof path, dir, "main.cp");
-            if (studio_file_exists(path)) snprintf(cfg->entry, sizeof cfg->entry, "main.cp");
-        }
-    }
-    if (cfg->build_cmd[0] == '\0') {
-        studio_join_path(path, (int)sizeof path, dir, "build.sh");
-        if (studio_file_exists(path)) snprintf(cfg->build_cmd, sizeof cfg->build_cmd, "./build.sh");
-        else if (cfg->entry[0] != '\0') snprintf(cfg->build_cmd, sizeof cfg->build_cmd, "c+ %s -o bin/app", cfg->entry);
-        else snprintf(cfg->build_cmd, sizeof cfg->build_cmd, "true");
-    }
-    if (cfg->test_cmd[0] == '\0') {
-        studio_join_path(path, (int)sizeof path, dir, "test.sh");
-        if (studio_file_exists(path)) snprintf(cfg->test_cmd, sizeof cfg->test_cmd, "./test.sh");
-        else {
-            studio_join_path(path, (int)sizeof path, dir, "tests");
-            if (studio_dir_exists(path)) snprintf(cfg->test_cmd, sizeof cfg->test_cmd, "python3 -m unittest discover -s tests");
-            else snprintf(cfg->test_cmd, sizeof cfg->test_cmd, "true");
-        }
-    }
-    return 1;
-}
 
-void studio_config_print(const StudioConfig *cfg) {
-    if (cfg == NULL) return;
-    printf("name=%s\n", cfg->name);
-    printf("dir=%s\n", cfg->dir);
-    printf("entry=%s\n", cfg->entry);
-    printf("build=%s\n", cfg->build_cmd);
-    printf("test=%s\n", cfg->test_cmd);
-    printf("lsp=%s\n", cfg->lsp_cmd[0] != '\0' ? cfg->lsp_cmd : "(built-in)");
-    printf("theme=%s\n", cfg->theme);
-}
+
+
 
 /* ================= project scan + search ================= */
 
