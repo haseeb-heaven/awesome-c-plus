@@ -13,8 +13,8 @@ It is a front end — semantic analysis and diagnostics only. It does not genera
 ## Why C+
 
 The whole compiler front end (preprocessor, lexer, parser, type checker, emitters, CLI) is
-about 9,000 lines of Modern C+ across one `.cp` driver and eight `.hp` modules, built by the
-C+ 0.4.0-alpha compiler in a single translation unit. C+ gives the tool what a compiler front
+about 9,000 lines of Modern C+ in a single `src/ccplus.cp` translation unit, built by the
+C+ 0.4.0-alpha compiler. C+ gives the tool what a compiler front
 end needs — pointers, structs, function pointers, `goto` — while its checked allocator
 (`stdlib_alloc`/`stdlib_realloc` from `stdlib/error.hp`) and class support keep the resource
 handling tidy. The release binary is ~270 KB and starts in a few milliseconds.
@@ -250,16 +250,8 @@ Rebuild them from a live run with `bash apps/tools/shots-ccplus.sh`.
 
 ```
 apps/ccplus/
-  src/ccplus.cp     CLI, self tests, pipeline driver
-  src/cc_util.hp    allocator, string buffer, tokens, sources, diagnostics
-  src/cc_lex.hp     preprocessing-token lexer
-  src/cc_builtin.hp embedded libc declaration headers
-  src/cc_pp.hp      preprocessor (macros, conditionals, includes, #if evaluator)
-  src/cc_type.hp    type arena, records, compatibility, type printing
-  src/cc_ast.hp     AST nodes, constructors, symbol table
-  src/cc_parse.hp   recursive-descent parser + parse-time constant folding
-  src/cc_check.hp   semantic analysis and type checker
-  src/cc_emit.hp    AST dump, JSON, C regeneration, typed IR, symbols
+  src/ccplus.cp     allocator, tokens, diagnostics, types, AST, symbols, lexer,
+                    preprocessor, parser, type checker, emitters, CLI, self tests
   build.sh build.ps1 run.sh README.md
   bin/ dist/        build outputs (bin/ ignored)
 ```
