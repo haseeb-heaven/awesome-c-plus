@@ -30,11 +30,11 @@ typedef struct CbxPlain {
 static void plain_flush(CbxPlain *p) {
     size_t i;
     if (p->lines > 0) {
-        for (i = 0; i < p->lines; i++) cb_buf_putc(&p->out, '\n');
+        for (i = 0; i < p->lines; i++) p->out.putc('\n');
     } else if (p->tab) {
-        cb_buf_putc(&p->out, '\t');
+        p->out.putc('\t');
     } else if (p->gap && p->out.len > 0 && p->out.data[p->out.len - 1] != '\n') {
-        cb_buf_putc(&p->out, ' ');
+        p->out.putc(' ');
     }
     p->lines = 0;
     p->tab = 0;
@@ -46,7 +46,7 @@ static void plain_run(CbxPlain *p, const char *s, size_t len, int pre) {
     if (!s || len == 0) return;
     if (pre) {
         plain_flush(p);
-        cb_buf_append(&p->out, s, len);
+        p->out.append(s, len);
         return;
     }
     while (i < len) {
@@ -58,15 +58,16 @@ static void plain_run(CbxPlain *p, const char *s, size_t len, int pre) {
             plain_flush(p);
             a = i;
             while (i < len && !cbx_is_ws((unsigned char)s[i])) i++;
-            cb_buf_append(&p->out, s + a, i - a);
+            p->out.append(s + a, i - a);
         }
     }
 }
 
 static int node_flow_block(const CbDom *dom, const CbStyleTable *styles, uint32_t node, CbxTag tag) {
     if (styles) {
-        CbIntern *in = cb_dom_intern((CbDom *)dom);
-        uint32_t prop = cb_intern_get(in, "display");
+        CbDom *dom_mut = (CbDom *)dom;
+        CbIntern *in = dom_mut->intern_table();
+        uint32_t prop = in->get("display");
         if (cb_style_has(styles, node, prop)) {
             if (cb_style_keyword_is(styles, node, prop, "block") ||
                 cb_style_keyword_is(styles, node, prop, "flex") ||
@@ -97,12 +98,12 @@ static void text_walk(const CbDom *dom, const CbStyleTable *styles, uint32_t nod
                       CbxPlain *p, int depth) {
     uint32_t child;
     if (depth > 400) return;
-    child = cb_dom_first_child(dom, node);
+    child = dom->first_child(node);
     while (child != CB_NODE_NONE) {
-        const CbNode *n = cb_dom_node_const(dom, child);
+        const CbNode *n = dom->node_const(child);
         if (!n) break;
         if (n->type == CB_NT_TEXT || n->type == CB_NT_CDATA) {
-            const char *t = cb_dom_text(dom, child);
+            const char *t = dom->text(child);
             if (t) plain_run(p, t, strlen(t), 0);
         } else if (n->type == CB_NT_ELEMENT) {
             CbxTag tag = cbx_tag_of(dom, child);
@@ -122,7 +123,7 @@ static void text_walk(const CbDom *dom, const CbStyleTable *styles, uint32_t nod
                     if (tag == CBX_TAG_BR && !muted) {
                         p->gap = 0;
                         plain_flush(p);
-                        cb_buf_putc(&p->out, '\n');
+                        p->out.putc('\n');
                     }
                     if (alt && tag == CBX_TAG_IMG && !muted) {
                         const char *a = cbx_attr(dom, child, "alt");
@@ -137,7 +138,7 @@ static void text_walk(const CbDom *dom, const CbStyleTable *styles, uint32_t nod
                 }
             }
         }
-        child = cb_dom_next_sibling(dom, child);
+        child = dom->next_sibling(child);
     }
 }
 
@@ -145,20 +146,20 @@ int cbx_visible_text(const CbDom *dom, const CbStyleTable *styles, uint32_t top,
                      CbBuf *out) {
     CbxPlain p;
     if (!dom || !out) return -1;
-    cb_buf_clear(out);
+    out->clear();
     if (top == CB_NODE_NONE || top >= dom->node_count) return 0;
     memset(&p, 0, sizeof(p));
-    cb_buf_init(&p.out);
+    p.out.init();
     {
-        const CbNode *n = cb_dom_node_const(dom, top);
+        const CbNode *n = dom->node_const(top);
         if (n && n->type == CB_NT_TEXT) {
-            plain_run(&p, cb_dom_text(dom, top), strlen(cb_dom_text(dom, top)), 0);
+            plain_run(&p, dom->text(top), strlen(dom->text(top)), 0);
         } else {
             text_walk(dom, styles, top, prune, alt, &p, 0);
         }
     }
-    if (p.out.data) cb_buf_append(out, p.out.data, p.out.len);
-    cb_buf_drop(&p.out);
+    if (p.out.data) out->append(p.out.data, p.out.len);
+    p.out.drop();
     return 0;
 }
 
@@ -198,12 +199,12 @@ static void main_visit(const CbDom *dom, const CbStyleTable *styles, uint32_t no
     out->nodes = 1;
     out->position = *pos;
     if (depth > 300) return;
-    child = cb_dom_first_child(dom, node);
+    child = dom->first_child(node);
     while (child != CB_NODE_NONE) {
-        const CbNode *n = cb_dom_node_const(dom, child);
+        const CbNode *n = dom->node_const(child);
         if (!n) break;
         if (n->type == CB_NT_TEXT || n->type == CB_NT_CDATA) {
-            const char *t = cb_dom_text(dom, child);
+            const char *t = dom->text(child);
             if (t) score_add_text(out, t);
         } else if (n->type == CB_NT_ELEMENT) {
             CbxTag tag = cbx_tag_of(dom, child);
@@ -268,7 +269,7 @@ static void main_visit(const CbDom *dom, const CbStyleTable *styles, uint32_t no
                 }
             }
         }
-        child = cb_dom_next_sibling(dom, child);
+        child = dom->next_sibling(child);
     }
     (void)root;
 }
@@ -293,17 +294,17 @@ uint32_t cb_extract_main_node(const CbDom *dom, const CbStyleTable *styles) {
 /* ------------------------------------------------------------------ */
 
 static int node_excluded(const CbDom *dom, const CbStyleTable *styles, uint32_t root, CbxTag tag) {
-    uint32_t p = cb_dom_parent(dom, root);
+    uint32_t p = dom->parent(root);
     if (tag == CBX_TAG_SKIP || tag == CBX_TAG_SCRIPT) return 1;
     if (cbx_node_shows(dom, styles, root, tag) == CBX_VIS_NO) return 1;
     while (p != CB_NODE_NONE) {
-        const CbNode *pn = cb_dom_node_const(dom, p);
+        const CbNode *pn = dom->node_const(p);
         if (pn && pn->type == CB_NT_ELEMENT) {
             CbxTag pt = cbx_tag_of(dom, p);
             int vis = cbx_node_shows(dom, styles, p, pt);
             if (pt == CBX_TAG_SKIP || pt == CBX_TAG_SCRIPT || vis == CBX_VIS_NO || vis == CBX_VIS_MARK) return 1;
         }
-        p = cb_dom_parent(dom, p);
+        p = dom->parent(p);
     }
     return 0;
 }
@@ -315,7 +316,7 @@ int cb_extract_text(const CbDom *dom, const CbStyleTable *styles, const CbExtrac
     if (!dom || !out) return -1;
     cb_extract_opts_init(&local);
     if (opts) local = *opts;
-    cb_buf_clear(out);
+    out->clear();
     root = local.root;
     if (root == CB_NODE_NONE) root = dom->root;
     if (root == CB_NODE_NONE || root >= dom->node_count) return 0;

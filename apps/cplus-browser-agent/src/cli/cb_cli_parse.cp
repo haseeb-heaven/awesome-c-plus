@@ -121,8 +121,8 @@ static void cli_err(CbBuf *err, const char *fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(tmp, sizeof(tmp), fmt, ap);
     va_end(ap);
-    if (cb_buf_len(err) > 0) cb_buf_putc(err, ' ');
-    cb_buf_puts(err, tmp);
+    if (err->length() > 0) err->putc(' ');
+    err->puts(tmp);
 }
 
 static int cli_parse_long(const char *s, long lo, long hi, long *out) {
@@ -188,7 +188,7 @@ int cb_cli_parse(int argc, char **argv, CbCliOptions *opts, CbBuf *err) {
 
     if (!opts) return CB_EXIT_USAGE;
     cb_cli_options_init(opts);
-    if (err) cb_buf_clear(err);
+    if (err) err->clear();
     if (argc <= 0) return CB_EXIT_OK;
 
     first = argv[0];

@@ -99,7 +99,7 @@ size_t cb_html_entity_decode_ex(const char *s, size_t len, CbBuf *out, int in_at
                 int next = (1 + try_len < len) ? (unsigned char)s[1 + try_len] : 0;
                 if (next == '=' || ent_is_alnum(next)) continue;
             }
-            cb_buf_puts(out, val);
+            out->puts(val);
             return 1 + try_len;
         }
     }

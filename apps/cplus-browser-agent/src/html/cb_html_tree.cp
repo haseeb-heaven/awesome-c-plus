@@ -35,7 +35,16 @@ enum TbMode {
     M_AFTER_AFTER_BODY
 };
 
-typedef struct Tb {
+static int tb_is_special(const char *t);
+static int tb_is_implied_end(const char *t);
+static int tb_text_is_ws(const char *s, size_t len);
+static int tb_is_block_start(const char *tag);
+static int tb_is_heading(const char *tag);
+static int tb_is_void_body_tag(const char *tag);
+static int tb_is_formatting(const char *tag);
+static uint32_t tb_for_context_mode(const char *tag);
+
+class Tb {
     CbDom *dom;
     CbTokenizer tk;
     CbToken tok;
@@ -59,88 +68,1876 @@ typedef struct Tb {
     int foster;
     int skip_lf;
     int failed;
-} Tb;
 
-static void tb_generate_implied_and_pop(Tb *tb, const char *tag);
+    void release(void) {
+        self->tok.drop();
+        self->tk.drop();
+    }
+
+    void adoption_agency(const char *tag) {
+        int af_idx = -1;
+        uint32_t fmt;
+        int stack_idx = -1;
+        int i;
+        for (i = (int)self->af_len - 1; i >= 0; i--) {
+            uint32_t entry = self->af[i];
+            if (entry != CB_NODE_NONE && strcmp(self->dom->tag(entry), tag) == 0) {
+                af_idx = i;
+                break;
+            }
+        }
+        if (af_idx < 0) {
+            self->generate_implied_and_pop(tag);
+            return;
+        }
+        fmt = self->af[af_idx];
+        for (i = (int)self->open_len - 1; i >= 0; i--) {
+            if (self->open[i] == fmt) {
+                stack_idx = i;
+                break;
+            }
+        }
+        if (stack_idx < 0) {
+            self->af_remove(fmt);
+            return;
+        }
+        if (self->find_in_scope(tag, 0) < 0) return;
+        if (stack_idx == (int)self->open_len - 1) {
+            self->implied_end_tags(tag);
+            self->pop_open();
+            self->af_remove(fmt);
+            return;
+        }
+        {
+            int fb_idx = -1;
+            for (i = stack_idx + 1; i < (int)self->open_len; i++) {
+                if (tb_is_special(self->dom->tag(self->open[i]))) {
+                    fb_idx = i;
+                    break;
+                }
+            }
+            if (fb_idx < 0) {
+                self->implied_end_tags(tag);
+                self->pop_to(stack_idx);
+                self->af_remove(fmt);
+                return;
+            }
+            /* Furthest block: close the formatting element and remember the
+             * formatting so reconstruction can reopen it after the block. */
+            self->implied_end_tags(tag);
+            self->pop_to(stack_idx);
+            self->af_remove(fmt);
+        }
+    }
+
+    void af_clear_to_marker() {
+        while (self->af_len > 0) {
+            uint32_t v = self->af[--self->af_len];
+            if (v == CB_NODE_NONE) break;
+        }
+    }
+
+    void af_marker() {
+        self->af_push(CB_NODE_NONE);
+    }
+
+    void af_push(uint32_t node) {
+        if (self->af_len >= self->af_cap) {
+            uint32_t ncap = self->af_cap ? self->af_cap * 2 : 16;
+            uint32_t *grown = (uint32_t *)realloc(self->af, (size_t)ncap * sizeof(uint32_t));
+            if (!grown) {
+                self->failed = 1;
+                return;
+            }
+            self->af = grown;
+            self->af_cap = ncap;
+        }
+        self->af[self->af_len++] = node;
+    }
+
+    void af_remove(uint32_t node) {
+        uint32_t i;
+        for (i = 0; i < self->af_len; i++) {
+            if (self->af[i] == node) {
+                if (i + 1 < self->af_len) {
+                    memmove(&self->af[i], &self->af[i + 1],
+                            (size_t)(self->af_len - i - 1) * sizeof(uint32_t));
+                }
+                self->af_len--;
+                return;
+            }
+        }
+    }
+
+    int after_after_body() {
+        int guard = 0;
+        while (guard++ < 8) {
+            if (self->tok.type == CB_TOK_COMMENT) {
+                self->insert_comment(self->dom->root);
+                return 1;
+            }
+            if (self->tok.type == CB_TOK_DOCTYPE) return 1;
+            if (self->tok.type == CB_TOK_EOF) return 1;
+            if (self->tok.type == CB_TOK_TEXT) {
+                const char *data = self->tok.text_ptr();
+                size_t len = self->tok.text_len();
+                if (tb_text_is_ws(data, len)) {
+                    return self->in_body();
+                }
+                self->mode = M_IN_BODY;
+                return 0;
+            }
+            if (self->tok.type == CB_TOK_START) {
+                const char *tag = self->tok.name_ptr();
+                if (strcmp(tag, "html") == 0) {
+                    return self->in_body();
+                }
+                self->mode = M_IN_BODY;
+                return 0;
+            }
+            self->mode = M_IN_BODY;
+            return 0;
+        }
+    }
+
+    int after_body() {
+        int guard = 0;
+        while (guard++ < 8) {
+            if (self->tok.type == CB_TOK_TEXT) {
+                const char *data = self->tok.text_ptr();
+                size_t len = self->tok.text_len();
+                if (tb_text_is_ws(data, len)) {
+                    return self->in_body();
+                }
+                self->mode = M_IN_BODY;
+                return 0;
+            }
+            if (self->tok.type == CB_TOK_COMMENT) {
+                uint32_t target = self->html != CB_NODE_NONE ? self->html : self->current();
+                self->insert_comment(target);
+                return 1;
+            }
+            if (self->tok.type == CB_TOK_DOCTYPE) return 1;
+            if (self->tok.type == CB_TOK_EOF) return 1;
+            if (self->tok.type == CB_TOK_START) {
+                const char *tag = self->tok.name_ptr();
+                if (strcmp(tag, "html") == 0) {
+                    return self->in_body();
+                }
+                self->mode = M_IN_BODY;
+                return 0;
+            }
+            if (self->tok.type == CB_TOK_END) {
+                const char *tag = self->tok.name_ptr();
+                if (strcmp(tag, "html") == 0) {
+                    self->mode = M_AFTER_AFTER_BODY;
+                    return 1;
+                }
+                self->mode = M_IN_BODY;
+                return 0;
+            }
+            return 1;
+        }
+    }
+
+    int after_head() {
+        int guard = 0;
+        while (guard++ < 16) {
+            if (self->tok.type == CB_TOK_TEXT) {
+                const char *data = self->tok.text_ptr();
+                size_t len = self->tok.text_len();
+                if (len == 0) return 1;
+                if (self->current_is_head_content()) {
+                    self->insert_text(data, len);
+                    return 1;
+                }
+                if (tb_text_is_ws(data, len)) {
+                    self->insert_text(data, len);
+                    return 1;
+                }
+                /* Anything else: implicit body, reprocess. */
+                {
+                    uint32_t body = self->insert_element("body", 0, 1);
+                    self->body = body;
+                    self->mode = M_IN_BODY;
+                    return 0;
+                }
+            }
+            if (self->tok.type == CB_TOK_COMMENT) {
+                self->insert_comment(self->current());
+                return 1;
+            }
+            if (self->tok.type == CB_TOK_DOCTYPE) return 1;
+            if (self->tok.type == CB_TOK_EOF) {
+                uint32_t body = self->insert_element("body", 0, 1);
+                self->body = body;
+                self->mode = M_IN_BODY;
+                return 0;
+            }
+            if (self->tok.type == CB_TOK_START) {
+                const char *tag = self->tok.name_ptr();
+                if (strcmp(tag, "html") == 0) {
+                    return self->in_body();
+                }
+                if (strcmp(tag, "body") == 0) {
+                    uint32_t body = self->insert_element("body", 1, 1);
+                    self->body = body;
+                    self->mode = M_IN_BODY;
+                    return 1;
+                }
+                if (strcmp(tag, "frameset") == 0) {
+                    self->insert_element("frameset", 1, 1);
+                    self->mode = M_IN_FRAMESET;
+                    return 1;
+                }
+                if (strcmp(tag, "base") == 0 || strcmp(tag, "basefont") == 0 ||
+                    strcmp(tag, "bgsound") == 0 || strcmp(tag, "link") == 0 ||
+                    strcmp(tag, "meta") == 0 || strcmp(tag, "noframes") == 0 ||
+                    strcmp(tag, "script") == 0 || strcmp(tag, "style") == 0 ||
+                    strcmp(tag, "template") == 0 || strcmp(tag, "title") == 0 ||
+                    strcmp(tag, "noscript") == 0) {
+                    /* Insert into the head element; keep the element on the stack
+                     * while its contents tokenize. */
+                    uint32_t target = self->head != CB_NODE_NONE ? self->head : self->current();
+                    if (strcmp(tag, "base") == 0 || strcmp(tag, "basefont") == 0 ||
+                        strcmp(tag, "bgsound") == 0 || strcmp(tag, "link") == 0 ||
+                        strcmp(tag, "meta") == 0) {
+                        uint32_t id = self->new_element(tag, 1);
+                        if (id != CB_NODE_NONE) self->dom->append_child(target, id);
+                        return 1;
+                    }
+                    {
+                        uint32_t id = self->new_element(tag, 1);
+                        if (id != CB_NODE_NONE) {
+                            self->dom->append_child(target, id);
+                            self->push_open(id);
+                        }
+                    }
+                    return 1;
+                }
+                if (strcmp(tag, "head") == 0) return 1;
+                {
+                    uint32_t body = self->insert_element("body", 0, 1);
+                    self->body = body;
+                    self->mode = M_IN_BODY;
+                    return 0;
+                }
+            }
+            if (self->tok.type == CB_TOK_END) {
+                const char *tag = self->tok.name_ptr();
+                if (self->head_end_tag(tag)) return 1;
+                if (strcmp(tag, "body") == 0 || strcmp(tag, "html") == 0 || strcmp(tag, "br") == 0) {
+                    uint32_t body = self->insert_element("body", 0, 1);
+                    self->body = body;
+                    self->mode = M_IN_BODY;
+                    return 0;
+                }
+                return 1;
+            }
+            return 1;
+        }
+    }
+
+    uint32_t append_node(uint32_t node) {
+        uint32_t parent;
+        if (self->foster) {
+            int i;
+            for (i = (int)self->open_len - 1; i >= 0; i--) {
+                if (strcmp(self->tag(self->open[i]), "table") == 0) {
+                    uint32_t table = self->open[i];
+                    uint32_t tp = self->dom->parent(table);
+                    if (tp != CB_NODE_NONE) {
+                        self->dom->insert_before(tp, node, table);
+                        return node;
+                    }
+                    break;
+                }
+            }
+        }
+        parent = self->current();
+        if (parent == CB_NODE_NONE) parent = self->root;
+        if (parent == CB_NODE_NONE) parent = self->dom->root;
+        self->dom->append_child(parent, node);
+        return node;
+    }
+
+    void clear_to_row() {
+        while (self->open_len > 1) {
+            const char *t = self->tag(self->current());
+            if (strcmp(t, "tr") == 0 || strcmp(t, "template") == 0 || strcmp(t, "html") == 0) break;
+            self->pop_open();
+        }
+    }
+
+    void clear_to_table() {
+        while (self->open_len > 1) {
+            const char *t = self->tag(self->current());
+            if (strcmp(t, "table") == 0 || strcmp(t, "template") == 0 || strcmp(t, "html") == 0) break;
+            self->pop_open();
+        }
+    }
+
+    void clear_to_table_body() {
+        while (self->open_len > 1) {
+            const char *t = self->tag(self->current());
+            if (strcmp(t, "tbody") == 0 || strcmp(t, "tfoot") == 0 || strcmp(t, "thead") == 0 ||
+                strcmp(t, "template") == 0 || strcmp(t, "html") == 0) {
+                break;
+            }
+            self->pop_open();
+        }
+    }
+
+    void close_cell() {
+        int idx_td = self->find_table_scope("td");
+        int idx_th = self->find_table_scope("th");
+        int idx = idx_td >= 0 ? idx_td : idx_th;
+        if (idx >= 0) {
+            self->implied_end_tags(NULL);
+            self->pop_to(idx);
+            self->af_clear_to_marker();
+            self->mode = M_IN_ROW;
+        }
+    }
+
+    void close_list_item(const char *tag) {
+        int i;
+        for (i = (int)self->open_len - 1; i >= 0; i--) {
+            const char *t = self->tag(self->open[i]);
+            if (strcmp(t, tag) == 0) {
+                self->implied_end_tags(tag);
+                self->pop_to(i);
+                return;
+            }
+            if (strcmp(t, "dd") == 0 || strcmp(t, "dt") == 0 || strcmp(t, "li") == 0) {
+                /* keep scanning: another list item may be above */
+                continue;
+            }
+            if (tb_is_special(t) && strcmp(t, "address") != 0 && strcmp(t, "div") != 0 &&
+                strcmp(t, "p") != 0) {
+                return;
+            }
+        }
+    }
+
+    void close_p() {
+        int idx = self->find_in_scope("p", 1);
+        if (idx >= 0) {
+            self->implied_end_tags("p");
+            self->pop_to(idx);
+        }
+    }
+
+    void close_tr() {
+        int idx = self->find_table_scope("tr");
+        if (idx >= 0) {
+            self->clear_to_row();
+            self->pop_to(idx);
+            self->mode = M_IN_TABLE_BODY;
+        }
+    }
+
+    uint32_t current() {
+        if (self->open_len == 0) return CB_NODE_NONE;
+        return self->open[self->open_len - 1];
+    }
+
+    int current_is_head_content() {
+        uint32_t cur = self->current();
+        if (cur == CB_NODE_NONE) return 0;
+        {
+            const char *t = self->tag(cur);
+            return strcmp(t, "title") == 0 || strcmp(t, "style") == 0 || strcmp(t, "script") == 0 ||
+                   strcmp(t, "noframes") == 0 || strcmp(t, "noscript") == 0 ||
+                   strcmp(t, "template") == 0 || strcmp(t, "textarea") == 0;
+        }
+    }
+
+    int find_in_scope(const char *tag, int boundary_mode) {
+        /* boundary_mode: 0 default scope, 1 button scope, 2 list item scope */
+        int i;
+        for (i = (int)self->open_len - 1; i >= 0; i--) {
+            const char *t = self->tag(self->open[i]);
+            if (strcmp(t, tag) == 0) return i;
+            if (strcmp(t, "html") == 0 || strcmp(t, "table") == 0 || strcmp(t, "td") == 0 ||
+                strcmp(t, "th") == 0 || strcmp(t, "caption") == 0 || strcmp(t, "template") == 0 ||
+                strcmp(t, "svg") == 0 || strcmp(t, "math") == 0) {
+                return -1;
+            }
+            if (boundary_mode == 1 && strcmp(t, "button") == 0) return -1;
+            if (boundary_mode == 2 && (strcmp(t, "ol") == 0 || strcmp(t, "ul") == 0)) return -1;
+        }
+        return -1;
+    }
+
+    int find_table_scope(const char *tag) {
+        int i;
+        for (i = (int)self->open_len - 1; i >= 0; i--) {
+            const char *t = self->tag(self->open[i]);
+            if (strcmp(t, tag) == 0) return i;
+            if (strcmp(t, "html") == 0 || strcmp(t, "table") == 0 || strcmp(t, "template") == 0) {
+                return -1;
+            }
+        }
+        return -1;
+    }
+
+    uint32_t foster_parent() {
+        int i;
+        for (i = (int)self->open_len - 1; i >= 0; i--) {
+            if (strcmp(self->tag(self->open[i]), "table") == 0) {
+                uint32_t table = self->open[i];
+                uint32_t parent = self->dom->parent(table);
+                if (parent != CB_NODE_NONE) return parent;
+                break;
+            }
+        }
+        return self->current();
+    }
+
+    void generate_implied_and_pop(const char *tag) {
+        int idx = self->find_in_scope(tag, 0);
+        if (idx >= 0) {
+            self->implied_end_tags(tag);
+            self->pop_to(idx);
+        }
+    }
+
+    int has_open(const char *tag) {
+        int i;
+        for (i = (int)self->open_len - 1; i >= 0; i--) {
+            if (strcmp(self->tag(self->open[i]), tag) == 0) return 1;
+        }
+        return 0;
+    }
+
+    int head_end_tag(const char *tag) {
+        if (self->open_len == 0) return 0;
+        if (strcmp(self->tag(self->current()), tag) == 0) {
+            self->pop_open();
+            return 1;
+        }
+        return 0;
+    }
+
+    int head_start_tag(const char *tag) {
+        if (strcmp(tag, "base") == 0 || strcmp(tag, "basefont") == 0 || strcmp(tag, "bgsound") == 0 ||
+            strcmp(tag, "link") == 0 || strcmp(tag, "meta") == 0) {
+            self->insert_element(tag, 1, 0);
+            return 1;
+        }
+        if (strcmp(tag, "title") == 0 || strcmp(tag, "style") == 0 || strcmp(tag, "script") == 0 ||
+            strcmp(tag, "noframes") == 0 || strcmp(tag, "template") == 0 ||
+            strcmp(tag, "noscript") == 0) {
+            self->insert_element(tag, 1, 1);
+            return 1;
+        }
+        return 0;
+    }
+
+    void implied_end_tags(CPLUS_NULLABLE const char *except) {
+        while (self->open_len > 0) {
+            const char *t = self->tag(self->current());
+            if (!tb_is_implied_end(t)) break;
+            if (except && strcmp(t, except) == 0) break;
+            self->pop_open();
+        }
+    }
+
+    int in_body() {
+        int guard = 0;
+        while (guard++ < 32) {
+            if (self->tok.type == CB_TOK_TEXT) {
+                const char *data = self->tok.text_ptr();
+                size_t len = self->tok.text_len();
+                if (len == 0) return 1;
+                self->reconstruct_af();
+                self->insert_text(data, len);
+                return 1;
+            }
+            if (self->tok.type == CB_TOK_COMMENT) {
+                self->insert_comment(self->current());
+                return 1;
+            }
+            if (self->tok.type == CB_TOK_DOCTYPE) return 1;
+            if (self->tok.type == CB_TOK_EOF) return 1;
+            if (self->tok.type == CB_TOK_CDATA) {
+                self->insert_text(self->tok.text_ptr(), self->tok.text_len());
+                return 1;
+            }
+            if (self->tok.type == CB_TOK_START) {
+                const char *tag = self->tok.name_ptr();
+                if (strcmp(tag, "html") == 0) {
+                    self->merge_attrs(self->html);
+                    return 1;
+                }
+                if (strcmp(tag, "head") == 0) return 1;
+                if (strcmp(tag, "base") == 0 || strcmp(tag, "basefont") == 0 ||
+                    strcmp(tag, "bgsound") == 0 || strcmp(tag, "link") == 0 ||
+                    strcmp(tag, "meta") == 0) {
+                    self->insert_element(tag, 1, 0);
+                    return 1;
+                }
+                if (strcmp(tag, "title") == 0 || strcmp(tag, "style") == 0 ||
+                    strcmp(tag, "script") == 0 || strcmp(tag, "noframes") == 0 ||
+                    strcmp(tag, "template") == 0) {
+                    self->insert_element(tag, 1, 1);
+                    return 1;
+                }
+                if (strcmp(tag, "body") == 0) {
+                    self->merge_attrs(self->body);
+                    return 1;
+                }
+                if (strcmp(tag, "frameset") == 0) return 1;
+                if (strcmp(tag, "caption") == 0 || strcmp(tag, "col") == 0 ||
+                    strcmp(tag, "colgroup") == 0 || strcmp(tag, "frame") == 0 ||
+                    strcmp(tag, "tbody") == 0 || strcmp(tag, "td") == 0 ||
+                    strcmp(tag, "tfoot") == 0 || strcmp(tag, "th") == 0 ||
+                    strcmp(tag, "thead") == 0 || strcmp(tag, "tr") == 0) {
+                    return 1;
+                }
+                if (tb_is_block_start(tag)) {
+                    self->close_p();
+                    self->insert_element(tag, 1, 1);
+                    return 1;
+                }
+                if (tb_is_heading(tag)) {
+                    self->close_p();
+                    if (self->current() != CB_NODE_NONE && tb_is_heading(self->tag(self->current()))) {
+                        self->pop_open();
+                    }
+                    self->insert_element(tag, 1, 1);
+                    return 1;
+                }
+                if (strcmp(tag, "pre") == 0 || strcmp(tag, "listing") == 0) {
+                    self->close_p();
+                    self->insert_element(tag, 1, 1);
+                    self->skip_lf = 1;
+                    return 1;
+                }
+                if (strcmp(tag, "form") == 0) {
+                    if (self->form != CB_NODE_NONE && !self->has_open("template")) return 1;
+                    self->close_p();
+                    {
+                        uint32_t f = self->insert_element("form", 1, 1);
+                        if (self->form == CB_NODE_NONE) self->form = f;
+                    }
+                    return 1;
+                }
+                if (strcmp(tag, "li") == 0) {
+                    self->close_list_item("li");
+                    self->close_p();
+                    self->insert_element("li", 1, 1);
+                    return 1;
+                }
+                if (strcmp(tag, "dd") == 0 || strcmp(tag, "dt") == 0) {
+                    self->close_list_item("dd");
+                    self->close_list_item("dt");
+                    self->close_p();
+                    self->insert_element(tag, 1, 1);
+                    return 1;
+                }
+                if (strcmp(tag, "button") == 0) {
+                    if (self->find_in_scope("button", 1) >= 0) {
+                        self->implied_end_tags(NULL);
+                        {
+                            int idx = self->find_in_scope("button", 1);
+                            if (idx >= 0) self->pop_to(idx);
+                        }
+                    }
+                    self->insert_element("button", 1, 1);
+                    return 1;
+                }
+                if (strcmp(tag, "a") == 0) {
+                    int idx = self->find_in_scope("a", 1);
+                    if (idx >= 0) {
+                        uint32_t old_a = self->open[idx];
+                        self->implied_end_tags(NULL);
+                        self->pop_to(idx);
+                        self->af_remove(old_a);
+                    }
+                    {
+                        uint32_t a = self->insert_element("a", 1, 1);
+                        self->af_push(a);
+                    }
+                    return 1;
+                }
+                if (tb_is_formatting(tag)) {
+                    uint32_t f = self->insert_element(tag, 1, 1);
+                    self->af_push(f);
+                    return 1;
+                }
+                if (strcmp(tag, "table") == 0) {
+                    self->close_p();
+                    self->insert_element("table", 1, 1);
+                    self->mode = M_IN_TABLE;
+                    return 1;
+                }
+                if (strcmp(tag, "area") == 0 || strcmp(tag, "br") == 0 ||
+                    strcmp(tag, "embed") == 0 || strcmp(tag, "img") == 0 ||
+                    strcmp(tag, "keygen") == 0 || strcmp(tag, "wbr") == 0 ||
+                    strcmp(tag, "input") == 0 || strcmp(tag, "param") == 0 ||
+                    strcmp(tag, "source") == 0 || strcmp(tag, "track") == 0) {
+                    self->insert_element(tag, 1, 0);
+                    return 1;
+                }
+                if (strcmp(tag, "image") == 0) {
+                    self->insert_element("img", 1, 0);
+                    return 1;
+                }
+                if (strcmp(tag, "hr") == 0) {
+                    self->close_p();
+                    self->insert_element("hr", 1, 0);
+                    return 1;
+                }
+                if (strcmp(tag, "textarea") == 0) {
+                    self->insert_element("textarea", 1, 1);
+                    self->skip_lf = 1;
+                    return 1;
+                }
+                if (strcmp(tag, "xmp") == 0) {
+                    self->close_p();
+                    self->insert_element("xmp", 1, 1);
+                    return 1;
+                }
+                if (strcmp(tag, "iframe") == 0 || strcmp(tag, "noembed") == 0 ||
+                    strcmp(tag, "noscript") == 0) {
+                    self->insert_element(tag, 1, 1);
+                    return 1;
+                }
+                if (strcmp(tag, "select") == 0) {
+                    self->insert_element("select", 1, 1);
+                    self->mode = M_IN_SELECT;
+                    return 1;
+                }
+                if (strcmp(tag, "option") == 0) {
+                    if (self->current() != CB_NODE_NONE &&
+                        strcmp(self->tag(self->current()), "option") == 0) {
+                        self->pop_open();
+                    }
+                    self->insert_element("option", 1, 1);
+                    return 1;
+                }
+                if (strcmp(tag, "optgroup") == 0) {
+                    if (self->current() != CB_NODE_NONE &&
+                        strcmp(self->tag(self->current()), "option") == 0) {
+                        self->pop_open();
+                    }
+                    if (self->current() != CB_NODE_NONE &&
+                        strcmp(self->tag(self->current()), "optgroup") == 0) {
+                        self->pop_open();
+                    }
+                    self->insert_element("optgroup", 1, 1);
+                    return 1;
+                }
+                if (strcmp(tag, "rb") == 0 || strcmp(tag, "rtc") == 0) {
+                    if (self->find_in_scope("ruby", 0) >= 0) self->implied_end_tags(NULL);
+                    self->insert_element(tag, 1, 1);
+                    return 1;
+                }
+                if (strcmp(tag, "rp") == 0 || strcmp(tag, "rt") == 0) {
+                    if (self->find_in_scope("ruby", 0) >= 0) self->implied_end_tags("rtc");
+                    self->insert_element(tag, 1, 1);
+                    return 1;
+                }
+                if (strcmp(tag, "plaintext") == 0) {
+                    self->close_p();
+                    self->insert_element(tag, 1, 1);
+                    return 1;
+                }
+                if (strcmp(tag, "marquee") == 0 || strcmp(tag, "object") == 0 ||
+                    strcmp(tag, "applet") == 0) {
+                    self->insert_element(tag, 1, 1);
+                    return 1;
+                }
+                /* Default: any other start tag. */
+                self->reconstruct_af();
+                self->insert_element(tag, 1, 1);
+                return 1;
+            }
+            if (self->tok.type == CB_TOK_END) {
+                const char *tag = self->tok.name_ptr();
+                if (strcmp(tag, "body") == 0) {
+                    if (self->has_open("body")) self->mode = M_AFTER_BODY;
+                    return 1;
+                }
+                if (strcmp(tag, "html") == 0) {
+                    if (self->has_open("body")) self->mode = M_AFTER_BODY;
+                    return 0;
+                }
+                if (strcmp(tag, "p") == 0) {
+                    int idx = self->find_in_scope("p", 1);
+                    if (idx < 0) {
+                        self->insert_element("p", 0, 1);
+                        idx = self->find_in_scope("p", 1);
+                    }
+                    if (idx >= 0) {
+                        self->implied_end_tags("p");
+                        self->pop_to(idx);
+                    }
+                    return 1;
+                }
+                if (strcmp(tag, "li") == 0) {
+                    int idx = self->find_in_scope("li", 2);
+                    if (idx >= 0) {
+                        self->implied_end_tags("li");
+                        self->pop_to(idx);
+                    }
+                    return 1;
+                }
+                if (strcmp(tag, "dd") == 0 || strcmp(tag, "dt") == 0) {
+                    int idx = self->find_in_scope(tag, 0);
+                    if (idx >= 0) {
+                        self->implied_end_tags(tag);
+                        self->pop_to(idx);
+                    }
+                    return 1;
+                }
+                if (tb_is_heading(tag)) {
+                    int i;
+                    int idx = -1;
+                    for (i = (int)self->open_len - 1; i >= 0; i--) {
+                        if (tb_is_heading(self->tag(self->open[i]))) {
+                            idx = i;
+                            break;
+                        }
+                        if (strcmp(self->tag(self->open[i]), "html") == 0 ||
+                            strcmp(self->tag(self->open[i]), "body") == 0) {
+                            break;
+                        }
+                    }
+                    if (idx >= 0) {
+                        self->implied_end_tags(NULL);
+                        self->pop_to(idx);
+                    }
+                    return 1;
+                }
+                if (strcmp(tag, "br") == 0) {
+                    self->insert_element("br", 0, 0);
+                    return 1;
+                }
+                if (strcmp(tag, "template") == 0) {
+                    self->generate_implied_and_pop("template");
+                    return 1;
+                }
+                if (tb_is_block_start(tag) || strcmp(tag, "button") == 0 ||
+                    strcmp(tag, "listing") == 0 || strcmp(tag, "pre") == 0) {
+                    int idx = self->find_in_scope(tag, 0);
+                    if (idx >= 0) {
+                        self->implied_end_tags(tag);
+                        self->pop_to(idx);
+                    }
+                    return 1;
+                }
+                if (tb_is_formatting(tag)) {
+                    self->adoption_agency(tag);
+                    return 1;
+                }
+                /* Any other end tag: walk the stack for a match. */
+                {
+                    int i;
+                    for (i = (int)self->open_len - 1; i >= 0; i--) {
+                        const char *t = self->tag(self->open[i]);
+                        if (strcmp(t, tag) == 0) {
+                            self->implied_end_tags(tag);
+                            self->pop_to(i);
+                            return 1;
+                        }
+                        if (tb_is_special(t)) return 1;
+                    }
+                    return 1;
+                }
+            }
+            return 1;
+        }
+    }
+
+    int in_caption() {
+        int guard = 0;
+        while (guard++ < 16) {
+            if (self->tok.type == CB_TOK_END) {
+                const char *tag = self->tok.name_ptr();
+                if (strcmp(tag, "caption") == 0) {
+                    if (self->find_table_scope("caption") >= 0) {
+                        self->implied_end_tags(NULL);
+                        {
+                            int idx = self->find_table_scope("caption");
+                            if (idx >= 0) self->pop_to(idx);
+                        }
+                        self->mode = M_IN_TABLE;
+                    }
+                    return 1;
+                }
+                if (strcmp(tag, "table") == 0) {
+                    if (self->find_table_scope("caption") >= 0) {
+                        self->implied_end_tags(NULL);
+                        {
+                            int idx = self->find_table_scope("caption");
+                            if (idx >= 0) self->pop_to(idx);
+                        }
+                        self->mode = M_IN_TABLE;
+                        return 0;
+                    }
+                    return 1;
+                }
+                if (strcmp(tag, "body") == 0 || strcmp(tag, "col") == 0 ||
+                    strcmp(tag, "colgroup") == 0 || strcmp(tag, "html") == 0 ||
+                    strcmp(tag, "tbody") == 0 || strcmp(tag, "td") == 0 ||
+                    strcmp(tag, "tfoot") == 0 || strcmp(tag, "th") == 0 ||
+                    strcmp(tag, "thead") == 0 || strcmp(tag, "tr") == 0) {
+                    return 1;
+                }
+            }
+            if (self->tok.type == CB_TOK_START) {
+                const char *tag = self->tok.name_ptr();
+                if (strcmp(tag, "caption") == 0 || strcmp(tag, "col") == 0 ||
+                    strcmp(tag, "colgroup") == 0 || strcmp(tag, "tbody") == 0 ||
+                    strcmp(tag, "td") == 0 || strcmp(tag, "tfoot") == 0 ||
+                    strcmp(tag, "th") == 0 || strcmp(tag, "thead") == 0 ||
+                    strcmp(tag, "tr") == 0) {
+                    if (self->find_table_scope("caption") >= 0) {
+                        self->implied_end_tags(NULL);
+                        {
+                            int idx = self->find_table_scope("caption");
+                            if (idx >= 0) self->pop_to(idx);
+                        }
+                        self->mode = M_IN_TABLE;
+                        return 0;
+                    }
+                    return 1;
+                }
+            }
+            return self->in_body();
+        }
+    }
+
+    int in_cell() {
+        int guard = 0;
+        while (guard++ < 16) {
+            if (self->tok.type == CB_TOK_END) {
+                const char *tag = self->tok.name_ptr();
+                if (strcmp(tag, "td") == 0 || strcmp(tag, "th") == 0) {
+                    if (self->find_table_scope(tag) >= 0) {
+                        self->implied_end_tags(NULL);
+                        {
+                            int idx = self->find_table_scope(tag);
+                            if (idx >= 0) self->pop_to(idx);
+                        }
+                        self->mode = M_IN_ROW;
+                    }
+                    return 1;
+                }
+                if (strcmp(tag, "table") == 0 || strcmp(tag, "tbody") == 0 ||
+                    strcmp(tag, "tfoot") == 0 || strcmp(tag, "thead") == 0 ||
+                    strcmp(tag, "tr") == 0) {
+                    if (self->find_table_scope("td") >= 0 || self->find_table_scope("th") >= 0) {
+                        self->close_cell();
+                        return 0;
+                    }
+                    return 1;
+                }
+                if (strcmp(tag, "body") == 0 || strcmp(tag, "caption") == 0 ||
+                    strcmp(tag, "col") == 0 || strcmp(tag, "colgroup") == 0 ||
+                    strcmp(tag, "html") == 0) {
+                    return 1;
+                }
+            }
+            if (self->tok.type == CB_TOK_START) {
+                const char *tag = self->tok.name_ptr();
+                if (strcmp(tag, "caption") == 0 || strcmp(tag, "col") == 0 ||
+                    strcmp(tag, "colgroup") == 0 || strcmp(tag, "tbody") == 0 ||
+                    strcmp(tag, "td") == 0 || strcmp(tag, "tfoot") == 0 ||
+                    strcmp(tag, "th") == 0 || strcmp(tag, "thead") == 0 ||
+                    strcmp(tag, "tr") == 0) {
+                    if (self->find_table_scope("td") >= 0 || self->find_table_scope("th") >= 0) {
+                        self->close_cell();
+                        return 0;
+                    }
+                    return 1;
+                }
+            }
+            return self->in_body();
+        }
+    }
+
+    int in_colgroup() {
+        int guard = 0;
+        while (guard++ < 16) {
+            if (self->tok.type == CB_TOK_TEXT) {
+                const char *data = self->tok.text_ptr();
+                size_t len = self->tok.text_len();
+                if (tb_text_is_ws(data, len)) {
+                    self->insert_text(data, len);
+                    return 1;
+                }
+            }
+            if (self->tok.type == CB_TOK_COMMENT) {
+                self->insert_comment(self->current());
+                return 1;
+            }
+            if (self->tok.type == CB_TOK_DOCTYPE) return 1;
+            if (self->tok.type == CB_TOK_EOF) return 1;
+            if (self->tok.type == CB_TOK_START) {
+                const char *tag = self->tok.name_ptr();
+                if (strcmp(tag, "col") == 0) {
+                    self->insert_element("col", 1, 0);
+                    return 1;
+                }
+                if (strcmp(tag, "template") == 0) {
+                    self->head_start_tag(tag);
+                    return 1;
+                }
+            }
+            if (self->tok.type == CB_TOK_END) {
+                const char *tag = self->tok.name_ptr();
+                if (strcmp(tag, "colgroup") == 0) {
+                    if (self->current() != CB_NODE_NONE &&
+                        strcmp(self->tag(self->current()), "colgroup") == 0) {
+                        self->pop_open();
+                        self->mode = M_IN_TABLE;
+                    }
+                    return 1;
+                }
+                if (strcmp(tag, "col") == 0) return 1;
+                if (strcmp(tag, "template") == 0) {
+                    self->head_end_tag(tag);
+                    return 1;
+                }
+            }
+            if (self->current() != CB_NODE_NONE && strcmp(self->tag(self->current()), "colgroup") == 0) {
+                self->pop_open();
+                self->mode = M_IN_TABLE;
+                return 0;
+            }
+            self->mode = M_IN_TABLE;
+            return 0;
+        }
+    }
+
+    int in_head() {
+        int guard = 0;
+        while (guard++ < 16) {
+            if (self->tok.type == CB_TOK_TEXT) {
+                const char *data = self->tok.text_ptr();
+                size_t len = self->tok.text_len();
+                if (len == 0) return 1;
+                if (self->current_is_head_content() || tb_text_is_ws(data, len)) {
+                    self->insert_text(data, len);
+                    return 1;
+                }
+                /* Non-whitespace text directly in head closes the head. */
+                if (self->head != CB_NODE_NONE && self->current() == self->head) {
+                    self->pop_open();
+                }
+                self->mode = M_AFTER_HEAD;
+                return 0;
+            }
+            if (self->tok.type == CB_TOK_COMMENT) {
+                self->insert_comment(self->current());
+                return 1;
+            }
+            if (self->tok.type == CB_TOK_DOCTYPE) return 1;
+            if (self->tok.type == CB_TOK_EOF) {
+                if (self->head != CB_NODE_NONE) {
+                    int idx = -1;
+                    int i;
+                    for (i = (int)self->open_len - 1; i >= 0; i--) {
+                        if (self->open[i] == self->head) {
+                            idx = i;
+                            break;
+                        }
+                    }
+                    if (idx >= 0) self->pop_to(idx);
+                }
+                self->mode = M_AFTER_HEAD;
+                return 0;
+            }
+            if (self->tok.type == CB_TOK_START) {
+                const char *tag = self->tok.name_ptr();
+                if (strcmp(tag, "html") == 0) {
+                    return self->in_body();
+                }
+                if (strcmp(tag, "head") == 0) return 1;
+                if (self->head_start_tag(tag)) return 1;
+                {
+                    /* Anything else: close head and reprocess in after head. */
+                    int idx = -1;
+                    int i;
+                    for (i = (int)self->open_len - 1; i >= 0; i--) {
+                        if (self->open[i] == self->head) {
+                            idx = i;
+                            break;
+                        }
+                    }
+                    if (idx >= 0) self->pop_to(idx);
+                    self->mode = M_AFTER_HEAD;
+                    return 0;
+                }
+            }
+            if (self->tok.type == CB_TOK_END) {
+                const char *tag = self->tok.name_ptr();
+                if (strcmp(tag, "head") == 0) {
+                    if (self->head != CB_NODE_NONE) {
+                        int idx = -1;
+                        int i;
+                        for (i = (int)self->open_len - 1; i >= 0; i--) {
+                            if (self->open[i] == self->head) {
+                                idx = i;
+                                break;
+                            }
+                        }
+                        if (idx >= 0) self->pop_to(idx);
+                    }
+                    self->mode = M_AFTER_HEAD;
+                    return 1;
+                }
+                if (strcmp(tag, "body") == 0 || strcmp(tag, "html") == 0 || strcmp(tag, "br") == 0) {
+                    if (self->head != CB_NODE_NONE) {
+                        int idx = -1;
+                        int i;
+                        for (i = (int)self->open_len - 1; i >= 0; i--) {
+                            if (self->open[i] == self->head) {
+                                idx = i;
+                                break;
+                            }
+                        }
+                        if (idx >= 0) self->pop_to(idx);
+                    }
+                    self->mode = M_AFTER_HEAD;
+                    return 0;
+                }
+                if (self->head_end_tag(tag)) return 1;
+                if (strcmp(tag, "template") == 0) return 1;
+                return 1;
+            }
+            return 1;
+        }
+    }
+
+    int in_row() {
+        int guard = 0;
+        while (guard++ < 16) {
+            if (self->tok.type == CB_TOK_START) {
+                const char *tag = self->tok.name_ptr();
+                if (strcmp(tag, "th") == 0 || strcmp(tag, "td") == 0) {
+                    self->clear_to_row();
+                    self->insert_element(tag, 1, 1);
+                    self->af_marker();
+                    self->mode = M_IN_CELL;
+                    return 1;
+                }
+                if (strcmp(tag, "caption") == 0 || strcmp(tag, "col") == 0 ||
+                    strcmp(tag, "colgroup") == 0 || strcmp(tag, "tbody") == 0 ||
+                    strcmp(tag, "tfoot") == 0 || strcmp(tag, "thead") == 0 ||
+                    strcmp(tag, "tr") == 0) {
+                    if (self->find_table_scope("tr") >= 0) {
+                        self->clear_to_row();
+                        self->pop_open();
+                        self->mode = M_IN_TABLE_BODY;
+                        return 0;
+                    }
+                    return 1;
+                }
+            }
+            if (self->tok.type == CB_TOK_END) {
+                const char *tag = self->tok.name_ptr();
+                if (strcmp(tag, "tr") == 0) {
+                    if (self->find_table_scope("tr") >= 0) {
+                        self->clear_to_row();
+                        self->pop_open();
+                        self->mode = M_IN_TABLE_BODY;
+                    }
+                    return 1;
+                }
+                if (strcmp(tag, "table") == 0) {
+                    if (self->find_table_scope("tr") >= 0) {
+                        self->clear_to_row();
+                        self->pop_open();
+                        self->mode = M_IN_TABLE_BODY;
+                        return 0;
+                    }
+                    return 1;
+                }
+                if (strcmp(tag, "tbody") == 0 || strcmp(tag, "tfoot") == 0 ||
+                    strcmp(tag, "thead") == 0) {
+                    if (self->find_table_scope(tag) >= 0) {
+                        if (self->find_table_scope("tr") >= 0) {
+                            self->clear_to_row();
+                            self->pop_open();
+                            self->mode = M_IN_TABLE_BODY;
+                            return 0;
+                        }
+                    }
+                    return 1;
+                }
+                if (strcmp(tag, "body") == 0 || strcmp(tag, "caption") == 0 ||
+                    strcmp(tag, "col") == 0 || strcmp(tag, "colgroup") == 0 ||
+                    strcmp(tag, "html") == 0 || strcmp(tag, "td") == 0 ||
+                    strcmp(tag, "th") == 0) {
+                    return 1;
+                }
+            }
+            if (self->tok.type == CB_TOK_EOF) return 1;
+            self->in_table();
+            return 1;
+        }
+    }
+
+    int in_select() {
+        int guard = 0;
+        while (guard++ < 16) {
+            if (self->tok.type == CB_TOK_TEXT) {
+                self->insert_text(self->tok.text_ptr(), self->tok.text_len());
+                return 1;
+            }
+            if (self->tok.type == CB_TOK_COMMENT) {
+                self->insert_comment(self->current());
+                return 1;
+            }
+            if (self->tok.type == CB_TOK_DOCTYPE) return 1;
+            if (self->tok.type == CB_TOK_EOF) return 1;
+            if (self->tok.type == CB_TOK_START) {
+                const char *tag = self->tok.name_ptr();
+                if (strcmp(tag, "option") == 0) {
+                    if (self->current() != CB_NODE_NONE &&
+                        strcmp(self->tag(self->current()), "option") == 0) {
+                        self->pop_open();
+                    }
+                    self->insert_element("option", 1, 1);
+                    return 1;
+                }
+                if (strcmp(tag, "optgroup") == 0) {
+                    if (self->current() != CB_NODE_NONE &&
+                        strcmp(self->tag(self->current()), "option") == 0) {
+                        self->pop_open();
+                    }
+                    if (self->current() != CB_NODE_NONE &&
+                        strcmp(self->tag(self->current()), "optgroup") == 0) {
+                        self->pop_open();
+                    }
+                    self->insert_element("optgroup", 1, 1);
+                    return 1;
+                }
+                if (strcmp(tag, "select") == 0) {
+                    int idx = self->find_in_scope("select", 0);
+                    if (idx >= 0) {
+                        self->pop_to(idx);
+                        self->reset_mode();
+                    }
+                    return 1;
+                }
+                if (strcmp(tag, "input") == 0 || strcmp(tag, "keygen") == 0 ||
+                    strcmp(tag, "textarea") == 0) {
+                    int idx = self->find_in_scope("select", 0);
+                    if (idx >= 0) {
+                        self->pop_to(idx);
+                        self->reset_mode();
+                        return 0;
+                    }
+                    return 1;
+                }
+                if (strcmp(tag, "script") == 0 || strcmp(tag, "template") == 0) {
+                    self->head_start_tag(tag);
+                    return 1;
+                }
+                if (strcmp(tag, "html") == 0) {
+                    return self->in_body();
+                }
+                return 1;
+            }
+            if (self->tok.type == CB_TOK_END) {
+                const char *tag = self->tok.name_ptr();
+                if (strcmp(tag, "option") == 0) {
+                    if (self->current() != CB_NODE_NONE &&
+                        strcmp(self->tag(self->current()), "option") == 0) {
+                        self->pop_open();
+                    }
+                    return 1;
+                }
+                if (strcmp(tag, "optgroup") == 0) {
+                    if (self->current() != CB_NODE_NONE &&
+                        strcmp(self->tag(self->current()), "option") == 0) {
+                        self->pop_open();
+                    }
+                    if (self->current() != CB_NODE_NONE &&
+                        strcmp(self->tag(self->current()), "optgroup") == 0) {
+                        self->pop_open();
+                    }
+                    return 1;
+                }
+                if (strcmp(tag, "select") == 0) {
+                    int idx = self->find_in_scope("select", 0);
+                    if (idx >= 0) {
+                        self->pop_to(idx);
+                        self->reset_mode();
+                    }
+                    return 1;
+                }
+                if (strcmp(tag, "template") == 0) {
+                    self->head_end_tag(tag);
+                    return 1;
+                }
+                return 1;
+            }
+            return 1;
+        }
+    }
+
+    int in_table() {
+        int guard = 0;
+        while (guard++ < 16) {
+            if (self->tok.type == CB_TOK_TEXT) {
+                const char *data = self->tok.text_ptr();
+                size_t len = self->tok.text_len();
+                if (len == 0) return 1;
+                if (self->is_table_context()) {
+                    if (tb_text_is_ws(data, len)) {
+                        self->insert_text(data, len);
+                        return 1;
+                    }
+                    {
+                        int old = self->foster;
+                        self->foster = 1;
+                        self->insert_text(data, len);
+                        self->foster = old;
+                    }
+                    return 1;
+                }
+                return self->in_body();
+            }
+            if (self->tok.type == CB_TOK_COMMENT) {
+                self->insert_comment(self->current());
+                return 1;
+            }
+            if (self->tok.type == CB_TOK_DOCTYPE) return 1;
+            if (self->tok.type == CB_TOK_EOF) return 1;
+            if (self->tok.type == CB_TOK_START) {
+                const char *tag = self->tok.name_ptr();
+                if (strcmp(tag, "caption") == 0) {
+                    self->clear_to_table();
+                    self->insert_element("caption", 1, 1);
+                    self->af_marker();
+                    self->mode = M_IN_CAPTION;
+                    return 1;
+                }
+                if (strcmp(tag, "colgroup") == 0) {
+                    self->clear_to_table();
+                    self->insert_element("colgroup", 1, 1);
+                    self->mode = M_IN_COLGROUP;
+                    return 1;
+                }
+                if (strcmp(tag, "col") == 0) {
+                    self->clear_to_table();
+                    self->insert_element("colgroup", 0, 1);
+                    self->mode = M_IN_COLGROUP;
+                    return 0;
+                }
+                if (strcmp(tag, "tbody") == 0 || strcmp(tag, "tfoot") == 0 ||
+                    strcmp(tag, "thead") == 0) {
+                    self->clear_to_table();
+                    self->insert_element(tag, 1, 1);
+                    self->mode = M_IN_TABLE_BODY;
+                    return 1;
+                }
+                if (strcmp(tag, "td") == 0 || strcmp(tag, "th") == 0 || strcmp(tag, "tr") == 0) {
+                    self->insert_implicit_tbody();
+                    self->mode = M_IN_TABLE_BODY;
+                    return 0;
+                }
+                if (strcmp(tag, "table") == 0) {
+                    int idx = self->find_table_scope("table");
+                    if (idx >= 0) {
+                        self->pop_to(idx);
+                        self->reset_mode();
+                        return 0;
+                    }
+                    return 1;
+                }
+                if (strcmp(tag, "style") == 0 || strcmp(tag, "script") == 0 ||
+                    strcmp(tag, "template") == 0) {
+                    self->head_start_tag(tag);
+                    return 1;
+                }
+                if (strcmp(tag, "input") == 0) {
+                    int hidden = 0;
+                    uint32_t i;
+                    for (i = 0; i < self->tok.attr_count; i++) {
+                        if (strcmp(self->tok.attrs[i].name, "type") == 0) {
+                            const char *v = self->tok.attrs[i].value;
+                            if ((v[0] == 'h' || v[0] == 'H') && (v[1] == 'i' || v[1] == 'I') &&
+                                (v[2] == 'd' || v[2] == 'D') && (v[3] == 'd' || v[3] == 'D') &&
+                                (v[4] == 'e' || v[4] == 'E') && (v[5] == 'n' || v[5] == 'N') &&
+                                v[6] == 0) {
+                                hidden = 1;
+                            }
+                        }
+                    }
+                    if (hidden) {
+                        int old = self->foster;
+                        self->foster = 0;
+                        self->insert_element("input", 1, 0);
+                        self->foster = old;
+                        return 1;
+                    }
+                }
+                if (strcmp(tag, "form") == 0) {
+                    if (self->form == CB_NODE_NONE) {
+                        uint32_t f = self->insert_element("form", 1, 0);
+                        self->form = f;
+                    }
+                    return 1;
+                }
+                /* Anything else: process using in-body rules with foster parenting. */
+                {
+                    int old = self->foster;
+                    int done;
+                    self->foster = 1;
+                    done = self->in_body();
+                    self->foster = old;
+                    return done;
+                }
+                return 1;
+            }
+            if (self->tok.type == CB_TOK_END) {
+                const char *tag = self->tok.name_ptr();
+                if (strcmp(tag, "table") == 0) {
+                    int idx = self->find_table_scope("table");
+                    if (idx >= 0) {
+                        self->pop_to(idx);
+                        self->reset_mode();
+                    }
+                    return 1;
+                }
+                if (strcmp(tag, "body") == 0 || strcmp(tag, "caption") == 0 ||
+                    strcmp(tag, "col") == 0 || strcmp(tag, "colgroup") == 0 ||
+                    strcmp(tag, "html") == 0 || strcmp(tag, "tbody") == 0 ||
+                    strcmp(tag, "td") == 0 || strcmp(tag, "tfoot") == 0 ||
+                    strcmp(tag, "th") == 0 || strcmp(tag, "thead") == 0 ||
+                    strcmp(tag, "tr") == 0) {
+                    return 1;
+                }
+                {
+                    int old = self->foster;
+                    int done;
+                    self->foster = 1;
+                    done = self->in_body();
+                    self->foster = old;
+                    return done;
+                }
+                return 1;
+            }
+            return 1;
+        }
+    }
+
+    int in_table_body() {
+        int guard = 0;
+        while (guard++ < 16) {
+            if (self->tok.type == CB_TOK_START) {
+                const char *tag = self->tok.name_ptr();
+                if (strcmp(tag, "tr") == 0) {
+                    self->clear_to_table_body();
+                    self->insert_element("tr", 1, 1);
+                    self->mode = M_IN_ROW;
+                    return 1;
+                }
+                if (strcmp(tag, "th") == 0 || strcmp(tag, "td") == 0) {
+                    self->clear_to_table_body();
+                    self->insert_element("tr", 0, 1);
+                    self->mode = M_IN_ROW;
+                    return 0;
+                }
+                if (strcmp(tag, "caption") == 0 || strcmp(tag, "col") == 0 ||
+                    strcmp(tag, "colgroup") == 0 || strcmp(tag, "tbody") == 0 ||
+                    strcmp(tag, "tfoot") == 0 || strcmp(tag, "thead") == 0) {
+                    if (self->find_table_scope("tbody") >= 0 ||
+                        self->find_table_scope("thead") >= 0 ||
+                        self->find_table_scope("tfoot") >= 0) {
+                        self->clear_to_table_body();
+                        self->pop_open();
+                        self->mode = M_IN_TABLE;
+                        return 0;
+                    }
+                    return 1;
+                }
+            }
+            if (self->tok.type == CB_TOK_END) {
+                const char *tag = self->tok.name_ptr();
+                if (strcmp(tag, "tbody") == 0 || strcmp(tag, "tfoot") == 0 ||
+                    strcmp(tag, "thead") == 0) {
+                    int idx = self->find_table_scope(tag);
+                    if (idx >= 0) {
+                        self->clear_to_table_body();
+                        self->pop_to(idx);
+                        self->mode = M_IN_TABLE;
+                    }
+                    return 1;
+                }
+                if (strcmp(tag, "table") == 0) {
+                    if (self->find_table_scope("tbody") >= 0 ||
+                        self->find_table_scope("thead") >= 0 ||
+                        self->find_table_scope("tfoot") >= 0) {
+                        self->clear_to_table_body();
+                        self->pop_open();
+                        self->mode = M_IN_TABLE;
+                        return 0;
+                    }
+                    return 1;
+                }
+                if (strcmp(tag, "body") == 0 || strcmp(tag, "caption") == 0 ||
+                    strcmp(tag, "col") == 0 || strcmp(tag, "colgroup") == 0 ||
+                    strcmp(tag, "html") == 0 || strcmp(tag, "td") == 0 ||
+                    strcmp(tag, "th") == 0 || strcmp(tag, "tr") == 0) {
+                    return 1;
+                }
+            }
+            if (self->tok.type == CB_TOK_EOF) return 1;
+            self->in_table();
+            return 1;
+        }
+    }
+
+    void insert_comment(uint32_t parent) {
+        uint32_t id = self->dom->new_comment(self->tok.text_ptr(), self->tok.text_len());
+        if (id == CB_NODE_NONE) {
+            self->failed = 1;
+            return;
+        }
+        if (parent == CB_NODE_NONE) parent = self->dom->root;
+        self->dom->append_child(parent, id);
+    }
+
+    void insert_doctype() {
+        uint32_t id;
+        if (self->drop_doctype) return;
+        if (self->tok.name_len() == 0) return;
+        id = self->dom->new_doctype(self->tok.name_ptr());
+        if (id == CB_NODE_NONE) {
+            self->failed = 1;
+            return;
+        }
+        self->dom->append_child(self->dom->root, id);
+    }
+
+    uint32_t insert_element(const char *tag, int use_token_attrs, int push) {
+        uint32_t id = self->new_element(tag, use_token_attrs);
+        if (id == CB_NODE_NONE) return CB_NODE_NONE;
+        self->append_node(id);
+        if (push) self->push_open(id);
+        return id;
+    }
+
+    void insert_implicit_tbody() {
+        /* Only if there is no tbody/thead/tfoot on the stack above the table. */
+        int i;
+        for (i = (int)self->open_len - 1; i >= 0; i--) {
+            const char *t = self->tag(self->open[i]);
+            if (strcmp(t, "tbody") == 0 || strcmp(t, "thead") == 0 || strcmp(t, "tfoot") == 0) {
+                return;
+            }
+            if (strcmp(t, "table") == 0) break;
+        }
+        self->clear_to_table();
+        self->insert_element("tbody", 0, 1);
+    }
+
+    void insert_text(const char *text, size_t len) {
+        uint32_t current;
+        uint32_t last;
+        if (self->skip_lf) {
+            self->skip_lf = 0;
+            if (len > 0 && text[0] == '\n') {
+                text++;
+                len--;
+                if (len == 0) return;
+            }
+        }
+        if (len == 0) return;
+        if (self->foster) {
+            /* foster-parented text goes before the table as a text node */
+            uint32_t id = self->dom->new_text(text, len);
+            if (id == CB_NODE_NONE) {
+                self->failed = 1;
+                return;
+            }
+            self->append_node(id);
+            return;
+        }
+        current = self->current();
+        if (current == CB_NODE_NONE) current = self->root;
+        if (current == CB_NODE_NONE) current = self->dom->root;
+        last = self->dom->last_child(current);
+        if (last != CB_NODE_NONE) {
+            const CbNode *ln = self->dom->node_const(last);
+            if (ln && ln->type == CB_NT_TEXT) {
+                const char *old = self->dom->text(last);
+                size_t olen = strlen(old);
+                CbBuf buf;
+                buf.init();
+                buf.append(old, olen);
+                buf.append(text, len);
+                {
+                    uint32_t tid = self->dom->intern_getn(buf.data_ptr(), buf.length());
+                    if (tid != CB_INTERN_NONE) {
+                        CbNode *ln2 = self->dom->node(last);
+                        if (ln2) ln2->text = tid;
+                    }
+                }
+                buf.drop();
+                return;
+            }
+        }
+        {
+            uint32_t id = self->dom->new_text(text, len);
+            if (id == CB_NODE_NONE) {
+                self->failed = 1;
+                return;
+            }
+            self->dom->append_child(current, id);
+        }
+    }
+
+    int is_table_context() {
+        uint32_t cur = self->current();
+        const char *t;
+        if (cur == CB_NODE_NONE) return 0;
+        t = self->tag(cur);
+        return strcmp(t, "table") == 0 || strcmp(t, "tbody") == 0 || strcmp(t, "tfoot") == 0 ||
+               strcmp(t, "thead") == 0 || strcmp(t, "tr") == 0;
+    }
+
+    int is_tag(uint32_t node, const char *tag) {
+        return strcmp(self->tag(node), tag) == 0;
+    }
+
+    void merge_attrs(uint32_t node) {
+        uint32_t i;
+        if (node == CB_NODE_NONE) return;
+        for (i = 0; i < self->tok.attr_count; i++) {
+            if (!self->dom->has_attr(node, self->tok.attrs[i].name)) {
+                self->dom->set_attr(node, self->tok.attrs[i].name, self->tok.attrs[i].value);
+            }
+        }
+    }
+
+    uint32_t new_element(const char *tag, int use_token_attrs) {
+        uint32_t id = self->dom->new_element(tag);
+        uint32_t i;
+        if (id == CB_NODE_NONE) {
+            self->failed = 1;
+            return CB_NODE_NONE;
+        }
+        if (use_token_attrs) {
+            for (i = 0; i < self->tok.attr_count; i++) {
+                self->dom->set_attr(id, self->tok.attrs[i].name, self->tok.attrs[i].value);
+            }
+        }
+        return id;
+    }
+
+    int on_stack(uint32_t node) {
+        uint32_t i;
+        for (i = 0; i < self->open_len; i++) {
+            if (self->open[i] == node) return 1;
+        }
+        return 0;
+    }
+
+    void pop_open() {
+        if (self->open_len > 0) self->open_len--;
+    }
+
+    void pop_to(uint32_t index) {
+        /* Keeps stack entries [0..index-1], removing `index` and everything above. */
+        if (index < self->open_len) self->open_len = index;
+    }
+
+    void process() {
+        int guard = 0;
+        while (guard++ < 32) {
+            int before = self->mode;
+            switch (self->mode) {
+                case M_INITIAL:
+                    if (self->tok.type == CB_TOK_COMMENT) {
+                        self->insert_comment(self->dom->root);
+                        return;
+                    }
+                    if (self->tok.type == CB_TOK_DOCTYPE) {
+                        self->insert_doctype();
+                        self->mode = M_BEFORE_HTML;
+                        return;
+                    }
+                    if (self->tok.type == CB_TOK_TEXT) {
+                        const char *data = self->tok.text_ptr();
+                        size_t len = self->tok.text_len();
+                        if (tb_text_is_ws(data, len)) return;
+                    }
+                    self->mode = M_BEFORE_HTML;
+                    break;
+                case M_BEFORE_HTML:
+                    if (self->tok.type == CB_TOK_DOCTYPE) return;
+                    if (self->tok.type == CB_TOK_COMMENT) {
+                        self->insert_comment(self->dom->root);
+                        return;
+                    }
+                    if (self->tok.type == CB_TOK_TEXT) {
+                        const char *data = self->tok.text_ptr();
+                        size_t len = self->tok.text_len();
+                        if (tb_text_is_ws(data, len)) return;
+                    }
+                    if (self->tok.type == CB_TOK_START &&
+                        strcmp(self->tok.name_ptr(), "html") == 0) {
+                        uint32_t html = self->insert_element("html", 1, 1);
+                        self->html = html;
+                        self->mode = M_BEFORE_HEAD;
+                        return;
+                    }
+                    if (self->tok.type == CB_TOK_END) {
+                        const char *tag = self->tok.name_ptr();
+                        if (strcmp(tag, "head") != 0 && strcmp(tag, "body") != 0 &&
+                            strcmp(tag, "html") != 0 && strcmp(tag, "br") != 0) {
+                            return;
+                        }
+                    }
+                    {
+                        uint32_t html = self->insert_element("html", 0, 1);
+                        self->html = html;
+                        self->mode = M_BEFORE_HEAD;
+                    }
+                    break;
+                case M_BEFORE_HEAD:
+                    if (self->tok.type == CB_TOK_TEXT) {
+                        const char *data = self->tok.text_ptr();
+                        size_t len = self->tok.text_len();
+                        if (tb_text_is_ws(data, len)) return;
+                    }
+                    if (self->tok.type == CB_TOK_COMMENT) {
+                        self->insert_comment(self->current());
+                        return;
+                    }
+                    if (self->tok.type == CB_TOK_DOCTYPE) return;
+                    if (self->tok.type == CB_TOK_START &&
+                        strcmp(self->tok.name_ptr(), "html") == 0) {
+                        self->in_body();
+                        return;
+                    }
+                    if (self->tok.type == CB_TOK_START &&
+                        strcmp(self->tok.name_ptr(), "head") == 0) {
+                        uint32_t head = self->insert_element("head", 1, 1);
+                        self->head = head;
+                        self->mode = M_IN_HEAD;
+                        return;
+                    }
+                    if (self->tok.type == CB_TOK_END) {
+                        const char *tag = self->tok.name_ptr();
+                        if (strcmp(tag, "head") != 0 && strcmp(tag, "body") != 0 &&
+                            strcmp(tag, "html") != 0 && strcmp(tag, "br") != 0) {
+                            return;
+                        }
+                    }
+                    {
+                        uint32_t head = self->insert_element("head", 0, 1);
+                        self->head = head;
+                        self->mode = M_IN_HEAD;
+                    }
+                    break;
+                case M_IN_HEAD:
+                    if (self->in_head()) return;
+                    continue;
+                case M_AFTER_HEAD:
+                    if (self->after_head()) return;
+                    continue;
+                case M_IN_BODY:
+                    if (self->in_body()) return;
+                    continue;
+                case M_IN_TABLE:
+                    if (self->in_table()) return;
+                    continue;
+                case M_IN_TABLE_BODY:
+                    if (self->in_table_body()) return;
+                    continue;
+                case M_IN_ROW:
+                    if (self->in_row()) return;
+                    continue;
+                case M_IN_CELL:
+                    if (self->in_cell()) return;
+                    continue;
+                case M_IN_CAPTION:
+                    if (self->in_caption()) return;
+                    continue;
+                case M_IN_COLGROUP:
+                    if (self->in_colgroup()) return;
+                    continue;
+                case M_IN_SELECT:
+                    if (self->in_select()) return;
+                    continue;
+                case M_AFTER_BODY:
+                    if (self->after_body()) return;
+                    continue;
+                case M_AFTER_AFTER_BODY:
+                    if (self->after_after_body()) return;
+                    continue;
+                case M_IN_FRAMESET:
+                    if (self->tok.type == CB_TOK_EOF) return;
+                    if (self->tok.type == CB_TOK_TEXT) {
+                        self->insert_text(self->tok.text_ptr(), self->tok.text_len());
+                        return;
+                    }
+                    if (self->tok.type == CB_TOK_COMMENT) {
+                        self->insert_comment(self->current());
+                        return;
+                    }
+                    if (self->tok.type == CB_TOK_START) {
+                        const char *tag = self->tok.name_ptr();
+                        if (strcmp(tag, "frame") == 0) {
+                            self->insert_element("frame", 1, 0);
+                            return;
+                        }
+                        if (strcmp(tag, "frameset") == 0) {
+                            self->insert_element("frameset", 1, 1);
+                            return;
+                        }
+                        if (strcmp(tag, "noframes") == 0) {
+                            self->insert_element(tag, 1, 1);
+                            return;
+                        }
+                    }
+                    if (self->tok.type == CB_TOK_END &&
+                        strcmp(self->tok.name_ptr(), "frameset") == 0) {
+                        self->pop_open();
+                        self->mode = M_AFTER_BODY;
+                    }
+                    return;
+                default:
+                    self->mode = M_IN_BODY;
+                    break;
+            }
+            if (self->mode == before) return;
+        }
+    }
+
+    int push_open(uint32_t node) {
+        if (self->open_len >= self->max_depth) return 0;
+        if (self->open_len >= self->open_cap) {
+            uint32_t ncap = self->open_cap ? self->open_cap * 2 : 32;
+            uint32_t *grown = (uint32_t *)realloc(self->open, (size_t)ncap * sizeof(uint32_t));
+            if (!grown) {
+                self->failed = 1;
+                return 0;
+            }
+            self->open = grown;
+            self->open_cap = ncap;
+        }
+        self->open[self->open_len++] = node;
+        return 1;
+    }
+
+    void reconstruct_af() {
+        uint32_t i;
+        uint32_t start;
+        if (self->af_len == 0) return;
+        if (self->af[self->af_len - 1] == CB_NODE_NONE) return;
+        if (self->on_stack(self->af[self->af_len - 1])) return;
+        /* Find the first entry that needs recreating. */
+        i = self->af_len;
+        while (i > 0) {
+            uint32_t entry = self->af[i - 1];
+            if (entry == CB_NODE_NONE || self->on_stack(entry)) break;
+            i--;
+        }
+        start = i;
+        for (i = start; i < self->af_len; i++) {
+            uint32_t old = self->af[i];
+            const char *tag = self->dom->tag(old);
+            uint32_t fresh;
+            uint32_t a;
+            uint32_t count;
+            if (old == CB_NODE_NONE) continue;
+            fresh = self->dom->new_element(tag);
+            if (fresh == CB_NODE_NONE) {
+                self->failed = 1;
+                return;
+            }
+            count = self->dom->node_const(old)->attr_count;
+            for (a = 0; a < count; a++) {
+                self->dom->set_attr(fresh, self->dom->attr_name(old, a), self->dom->attr_value_at(old, a));
+            }
+            self->append_node(fresh);
+            self->push_open(fresh);
+            self->af[i] = fresh;
+        }
+    }
+
+    void reset_mode() {
+        int i;
+        for (i = (int)self->open_len - 1; i >= 0; i--) {
+            const char *t = self->tag(self->open[i]);
+            if (strcmp(t, "select") == 0) {
+                self->mode = M_IN_SELECT;
+                return;
+            }
+            if (strcmp(t, "td") == 0 || strcmp(t, "th") == 0) {
+                self->mode = M_IN_CELL;
+                return;
+            }
+            if (strcmp(t, "tr") == 0) {
+                self->mode = M_IN_ROW;
+                return;
+            }
+            if (strcmp(t, "tbody") == 0 || strcmp(t, "thead") == 0 || strcmp(t, "tfoot") == 0) {
+                self->mode = M_IN_TABLE_BODY;
+                return;
+            }
+            if (strcmp(t, "caption") == 0) {
+                self->mode = M_IN_CAPTION;
+                return;
+            }
+            if (strcmp(t, "colgroup") == 0) {
+                self->mode = M_IN_COLGROUP;
+                return;
+            }
+            if (strcmp(t, "table") == 0) {
+                self->mode = M_IN_TABLE;
+                return;
+            }
+            if (strcmp(t, "head") == 0) {
+                self->mode = M_IN_HEAD;
+                return;
+            }
+            if (strcmp(t, "body") == 0) {
+                self->mode = M_IN_BODY;
+                return;
+            }
+            if (strcmp(t, "frameset") == 0) {
+                self->mode = M_IN_FRAMESET;
+                return;
+            }
+            if (strcmp(t, "html") == 0) {
+                self->mode = (self->head == CB_NODE_NONE) ? M_BEFORE_HEAD : M_AFTER_HEAD;
+                return;
+            }
+        }
+        self->mode = M_IN_BODY;
+    }
+
+    const char * tag(uint32_t node) {
+        return self->dom->tag(node);
+    }
+};
+
 
 /* ------------------------------------------------------------------ */
 /* Stack helpers                                                       */
 /* ------------------------------------------------------------------ */
 
-static const char *tb_tag(Tb *tb, uint32_t node) {
-    return cb_dom_tag(tb->dom, node);
-}
 
-static int tb_is_tag(Tb *tb, uint32_t node, const char *tag) {
-    return strcmp(tb_tag(tb, node), tag) == 0;
-}
 
-static uint32_t tb_current(Tb *tb) {
-    if (tb->open_len == 0) return CB_NODE_NONE;
-    return tb->open[tb->open_len - 1];
-}
 
-static int tb_push_open(Tb *tb, uint32_t node) {
-    if (tb->open_len >= tb->max_depth) return 0;
-    if (tb->open_len >= tb->open_cap) {
-        uint32_t ncap = tb->open_cap ? tb->open_cap * 2 : 32;
-        uint32_t *grown = (uint32_t *)realloc(tb->open, (size_t)ncap * sizeof(uint32_t));
-        if (!grown) {
-            tb->failed = 1;
-            return 0;
-        }
-        tb->open = grown;
-        tb->open_cap = ncap;
-    }
-    tb->open[tb->open_len++] = node;
-    return 1;
-}
 
-static void tb_pop_open(Tb *tb) {
-    if (tb->open_len > 0) tb->open_len--;
-}
 
-static void tb_pop_to(Tb *tb, uint32_t index) {
-    /* Keeps stack entries [0..index-1], removing `index` and everything above. */
-    if (index < tb->open_len) tb->open_len = index;
-}
 
-static int tb_find_in_scope(Tb *tb, const char *tag, int boundary_mode) {
-    /* boundary_mode: 0 default scope, 1 button scope, 2 list item scope */
-    int i;
-    for (i = (int)tb->open_len - 1; i >= 0; i--) {
-        const char *t = tb_tag(tb, tb->open[i]);
-        if (strcmp(t, tag) == 0) return i;
-        if (strcmp(t, "html") == 0 || strcmp(t, "table") == 0 || strcmp(t, "td") == 0 ||
-            strcmp(t, "th") == 0 || strcmp(t, "caption") == 0 || strcmp(t, "template") == 0 ||
-            strcmp(t, "svg") == 0 || strcmp(t, "math") == 0) {
-            return -1;
-        }
-        if (boundary_mode == 1 && strcmp(t, "button") == 0) return -1;
-        if (boundary_mode == 2 && (strcmp(t, "ol") == 0 || strcmp(t, "ul") == 0)) return -1;
-    }
-    return -1;
-}
 
-static int tb_find_table_scope(Tb *tb, const char *tag) {
-    int i;
-    for (i = (int)tb->open_len - 1; i >= 0; i--) {
-        const char *t = tb_tag(tb, tb->open[i]);
-        if (strcmp(t, tag) == 0) return i;
-        if (strcmp(t, "html") == 0 || strcmp(t, "table") == 0 || strcmp(t, "template") == 0) {
-            return -1;
-        }
-    }
-    return -1;
-}
 
-static int tb_has_open(Tb *tb, const char *tag) {
-    int i;
-    for (i = (int)tb->open_len - 1; i >= 0; i--) {
-        if (strcmp(tb_tag(tb, tb->open[i]), tag) == 0) return 1;
-    }
-    return 0;
-}
 
 static int tb_is_special(const char *t) {
     static const char *special[] = {
@@ -167,307 +1964,25 @@ static int tb_is_implied_end(const char *t) {
            strcmp(t, "rtc") == 0;
 }
 
-static void tb_implied_end_tags(Tb *tb, CPLUS_NULLABLE const char *except) {
-    while (tb->open_len > 0) {
-        const char *t = tb_tag(tb, tb_current(tb));
-        if (!tb_is_implied_end(t)) break;
-        if (except && strcmp(t, except) == 0) break;
-        tb_pop_open(tb);
-    }
-}
 
 /* ------------------------------------------------------------------ */
 /* Insertion primitives                                                */
 /* ------------------------------------------------------------------ */
 
-static uint32_t tb_foster_parent(Tb *tb) {
-    int i;
-    for (i = (int)tb->open_len - 1; i >= 0; i--) {
-        if (strcmp(tb_tag(tb, tb->open[i]), "table") == 0) {
-            uint32_t table = tb->open[i];
-            uint32_t parent = cb_dom_parent(tb->dom, table);
-            if (parent != CB_NODE_NONE) return parent;
-            break;
-        }
-    }
-    return tb_current(tb);
-}
 
-static uint32_t tb_append_node(Tb *tb, uint32_t node) {
-    uint32_t parent;
-    if (tb->foster) {
-        int i;
-        for (i = (int)tb->open_len - 1; i >= 0; i--) {
-            if (strcmp(tb_tag(tb, tb->open[i]), "table") == 0) {
-                uint32_t table = tb->open[i];
-                uint32_t tp = cb_dom_parent(tb->dom, table);
-                if (tp != CB_NODE_NONE) {
-                    cb_dom_insert_before(tb->dom, tp, node, table);
-                    return node;
-                }
-                break;
-            }
-        }
-    }
-    parent = tb_current(tb);
-    if (parent == CB_NODE_NONE) parent = tb->root;
-    if (parent == CB_NODE_NONE) parent = tb->dom->root;
-    cb_dom_append_child(tb->dom, parent, node);
-    return node;
-}
 
-static void tb_af_push(Tb *tb, uint32_t node) {
-    if (tb->af_len >= tb->af_cap) {
-        uint32_t ncap = tb->af_cap ? tb->af_cap * 2 : 16;
-        uint32_t *grown = (uint32_t *)realloc(tb->af, (size_t)ncap * sizeof(uint32_t));
-        if (!grown) {
-            tb->failed = 1;
-            return;
-        }
-        tb->af = grown;
-        tb->af_cap = ncap;
-    }
-    tb->af[tb->af_len++] = node;
-}
 
-static void tb_af_remove(Tb *tb, uint32_t node) {
-    uint32_t i;
-    for (i = 0; i < tb->af_len; i++) {
-        if (tb->af[i] == node) {
-            if (i + 1 < tb->af_len) {
-                memmove(&tb->af[i], &tb->af[i + 1],
-                        (size_t)(tb->af_len - i - 1) * sizeof(uint32_t));
-            }
-            tb->af_len--;
-            return;
-        }
-    }
-}
 
-static int tb_on_stack(Tb *tb, uint32_t node) {
-    uint32_t i;
-    for (i = 0; i < tb->open_len; i++) {
-        if (tb->open[i] == node) return 1;
-    }
-    return 0;
-}
 
-static void tb_af_marker(Tb *tb) {
-    tb_af_push(tb, CB_NODE_NONE);
-}
 
-static void tb_af_clear_to_marker(Tb *tb) {
-    while (tb->af_len > 0) {
-        uint32_t v = tb->af[--tb->af_len];
-        if (v == CB_NODE_NONE) break;
-    }
-}
 
-static void tb_reconstruct_af(Tb *tb) {
-    uint32_t i;
-    uint32_t start;
-    if (tb->af_len == 0) return;
-    if (tb->af[tb->af_len - 1] == CB_NODE_NONE) return;
-    if (tb_on_stack(tb, tb->af[tb->af_len - 1])) return;
-    /* Find the first entry that needs recreating. */
-    i = tb->af_len;
-    while (i > 0) {
-        uint32_t entry = tb->af[i - 1];
-        if (entry == CB_NODE_NONE || tb_on_stack(tb, entry)) break;
-        i--;
-    }
-    start = i;
-    for (i = start; i < tb->af_len; i++) {
-        uint32_t old = tb->af[i];
-        const char *tag = cb_dom_tag(tb->dom, old);
-        uint32_t fresh;
-        uint32_t a;
-        uint32_t count;
-        if (old == CB_NODE_NONE) continue;
-        fresh = cb_dom_new_element(tb->dom, tag);
-        if (fresh == CB_NODE_NONE) {
-            tb->failed = 1;
-            return;
-        }
-        count = cb_dom_node_const(tb->dom, old)->attr_count;
-        for (a = 0; a < count; a++) {
-            cb_dom_set_attr(tb->dom, fresh, cb_dom_attr_name(tb->dom, old, a),
-                            cb_dom_attr_value_at(tb->dom, old, a));
-        }
-        tb_append_node(tb, fresh);
-        tb_push_open(tb, fresh);
-        tb->af[i] = fresh;
-    }
-}
 
-static void tb_adoption_agency(Tb *tb, const char *tag) {
-    int af_idx = -1;
-    uint32_t fmt;
-    int stack_idx = -1;
-    int i;
-    for (i = (int)tb->af_len - 1; i >= 0; i--) {
-        uint32_t entry = tb->af[i];
-        if (entry != CB_NODE_NONE && strcmp(cb_dom_tag(tb->dom, entry), tag) == 0) {
-            af_idx = i;
-            break;
-        }
-    }
-    if (af_idx < 0) {
-        tb_generate_implied_and_pop(tb, tag);
-        return;
-    }
-    fmt = tb->af[af_idx];
-    for (i = (int)tb->open_len - 1; i >= 0; i--) {
-        if (tb->open[i] == fmt) {
-            stack_idx = i;
-            break;
-        }
-    }
-    if (stack_idx < 0) {
-        tb_af_remove(tb, fmt);
-        return;
-    }
-    if (tb_find_in_scope(tb, tag, 0) < 0) return;
-    if (stack_idx == (int)tb->open_len - 1) {
-        tb_implied_end_tags(tb, tag);
-        tb_pop_open(tb);
-        tb_af_remove(tb, fmt);
-        return;
-    }
-    {
-        int fb_idx = -1;
-        for (i = stack_idx + 1; i < (int)tb->open_len; i++) {
-            if (tb_is_special(cb_dom_tag(tb->dom, tb->open[i]))) {
-                fb_idx = i;
-                break;
-            }
-        }
-        if (fb_idx < 0) {
-            tb_implied_end_tags(tb, tag);
-            tb_pop_to(tb, stack_idx);
-            tb_af_remove(tb, fmt);
-            return;
-        }
-        /* Furthest block: close the formatting element and remember the
-         * formatting so reconstruction can reopen it after the block. */
-        tb_implied_end_tags(tb, tag);
-        tb_pop_to(tb, stack_idx);
-        tb_af_remove(tb, fmt);
-    }
-}
 
-static uint32_t tb_new_element(Tb *tb, const char *tag, int use_token_attrs) {
-    uint32_t id = cb_dom_new_element(tb->dom, tag);
-    uint32_t i;
-    if (id == CB_NODE_NONE) {
-        tb->failed = 1;
-        return CB_NODE_NONE;
-    }
-    if (use_token_attrs) {
-        for (i = 0; i < tb->tok.attr_count; i++) {
-            cb_dom_set_attr(tb->dom, id, tb->tok.attrs[i].name, tb->tok.attrs[i].value);
-        }
-    }
-    return id;
-}
 
-static uint32_t tb_insert_element(Tb *tb, const char *tag, int use_token_attrs, int push) {
-    uint32_t id = tb_new_element(tb, tag, use_token_attrs);
-    if (id == CB_NODE_NONE) return CB_NODE_NONE;
-    tb_append_node(tb, id);
-    if (push) tb_push_open(tb, id);
-    return id;
-}
 
-static void tb_insert_text(Tb *tb, const char *text, size_t len) {
-    uint32_t current;
-    uint32_t last;
-    if (tb->skip_lf) {
-        tb->skip_lf = 0;
-        if (len > 0 && text[0] == '\n') {
-            text++;
-            len--;
-            if (len == 0) return;
-        }
-    }
-    if (len == 0) return;
-    if (tb->foster) {
-        /* foster-parented text goes before the table as a text node */
-        uint32_t id = cb_dom_new_text(tb->dom, text, len);
-        if (id == CB_NODE_NONE) {
-            tb->failed = 1;
-            return;
-        }
-        tb_append_node(tb, id);
-        return;
-    }
-    current = tb_current(tb);
-    if (current == CB_NODE_NONE) current = tb->root;
-    if (current == CB_NODE_NONE) current = tb->dom->root;
-    last = cb_dom_last_child(tb->dom, current);
-    if (last != CB_NODE_NONE) {
-        const CbNode *ln = cb_dom_node_const(tb->dom, last);
-        if (ln && ln->type == CB_NT_TEXT) {
-            const char *old = cb_dom_text(tb->dom, last);
-            size_t olen = strlen(old);
-            CbBuf buf;
-            cb_buf_init(&buf);
-            cb_buf_append(&buf, old, olen);
-            cb_buf_append(&buf, text, len);
-            {
-                uint32_t tid = cb_intern_getn(cb_dom_intern(tb->dom), cb_buf_data(&buf),
-                                              cb_buf_len(&buf));
-                if (tid != CB_INTERN_NONE) {
-                    CbNode *ln2 = cb_dom_node(tb->dom, last);
-                    if (ln2) ln2->text = tid;
-                }
-            }
-            cb_buf_drop(&buf);
-            return;
-        }
-    }
-    {
-        uint32_t id = cb_dom_new_text(tb->dom, text, len);
-        if (id == CB_NODE_NONE) {
-            tb->failed = 1;
-            return;
-        }
-        cb_dom_append_child(tb->dom, current, id);
-    }
-}
 
-static void tb_insert_comment(Tb *tb, uint32_t parent) {
-    uint32_t id = cb_dom_new_comment(tb->dom, cb_buf_data(&tb->tok.text),
-                                     cb_buf_len(&tb->tok.text));
-    if (id == CB_NODE_NONE) {
-        tb->failed = 1;
-        return;
-    }
-    if (parent == CB_NODE_NONE) parent = tb->dom->root;
-    cb_dom_append_child(tb->dom, parent, id);
-}
 
-static void tb_insert_doctype(Tb *tb) {
-    uint32_t id;
-    if (tb->drop_doctype) return;
-    if (cb_buf_len(&tb->tok.name) == 0) return;
-    id = cb_dom_new_doctype(tb->dom, cb_buf_data(&tb->tok.name));
-    if (id == CB_NODE_NONE) {
-        tb->failed = 1;
-        return;
-    }
-    cb_dom_append_child(tb->dom, tb->dom->root, id);
-}
 
-static void tb_merge_attrs(Tb *tb, uint32_t node) {
-    uint32_t i;
-    if (node == CB_NODE_NONE) return;
-    for (i = 0; i < tb->tok.attr_count; i++) {
-        if (!cb_dom_has_attr(tb->dom, node, tb->tok.attrs[i].name)) {
-            cb_dom_set_attr(tb->dom, node, tb->tok.attrs[i].name, tb->tok.attrs[i].value);
-        }
-    }
-}
 
 static int tb_text_is_ws(const char *s, size_t len) {
     size_t i;
@@ -478,964 +1993,45 @@ static int tb_text_is_ws(const char *s, size_t len) {
     return 1;
 }
 
-static void tb_close_p(Tb *tb) {
-    int idx = tb_find_in_scope(tb, "p", 1);
-    if (idx >= 0) {
-        tb_implied_end_tags(tb, "p");
-        tb_pop_to(tb, idx);
-    }
-}
 
-static void tb_generate_implied_and_pop(Tb *tb, const char *tag) {
-    int idx = tb_find_in_scope(tb, tag, 0);
-    if (idx >= 0) {
-        tb_implied_end_tags(tb, tag);
-        tb_pop_to(tb, idx);
-    }
-}
 
-static void tb_reset_mode(Tb *tb) {
-    int i;
-    for (i = (int)tb->open_len - 1; i >= 0; i--) {
-        const char *t = tb_tag(tb, tb->open[i]);
-        if (strcmp(t, "select") == 0) {
-            tb->mode = M_IN_SELECT;
-            return;
-        }
-        if (strcmp(t, "td") == 0 || strcmp(t, "th") == 0) {
-            tb->mode = M_IN_CELL;
-            return;
-        }
-        if (strcmp(t, "tr") == 0) {
-            tb->mode = M_IN_ROW;
-            return;
-        }
-        if (strcmp(t, "tbody") == 0 || strcmp(t, "thead") == 0 || strcmp(t, "tfoot") == 0) {
-            tb->mode = M_IN_TABLE_BODY;
-            return;
-        }
-        if (strcmp(t, "caption") == 0) {
-            tb->mode = M_IN_CAPTION;
-            return;
-        }
-        if (strcmp(t, "colgroup") == 0) {
-            tb->mode = M_IN_COLGROUP;
-            return;
-        }
-        if (strcmp(t, "table") == 0) {
-            tb->mode = M_IN_TABLE;
-            return;
-        }
-        if (strcmp(t, "head") == 0) {
-            tb->mode = M_IN_HEAD;
-            return;
-        }
-        if (strcmp(t, "body") == 0) {
-            tb->mode = M_IN_BODY;
-            return;
-        }
-        if (strcmp(t, "frameset") == 0) {
-            tb->mode = M_IN_FRAMESET;
-            return;
-        }
-        if (strcmp(t, "html") == 0) {
-            tb->mode = (tb->head == CB_NODE_NONE) ? M_BEFORE_HEAD : M_AFTER_HEAD;
-            return;
-        }
-    }
-    tb->mode = M_IN_BODY;
-}
 
-static void tb_clear_to_table(Tb *tb) {
-    while (tb->open_len > 1) {
-        const char *t = tb_tag(tb, tb_current(tb));
-        if (strcmp(t, "table") == 0 || strcmp(t, "template") == 0 || strcmp(t, "html") == 0) break;
-        tb_pop_open(tb);
-    }
-}
 
-static void tb_clear_to_table_body(Tb *tb) {
-    while (tb->open_len > 1) {
-        const char *t = tb_tag(tb, tb_current(tb));
-        if (strcmp(t, "tbody") == 0 || strcmp(t, "tfoot") == 0 || strcmp(t, "thead") == 0 ||
-            strcmp(t, "template") == 0 || strcmp(t, "html") == 0) {
-            break;
-        }
-        tb_pop_open(tb);
-    }
-}
 
-static void tb_clear_to_row(Tb *tb) {
-    while (tb->open_len > 1) {
-        const char *t = tb_tag(tb, tb_current(tb));
-        if (strcmp(t, "tr") == 0 || strcmp(t, "template") == 0 || strcmp(t, "html") == 0) break;
-        tb_pop_open(tb);
-    }
-}
 
 /* ------------------------------------------------------------------ */
 /* Forward declarations                                                */
 /* ------------------------------------------------------------------ */
 
-static void tb_process(Tb *tb);
-static int tb_in_body(Tb *tb);
-static int tb_in_head(Tb *tb);
-static int tb_in_table(Tb *tb);
-static void tb_close_cell(Tb *tb);
 
 /* ------------------------------------------------------------------ */
 /* Head                                                                 */
 /* ------------------------------------------------------------------ */
 
-static int tb_head_start_tag(Tb *tb, const char *tag) {
-    if (strcmp(tag, "base") == 0 || strcmp(tag, "basefont") == 0 || strcmp(tag, "bgsound") == 0 ||
-        strcmp(tag, "link") == 0 || strcmp(tag, "meta") == 0) {
-        tb_insert_element(tb, tag, 1, 0);
-        return 1;
-    }
-    if (strcmp(tag, "title") == 0 || strcmp(tag, "style") == 0 || strcmp(tag, "script") == 0 ||
-        strcmp(tag, "noframes") == 0 || strcmp(tag, "template") == 0 ||
-        strcmp(tag, "noscript") == 0) {
-        tb_insert_element(tb, tag, 1, 1);
-        return 1;
-    }
-    return 0;
-}
 
-static int tb_head_end_tag(Tb *tb, const char *tag) {
-    if (tb->open_len == 0) return 0;
-    if (strcmp(tb_tag(tb, tb_current(tb)), tag) == 0) {
-        tb_pop_open(tb);
-        return 1;
-    }
-    return 0;
-}
 
-static int tb_current_is_head_content(Tb *tb) {
-    uint32_t cur = tb_current(tb);
-    if (cur == CB_NODE_NONE) return 0;
-    {
-        const char *t = tb_tag(tb, cur);
-        return strcmp(t, "title") == 0 || strcmp(t, "style") == 0 || strcmp(t, "script") == 0 ||
-               strcmp(t, "noframes") == 0 || strcmp(t, "noscript") == 0 ||
-               strcmp(t, "template") == 0 || strcmp(t, "textarea") == 0;
-    }
-}
 
-static int tb_in_head(Tb *tb) {
-    int guard = 0;
-    while (guard++ < 16) {
-        if (tb->tok.type == CB_TOK_TEXT) {
-            const char *data = cb_buf_data(&tb->tok.text);
-            size_t len = cb_buf_len(&tb->tok.text);
-            if (len == 0) return 1;
-            if (tb_current_is_head_content(tb) || tb_text_is_ws(data, len)) {
-                tb_insert_text(tb, data, len);
-                return 1;
-            }
-            /* Non-whitespace text directly in head closes the head. */
-            if (tb->head != CB_NODE_NONE && tb_current(tb) == tb->head) {
-                tb_pop_open(tb);
-            }
-            tb->mode = M_AFTER_HEAD;
-            return 0;
-        }
-        if (tb->tok.type == CB_TOK_COMMENT) {
-            tb_insert_comment(tb, tb_current(tb));
-            return 1;
-        }
-        if (tb->tok.type == CB_TOK_DOCTYPE) return 1;
-        if (tb->tok.type == CB_TOK_EOF) {
-            if (tb->head != CB_NODE_NONE) {
-                int idx = -1;
-                int i;
-                for (i = (int)tb->open_len - 1; i >= 0; i--) {
-                    if (tb->open[i] == tb->head) {
-                        idx = i;
-                        break;
-                    }
-                }
-                if (idx >= 0) tb_pop_to(tb, idx);
-            }
-            tb->mode = M_AFTER_HEAD;
-            return 0;
-        }
-        if (tb->tok.type == CB_TOK_START) {
-            const char *tag = cb_buf_data(&tb->tok.name);
-            if (strcmp(tag, "html") == 0) {
-                return tb_in_body(tb);
-            }
-            if (strcmp(tag, "head") == 0) return 1;
-            if (tb_head_start_tag(tb, tag)) return 1;
-            {
-                /* Anything else: close head and reprocess in after head. */
-                int idx = -1;
-                int i;
-                for (i = (int)tb->open_len - 1; i >= 0; i--) {
-                    if (tb->open[i] == tb->head) {
-                        idx = i;
-                        break;
-                    }
-                }
-                if (idx >= 0) tb_pop_to(tb, idx);
-                tb->mode = M_AFTER_HEAD;
-                return 0;
-            }
-        }
-        if (tb->tok.type == CB_TOK_END) {
-            const char *tag = cb_buf_data(&tb->tok.name);
-            if (strcmp(tag, "head") == 0) {
-                if (tb->head != CB_NODE_NONE) {
-                    int idx = -1;
-                    int i;
-                    for (i = (int)tb->open_len - 1; i >= 0; i--) {
-                        if (tb->open[i] == tb->head) {
-                            idx = i;
-                            break;
-                        }
-                    }
-                    if (idx >= 0) tb_pop_to(tb, idx);
-                }
-                tb->mode = M_AFTER_HEAD;
-                return 1;
-            }
-            if (strcmp(tag, "body") == 0 || strcmp(tag, "html") == 0 || strcmp(tag, "br") == 0) {
-                if (tb->head != CB_NODE_NONE) {
-                    int idx = -1;
-                    int i;
-                    for (i = (int)tb->open_len - 1; i >= 0; i--) {
-                        if (tb->open[i] == tb->head) {
-                            idx = i;
-                            break;
-                        }
-                    }
-                    if (idx >= 0) tb_pop_to(tb, idx);
-                }
-                tb->mode = M_AFTER_HEAD;
-                return 0;
-            }
-            if (tb_head_end_tag(tb, tag)) return 1;
-            if (strcmp(tag, "template") == 0) return 1;
-            return 1;
-        }
-        return 1;
-    }
-}
 
-static int tb_after_head(Tb *tb) {
-    int guard = 0;
-    while (guard++ < 16) {
-        if (tb->tok.type == CB_TOK_TEXT) {
-            const char *data = cb_buf_data(&tb->tok.text);
-            size_t len = cb_buf_len(&tb->tok.text);
-            if (len == 0) return 1;
-            if (tb_current_is_head_content(tb)) {
-                tb_insert_text(tb, data, len);
-                return 1;
-            }
-            if (tb_text_is_ws(data, len)) {
-                tb_insert_text(tb, data, len);
-                return 1;
-            }
-            /* Anything else: implicit body, reprocess. */
-            {
-                uint32_t body = tb_insert_element(tb, "body", 0, 1);
-                tb->body = body;
-                tb->mode = M_IN_BODY;
-                return 0;
-            }
-        }
-        if (tb->tok.type == CB_TOK_COMMENT) {
-            tb_insert_comment(tb, tb_current(tb));
-            return 1;
-        }
-        if (tb->tok.type == CB_TOK_DOCTYPE) return 1;
-        if (tb->tok.type == CB_TOK_EOF) {
-            uint32_t body = tb_insert_element(tb, "body", 0, 1);
-            tb->body = body;
-            tb->mode = M_IN_BODY;
-            return 0;
-        }
-        if (tb->tok.type == CB_TOK_START) {
-            const char *tag = cb_buf_data(&tb->tok.name);
-            if (strcmp(tag, "html") == 0) {
-                return tb_in_body(tb);
-            }
-            if (strcmp(tag, "body") == 0) {
-                uint32_t body = tb_insert_element(tb, "body", 1, 1);
-                tb->body = body;
-                tb->mode = M_IN_BODY;
-                return 1;
-            }
-            if (strcmp(tag, "frameset") == 0) {
-                tb_insert_element(tb, "frameset", 1, 1);
-                tb->mode = M_IN_FRAMESET;
-                return 1;
-            }
-            if (strcmp(tag, "base") == 0 || strcmp(tag, "basefont") == 0 ||
-                strcmp(tag, "bgsound") == 0 || strcmp(tag, "link") == 0 ||
-                strcmp(tag, "meta") == 0 || strcmp(tag, "noframes") == 0 ||
-                strcmp(tag, "script") == 0 || strcmp(tag, "style") == 0 ||
-                strcmp(tag, "template") == 0 || strcmp(tag, "title") == 0 ||
-                strcmp(tag, "noscript") == 0) {
-                /* Insert into the head element; keep the element on the stack
-                 * while its contents tokenize. */
-                uint32_t target = tb->head != CB_NODE_NONE ? tb->head : tb_current(tb);
-                if (strcmp(tag, "base") == 0 || strcmp(tag, "basefont") == 0 ||
-                    strcmp(tag, "bgsound") == 0 || strcmp(tag, "link") == 0 ||
-                    strcmp(tag, "meta") == 0) {
-                    uint32_t id = tb_new_element(tb, tag, 1);
-                    if (id != CB_NODE_NONE) cb_dom_append_child(tb->dom, target, id);
-                    return 1;
-                }
-                {
-                    uint32_t id = tb_new_element(tb, tag, 1);
-                    if (id != CB_NODE_NONE) {
-                        cb_dom_append_child(tb->dom, target, id);
-                        tb_push_open(tb, id);
-                    }
-                }
-                return 1;
-            }
-            if (strcmp(tag, "head") == 0) return 1;
-            {
-                uint32_t body = tb_insert_element(tb, "body", 0, 1);
-                tb->body = body;
-                tb->mode = M_IN_BODY;
-                return 0;
-            }
-        }
-        if (tb->tok.type == CB_TOK_END) {
-            const char *tag = cb_buf_data(&tb->tok.name);
-            if (tb_head_end_tag(tb, tag)) return 1;
-            if (strcmp(tag, "body") == 0 || strcmp(tag, "html") == 0 || strcmp(tag, "br") == 0) {
-                uint32_t body = tb_insert_element(tb, "body", 0, 1);
-                tb->body = body;
-                tb->mode = M_IN_BODY;
-                return 0;
-            }
-            return 1;
-        }
-        return 1;
-    }
-}
 
 /* ------------------------------------------------------------------ */
 /* Table modes                                                         */
 /* ------------------------------------------------------------------ */
 
-static int tb_is_table_context(Tb *tb) {
-    uint32_t cur = tb_current(tb);
-    const char *t;
-    if (cur == CB_NODE_NONE) return 0;
-    t = tb_tag(tb, cur);
-    return strcmp(t, "table") == 0 || strcmp(t, "tbody") == 0 || strcmp(t, "tfoot") == 0 ||
-           strcmp(t, "thead") == 0 || strcmp(t, "tr") == 0;
-}
 
-static void tb_insert_implicit_tbody(Tb *tb) {
-    /* Only if there is no tbody/thead/tfoot on the stack above the table. */
-    int i;
-    for (i = (int)tb->open_len - 1; i >= 0; i--) {
-        const char *t = tb_tag(tb, tb->open[i]);
-        if (strcmp(t, "tbody") == 0 || strcmp(t, "thead") == 0 || strcmp(t, "tfoot") == 0) {
-            return;
-        }
-        if (strcmp(t, "table") == 0) break;
-    }
-    tb_clear_to_table(tb);
-    tb_insert_element(tb, "tbody", 0, 1);
-}
 
-static void tb_close_tr(Tb *tb) {
-    int idx = tb_find_table_scope(tb, "tr");
-    if (idx >= 0) {
-        tb_clear_to_row(tb);
-        tb_pop_to(tb, idx);
-        tb->mode = M_IN_TABLE_BODY;
-    }
-}
 
-static int tb_in_table(Tb *tb) {
-    int guard = 0;
-    while (guard++ < 16) {
-        if (tb->tok.type == CB_TOK_TEXT) {
-            const char *data = cb_buf_data(&tb->tok.text);
-            size_t len = cb_buf_len(&tb->tok.text);
-            if (len == 0) return 1;
-            if (tb_is_table_context(tb)) {
-                if (tb_text_is_ws(data, len)) {
-                    tb_insert_text(tb, data, len);
-                    return 1;
-                }
-                {
-                    int old = tb->foster;
-                    tb->foster = 1;
-                    tb_insert_text(tb, data, len);
-                    tb->foster = old;
-                }
-                return 1;
-            }
-            return tb_in_body(tb);
-        }
-        if (tb->tok.type == CB_TOK_COMMENT) {
-            tb_insert_comment(tb, tb_current(tb));
-            return 1;
-        }
-        if (tb->tok.type == CB_TOK_DOCTYPE) return 1;
-        if (tb->tok.type == CB_TOK_EOF) return 1;
-        if (tb->tok.type == CB_TOK_START) {
-            const char *tag = cb_buf_data(&tb->tok.name);
-            if (strcmp(tag, "caption") == 0) {
-                tb_clear_to_table(tb);
-                tb_insert_element(tb, "caption", 1, 1);
-                tb_af_marker(tb);
-                tb->mode = M_IN_CAPTION;
-                return 1;
-            }
-            if (strcmp(tag, "colgroup") == 0) {
-                tb_clear_to_table(tb);
-                tb_insert_element(tb, "colgroup", 1, 1);
-                tb->mode = M_IN_COLGROUP;
-                return 1;
-            }
-            if (strcmp(tag, "col") == 0) {
-                tb_clear_to_table(tb);
-                tb_insert_element(tb, "colgroup", 0, 1);
-                tb->mode = M_IN_COLGROUP;
-                return 0;
-            }
-            if (strcmp(tag, "tbody") == 0 || strcmp(tag, "tfoot") == 0 ||
-                strcmp(tag, "thead") == 0) {
-                tb_clear_to_table(tb);
-                tb_insert_element(tb, tag, 1, 1);
-                tb->mode = M_IN_TABLE_BODY;
-                return 1;
-            }
-            if (strcmp(tag, "td") == 0 || strcmp(tag, "th") == 0 || strcmp(tag, "tr") == 0) {
-                tb_insert_implicit_tbody(tb);
-                tb->mode = M_IN_TABLE_BODY;
-                return 0;
-            }
-            if (strcmp(tag, "table") == 0) {
-                int idx = tb_find_table_scope(tb, "table");
-                if (idx >= 0) {
-                    tb_pop_to(tb, idx);
-                    tb_reset_mode(tb);
-                    return 0;
-                }
-                return 1;
-            }
-            if (strcmp(tag, "style") == 0 || strcmp(tag, "script") == 0 ||
-                strcmp(tag, "template") == 0) {
-                tb_head_start_tag(tb, tag);
-                return 1;
-            }
-            if (strcmp(tag, "input") == 0) {
-                int hidden = 0;
-                uint32_t i;
-                for (i = 0; i < tb->tok.attr_count; i++) {
-                    if (strcmp(tb->tok.attrs[i].name, "type") == 0) {
-                        const char *v = tb->tok.attrs[i].value;
-                        if ((v[0] == 'h' || v[0] == 'H') && (v[1] == 'i' || v[1] == 'I') &&
-                            (v[2] == 'd' || v[2] == 'D') && (v[3] == 'd' || v[3] == 'D') &&
-                            (v[4] == 'e' || v[4] == 'E') && (v[5] == 'n' || v[5] == 'N') &&
-                            v[6] == 0) {
-                            hidden = 1;
-                        }
-                    }
-                }
-                if (hidden) {
-                    int old = tb->foster;
-                    tb->foster = 0;
-                    tb_insert_element(tb, "input", 1, 0);
-                    tb->foster = old;
-                    return 1;
-                }
-            }
-            if (strcmp(tag, "form") == 0) {
-                if (tb->form == CB_NODE_NONE) {
-                    uint32_t f = tb_insert_element(tb, "form", 1, 0);
-                    tb->form = f;
-                }
-                return 1;
-            }
-            /* Anything else: process using in-body rules with foster parenting. */
-            {
-                int old = tb->foster;
-                int done;
-                tb->foster = 1;
-                done = tb_in_body(tb);
-                tb->foster = old;
-                return done;
-            }
-            return 1;
-        }
-        if (tb->tok.type == CB_TOK_END) {
-            const char *tag = cb_buf_data(&tb->tok.name);
-            if (strcmp(tag, "table") == 0) {
-                int idx = tb_find_table_scope(tb, "table");
-                if (idx >= 0) {
-                    tb_pop_to(tb, idx);
-                    tb_reset_mode(tb);
-                }
-                return 1;
-            }
-            if (strcmp(tag, "body") == 0 || strcmp(tag, "caption") == 0 ||
-                strcmp(tag, "col") == 0 || strcmp(tag, "colgroup") == 0 ||
-                strcmp(tag, "html") == 0 || strcmp(tag, "tbody") == 0 ||
-                strcmp(tag, "td") == 0 || strcmp(tag, "tfoot") == 0 ||
-                strcmp(tag, "th") == 0 || strcmp(tag, "thead") == 0 ||
-                strcmp(tag, "tr") == 0) {
-                return 1;
-            }
-            {
-                int old = tb->foster;
-                int done;
-                tb->foster = 1;
-                done = tb_in_body(tb);
-                tb->foster = old;
-                return done;
-            }
-            return 1;
-        }
-        return 1;
-    }
-}
 
-static int tb_in_table_body(Tb *tb) {
-    int guard = 0;
-    while (guard++ < 16) {
-        if (tb->tok.type == CB_TOK_START) {
-            const char *tag = cb_buf_data(&tb->tok.name);
-            if (strcmp(tag, "tr") == 0) {
-                tb_clear_to_table_body(tb);
-                tb_insert_element(tb, "tr", 1, 1);
-                tb->mode = M_IN_ROW;
-                return 1;
-            }
-            if (strcmp(tag, "th") == 0 || strcmp(tag, "td") == 0) {
-                tb_clear_to_table_body(tb);
-                tb_insert_element(tb, "tr", 0, 1);
-                tb->mode = M_IN_ROW;
-                return 0;
-            }
-            if (strcmp(tag, "caption") == 0 || strcmp(tag, "col") == 0 ||
-                strcmp(tag, "colgroup") == 0 || strcmp(tag, "tbody") == 0 ||
-                strcmp(tag, "tfoot") == 0 || strcmp(tag, "thead") == 0) {
-                if (tb_find_table_scope(tb, "tbody") >= 0 ||
-                    tb_find_table_scope(tb, "thead") >= 0 ||
-                    tb_find_table_scope(tb, "tfoot") >= 0) {
-                    tb_clear_to_table_body(tb);
-                    tb_pop_open(tb);
-                    tb->mode = M_IN_TABLE;
-                    return 0;
-                }
-                return 1;
-            }
-        }
-        if (tb->tok.type == CB_TOK_END) {
-            const char *tag = cb_buf_data(&tb->tok.name);
-            if (strcmp(tag, "tbody") == 0 || strcmp(tag, "tfoot") == 0 ||
-                strcmp(tag, "thead") == 0) {
-                int idx = tb_find_table_scope(tb, tag);
-                if (idx >= 0) {
-                    tb_clear_to_table_body(tb);
-                    tb_pop_to(tb, idx);
-                    tb->mode = M_IN_TABLE;
-                }
-                return 1;
-            }
-            if (strcmp(tag, "table") == 0) {
-                if (tb_find_table_scope(tb, "tbody") >= 0 ||
-                    tb_find_table_scope(tb, "thead") >= 0 ||
-                    tb_find_table_scope(tb, "tfoot") >= 0) {
-                    tb_clear_to_table_body(tb);
-                    tb_pop_open(tb);
-                    tb->mode = M_IN_TABLE;
-                    return 0;
-                }
-                return 1;
-            }
-            if (strcmp(tag, "body") == 0 || strcmp(tag, "caption") == 0 ||
-                strcmp(tag, "col") == 0 || strcmp(tag, "colgroup") == 0 ||
-                strcmp(tag, "html") == 0 || strcmp(tag, "td") == 0 ||
-                strcmp(tag, "th") == 0 || strcmp(tag, "tr") == 0) {
-                return 1;
-            }
-        }
-        if (tb->tok.type == CB_TOK_EOF) return 1;
-        tb_in_table(tb);
-        return 1;
-    }
-}
 
-static int tb_in_row(Tb *tb) {
-    int guard = 0;
-    while (guard++ < 16) {
-        if (tb->tok.type == CB_TOK_START) {
-            const char *tag = cb_buf_data(&tb->tok.name);
-            if (strcmp(tag, "th") == 0 || strcmp(tag, "td") == 0) {
-                tb_clear_to_row(tb);
-                tb_insert_element(tb, tag, 1, 1);
-                tb_af_marker(tb);
-                tb->mode = M_IN_CELL;
-                return 1;
-            }
-            if (strcmp(tag, "caption") == 0 || strcmp(tag, "col") == 0 ||
-                strcmp(tag, "colgroup") == 0 || strcmp(tag, "tbody") == 0 ||
-                strcmp(tag, "tfoot") == 0 || strcmp(tag, "thead") == 0 ||
-                strcmp(tag, "tr") == 0) {
-                if (tb_find_table_scope(tb, "tr") >= 0) {
-                    tb_clear_to_row(tb);
-                    tb_pop_open(tb);
-                    tb->mode = M_IN_TABLE_BODY;
-                    return 0;
-                }
-                return 1;
-            }
-        }
-        if (tb->tok.type == CB_TOK_END) {
-            const char *tag = cb_buf_data(&tb->tok.name);
-            if (strcmp(tag, "tr") == 0) {
-                if (tb_find_table_scope(tb, "tr") >= 0) {
-                    tb_clear_to_row(tb);
-                    tb_pop_open(tb);
-                    tb->mode = M_IN_TABLE_BODY;
-                }
-                return 1;
-            }
-            if (strcmp(tag, "table") == 0) {
-                if (tb_find_table_scope(tb, "tr") >= 0) {
-                    tb_clear_to_row(tb);
-                    tb_pop_open(tb);
-                    tb->mode = M_IN_TABLE_BODY;
-                    return 0;
-                }
-                return 1;
-            }
-            if (strcmp(tag, "tbody") == 0 || strcmp(tag, "tfoot") == 0 ||
-                strcmp(tag, "thead") == 0) {
-                if (tb_find_table_scope(tb, tag) >= 0) {
-                    if (tb_find_table_scope(tb, "tr") >= 0) {
-                        tb_clear_to_row(tb);
-                        tb_pop_open(tb);
-                        tb->mode = M_IN_TABLE_BODY;
-                        return 0;
-                    }
-                }
-                return 1;
-            }
-            if (strcmp(tag, "body") == 0 || strcmp(tag, "caption") == 0 ||
-                strcmp(tag, "col") == 0 || strcmp(tag, "colgroup") == 0 ||
-                strcmp(tag, "html") == 0 || strcmp(tag, "td") == 0 ||
-                strcmp(tag, "th") == 0) {
-                return 1;
-            }
-        }
-        if (tb->tok.type == CB_TOK_EOF) return 1;
-        tb_in_table(tb);
-        return 1;
-    }
-}
 
-static void tb_close_cell(Tb *tb) {
-    int idx_td = tb_find_table_scope(tb, "td");
-    int idx_th = tb_find_table_scope(tb, "th");
-    int idx = idx_td >= 0 ? idx_td : idx_th;
-    if (idx >= 0) {
-        tb_implied_end_tags(tb, NULL);
-        tb_pop_to(tb, idx);
-        tb_af_clear_to_marker(tb);
-        tb->mode = M_IN_ROW;
-    }
-}
 
-static int tb_in_cell(Tb *tb) {
-    int guard = 0;
-    while (guard++ < 16) {
-        if (tb->tok.type == CB_TOK_END) {
-            const char *tag = cb_buf_data(&tb->tok.name);
-            if (strcmp(tag, "td") == 0 || strcmp(tag, "th") == 0) {
-                if (tb_find_table_scope(tb, tag) >= 0) {
-                    tb_implied_end_tags(tb, NULL);
-                    {
-                        int idx = tb_find_table_scope(tb, tag);
-                        if (idx >= 0) tb_pop_to(tb, idx);
-                    }
-                    tb->mode = M_IN_ROW;
-                }
-                return 1;
-            }
-            if (strcmp(tag, "table") == 0 || strcmp(tag, "tbody") == 0 ||
-                strcmp(tag, "tfoot") == 0 || strcmp(tag, "thead") == 0 ||
-                strcmp(tag, "tr") == 0) {
-                if (tb_find_table_scope(tb, "td") >= 0 || tb_find_table_scope(tb, "th") >= 0) {
-                    tb_close_cell(tb);
-                    return 0;
-                }
-                return 1;
-            }
-            if (strcmp(tag, "body") == 0 || strcmp(tag, "caption") == 0 ||
-                strcmp(tag, "col") == 0 || strcmp(tag, "colgroup") == 0 ||
-                strcmp(tag, "html") == 0) {
-                return 1;
-            }
-        }
-        if (tb->tok.type == CB_TOK_START) {
-            const char *tag = cb_buf_data(&tb->tok.name);
-            if (strcmp(tag, "caption") == 0 || strcmp(tag, "col") == 0 ||
-                strcmp(tag, "colgroup") == 0 || strcmp(tag, "tbody") == 0 ||
-                strcmp(tag, "td") == 0 || strcmp(tag, "tfoot") == 0 ||
-                strcmp(tag, "th") == 0 || strcmp(tag, "thead") == 0 ||
-                strcmp(tag, "tr") == 0) {
-                if (tb_find_table_scope(tb, "td") >= 0 || tb_find_table_scope(tb, "th") >= 0) {
-                    tb_close_cell(tb);
-                    return 0;
-                }
-                return 1;
-            }
-        }
-        return tb_in_body(tb);
-    }
-}
 
-static int tb_in_caption(Tb *tb) {
-    int guard = 0;
-    while (guard++ < 16) {
-        if (tb->tok.type == CB_TOK_END) {
-            const char *tag = cb_buf_data(&tb->tok.name);
-            if (strcmp(tag, "caption") == 0) {
-                if (tb_find_table_scope(tb, "caption") >= 0) {
-                    tb_implied_end_tags(tb, NULL);
-                    {
-                        int idx = tb_find_table_scope(tb, "caption");
-                        if (idx >= 0) tb_pop_to(tb, idx);
-                    }
-                    tb->mode = M_IN_TABLE;
-                }
-                return 1;
-            }
-            if (strcmp(tag, "table") == 0) {
-                if (tb_find_table_scope(tb, "caption") >= 0) {
-                    tb_implied_end_tags(tb, NULL);
-                    {
-                        int idx = tb_find_table_scope(tb, "caption");
-                        if (idx >= 0) tb_pop_to(tb, idx);
-                    }
-                    tb->mode = M_IN_TABLE;
-                    return 0;
-                }
-                return 1;
-            }
-            if (strcmp(tag, "body") == 0 || strcmp(tag, "col") == 0 ||
-                strcmp(tag, "colgroup") == 0 || strcmp(tag, "html") == 0 ||
-                strcmp(tag, "tbody") == 0 || strcmp(tag, "td") == 0 ||
-                strcmp(tag, "tfoot") == 0 || strcmp(tag, "th") == 0 ||
-                strcmp(tag, "thead") == 0 || strcmp(tag, "tr") == 0) {
-                return 1;
-            }
-        }
-        if (tb->tok.type == CB_TOK_START) {
-            const char *tag = cb_buf_data(&tb->tok.name);
-            if (strcmp(tag, "caption") == 0 || strcmp(tag, "col") == 0 ||
-                strcmp(tag, "colgroup") == 0 || strcmp(tag, "tbody") == 0 ||
-                strcmp(tag, "td") == 0 || strcmp(tag, "tfoot") == 0 ||
-                strcmp(tag, "th") == 0 || strcmp(tag, "thead") == 0 ||
-                strcmp(tag, "tr") == 0) {
-                if (tb_find_table_scope(tb, "caption") >= 0) {
-                    tb_implied_end_tags(tb, NULL);
-                    {
-                        int idx = tb_find_table_scope(tb, "caption");
-                        if (idx >= 0) tb_pop_to(tb, idx);
-                    }
-                    tb->mode = M_IN_TABLE;
-                    return 0;
-                }
-                return 1;
-            }
-        }
-        return tb_in_body(tb);
-    }
-}
 
-static int tb_in_colgroup(Tb *tb) {
-    int guard = 0;
-    while (guard++ < 16) {
-        if (tb->tok.type == CB_TOK_TEXT) {
-            const char *data = cb_buf_data(&tb->tok.text);
-            size_t len = cb_buf_len(&tb->tok.text);
-            if (tb_text_is_ws(data, len)) {
-                tb_insert_text(tb, data, len);
-                return 1;
-            }
-        }
-        if (tb->tok.type == CB_TOK_COMMENT) {
-            tb_insert_comment(tb, tb_current(tb));
-            return 1;
-        }
-        if (tb->tok.type == CB_TOK_DOCTYPE) return 1;
-        if (tb->tok.type == CB_TOK_EOF) return 1;
-        if (tb->tok.type == CB_TOK_START) {
-            const char *tag = cb_buf_data(&tb->tok.name);
-            if (strcmp(tag, "col") == 0) {
-                tb_insert_element(tb, "col", 1, 0);
-                return 1;
-            }
-            if (strcmp(tag, "template") == 0) {
-                tb_head_start_tag(tb, tag);
-                return 1;
-            }
-        }
-        if (tb->tok.type == CB_TOK_END) {
-            const char *tag = cb_buf_data(&tb->tok.name);
-            if (strcmp(tag, "colgroup") == 0) {
-                if (tb_current(tb) != CB_NODE_NONE &&
-                    strcmp(tb_tag(tb, tb_current(tb)), "colgroup") == 0) {
-                    tb_pop_open(tb);
-                    tb->mode = M_IN_TABLE;
-                }
-                return 1;
-            }
-            if (strcmp(tag, "col") == 0) return 1;
-            if (strcmp(tag, "template") == 0) {
-                tb_head_end_tag(tb, tag);
-                return 1;
-            }
-        }
-        if (tb_current(tb) != CB_NODE_NONE && strcmp(tb_tag(tb, tb_current(tb)), "colgroup") == 0) {
-            tb_pop_open(tb);
-            tb->mode = M_IN_TABLE;
-            return 0;
-        }
-        tb->mode = M_IN_TABLE;
-        return 0;
-    }
-}
 
-static int tb_in_select(Tb *tb) {
-    int guard = 0;
-    while (guard++ < 16) {
-        if (tb->tok.type == CB_TOK_TEXT) {
-            tb_insert_text(tb, cb_buf_data(&tb->tok.text), cb_buf_len(&tb->tok.text));
-            return 1;
-        }
-        if (tb->tok.type == CB_TOK_COMMENT) {
-            tb_insert_comment(tb, tb_current(tb));
-            return 1;
-        }
-        if (tb->tok.type == CB_TOK_DOCTYPE) return 1;
-        if (tb->tok.type == CB_TOK_EOF) return 1;
-        if (tb->tok.type == CB_TOK_START) {
-            const char *tag = cb_buf_data(&tb->tok.name);
-            if (strcmp(tag, "option") == 0) {
-                if (tb_current(tb) != CB_NODE_NONE &&
-                    strcmp(tb_tag(tb, tb_current(tb)), "option") == 0) {
-                    tb_pop_open(tb);
-                }
-                tb_insert_element(tb, "option", 1, 1);
-                return 1;
-            }
-            if (strcmp(tag, "optgroup") == 0) {
-                if (tb_current(tb) != CB_NODE_NONE &&
-                    strcmp(tb_tag(tb, tb_current(tb)), "option") == 0) {
-                    tb_pop_open(tb);
-                }
-                if (tb_current(tb) != CB_NODE_NONE &&
-                    strcmp(tb_tag(tb, tb_current(tb)), "optgroup") == 0) {
-                    tb_pop_open(tb);
-                }
-                tb_insert_element(tb, "optgroup", 1, 1);
-                return 1;
-            }
-            if (strcmp(tag, "select") == 0) {
-                int idx = tb_find_in_scope(tb, "select", 0);
-                if (idx >= 0) {
-                    tb_pop_to(tb, idx);
-                    tb_reset_mode(tb);
-                }
-                return 1;
-            }
-            if (strcmp(tag, "input") == 0 || strcmp(tag, "keygen") == 0 ||
-                strcmp(tag, "textarea") == 0) {
-                int idx = tb_find_in_scope(tb, "select", 0);
-                if (idx >= 0) {
-                    tb_pop_to(tb, idx);
-                    tb_reset_mode(tb);
-                    return 0;
-                }
-                return 1;
-            }
-            if (strcmp(tag, "script") == 0 || strcmp(tag, "template") == 0) {
-                tb_head_start_tag(tb, tag);
-                return 1;
-            }
-            if (strcmp(tag, "html") == 0) {
-                return tb_in_body(tb);
-            }
-            return 1;
-        }
-        if (tb->tok.type == CB_TOK_END) {
-            const char *tag = cb_buf_data(&tb->tok.name);
-            if (strcmp(tag, "option") == 0) {
-                if (tb_current(tb) != CB_NODE_NONE &&
-                    strcmp(tb_tag(tb, tb_current(tb)), "option") == 0) {
-                    tb_pop_open(tb);
-                }
-                return 1;
-            }
-            if (strcmp(tag, "optgroup") == 0) {
-                if (tb_current(tb) != CB_NODE_NONE &&
-                    strcmp(tb_tag(tb, tb_current(tb)), "option") == 0) {
-                    tb_pop_open(tb);
-                }
-                if (tb_current(tb) != CB_NODE_NONE &&
-                    strcmp(tb_tag(tb, tb_current(tb)), "optgroup") == 0) {
-                    tb_pop_open(tb);
-                }
-                return 1;
-            }
-            if (strcmp(tag, "select") == 0) {
-                int idx = tb_find_in_scope(tb, "select", 0);
-                if (idx >= 0) {
-                    tb_pop_to(tb, idx);
-                    tb_reset_mode(tb);
-                }
-                return 1;
-            }
-            if (strcmp(tag, "template") == 0) {
-                tb_head_end_tag(tb, tag);
-                return 1;
-            }
-            return 1;
-        }
-        return 1;
-    }
-}
 
 /* ------------------------------------------------------------------ */
 /* In body                                                             */
 /* ------------------------------------------------------------------ */
 
-static void tb_close_list_item(Tb *tb, const char *tag) {
-    int i;
-    for (i = (int)tb->open_len - 1; i >= 0; i--) {
-        const char *t = tb_tag(tb, tb->open[i]);
-        if (strcmp(t, tag) == 0) {
-            tb_implied_end_tags(tb, tag);
-            tb_pop_to(tb, i);
-            return;
-        }
-        if (strcmp(t, "dd") == 0 || strcmp(t, "dt") == 0 || strcmp(t, "li") == 0) {
-            /* keep scanning: another list item may be above */
-            continue;
-        }
-        if (tb_is_special(t) && strcmp(t, "address") != 0 && strcmp(t, "div") != 0 &&
-            strcmp(t, "p") != 0) {
-            return;
-        }
-    }
-}
 
 static int tb_is_block_start(const char *tag) {
     return strcmp(tag, "address") == 0 || strcmp(tag, "article") == 0 ||
@@ -1470,552 +2066,13 @@ static int tb_is_formatting(const char *tag) {
            strcmp(tag, "nobr") == 0 || strcmp(tag, "a") == 0;
 }
 
-static int tb_in_body(Tb *tb) {
-    int guard = 0;
-    while (guard++ < 32) {
-        if (tb->tok.type == CB_TOK_TEXT) {
-            const char *data = cb_buf_data(&tb->tok.text);
-            size_t len = cb_buf_len(&tb->tok.text);
-            if (len == 0) return 1;
-            tb_reconstruct_af(tb);
-            tb_insert_text(tb, data, len);
-            return 1;
-        }
-        if (tb->tok.type == CB_TOK_COMMENT) {
-            tb_insert_comment(tb, tb_current(tb));
-            return 1;
-        }
-        if (tb->tok.type == CB_TOK_DOCTYPE) return 1;
-        if (tb->tok.type == CB_TOK_EOF) return 1;
-        if (tb->tok.type == CB_TOK_CDATA) {
-            tb_insert_text(tb, cb_buf_data(&tb->tok.text), cb_buf_len(&tb->tok.text));
-            return 1;
-        }
-        if (tb->tok.type == CB_TOK_START) {
-            const char *tag = cb_buf_data(&tb->tok.name);
-            if (strcmp(tag, "html") == 0) {
-                tb_merge_attrs(tb, tb->html);
-                return 1;
-            }
-            if (strcmp(tag, "head") == 0) return 1;
-            if (strcmp(tag, "base") == 0 || strcmp(tag, "basefont") == 0 ||
-                strcmp(tag, "bgsound") == 0 || strcmp(tag, "link") == 0 ||
-                strcmp(tag, "meta") == 0) {
-                tb_insert_element(tb, tag, 1, 0);
-                return 1;
-            }
-            if (strcmp(tag, "title") == 0 || strcmp(tag, "style") == 0 ||
-                strcmp(tag, "script") == 0 || strcmp(tag, "noframes") == 0 ||
-                strcmp(tag, "template") == 0) {
-                tb_insert_element(tb, tag, 1, 1);
-                return 1;
-            }
-            if (strcmp(tag, "body") == 0) {
-                tb_merge_attrs(tb, tb->body);
-                return 1;
-            }
-            if (strcmp(tag, "frameset") == 0) return 1;
-            if (strcmp(tag, "caption") == 0 || strcmp(tag, "col") == 0 ||
-                strcmp(tag, "colgroup") == 0 || strcmp(tag, "frame") == 0 ||
-                strcmp(tag, "tbody") == 0 || strcmp(tag, "td") == 0 ||
-                strcmp(tag, "tfoot") == 0 || strcmp(tag, "th") == 0 ||
-                strcmp(tag, "thead") == 0 || strcmp(tag, "tr") == 0) {
-                return 1;
-            }
-            if (tb_is_block_start(tag)) {
-                tb_close_p(tb);
-                tb_insert_element(tb, tag, 1, 1);
-                return 1;
-            }
-            if (tb_is_heading(tag)) {
-                tb_close_p(tb);
-                if (tb_current(tb) != CB_NODE_NONE && tb_is_heading(tb_tag(tb, tb_current(tb)))) {
-                    tb_pop_open(tb);
-                }
-                tb_insert_element(tb, tag, 1, 1);
-                return 1;
-            }
-            if (strcmp(tag, "pre") == 0 || strcmp(tag, "listing") == 0) {
-                tb_close_p(tb);
-                tb_insert_element(tb, tag, 1, 1);
-                tb->skip_lf = 1;
-                return 1;
-            }
-            if (strcmp(tag, "form") == 0) {
-                if (tb->form != CB_NODE_NONE && !tb_has_open(tb, "template")) return 1;
-                tb_close_p(tb);
-                {
-                    uint32_t f = tb_insert_element(tb, "form", 1, 1);
-                    if (tb->form == CB_NODE_NONE) tb->form = f;
-                }
-                return 1;
-            }
-            if (strcmp(tag, "li") == 0) {
-                tb_close_list_item(tb, "li");
-                tb_close_p(tb);
-                tb_insert_element(tb, "li", 1, 1);
-                return 1;
-            }
-            if (strcmp(tag, "dd") == 0 || strcmp(tag, "dt") == 0) {
-                tb_close_list_item(tb, "dd");
-                tb_close_list_item(tb, "dt");
-                tb_close_p(tb);
-                tb_insert_element(tb, tag, 1, 1);
-                return 1;
-            }
-            if (strcmp(tag, "button") == 0) {
-                if (tb_find_in_scope(tb, "button", 1) >= 0) {
-                    tb_implied_end_tags(tb, NULL);
-                    {
-                        int idx = tb_find_in_scope(tb, "button", 1);
-                        if (idx >= 0) tb_pop_to(tb, idx);
-                    }
-                }
-                tb_insert_element(tb, "button", 1, 1);
-                return 1;
-            }
-            if (strcmp(tag, "a") == 0) {
-                int idx = tb_find_in_scope(tb, "a", 1);
-                if (idx >= 0) {
-                    uint32_t old_a = tb->open[idx];
-                    tb_implied_end_tags(tb, NULL);
-                    tb_pop_to(tb, idx);
-                    tb_af_remove(tb, old_a);
-                }
-                {
-                    uint32_t a = tb_insert_element(tb, "a", 1, 1);
-                    tb_af_push(tb, a);
-                }
-                return 1;
-            }
-            if (tb_is_formatting(tag)) {
-                uint32_t f = tb_insert_element(tb, tag, 1, 1);
-                tb_af_push(tb, f);
-                return 1;
-            }
-            if (strcmp(tag, "table") == 0) {
-                tb_close_p(tb);
-                tb_insert_element(tb, "table", 1, 1);
-                tb->mode = M_IN_TABLE;
-                return 1;
-            }
-            if (strcmp(tag, "area") == 0 || strcmp(tag, "br") == 0 ||
-                strcmp(tag, "embed") == 0 || strcmp(tag, "img") == 0 ||
-                strcmp(tag, "keygen") == 0 || strcmp(tag, "wbr") == 0 ||
-                strcmp(tag, "input") == 0 || strcmp(tag, "param") == 0 ||
-                strcmp(tag, "source") == 0 || strcmp(tag, "track") == 0) {
-                tb_insert_element(tb, tag, 1, 0);
-                return 1;
-            }
-            if (strcmp(tag, "image") == 0) {
-                tb_insert_element(tb, "img", 1, 0);
-                return 1;
-            }
-            if (strcmp(tag, "hr") == 0) {
-                tb_close_p(tb);
-                tb_insert_element(tb, "hr", 1, 0);
-                return 1;
-            }
-            if (strcmp(tag, "textarea") == 0) {
-                tb_insert_element(tb, "textarea", 1, 1);
-                tb->skip_lf = 1;
-                return 1;
-            }
-            if (strcmp(tag, "xmp") == 0) {
-                tb_close_p(tb);
-                tb_insert_element(tb, "xmp", 1, 1);
-                return 1;
-            }
-            if (strcmp(tag, "iframe") == 0 || strcmp(tag, "noembed") == 0 ||
-                strcmp(tag, "noscript") == 0) {
-                tb_insert_element(tb, tag, 1, 1);
-                return 1;
-            }
-            if (strcmp(tag, "select") == 0) {
-                tb_insert_element(tb, "select", 1, 1);
-                tb->mode = M_IN_SELECT;
-                return 1;
-            }
-            if (strcmp(tag, "option") == 0) {
-                if (tb_current(tb) != CB_NODE_NONE &&
-                    strcmp(tb_tag(tb, tb_current(tb)), "option") == 0) {
-                    tb_pop_open(tb);
-                }
-                tb_insert_element(tb, "option", 1, 1);
-                return 1;
-            }
-            if (strcmp(tag, "optgroup") == 0) {
-                if (tb_current(tb) != CB_NODE_NONE &&
-                    strcmp(tb_tag(tb, tb_current(tb)), "option") == 0) {
-                    tb_pop_open(tb);
-                }
-                if (tb_current(tb) != CB_NODE_NONE &&
-                    strcmp(tb_tag(tb, tb_current(tb)), "optgroup") == 0) {
-                    tb_pop_open(tb);
-                }
-                tb_insert_element(tb, "optgroup", 1, 1);
-                return 1;
-            }
-            if (strcmp(tag, "rb") == 0 || strcmp(tag, "rtc") == 0) {
-                if (tb_find_in_scope(tb, "ruby", 0) >= 0) tb_implied_end_tags(tb, NULL);
-                tb_insert_element(tb, tag, 1, 1);
-                return 1;
-            }
-            if (strcmp(tag, "rp") == 0 || strcmp(tag, "rt") == 0) {
-                if (tb_find_in_scope(tb, "ruby", 0) >= 0) tb_implied_end_tags(tb, "rtc");
-                tb_insert_element(tb, tag, 1, 1);
-                return 1;
-            }
-            if (strcmp(tag, "plaintext") == 0) {
-                tb_close_p(tb);
-                tb_insert_element(tb, tag, 1, 1);
-                return 1;
-            }
-            if (strcmp(tag, "marquee") == 0 || strcmp(tag, "object") == 0 ||
-                strcmp(tag, "applet") == 0) {
-                tb_insert_element(tb, tag, 1, 1);
-                return 1;
-            }
-            /* Default: any other start tag. */
-            tb_reconstruct_af(tb);
-            tb_insert_element(tb, tag, 1, 1);
-            return 1;
-        }
-        if (tb->tok.type == CB_TOK_END) {
-            const char *tag = cb_buf_data(&tb->tok.name);
-            if (strcmp(tag, "body") == 0) {
-                if (tb_has_open(tb, "body")) tb->mode = M_AFTER_BODY;
-                return 1;
-            }
-            if (strcmp(tag, "html") == 0) {
-                if (tb_has_open(tb, "body")) tb->mode = M_AFTER_BODY;
-                return 0;
-            }
-            if (strcmp(tag, "p") == 0) {
-                int idx = tb_find_in_scope(tb, "p", 1);
-                if (idx < 0) {
-                    tb_insert_element(tb, "p", 0, 1);
-                    idx = tb_find_in_scope(tb, "p", 1);
-                }
-                if (idx >= 0) {
-                    tb_implied_end_tags(tb, "p");
-                    tb_pop_to(tb, idx);
-                }
-                return 1;
-            }
-            if (strcmp(tag, "li") == 0) {
-                int idx = tb_find_in_scope(tb, "li", 2);
-                if (idx >= 0) {
-                    tb_implied_end_tags(tb, "li");
-                    tb_pop_to(tb, idx);
-                }
-                return 1;
-            }
-            if (strcmp(tag, "dd") == 0 || strcmp(tag, "dt") == 0) {
-                int idx = tb_find_in_scope(tb, tag, 0);
-                if (idx >= 0) {
-                    tb_implied_end_tags(tb, tag);
-                    tb_pop_to(tb, idx);
-                }
-                return 1;
-            }
-            if (tb_is_heading(tag)) {
-                int i;
-                int idx = -1;
-                for (i = (int)tb->open_len - 1; i >= 0; i--) {
-                    if (tb_is_heading(tb_tag(tb, tb->open[i]))) {
-                        idx = i;
-                        break;
-                    }
-                    if (strcmp(tb_tag(tb, tb->open[i]), "html") == 0 ||
-                        strcmp(tb_tag(tb, tb->open[i]), "body") == 0) {
-                        break;
-                    }
-                }
-                if (idx >= 0) {
-                    tb_implied_end_tags(tb, NULL);
-                    tb_pop_to(tb, idx);
-                }
-                return 1;
-            }
-            if (strcmp(tag, "br") == 0) {
-                tb_insert_element(tb, "br", 0, 0);
-                return 1;
-            }
-            if (strcmp(tag, "template") == 0) {
-                tb_generate_implied_and_pop(tb, "template");
-                return 1;
-            }
-            if (tb_is_block_start(tag) || strcmp(tag, "button") == 0 ||
-                strcmp(tag, "listing") == 0 || strcmp(tag, "pre") == 0) {
-                int idx = tb_find_in_scope(tb, tag, 0);
-                if (idx >= 0) {
-                    tb_implied_end_tags(tb, tag);
-                    tb_pop_to(tb, idx);
-                }
-                return 1;
-            }
-            if (tb_is_formatting(tag)) {
-                tb_adoption_agency(tb, tag);
-                return 1;
-            }
-            /* Any other end tag: walk the stack for a match. */
-            {
-                int i;
-                for (i = (int)tb->open_len - 1; i >= 0; i--) {
-                    const char *t = tb_tag(tb, tb->open[i]);
-                    if (strcmp(t, tag) == 0) {
-                        tb_implied_end_tags(tb, tag);
-                        tb_pop_to(tb, i);
-                        return 1;
-                    }
-                    if (tb_is_special(t)) return 1;
-                }
-                return 1;
-            }
-        }
-        return 1;
-    }
-}
 
 /* ------------------------------------------------------------------ */
 /* Full-document modes                                                 */
 /* ------------------------------------------------------------------ */
 
-static int tb_after_body(Tb *tb) {
-    int guard = 0;
-    while (guard++ < 8) {
-        if (tb->tok.type == CB_TOK_TEXT) {
-            const char *data = cb_buf_data(&tb->tok.text);
-            size_t len = cb_buf_len(&tb->tok.text);
-            if (tb_text_is_ws(data, len)) {
-                return tb_in_body(tb);
-            }
-            tb->mode = M_IN_BODY;
-            return 0;
-        }
-        if (tb->tok.type == CB_TOK_COMMENT) {
-            uint32_t target = tb->html != CB_NODE_NONE ? tb->html : tb_current(tb);
-            tb_insert_comment(tb, target);
-            return 1;
-        }
-        if (tb->tok.type == CB_TOK_DOCTYPE) return 1;
-        if (tb->tok.type == CB_TOK_EOF) return 1;
-        if (tb->tok.type == CB_TOK_START) {
-            const char *tag = cb_buf_data(&tb->tok.name);
-            if (strcmp(tag, "html") == 0) {
-                return tb_in_body(tb);
-            }
-            tb->mode = M_IN_BODY;
-            return 0;
-        }
-        if (tb->tok.type == CB_TOK_END) {
-            const char *tag = cb_buf_data(&tb->tok.name);
-            if (strcmp(tag, "html") == 0) {
-                tb->mode = M_AFTER_AFTER_BODY;
-                return 1;
-            }
-            tb->mode = M_IN_BODY;
-            return 0;
-        }
-        return 1;
-    }
-}
 
-static int tb_after_after_body(Tb *tb) {
-    int guard = 0;
-    while (guard++ < 8) {
-        if (tb->tok.type == CB_TOK_COMMENT) {
-            tb_insert_comment(tb, tb->dom->root);
-            return 1;
-        }
-        if (tb->tok.type == CB_TOK_DOCTYPE) return 1;
-        if (tb->tok.type == CB_TOK_EOF) return 1;
-        if (tb->tok.type == CB_TOK_TEXT) {
-            const char *data = cb_buf_data(&tb->tok.text);
-            size_t len = cb_buf_len(&tb->tok.text);
-            if (tb_text_is_ws(data, len)) {
-                return tb_in_body(tb);
-            }
-            tb->mode = M_IN_BODY;
-            return 0;
-        }
-        if (tb->tok.type == CB_TOK_START) {
-            const char *tag = cb_buf_data(&tb->tok.name);
-            if (strcmp(tag, "html") == 0) {
-                return tb_in_body(tb);
-            }
-            tb->mode = M_IN_BODY;
-            return 0;
-        }
-        tb->mode = M_IN_BODY;
-        return 0;
-    }
-}
 
-static void tb_process(Tb *tb) {
-    int guard = 0;
-    while (guard++ < 32) {
-        int before = tb->mode;
-        switch (tb->mode) {
-            case M_INITIAL:
-                if (tb->tok.type == CB_TOK_COMMENT) {
-                    tb_insert_comment(tb, tb->dom->root);
-                    return;
-                }
-                if (tb->tok.type == CB_TOK_DOCTYPE) {
-                    tb_insert_doctype(tb);
-                    tb->mode = M_BEFORE_HTML;
-                    return;
-                }
-                if (tb->tok.type == CB_TOK_TEXT) {
-                    const char *data = cb_buf_data(&tb->tok.text);
-                    size_t len = cb_buf_len(&tb->tok.text);
-                    if (tb_text_is_ws(data, len)) return;
-                }
-                tb->mode = M_BEFORE_HTML;
-                break;
-            case M_BEFORE_HTML:
-                if (tb->tok.type == CB_TOK_DOCTYPE) return;
-                if (tb->tok.type == CB_TOK_COMMENT) {
-                    tb_insert_comment(tb, tb->dom->root);
-                    return;
-                }
-                if (tb->tok.type == CB_TOK_TEXT) {
-                    const char *data = cb_buf_data(&tb->tok.text);
-                    size_t len = cb_buf_len(&tb->tok.text);
-                    if (tb_text_is_ws(data, len)) return;
-                }
-                if (tb->tok.type == CB_TOK_START &&
-                    strcmp(cb_buf_data(&tb->tok.name), "html") == 0) {
-                    uint32_t html = tb_insert_element(tb, "html", 1, 1);
-                    tb->html = html;
-                    tb->mode = M_BEFORE_HEAD;
-                    return;
-                }
-                if (tb->tok.type == CB_TOK_END) {
-                    const char *tag = cb_buf_data(&tb->tok.name);
-                    if (strcmp(tag, "head") != 0 && strcmp(tag, "body") != 0 &&
-                        strcmp(tag, "html") != 0 && strcmp(tag, "br") != 0) {
-                        return;
-                    }
-                }
-                {
-                    uint32_t html = tb_insert_element(tb, "html", 0, 1);
-                    tb->html = html;
-                    tb->mode = M_BEFORE_HEAD;
-                }
-                break;
-            case M_BEFORE_HEAD:
-                if (tb->tok.type == CB_TOK_TEXT) {
-                    const char *data = cb_buf_data(&tb->tok.text);
-                    size_t len = cb_buf_len(&tb->tok.text);
-                    if (tb_text_is_ws(data, len)) return;
-                }
-                if (tb->tok.type == CB_TOK_COMMENT) {
-                    tb_insert_comment(tb, tb_current(tb));
-                    return;
-                }
-                if (tb->tok.type == CB_TOK_DOCTYPE) return;
-                if (tb->tok.type == CB_TOK_START &&
-                    strcmp(cb_buf_data(&tb->tok.name), "html") == 0) {
-                    tb_in_body(tb);
-                    return;
-                }
-                if (tb->tok.type == CB_TOK_START &&
-                    strcmp(cb_buf_data(&tb->tok.name), "head") == 0) {
-                    uint32_t head = tb_insert_element(tb, "head", 1, 1);
-                    tb->head = head;
-                    tb->mode = M_IN_HEAD;
-                    return;
-                }
-                if (tb->tok.type == CB_TOK_END) {
-                    const char *tag = cb_buf_data(&tb->tok.name);
-                    if (strcmp(tag, "head") != 0 && strcmp(tag, "body") != 0 &&
-                        strcmp(tag, "html") != 0 && strcmp(tag, "br") != 0) {
-                        return;
-                    }
-                }
-                {
-                    uint32_t head = tb_insert_element(tb, "head", 0, 1);
-                    tb->head = head;
-                    tb->mode = M_IN_HEAD;
-                }
-                break;
-            case M_IN_HEAD:
-                if (tb_in_head(tb)) return;
-                continue;
-            case M_AFTER_HEAD:
-                if (tb_after_head(tb)) return;
-                continue;
-            case M_IN_BODY:
-                if (tb_in_body(tb)) return;
-                continue;
-            case M_IN_TABLE:
-                if (tb_in_table(tb)) return;
-                continue;
-            case M_IN_TABLE_BODY:
-                if (tb_in_table_body(tb)) return;
-                continue;
-            case M_IN_ROW:
-                if (tb_in_row(tb)) return;
-                continue;
-            case M_IN_CELL:
-                if (tb_in_cell(tb)) return;
-                continue;
-            case M_IN_CAPTION:
-                if (tb_in_caption(tb)) return;
-                continue;
-            case M_IN_COLGROUP:
-                if (tb_in_colgroup(tb)) return;
-                continue;
-            case M_IN_SELECT:
-                if (tb_in_select(tb)) return;
-                continue;
-            case M_AFTER_BODY:
-                if (tb_after_body(tb)) return;
-                continue;
-            case M_AFTER_AFTER_BODY:
-                if (tb_after_after_body(tb)) return;
-                continue;
-            case M_IN_FRAMESET:
-                if (tb->tok.type == CB_TOK_EOF) return;
-                if (tb->tok.type == CB_TOK_TEXT) {
-                    tb_insert_text(tb, cb_buf_data(&tb->tok.text), cb_buf_len(&tb->tok.text));
-                    return;
-                }
-                if (tb->tok.type == CB_TOK_COMMENT) {
-                    tb_insert_comment(tb, tb_current(tb));
-                    return;
-                }
-                if (tb->tok.type == CB_TOK_START) {
-                    const char *tag = cb_buf_data(&tb->tok.name);
-                    if (strcmp(tag, "frame") == 0) {
-                        tb_insert_element(tb, "frame", 1, 0);
-                        return;
-                    }
-                    if (strcmp(tag, "frameset") == 0) {
-                        tb_insert_element(tb, "frameset", 1, 1);
-                        return;
-                    }
-                    if (strcmp(tag, "noframes") == 0) {
-                        tb_insert_element(tb, tag, 1, 1);
-                        return;
-                    }
-                }
-                if (tb->tok.type == CB_TOK_END &&
-                    strcmp(cb_buf_data(&tb->tok.name), "frameset") == 0) {
-                    tb_pop_open(tb);
-                    tb->mode = M_AFTER_BODY;
-                }
-                return;
-            default:
-                tb->mode = M_IN_BODY;
-                break;
-        }
-        if (tb->mode == before) return;
-    }
-}
 
 /* ------------------------------------------------------------------ */
 /* Entry points                                                        */
@@ -2051,8 +2108,8 @@ int cb_html_tree_parse(CbDom *dom, const char *utf8, size_t len, const CbHtmlOpt
     tb.max_depth = max_depth;
     tb.scripting = scripting;
     tb.form = CB_NODE_NONE;
-    cb_tokenizer_init(&tb.tk, utf8, len, scripting);
-    cb_token_init(&tb.tok);
+    tb.tk.init(utf8, len, scripting);
+    tb.tok.init();
 
     if (fragment_mode) {
         const char *ctx_tag = "body";
@@ -2061,28 +2118,28 @@ int cb_html_tree_parse(CbDom *dom, const char *utf8, size_t len, const CbHtmlOpt
             fragment_context < dom->node_count &&
             dom->nodes[fragment_context].type == CB_NT_ELEMENT) {
             ctx = fragment_context;
-            ctx_tag = cb_dom_tag(dom, fragment_context);
+            ctx_tag = dom->tag(fragment_context);
         }
-        tb.root = cb_dom_new_element(dom, "html");
+        tb.root = dom->new_element("html");
         if (tb.root == CB_NODE_NONE) {
-            cb_token_drop(&tb.tok);
-            cb_tokenizer_drop(&tb.tk);
+            tb.tok.drop();
+            tb.tk.drop();
             return -1;
         }
         tb.html = tb.root;
-        tb_push_open(&tb, tb.root);
+        tb.push_open(tb.root);
         tb.fragment_target = (ctx != CB_NODE_NONE) ? ctx : dom->root;
         tb.mode = tb_for_context_mode(ctx_tag);
         if (strcmp(ctx_tag, "plaintext") == 0) {
-            cb_tokenizer_force_state(&tb.tk, "plaintext", 0);
+            tb.tk.force_state("plaintext", 0);
             tb.tk.state = 3;
         } else if (cb_html_is_rcdata_tag(ctx_tag)) {
-            cb_tokenizer_force_state(&tb.tk, ctx_tag, 1);
+            tb.tk.force_state(ctx_tag, 1);
         } else if (cb_html_is_rawtext_tag(ctx_tag)) {
             if (strcmp(ctx_tag, "noscript") == 0) {
-                if (scripting) cb_tokenizer_force_state(&tb.tk, ctx_tag, 0);
+                if (scripting) tb.tk.force_state(ctx_tag, 0);
             } else {
-                cb_tokenizer_force_state(&tb.tk, ctx_tag, 0);
+                tb.tk.force_state(ctx_tag, 0);
             }
         }
     } else {
@@ -2092,14 +2149,13 @@ int cb_html_tree_parse(CbDom *dom, const char *utf8, size_t len, const CbHtmlOpt
 
     guard = 0;
     while (guard++ < 20000000) {
-        if (cb_tokenizer_next(&tb.tk, &tb.tok)) {
+        if (tb.tk.next(&tb.tok)) {
             if (tb.tok.type == CB_TOK_EOF) break;
-            tb_process(&tb);
+            tb.process();
         } else {
             tb.tok.type = CB_TOK_EOF;
-            cb_buf_clear(&tb.tok.name);
-            cb_buf_clear(&tb.tok.text);
-            tb_process(&tb);
+            tb.tok.clear_buffers();
+            tb.process();
             break;
         }
         if (tb.failed) break;
@@ -2107,18 +2163,17 @@ int cb_html_tree_parse(CbDom *dom, const char *utf8, size_t len, const CbHtmlOpt
 
     if (fragment_mode) {
         uint32_t target = tb.fragment_target;
-        uint32_t child = cb_dom_first_child(dom, tb.root);
+        uint32_t child = dom->first_child(tb.root);
         while (child != CB_NODE_NONE) {
-            uint32_t next = cb_dom_next_sibling(dom, child);
-            cb_dom_append_child(dom, target, child);
+            uint32_t next = dom->next_sibling(child);
+            dom->append_child(target, child);
             child = next;
         }
     }
     dom->parsing = 0;
     if (tb.open) free(tb.open);
     if (tb.af) free(tb.af);
-    cb_token_drop(&tb.tok);
-    cb_tokenizer_drop(&tb.tk);
+    tb.release();
     return tb.failed ? -1 : 0;
 }
 
@@ -2144,7 +2199,7 @@ int cb_html_parse(CbDom *dom, const char *bytes, size_t len, const CbHtmlOpts *o
         bytes = "";
         len = 0;
     }
-    cb_dom_clear(dom);
+    dom->clear();
     dom->source_url = NULL;
     if (opts && opts->base_url) dom->source_url = opts->base_url;
     if (opts && opts->encoding) {
@@ -2153,13 +2208,13 @@ int cb_html_parse(CbDom *dom, const char *bytes, size_t len, const CbHtmlOpts *o
     } else {
         enc = cb_html_sniff_encoding(bytes, len);
     }
-    cb_buf_init(&decoded);
+    decoded.init();
     if (cb_html_decode(bytes, len, enc, &decoded) != 0) {
-        cb_buf_drop(&decoded);
+        decoded.drop();
         return -1;
     }
-    rc = cb_html_tree_parse(dom, cb_buf_data(&decoded), cb_buf_len(&decoded), opts, CB_NODE_NONE, 0);
-    cb_buf_drop(&decoded);
+    rc = cb_html_tree_parse(dom, decoded.data_ptr(), decoded.length(), opts, CB_NODE_NONE, 0);
+    decoded.drop();
     return rc;
 }
 
@@ -2179,12 +2234,12 @@ int cb_html_parse_fragment(CbDom *dom, uint32_t context, const char *bytes, size
     } else {
         enc = cb_html_sniff_encoding(bytes, len);
     }
-    cb_buf_init(&decoded);
+    decoded.init();
     if (cb_html_decode(bytes, len, enc, &decoded) != 0) {
-        cb_buf_drop(&decoded);
+        decoded.drop();
         return -1;
     }
-    rc = cb_html_tree_parse(dom, cb_buf_data(&decoded), cb_buf_len(&decoded), opts, context, 1);
-    cb_buf_drop(&decoded);
+    rc = cb_html_tree_parse(dom, decoded.data_ptr(), decoded.length(), opts, context, 1);
+    decoded.drop();
     return rc;
 }

@@ -70,8 +70,7 @@ void cb_lay_set_skeleton(CbLayoutCtx *ctx, uint32_t box, float border_x, float b
     pr = b->padding.right;
     pt = b->padding.top;
     pb = b->padding.bottom;
-    b->rect = cb_rect_make(border_x, border_y, content_w + bl + br + pl + pr,
-                           content_h + bt + bb + pt + pb);
+    b->rect = cb_rect_make(border_x, border_y, content_w + bl + br + pl + pr, content_h + bt + bb + pt + pb);
     b->content = cb_rect_make(border_x + bl + pl, border_y + bt + pt, content_w, content_h);
 }
 

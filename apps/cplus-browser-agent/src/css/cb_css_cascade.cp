@@ -176,8 +176,8 @@ static int compiled_sheet_build(CbSheetCompiled *cs, const CbStylesheet *sheet,
         uint8_t active = 1;
         if (rule->origin == CB_ORIGIN_INLINE) active = 0;
         if (active && rule->media != 0) {
-            const char *mq = intern ? cb_intern_str(intern, rule->media) : NULL;
-            uint32_t ml = intern ? cb_intern_len(intern, rule->media) : 0;
+            const char *mq = intern ? intern->str(rule->media) : NULL;
+            uint32_t ml = intern ? intern->length_of(rule->media) : 0;
             if (!mq || !cb_css_media_matches(mq, ml, env)) active = 0;
         }
         cs->rule_active[i] = active;
@@ -269,11 +269,11 @@ static CPLUS_NULLABLE const char *dom_attr_local(const CbDom *dom, uint32_t node
     if (n->type != CB_NT_ELEMENT) return NULL;
     for (i = 0; i < n->attr_count; i++) {
         const CbAttr *a = &dom->attrs[n->attr_offset + i];
-        const char *an = cb_intern_str(&dom->intern, a->name);
-        uint32_t al = cb_intern_len(&dom->intern, a->name);
+        const char *an = dom->intern_str(a->name);
+        uint32_t al = dom->intern_len(a->name);
         if (an && cb_css__ieqn(an, al, name, strlen(name))) {
-            const char *v = cb_intern_str(&dom->intern, a->value);
-            if (out_len) *out_len = cb_intern_len(&dom->intern, a->value);
+            const char *v = dom->intern_str(a->value);
+            if (out_len) *out_len = dom->intern_len(a->value);
             return v ? v : "";
         }
     }
@@ -316,8 +316,8 @@ static int gather_candidates(CbCascadeCtx *ctx, uint32_t node) {
                 uint32_t i;
                 if (decl->flags & CB_DECL_INVALID) continue;
                 tier = (decl->flags & CB_DECL_IMPORTANT) ? (7u + rule->origin) : rule->origin;
-                val = cb_intern_str(sheet->intern, decl->value);
-                vlen = cb_intern_len(sheet->intern, decl->value);
+                val = sheet->intern->str(decl->value);
+                vlen = sheet->intern->length_of(decl->value);
                 if (!val) continue;
                 ctx->lhs.count = 0;
                 if (cb_css__expand_decl(ctx->intern, decl->prop, val, vlen, &ctx->lhs) != 0)
@@ -339,8 +339,8 @@ static int gather_candidates(CbCascadeCtx *ctx, uint32_t node) {
             decls.count = 0;
             if (cb_css__parse_inline_decls(st, sl_len, ctx->intern, &decls) == 0) {
                 for (d = 0; d < decls.count; d++) {
-                    const char *val = cb_intern_str(ctx->intern, decls.items[d].value);
-                    size_t vlen = cb_intern_len(ctx->intern, decls.items[d].value);
+                    const char *val = ctx->intern->str(decls.items[d].value);
+                    size_t vlen = ctx->intern->length_of(decls.items[d].value);
                     uint32_t tier = (decls.items[d].flags & CB_DECL_IMPORTANT) ? 10u : 3u;
                     uint32_t i;
                     if (!val) continue;
@@ -409,7 +409,7 @@ static uint32_t keyword_of_raw(CbIntern *intern, const char *s, size_t len) {
 }
 
 static uint32_t prop_id_of(CbCascadeCtx *ctx, const char *name) {
-    return cb_intern_get(ctx->intern, name);
+    return ctx->intern->get(name);
 }
 
 static const CbCssValue *parent_prop(CbCascadeCtx *ctx, uint32_t parent, uint32_t prop) {
@@ -452,8 +452,8 @@ static void compute_font_size(CbCascadeCtx *ctx, uint32_t node, uint32_t parent,
         return;
     }
     {
-        const char *s = cb_intern_str(ctx->intern, w->raw);
-        size_t l = cb_intern_len(ctx->intern, w->raw);
+        const char *s = ctx->intern->str(w->raw);
+        size_t l = ctx->intern->length_of(w->raw);
         if (!s) s = "";
         if (is_wide_keyword(s, l, "initial")) {
             px = 16.0f;
@@ -510,8 +510,8 @@ static void compute_font_size(CbCascadeCtx *ctx, uint32_t node, uint32_t parent,
     out.number = px;
     out.flags = CB_VAL__HAS_LEN | CB_VAL__HAS_NUM;
     {
-        uint32_t k = keyword_of_raw(ctx->intern, cb_intern_str(ctx->intern, w->raw),
-                                    cb_intern_len(ctx->intern, w->raw));
+        uint32_t k = keyword_of_raw(ctx->intern, ctx->intern->str(w->raw),
+                                    ctx->intern->length_of(w->raw));
         if (k) {
             out.keyword = k;
             out.flags |= CB_VAL__HAS_KEYWORD;
@@ -542,8 +542,8 @@ static void compute_font_weight(CbCascadeCtx *ctx, uint32_t node, uint32_t paren
         }
         weight = 400.0f;
     } else {
-        const char *s = cb_intern_str(ctx->intern, w->raw);
-        size_t l = cb_intern_len(ctx->intern, w->raw);
+        const char *s = ctx->intern->str(w->raw);
+        size_t l = ctx->intern->length_of(w->raw);
         if (!s) s = "";
         if (is_wide_keyword(s, l, "initial")) {
             weight = 400.0f;
@@ -609,8 +609,8 @@ static void compute_color(CbCascadeCtx *ctx, uint32_t node, uint32_t parent) {
     }
     raw = w->raw;
     {
-        const char *s = cb_intern_str(ctx->intern, w->raw);
-        size_t l = cb_intern_len(ctx->intern, w->raw);
+        const char *s = ctx->intern->str(w->raw);
+        size_t l = ctx->intern->length_of(w->raw);
         CbColor parsed;
         if (!s) s = "";
         if (is_wide_keyword(s, l, "inherit") || is_wide_keyword(s, l, "unset") ||
@@ -653,14 +653,14 @@ static void compute_line_height(CbCascadeCtx *ctx, uint32_t node, uint32_t paren
         out.number = 1.2f;
         out.px = 1.2f * font_px;
         out.flags = CB_VAL__HAS_LEN | CB_VAL__HAS_NUM;
-        out.keyword = cb_intern_get(ctx->intern, "normal");
+        out.keyword = ctx->intern->get("normal");
         out.flags |= CB_VAL__HAS_KEYWORD;
         cb_css__node_set(ctx->table, node, prop, &out);
         return;
     }
     {
-        const char *s = cb_intern_str(ctx->intern, w->raw);
-        size_t l = cb_intern_len(ctx->intern, w->raw);
+        const char *s = ctx->intern->str(w->raw);
+        size_t l = ctx->intern->length_of(w->raw);
         if (!s) s = "";
         if (is_wide_keyword(s, l, "inherit") || is_wide_keyword(s, l, "unset") ||
             is_wide_keyword(s, l, "revert")) {
@@ -681,7 +681,7 @@ static void compute_line_height(CbCascadeCtx *ctx, uint32_t node, uint32_t paren
             out.number = 1.2f;
             out.px = 1.2f * font_px;
             out.flags = CB_VAL__HAS_LEN | CB_VAL__HAS_NUM | CB_VAL__HAS_KEYWORD;
-            out.keyword = cb_intern_get(ctx->intern, "normal");
+            out.keyword = ctx->intern->get("normal");
             cb_css__node_set(ctx->table, node, prop, &out);
             return;
         } else {
@@ -770,8 +770,8 @@ static void compute_generic(CbCascadeCtx *ctx, uint32_t node, uint32_t parent, u
         return;
     }
     {
-        const char *s = cb_intern_str(ctx->intern, w->raw);
-        size_t l = cb_intern_len(ctx->intern, w->raw);
+        const char *s = ctx->intern->str(w->raw);
+        size_t l = ctx->intern->length_of(w->raw);
         if (!s) s = "";
         if (is_wide_keyword(s, l, "inherit")) {
             if (pv) {
@@ -850,21 +850,21 @@ static int compute_node(CbCascadeCtx *ctx, uint32_t node, uint32_t parent) {
         if (strcmp(name, "font-size") == 0 || strcmp(name, "font-weight") == 0 ||
             strcmp(name, "color") == 0 || strcmp(name, "line-height") == 0)
             continue;
-        compute_generic(ctx, node, parent, cb_intern_get(ctx->intern, name), &defs[i], elem_font,
+        compute_generic(ctx, node, parent, ctx->intern->get(name), &defs[i], elem_font,
                         color);
     }
     /* Declared properties outside the known table (custom properties, future
      * or vendor properties): keep their parsed/raw values accessible. */
     for (i = 0; i < (int)ctx->win_count; i++) {
         uint32_t prop = ctx->wins[i].prop;
-        const char *name = cb_intern_str(ctx->intern, prop);
+        const char *name = ctx->intern->str(prop);
         const char *s;
         size_t l;
         CbCssValue out;
         if (!name) continue;
         if (cb_css__find_prop_def(name)) continue;
-        s = cb_intern_str(ctx->intern, ctx->wins[i].raw);
-        l = cb_intern_len(ctx->intern, ctx->wins[i].raw);
+        s = ctx->intern->str(ctx->wins[i].raw);
+        l = ctx->intern->length_of(ctx->wins[i].raw);
         if (!s) continue;
         if (is_wide_keyword(s, l, "inherit") || is_wide_keyword(s, l, "unset")) {
             const CbCssValue *pp = parent_prop(ctx, parent, prop);

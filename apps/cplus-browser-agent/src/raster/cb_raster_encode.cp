@@ -9,12 +9,12 @@ int cb_image_encode_png(const CbCanvas *canvas, CbBuf *out) {
     size_t encoded_len = 0;
     int rc;
     if (!out) return -1;
-    cb_buf_clear(out);
+    out->clear();
     if (!canvas || !canvas->pixels || canvas->width == 0u || canvas->height == 0u) return -1;
     rc = cb_shim_encode_png(canvas->pixels, (int)canvas->width, (int)canvas->height,
                             (int)canvas->stride, &encoded, &encoded_len);
     if (rc != 0 || !encoded) return -1;
-    rc = cb_buf_append(out, (const char *)encoded, encoded_len);
+    rc = out->append((const char *)encoded, encoded_len);
     cb_shim_buffer_free(encoded);
     return rc == 0 ? 0 : -1;
 }
@@ -26,7 +26,7 @@ int cb_image_encode_jpeg(const CbCanvas *canvas, int quality, CbBuf *out) {
     uint32_t x, y;
     int rc;
     if (!out) return -1;
-    cb_buf_clear(out);
+    out->clear();
     if (!canvas || !canvas->pixels || canvas->width == 0u || canvas->height == 0u) return -1;
     if (quality < 1) quality = 1;
     if (quality > 100) quality = 100;
@@ -48,7 +48,7 @@ int cb_image_encode_jpeg(const CbCanvas *canvas, int quality, CbBuf *out) {
                              &encoded_len);
     free(rgb);
     if (rc != 0 || !encoded) return -1;
-    rc = cb_buf_append(out, (const char *)encoded, encoded_len);
+    rc = out->append((const char *)encoded, encoded_len);
     cb_shim_buffer_free(encoded);
     return rc == 0 ? 0 : -1;
 }

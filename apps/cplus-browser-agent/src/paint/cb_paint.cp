@@ -40,8 +40,8 @@ void cb_paint_opts_default(CbPaintOpts *opts) {
     opts->background.a = 1.0f;
     opts->transparent = 0;
     opts->scale = 1.0f;
-    opts->viewport = cb_rect_empty();
-    opts->clip = cb_rect_empty();
+    opts->viewport = cb_rect_make(0.0f, 0.0f, 0.0f, 0.0f);
+    opts->clip = cb_rect_make(0.0f, 0.0f, 0.0f, 0.0f);
     opts->text_aa = 0;
 }
 
@@ -294,8 +294,7 @@ static int cb_p_parse_color_token(const char **sp, CbColor *out) {
             v1 = cb_p_hexval((unsigned char)h[1]);
             v2 = cb_p_hexval((unsigned char)h[2]);
             v3 = (n == 4) ? cb_p_hexval((unsigned char)h[3]) : 15;
-            *out = cb_color_rgba8((uint8_t)(v0 * 17), (uint8_t)(v1 * 17), (uint8_t)(v2 * 17),
-                                  (uint8_t)(v3 * 17));
+            *out = cb_color_rgba8((uint8_t)(v0 * 17), (uint8_t)(v1 * 17), (uint8_t)(v2 * 17), (uint8_t)(v3 * 17));
             *sp = h + n;
             return 1;
         }
@@ -316,8 +315,7 @@ static int cb_p_parse_color_token(const char **sp, CbColor *out) {
                 int a7 = cb_p_hexval((unsigned char)h[7]);
                 v6 = a6 * 16 + a7;
             }
-            *out = cb_color_rgba8((uint8_t)(v0 * 16 + v1), (uint8_t)(v2 * 16 + v3),
-                                  (uint8_t)(v4 * 16 + v5), (uint8_t)v6);
+            *out = cb_color_rgba8((uint8_t)(v0 * 16 + v1), (uint8_t)(v2 * 16 + v3), (uint8_t)(v4 * 16 + v5), (uint8_t)v6);
             (void)v7;
             *sp = h + n;
             return 1;
@@ -496,38 +494,38 @@ typedef struct CbProps {
 
 static void cb_p_props_init(CbIntern *in, CbProps *p) {
     if (!in || !p) return;
-    p->background_color = cb_intern_get(in, "background-color");
-    p->background_image = cb_intern_get(in, "background-image");
-    p->background = cb_intern_get(in, "background");
-    p->color = cb_intern_get(in, "color");
-    p->border_top_width = cb_intern_get(in, "border-top-width");
-    p->border_right_width = cb_intern_get(in, "border-right-width");
-    p->border_bottom_width = cb_intern_get(in, "border-bottom-width");
-    p->border_left_width = cb_intern_get(in, "border-left-width");
-    p->border_top_style = cb_intern_get(in, "border-top-style");
-    p->border_right_style = cb_intern_get(in, "border-right-style");
-    p->border_bottom_style = cb_intern_get(in, "border-bottom-style");
-    p->border_left_style = cb_intern_get(in, "border-left-style");
-    p->border_top_color = cb_intern_get(in, "border-top-color");
-    p->border_right_color = cb_intern_get(in, "border-right-color");
-    p->border_bottom_color = cb_intern_get(in, "border-bottom-color");
-    p->border_left_color = cb_intern_get(in, "border-left-color");
-    p->border_color = cb_intern_get(in, "border-color");
-    p->border = cb_intern_get(in, "border");
-    p->border_radius = cb_intern_get(in, "border-radius");
-    p->border_top_left_radius = cb_intern_get(in, "border-top-left-radius");
-    p->border_top_right_radius = cb_intern_get(in, "border-top-right-radius");
-    p->border_bottom_right_radius = cb_intern_get(in, "border-bottom-right-radius");
-    p->border_bottom_left_radius = cb_intern_get(in, "border-bottom-left-radius");
-    p->opacity = cb_intern_get(in, "opacity");
-    p->box_shadow = cb_intern_get(in, "box-shadow");
-    p->overflow = cb_intern_get(in, "overflow");
-    p->overflow_x = cb_intern_get(in, "overflow-x");
-    p->overflow_y = cb_intern_get(in, "overflow-y");
-    p->position = cb_intern_get(in, "position");
-    p->z_index = cb_intern_get(in, "z-index");
-    p->visibility = cb_intern_get(in, "visibility");
-    p->display = cb_intern_get(in, "display");
+    p->background_color = in->get("background-color");
+    p->background_image = in->get("background-image");
+    p->background = in->get("background");
+    p->color = in->get("color");
+    p->border_top_width = in->get("border-top-width");
+    p->border_right_width = in->get("border-right-width");
+    p->border_bottom_width = in->get("border-bottom-width");
+    p->border_left_width = in->get("border-left-width");
+    p->border_top_style = in->get("border-top-style");
+    p->border_right_style = in->get("border-right-style");
+    p->border_bottom_style = in->get("border-bottom-style");
+    p->border_left_style = in->get("border-left-style");
+    p->border_top_color = in->get("border-top-color");
+    p->border_right_color = in->get("border-right-color");
+    p->border_bottom_color = in->get("border-bottom-color");
+    p->border_left_color = in->get("border-left-color");
+    p->border_color = in->get("border-color");
+    p->border = in->get("border");
+    p->border_radius = in->get("border-radius");
+    p->border_top_left_radius = in->get("border-top-left-radius");
+    p->border_top_right_radius = in->get("border-top-right-radius");
+    p->border_bottom_right_radius = in->get("border-bottom-right-radius");
+    p->border_bottom_left_radius = in->get("border-bottom-left-radius");
+    p->opacity = in->get("opacity");
+    p->box_shadow = in->get("box-shadow");
+    p->overflow = in->get("overflow");
+    p->overflow_x = in->get("overflow-x");
+    p->overflow_y = in->get("overflow-y");
+    p->position = in->get("position");
+    p->z_index = in->get("z-index");
+    p->visibility = in->get("visibility");
+    p->display = in->get("display");
 }
 
 /* ------------------------------------------------------------------ */
@@ -570,7 +568,7 @@ static uint32_t cb_b_keyword(CbBuild *b, uint32_t node, uint32_t prop) {
 static int cb_b_kw_is(CbBuild *b, uint32_t node, uint32_t prop, const char *kw) {
     uint32_t id = cb_b_keyword(b, node, prop);
     if (!id || !b->intern) return 0;
-    return cb_p_strcaseeq(cb_intern_str(b->intern, id), kw);
+    return cb_p_strcaseeq(b->intern->str(id), kw);
 }
 
 static float cb_b_len(CbBuild *b, uint32_t node, uint32_t prop, float fallback) {
@@ -586,8 +584,7 @@ static float cb_b_number(CbBuild *b, uint32_t node, uint32_t prop, float fallbac
 }
 
 static CbRect cb_b_rect(CbBuild *b, CbRect r) {
-    return cb_rect_make((r.x + b->tx) * b->scale, (r.y + b->ty) * b->scale, r.w * b->scale,
-                        r.h * b->scale);
+    return cb_rect_make((r.x + b->tx) * b->scale, (r.y + b->ty) * b->scale, r.w * b->scale, r.h * b->scale);
 }
 
 static CbColor cb_b_current_color(CbBuild *b, uint32_t node) {
@@ -617,10 +614,10 @@ static int cb_b_rasterize_run(CbBuild *b, const CbTextRun *run, CbImage *out,
 
     if (!b || !run || !out || !b->fonts || run->font == 0) return -1;
     if (run->text != 0 && b->intern) {
-        intern_text = cb_intern_str(b->intern, run->text);
+        intern_text = b->intern->str(run->text);
         text = intern_text ? intern_text : "";
     } else {
-        text = cb_dom_text(b->dom, run->node);
+        text = b->dom->text(run->node);
     }
     if (!text || text[0] == '\0') return -1;
     len = strlen(text);
@@ -832,7 +829,7 @@ static int cb_b_visible(CbBuild *b, const CbBox *box) {
     if (box->node == CB_NODE_NONE) return 1;
     kw = cb_b_keyword(b, box->node, b->props.visibility);
     if (kw && b->intern) {
-        const char *s = cb_intern_str(b->intern, kw);
+        const char *s = b->intern->str(kw);
         if (cb_p_strcaseeq(s, "hidden") || cb_p_strcaseeq(s, "collapse")) return 0;
     }
     return 1;
@@ -844,7 +841,7 @@ static int cb_b_positioned(CbBuild *b, const CbBox *box) {
     if (!box || !b->styles || box->node == CB_NODE_NONE) return 0;
     kw = cb_b_keyword(b, box->node, b->props.position);
     if (!kw || !b->intern) return 0;
-    s = cb_intern_str(b->intern, kw);
+    s = b->intern->str(kw);
     if (cb_p_strcaseeq(s, "relative") || cb_p_strcaseeq(s, "absolute") ||
         cb_p_strcaseeq(s, "fixed") || cb_p_strcaseeq(s, "sticky"))
         return 1;
@@ -912,8 +909,8 @@ static int cb_b_clips_overflow(CbBuild *b, const CbBox *box, CbRect *out) {
     if (!kx) kx = cb_b_keyword(b, box->node, b->props.overflow);
     if (!ky) ky = cb_b_keyword(b, box->node, b->props.overflow);
     if (!b->intern) return 0;
-    if (kx) sx = cb_intern_str(b->intern, kx);
-    if (ky) sy = cb_intern_str(b->intern, ky);
+    if (kx) sx = b->intern->str(kx);
+    if (ky) sy = b->intern->str(ky);
     if (cb_p_strcaseeq(sx, "hidden") || cb_p_strcaseeq(sx, "scroll") ||
         cb_p_strcaseeq(sx, "auto") || cb_p_strcaseeq(sx, "clip"))
         clip_x = 1;
@@ -950,7 +947,7 @@ static int cb_b_border_enabled(CbBuild *b, const CbBox *box, int side, float wid
     else prop = b->props.border_left_style;
     kw = cb_b_keyword(b, box->node, prop);
     if (!kw || !b->intern) return 1; /* style omitted: solid by default when width set */
-    s = cb_intern_str(b->intern, kw);
+    s = b->intern->str(kw);
     if (cb_p_strcaseeq(s, "none") || cb_p_strcaseeq(s, "hidden")) return 0;
     return 1;
 }
@@ -995,7 +992,7 @@ static CbColor cb_b_border_color(CbBuild *b, const CbBox *box, int side) {
     if (b->styles && box->node != CB_NODE_NONE) {
         kw = cb_b_keyword(b, box->node, prop);
         if (kw && b->intern) {
-            s = cb_intern_str(b->intern, kw);
+            s = b->intern->str(kw);
             if (s && cb_p_parse_first_color(s, &c)) return c;
         }
         s = cb_b_raw(b, box->node, b->props.border);
@@ -1283,13 +1280,11 @@ static void cb_b_paint_decor(CbBuild *b, uint32_t box_idx, const CbBox *box) {
                 cb_emit_rect(b, box_idx, node, t, border_c[2], 0);
             }
             if (border_on[3] && border_w[3] > 0.0f) {
-                CbRect t = cb_rect_make(r.x, r.y + border_w[0], border_w[3],
-                                        r.h - border_w[0] - border_w[2]);
+                CbRect t = cb_rect_make(r.x, r.y + border_w[0], border_w[3], r.h - border_w[0] - border_w[2]);
                 cb_emit_rect(b, box_idx, node, t, border_c[3], 0);
             }
             if (border_on[1] && border_w[1] > 0.0f) {
-                CbRect t = cb_rect_make(r.x + r.w - border_w[1], r.y + border_w[0], border_w[1],
-                                        r.h - border_w[0] - border_w[2]);
+                CbRect t = cb_rect_make(r.x + r.w - border_w[1], r.y + border_w[0], border_w[1], r.h - border_w[0] - border_w[2]);
                 cb_emit_rect(b, box_idx, node, t, border_c[1], 0);
             }
         }
@@ -1350,11 +1345,11 @@ static void cb_b_paint_replaced(CbBuild *b, uint32_t box_idx, const CbBox *box) 
     const char *src;
     if (!box || !b->dom || box->node == CB_NODE_NONE) return;
     node = box->node;
-    tag = cb_dom_tag(b->dom, node);
+    tag = b->dom->tag(node);
     if (!tag) return;
 
     if (cb_p_strcaseeq(tag, "img")) {
-        src = cb_dom_attr(b->dom, node, "src");
+        src = b->dom->attr(node, "src");
         if (src && src[0]) {
             if (b->loader) {
                 CbImage img;
@@ -1648,7 +1643,12 @@ int cb_paint_build(CbDisplayList *list, const CbLayout *layout, const CbDom *dom
     b.opts = o;
     b.loader = load_image;
     b.loader_ctx = loader_ctx;
-    b.intern = dom ? cb_dom_intern((CbDom *)dom) : NULL;
+    if (dom) {
+        CbDom *dom_mut = (CbDom *)dom;
+        b.intern = dom_mut->intern_table();
+    } else {
+        b.intern = NULL;
+    }
     cb_p_props_init(b.intern, &b.props);
     b.default_color = cb_color_rgba8(0, 0, 0, 255);
     b.scale = (o.scale > 0.01f && o.scale < 100.0f) ? o.scale : 1.0f;
@@ -1785,7 +1785,7 @@ static void cb_r_blend_pixel(CbCanvas *canvas, int x, int y, CbColor src, float 
     }
     oa = sa + da * (1.0f - sa);
     if (oa <= 0.00001f) {
-        out = cb_color_transparent();
+        out = cb_color_rgba8(0, 0, 0, 0);
     } else {
         out.r = (src.r * sa + dst.r * da * (1.0f - sa)) / oa;
         out.g = (src.g * sa + dst.g * da * (1.0f - sa)) / oa;
@@ -1989,7 +1989,7 @@ int cb_paint_render(CbCanvas *canvas, const CbDisplayList *list, const CbPaintOp
     r.clip = cb_rect_make(0.0f, 0.0f, (float)canvas->width, (float)canvas->height);
 
     if (o.transparent) {
-        cb_canvas_clear(canvas, cb_color_transparent());
+        cb_canvas_clear(canvas, cb_color_rgba8(0, 0, 0, 0));
     } else {
         cb_canvas_clear(canvas, o.background);
     }
@@ -2019,9 +2019,9 @@ int cb_paint_render(CbCanvas *canvas, const CbDisplayList *list, const CbPaintOp
             case CB_PAINT_OP_CLIP_PUSH:
                 if (r.clip_count < CB_PAINT_MAX_LAYERS * 2) {
                     r.clip_stack[r.clip_count++] = r.clip;
-                    r.clip = cb_rect_intersect(&r.clip, &op->rect);
+                    r.clip = cb_rect_intersect(&(r.clip), &op->rect);
                 } else {
-                    r.clip = cb_rect_intersect(&r.clip, &op->rect);
+                    r.clip = cb_rect_intersect(&(r.clip), &op->rect);
                 }
                 break;
             case CB_PAINT_OP_CLIP_POP:
@@ -2112,7 +2112,7 @@ int cb_paint_render_page(CbCanvas *canvas, const CbLayout *layout, const CbDom *
         bo.clip = o.clip;
         bo.viewport = cb_rect_make(0.0f, 0.0f, w_css, h_css);
     } else {
-        bo.clip = cb_rect_empty();
+        bo.clip = cb_rect_make(0.0f, 0.0f, 0.0f, 0.0f);
         bo.viewport = cb_rect_make(0.0f, 0.0f, w_css, h_css);
     }
 

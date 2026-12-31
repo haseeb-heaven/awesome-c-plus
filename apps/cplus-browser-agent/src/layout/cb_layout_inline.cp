@@ -72,12 +72,13 @@ static int cb_is_collapsible_ws(char c) {
 /* ------------------------------------------------------------------ */
 
 static float cb_lay_text_measure(CbLayoutCtx *ctx, uint32_t box) {
+    const CbDom *dom = ctx->dom;
     CbBoxStyle *st = cb_lay_bstyle(ctx, box);
     CbBox *b = cb_lay_box(ctx, box);
     const char *raw;
     size_t len;
     if (!st || !b) return 0.0f;
-    raw = cb_dom_text(ctx->dom, b->node);
+    raw = dom->text(b->node);
     if (!raw || raw[0] == '\0') return 0.0f;
     len = strlen(raw);
     if (st->white_space == CB_WS_PRE || st->white_space == CB_WS_PRE_WRAP) {
@@ -232,14 +233,15 @@ static void cb_lay_collect_inline(CbLayoutCtx *ctx, uint32_t container, uint32_t
     CbBox *b = cb_lay_box(ctx, box);
     CbBoxStyle *st = cb_lay_bstyle(ctx, box);
     uint32_t c;
+    const CbDom *dom = ctx->dom;
     if (!b || !st) return;
 
     if (b->type == CB_BOX_TEXT || st->disp == CB_DISP_TEXT) {
-        cb_lay_tokenize_text(ctx, list, box, st, cb_dom_text(ctx->dom, b->node));
+        cb_lay_tokenize_text(ctx, list, box, st, dom->text(b->node));
         return;
     }
     if (st->disp == CB_DISP_INLINE) {
-        const char *tag = cb_dom_tag(ctx->dom, b->node);
+        const char *tag = dom->tag(b->node);
         if (strcmp(tag, "br") == 0) {
             CbInlineItem *br = cb_items_push(list);
             if (br) br->kind = CB_ITEM_BREAK;
@@ -437,7 +439,8 @@ static float cb_lay_emit_line(CbLayoutCtx *ctx, uint32_t anon_box, CbInlineItem 
                 run.font = first->font;
                 run.size_px = first->size_px;
                 {
-                    const CbNode *tn = tb ? cb_dom_node_const(ctx->dom, tb->node) : NULL;
+    const CbDom *dom = ctx->dom;
+                    const CbNode *tn = tb ? dom->node_const(tb->node) : NULL;
                     run.color_prop_node = tn ? tn->parent : (tb ? tb->node : CB_NODE_NONE);
                 }
                 cb_lay_add_run(ctx, &run);
@@ -499,11 +502,8 @@ static void cb_lay_inline_bounds(CbLayoutCtx *ctx, uint32_t box) {
             y1 = 0.0f;
         }
         b->rect = cb_rect_make(x0, y0, x1 - x0, y1 - y0);
-        b->content = cb_rect_make(x0 + b->border.left + b->padding.left,
-                                  y0 + b->border.top + b->padding.top,
-                                  b->rect.w - b->border.left - b->border.right - b->padding.left -
-                                      b->padding.right,
-                                  b->rect.h - b->border.top - b->border.bottom - b->padding.top -
+        b->content = cb_rect_make(x0 + b->border.left + b->padding.left, y0 + b->border.top + b->padding.top, b->rect.w - b->border.left - b->border.right - b->padding.left -
+                                      b->padding.right, b->rect.h - b->border.top - b->border.bottom - b->padding.top -
                                       b->padding.bottom);
         if (b->content.w < 0.0f) b->content.w = 0.0f;
         if (b->content.h < 0.0f) b->content.h = 0.0f;

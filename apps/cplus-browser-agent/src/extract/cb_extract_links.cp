@@ -59,9 +59,9 @@ typedef struct CbxLinkCtx {
 static int links_walk(CbxLinkCtx *ctx, uint32_t node, int depth) {
     uint32_t child;
     if (depth > 400) return 0;
-    child = cb_dom_first_child(ctx->dom, node);
+    child = ctx->dom->first_child(node);
     while (child != CB_NODE_NONE) {
-        const CbNode *n = cb_dom_node_const(ctx->dom, child);
+        const CbNode *n = ctx->dom->node_const(child);
         if (!n) break;
         if (n->type == CB_NT_ELEMENT) {
             CbxTag tag = cbx_tag_of(ctx->dom, child);
@@ -74,7 +74,7 @@ static int links_walk(CbxLinkCtx *ctx, uint32_t node, int depth) {
                             const char *href = cbx_attr(ctx->dom, child, "href");
                             CbBuf url;
                             int kind;
-                            cb_buf_init(&url);
+                            url.init();
                             kind = cbx_resolve_url(ctx->base, href, &url);
                             if (kind != CBX_HREF_INERT && kind != CBX_HREF_EMPTY && url.data) {
                                 CbxStrSet *seen = ctx->seen;
@@ -84,8 +84,8 @@ static int links_walk(CbxLinkCtx *ctx, uint32_t node, int depth) {
                                     CbBuf collapsed;
                                     CbxBase dest;
                                     int internal = 0;
-                                    cb_buf_init(&label);
-                                    cb_buf_init(&collapsed);
+                                    label.init();
+                                    collapsed.init();
                                     cbx_visible_text(ctx->dom, ctx->styles, child, 0, 1, &label);
                                     cbx_collapse(label.data ? label.data : "", label.len, &collapsed);
                                     if (collapsed.len == 0) {
@@ -105,25 +105,25 @@ static int links_walk(CbxLinkCtx *ctx, uint32_t node, int depth) {
                                         }
                                         cbx_base_drop(&dest);
                                     }
-                                    if (ctx->count > 0) cb_buf_putc(ctx->out, ',');
-                                    cb_buf_append(ctx->out, "{\"url\":", 7);
+                                    if (ctx->count > 0) ctx->out->putc(',');
+                                    ctx->out->append("{\"url\":", 7);
                                     cbx_json_append(ctx->out, url.data);
-                                    cb_buf_append(ctx->out, ",\"text\":", 8);
+                                    ctx->out->append(",\"text\":", 8);
                                     cbx_json_append(ctx->out, collapsed.data ? collapsed.data : "");
-                                    cb_buf_append(ctx->out, ",\"rel\":", 7);
+                                    ctx->out->append(",\"rel\":", 7);
                                     cbx_json_append(ctx->out, cbx_attr(ctx->dom, child, "rel"));
-                                    cb_buf_append(ctx->out, ",\"internal\":", 12);
-                                    cb_buf_append(ctx->out, internal ? "true" : "false", internal ? 4 : 5);
-                                    cb_buf_putc(ctx->out, '}');
+                                    ctx->out->append(",\"internal\":", 12);
+                                    ctx->out->append(internal ? "true" : "false", internal ? 4 : 5);
+                                    ctx->out->putc('}');
                                     ctx->count++;
-                                    cb_buf_drop(&label);
-                                    cb_buf_drop(&collapsed);
+                                    label.drop();
+                                    collapsed.drop();
                                 } else if (fresh < 0) {
-                                    cb_buf_drop(&url);
+                                    url.drop();
                                     return -1;
                                 }
                             }
-                            cb_buf_drop(&url);
+                            url.drop();
                         } else {
                             if (links_walk(ctx, child, depth + 1) != 0) return -1;
                         }
@@ -131,7 +131,7 @@ static int links_walk(CbxLinkCtx *ctx, uint32_t node, int depth) {
                 }
             }
         }
-        child = cb_dom_next_sibling(ctx->dom, child);
+        child = ctx->dom->next_sibling(child);
     }
     return 0;
 }
@@ -147,11 +147,11 @@ int cb_extract_links(const CbDom *dom, const CbStyleTable *styles, const CbExtra
     if (!dom || !out) return -1;
     cb_extract_opts_init(&local);
     if (opts) local = *opts;
-    cb_buf_clear(out);
+    out->clear();
     root = local.root;
     if (root == CB_NODE_NONE) root = dom->root;
     if (root == CB_NODE_NONE || root >= dom->node_count) {
-        cb_buf_append(out, "[]", 2);
+        out->append("[]", 2);
         return 0;
     }
     cbx_base_init(&base);
@@ -167,9 +167,9 @@ int cb_extract_links(const CbDom *dom, const CbStyleTable *styles, const CbExtra
     ctx.prune = 0;
     ctx.seen = &seen;
     ctx.out = out;
-    cb_buf_putc(out, '[');
+    out->putc('[');
     rc = links_walk(&ctx, root, 0);
-    cb_buf_putc(out, ']');
+    out->putc(']');
     strset_drop(&seen);
     cbx_base_drop(&base);
     cbx_base_drop(&page);

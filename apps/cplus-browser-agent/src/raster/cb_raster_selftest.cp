@@ -51,7 +51,7 @@ static int cb_selftest_canvas_pixels(CbRasterCheck *st) {
     cb_rt_check(st, cb_near(tr.r, 1.0f, 0.01f) && cb_near(tr.g, 0.0f, 0.01f), "canvas set/get");
     tr = cb_canvas_get(&c, -1, 6);
     cb_rt_check(st, tr.a == 0.0f, "canvas get out of bounds transparent");
-    cb_canvas_clear(&c, cb_color_transparent());
+    cb_canvas_clear(&c, cb_color_rgba8(0, 0, 0, 0));
     {
         CbRect r = cb_rect_make(10.0f, 10.0f, 20.0f, 20.0f);
         cb_canvas_fill_rect(&c, &r, red, CB_BLEND_NORMAL);
@@ -62,7 +62,7 @@ static int cb_selftest_canvas_pixels(CbRasterCheck *st) {
     cb_rt_check(st, tr.a == 0.0f, "fill_rect outside");
     {
         CbRect r2 = cb_rect_make(10.25f, 10.0f, 1.5f, 1.0f);
-        cb_canvas_clear(&c, cb_color_transparent());
+        cb_canvas_clear(&c, cb_color_rgba8(0, 0, 0, 0));
         cb_canvas_fill_rect(&c, &r2, cb_color_rgba8(0, 0, 255, 255), CB_BLEND_NORMAL);
         tr = cb_canvas_get(&c, 10, 10);
         cb_rt_check(st, cb_u8_near((uint8_t)(tr.a * 255.0f + 0.5f), 191, 2),
@@ -100,17 +100,17 @@ static int cb_selftest_paths_fill(CbRasterCheck *st) {
         CbRect fr = cb_rect_make(4.5f, 10.0f, 8.0f, 8.0f);
         cb_path_init(&fp);
         cb_path_rect(&fp, &fr);
-        cb_canvas_clear(&c, cb_color_transparent());
+        cb_canvas_clear(&c, cb_color_rgba8(0, 0, 0, 0));
         cb_canvas_fill_path(&c, &fp, red, NULL, CB_BLEND_NORMAL);
         px = cb_canvas_get(&c, 4, 12);
         cb_rt_check(st, px.a > 0.3f && px.a < 0.7f, "fill_path edge antialiasing");
         cb_path_drop(&fp);
-        cb_canvas_clear(&c, cb_color_transparent());
+        cb_canvas_clear(&c, cb_color_rgba8(0, 0, 0, 0));
         cb_canvas_fill_path(&c, &p, red, NULL, CB_BLEND_NORMAL);
     }
 
     /* Clip rect */
-    cb_canvas_clear(&c, cb_color_transparent());
+    cb_canvas_clear(&c, cb_color_rgba8(0, 0, 0, 0));
     cb_canvas_fill_path(&c, &p, red, &clip, CB_BLEND_NORMAL);
     px = cb_canvas_get(&c, 6, 12);
     cb_rt_check(st, px.a == 0.0f, "fill_path clipped outside clip rect");
@@ -118,14 +118,14 @@ static int cb_selftest_paths_fill(CbRasterCheck *st) {
     cb_rt_check(st, cb_near(px.a, 1.0f, 0.02f), "fill_path inside clip rect");
 
     /* Nonzero vs even-odd nested squares (same winding). */
-    cb_canvas_clear(&c, cb_color_transparent());
+    cb_canvas_clear(&c, cb_color_rgba8(0, 0, 0, 0));
     cb_path_clear(&p);
     cb_path_rect(&p, &(CbRect){2.0f, 2.0f, 28.0f, 28.0f});
     cb_path_rect(&p, &(CbRect){10.0f, 10.0f, 12.0f, 12.0f});
     cb_canvas_fill_path(&c, &p, red, NULL, CB_BLEND_NORMAL);
     px = cb_canvas_get(&c, 16, 16);
     cb_rt_check(st, cb_near(px.a, 1.0f, 0.02f), "nonzero fills nested same-winding");
-    cb_canvas_clear(&c, cb_color_transparent());
+    cb_canvas_clear(&c, cb_color_rgba8(0, 0, 0, 0));
     cb_canvas_fill_path_rule(&c, &p, red, NULL, CB_BLEND_NORMAL, 1);
     px = cb_canvas_get(&c, 16, 16);
     cb_rt_check(st, px.a < 0.02f, "evenodd leaves nested hole");
@@ -133,7 +133,7 @@ static int cb_selftest_paths_fill(CbRasterCheck *st) {
     cb_rt_check(st, cb_near(px.a, 1.0f, 0.02f), "evenodd fills ring");
 
     /* Quad and cubic curves reach their endpoints. */
-    cb_canvas_clear(&c, cb_color_transparent());
+    cb_canvas_clear(&c, cb_color_rgba8(0, 0, 0, 0));
     cb_path_clear(&p);
     cb_path_move_to(&p, 4.0f, 20.0f);
     cb_path_quad_to(&p, 16.0f, 0.0f, 28.0f, 20.0f);
@@ -144,7 +144,7 @@ static int cb_selftest_paths_fill(CbRasterCheck *st) {
     cb_rt_check(st, px.a > 0.5f, "quad+cubic fill interior");
 
     /* Arc: full circle. */
-    cb_canvas_clear(&c, cb_color_transparent());
+    cb_canvas_clear(&c, cb_color_rgba8(0, 0, 0, 0));
     cb_path_clear(&p);
     cb_path_arc(&p, 16.0f, 16.0f, 10.0f, 10.0f, 0.0f, 6.2831853f);
     cb_path_close(&p);
@@ -155,7 +155,7 @@ static int cb_selftest_paths_fill(CbRasterCheck *st) {
     cb_rt_check(st, px.a < 0.02f, "arc circle outside");
 
     /* Round rect */
-    cb_canvas_clear(&c, cb_color_transparent());
+    cb_canvas_clear(&c, cb_color_rgba8(0, 0, 0, 0));
     {
         CbRect rr = cb_rect_make(4.0f, 4.0f, 24.0f, 24.0f);
         CbPath rp;
@@ -171,7 +171,7 @@ static int cb_selftest_paths_fill(CbRasterCheck *st) {
     {
         float radii[4] = {4.0f, 4.0f, 4.0f, 4.0f};
         CbRect rr = cb_rect_make(4.0f, 4.0f, 24.0f, 24.0f);
-        cb_canvas_clear(&c, cb_color_transparent());
+        cb_canvas_clear(&c, cb_color_rgba8(0, 0, 0, 0));
         cb_canvas_fill_round_rect(&c, &rr, radii, red, CB_BLEND_NORMAL);
         px = cb_canvas_get(&c, 16, 16);
         cb_rt_check(st, px.a > 0.99f, "fill_round_rect center");
@@ -206,13 +206,13 @@ static int cb_selftest_stroke(CbRasterCheck *st) {
     cb_rt_check(st, cb_near(px.a, 1.0f, 0.02f), "stroke width coverage");
 
     style.cap = CB_CAP_ROUND;
-    cb_canvas_clear(&c, cb_color_transparent());
+    cb_canvas_clear(&c, cb_color_rgba8(0, 0, 0, 0));
     cb_canvas_draw_line(&c, 10.0f, 16.0f, 38.0f, 16.0f, &style, CB_BLEND_NORMAL);
     px = cb_canvas_get(&c, 8, 16);
     cb_rt_check(st, px.a > 0.5f, "stroke round cap extends");
 
     style.cap = CB_CAP_SQUARE;
-    cb_canvas_clear(&c, cb_color_transparent());
+    cb_canvas_clear(&c, cb_color_rgba8(0, 0, 0, 0));
     cb_canvas_draw_line(&c, 10.0f, 16.0f, 38.0f, 16.0f, &style, CB_BLEND_NORMAL);
     px = cb_canvas_get(&c, 8, 16);
     cb_rt_check(st, cb_near(px.a, 1.0f, 0.02f), "stroke square cap extends fully");
@@ -222,7 +222,7 @@ static int cb_selftest_stroke(CbRasterCheck *st) {
     style.dash[0] = 4.0f;
     style.dash[1] = 4.0f;
     style.dash_count = 2;
-    cb_canvas_clear(&c, cb_color_transparent());
+    cb_canvas_clear(&c, cb_color_rgba8(0, 0, 0, 0));
     cb_canvas_draw_line(&c, 10.0f, 16.0f, 42.0f, 16.0f, &style, CB_BLEND_NORMAL);
     px = cb_canvas_get(&c, 12, 16);
     cb_rt_check(st, cb_near(px.a, 1.0f, 0.02f), "dash on segment");
@@ -233,7 +233,7 @@ static int cb_selftest_stroke(CbRasterCheck *st) {
     style.dash_count = 0u;
 
     /* Polyline with round join and closed rect. */
-    cb_canvas_clear(&c, cb_color_transparent());
+    cb_canvas_clear(&c, cb_color_rgba8(0, 0, 0, 0));
     cb_path_init(&p);
     cb_path_move_to(&p, 6.0f, 6.0f);
     cb_path_line_to(&p, 42.0f, 6.0f);
@@ -344,7 +344,7 @@ static int cb_selftest_image(CbRasterCheck *st) {
                     "draw_image pixel copied");
         cb_rt_check(st, cb_near(p2.g, 1.0f, 0.01f), "draw_image second pixel");
     }
-    cb_canvas_clear(&c, cb_color_transparent());
+    cb_canvas_clear(&c, cb_color_rgba8(0, 0, 0, 0));
     cb_canvas_draw_image(&c, &img, 0, 0, 0.5f, CB_BLEND_NORMAL);
     {
         CbColor px = cb_canvas_get(&c, 0, 0);
@@ -375,7 +375,7 @@ static int cb_selftest_encode(CbRasterCheck *st) {
     cb_canvas_fill_path(&c, &p, cb_color_rgba8(30, 200, 80, 255), NULL, CB_BLEND_NORMAL);
     cb_path_drop(&p);
 
-    cb_buf_init(&buf);
+    buf.init();
     rc = cb_image_encode_png(&c, &buf);
     cb_rt_check(st, rc == 0 && buf.len > 40u, "png encode");
     cb_rt_check(st, buf.len >= 8u && (uint8_t)buf.data[0] == 0x89 && buf.data[1] == 'P' &&
@@ -394,13 +394,13 @@ static int cb_selftest_encode(CbRasterCheck *st) {
         }
         cb_image_free(&decoded);
     }
-    cb_buf_clear(&buf);
+    buf.clear();
     rc = cb_image_encode_jpeg(&c, 85, &buf);
     cb_rt_check(st, rc == 0 && buf.len > 100u, "jpeg encode");
     cb_rt_check(st, buf.len >= 3u && (uint8_t)buf.data[0] == 0xFF &&
                        (uint8_t)buf.data[1] == 0xD8 && (uint8_t)buf.data[2] == 0xFF,
                 "jpeg soi");
-    cb_buf_drop(&buf);
+    buf.drop();
     cb_canvas_drop(&c);
     return 0;
 }
@@ -422,7 +422,7 @@ static int cb_selftest_filters(CbRasterCheck *st) {
     px = cb_canvas_get(&c, 1, 1);
     cb_rt_check(st, px.a < 0.001f, "blur leaves far pixel transparent");
 
-    cb_canvas_clear(&c, cb_color_transparent());
+    cb_canvas_clear(&c, cb_color_rgba8(0, 0, 0, 0));
     cb_canvas_set(&c, 8, 8, cb_color_rgba8(255, 255, 255, 255));
     cb_canvas_blur(&c, NULL, 1.5f);
     for (y = 0; y < 16; y++)

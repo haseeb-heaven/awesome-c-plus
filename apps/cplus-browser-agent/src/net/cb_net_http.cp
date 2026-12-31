@@ -275,28 +275,28 @@ static int conn_fill(NetConn *c, double deadline) {
 
 /* Read one line (without CR/LF). Returns 0 ok, 1 EOF with no data, <0 error. */
 static int conn_read_line(NetConn *c, CbBuf *line, double deadline) {
-    cb_buf_clear(line);
+    line->clear();
     for (;;) {
         int rc;
         if (c->rpos >= c->rlen) {
             rc = conn_fill(c, deadline);
             if (rc != 0) {
-                if (rc == 1) return cb_buf_len(line) ? 0 : 1;
+                if (rc == 1) return line->length() ? 0 : 1;
                 return rc;
             }
         }
         while (c->rpos < c->rlen) {
             unsigned char ch = c->rbuf[c->rpos++];
             if (ch == '\n') {
-                size_t len = cb_buf_len(line);
+                size_t len = line->length();
                 if (len > 0 && line->data[len - 1] == '\r') {
                     line->len = len - 1;
                     line->data[len - 1] = '\0';
                 }
                 return 0;
             }
-            if (cb_buf_len(line) > 65536) return CB_NET_ERR_RECV;
-            if (cb_buf_putc(line, (char)ch) != 0) return CB_NET_ERR_OOM;
+            if (line->length() > 65536) return CB_NET_ERR_RECV;
+            if (line->putc((char)ch) != 0) return CB_NET_ERR_OOM;
         }
     }
 }
@@ -312,7 +312,7 @@ static CbNetError conn_read_append(NetConn *c, CbBuf *out, size_t count, double 
         }
         avail = c->rlen - c->rpos;
         take = avail < (count - got) ? avail : (count - got);
-        if (cb_buf_append(out, (const char *)(c->rbuf + c->rpos), take) != 0) return CB_NET_ERR_OOM;
+        if (out->append((const char *)(c->rbuf + c->rpos), take) != 0) return CB_NET_ERR_OOM;
         c->rpos += take;
         got += take;
     }
@@ -327,7 +327,7 @@ static CbNetError conn_read_to_eof(NetConn *c, CbBuf *out, double deadline) {
             if (rc != 0) return rc == 1 ? CB_NET_OK : (CbNetError)rc;
         }
         if (c->rlen > c->rpos) {
-            if (cb_buf_append(out, (const char *)(c->rbuf + c->rpos), c->rlen - c->rpos) != 0)
+            if (out->append((const char *)(c->rbuf + c->rpos), c->rlen - c->rpos) != 0)
                 return CB_NET_ERR_OOM;
             c->rpos = c->rlen;
         }
@@ -509,108 +509,108 @@ static CbNetError build_request(const CbUrl *u, const CbHttpOpts *opts, const ch
     char numbuf[64];
     uint32_t i;
 
-    cb_buf_clear(req);
-    cb_buf_puts(req, method);
-    cb_buf_putc(req, ' ');
-    cb_buf_puts(req, (u->path && u->path[0]) ? u->path : "/");
+    req->clear();
+    req->puts(method);
+    req->putc(' ');
+    req->puts((u->path && u->path[0]) ? u->path : "/");
     if (u->query && u->query[0]) {
-        cb_buf_putc(req, '?');
-        cb_buf_puts(req, u->query);
+        req->putc('?');
+        req->puts(u->query);
     }
-    cb_buf_puts(req, " HTTP/1.1\r\n");
+    req->puts(" HTTP/1.1\r\n");
 
     if (!header_present(opts, "Host")) {
-        cb_buf_puts(req, "Host: ");
+        req->puts("Host: ");
         if (strchr(u->host, ':')) {
-            cb_buf_putc(req, '[');
-            cb_buf_puts(req, u->host);
-            cb_buf_putc(req, ']');
+            req->putc('[');
+            req->puts(u->host);
+            req->putc(']');
         } else {
-            cb_buf_puts(req, u->host);
+            req->puts(u->host);
         }
         if (!url_default_port(u)) {
             snprintf(numbuf, sizeof(numbuf), ":%u", (unsigned)u->port);
-            cb_buf_puts(req, numbuf);
+            req->puts(numbuf);
         }
-        cb_buf_puts(req, "\r\n");
+        req->puts("\r\n");
     }
     if (!header_present(opts, "User-Agent")) {
-        cb_buf_puts(req, "User-Agent: ");
-        cb_buf_puts(req, (opts->user_agent && opts->user_agent[0]) ? opts->user_agent
+        req->puts("User-Agent: ");
+        req->puts((opts->user_agent && opts->user_agent[0]) ? opts->user_agent
                                                                    : (CB_NAME "/" CB_VERSION));
-        cb_buf_puts(req, "\r\n");
+        req->puts("\r\n");
     }
-    if (!header_present(opts, "Accept")) cb_buf_puts(req, "Accept: */*\r\n");
+    if (!header_present(opts, "Accept")) req->puts("Accept: */*\r\n");
     if (!header_present(opts, "Accept-Encoding"))
-        cb_buf_puts(req, "Accept-Encoding: gzip, deflate, br\r\n");
+        req->puts("Accept-Encoding: gzip, deflate, br\r\n");
     if (opts->accept_language && opts->accept_language[0] && !header_present(opts, "Accept-Language")) {
-        cb_buf_puts(req, "Accept-Language: ");
-        cb_buf_puts(req, opts->accept_language);
-        cb_buf_puts(req, "\r\n");
+        req->puts("Accept-Language: ");
+        req->puts(opts->accept_language);
+        req->puts("\r\n");
     }
-    if (!header_present(opts, "Connection")) cb_buf_puts(req, "Connection: close\r\n");
+    if (!header_present(opts, "Connection")) req->puts("Connection: close\r\n");
 
     if (!header_present(opts, "Cookie") && jar) {
-        cb_buf_init(&cookie);
+        cookie.init();
         if (cb_cookie_jar_header(jar, u, &cookie) > 0) {
-            cb_buf_puts(req, "Cookie: ");
-            cb_buf_puts(req, cb_buf_cstr(&cookie));
-            cb_buf_puts(req, "\r\n");
+            req->puts("Cookie: ");
+            req->puts(cookie.cstr());
+            req->puts("\r\n");
         }
-        cb_buf_drop(&cookie);
+        cookie.drop();
     }
 
     for (i = 0; i < opts->header_count; i++) {
         const char *h = opts->headers[i];
         if (!h) continue;
-        cb_buf_puts(req, h);
-        cb_buf_puts(req, "\r\n");
+        req->puts(h);
+        req->puts("\r\n");
     }
 
     if (body && (body_len > 0 || strcmp(method, "POST") == 0)) {
         if (!header_present(opts, "Content-Type"))
-            cb_buf_puts(req, "Content-Type: application/x-www-form-urlencoded\r\n");
+            req->puts("Content-Type: application/x-www-form-urlencoded\r\n");
         if (!header_present(opts, "Content-Length")) {
             snprintf(numbuf, sizeof(numbuf), "Content-Length: %zu\r\n", body_len);
-            cb_buf_puts(req, numbuf);
+            req->puts(numbuf);
         }
     }
-    cb_buf_puts(req, "\r\n");
-    if (body && body_len > 0) cb_buf_append(req, body, body_len);
-    return cb_buf_len(req) > 0 ? CB_NET_OK : CB_NET_ERR_OOM;
+    req->puts("\r\n");
+    if (body && body_len > 0) req->append(body, body_len);
+    return req->length() > 0 ? CB_NET_OK : CB_NET_ERR_OOM;
 }
 
 /* ---------------- Response parsing ---------------- */
 
 static CbNetError read_headers(NetConn *c, CbHttpResponse *resp, int *out_status, double deadline) {
     CbBuf line;
-    cb_buf_init(&line);
+    line.init();
     for (;;) {
         int rc = conn_read_line(c, &line, deadline);
         const char *s;
         int status;
         if (rc == 1) {
-            cb_buf_drop(&line);
+            line.drop();
             return CB_NET_ERR_HTTP;
         }
         if (rc != 0) {
-            cb_buf_drop(&line);
+            line.drop();
             return (CbNetError)rc;
         }
-        s = cb_buf_cstr(&line);
+        s = line.cstr();
         if (strncmp(s, "HTTP/", 5) != 0) {
-            cb_buf_drop(&line);
+            line.drop();
             return CB_NET_ERR_HTTP;
         }
         {
             const char *sp = strchr(s, ' ');
             if (!sp) {
-                cb_buf_drop(&line);
+                line.drop();
                 return CB_NET_ERR_HTTP;
             }
             status = atoi(sp + 1);
             if (status < 100 || status > 999) {
-                cb_buf_drop(&line);
+                line.drop();
                 return CB_NET_ERR_HTTP;
             }
         }
@@ -618,18 +618,18 @@ static CbNetError read_headers(NetConn *c, CbHttpResponse *resp, int *out_status
         for (;;) {
             int rc2 = conn_read_line(c, &line, deadline);
             if (rc2 != 0) {
-                cb_buf_drop(&line);
+                line.drop();
                 return rc2 == 1 ? CB_NET_ERR_HTTP : (CbNetError)rc2;
             }
-            if (cb_buf_len(&line) == 0) break;
+            if (line.length() == 0) break;
             {
-                const char *ls = cb_buf_cstr(&line);
+                const char *ls = line.cstr();
                 const char *colon = strchr(ls, ':');
                 if (colon) {
                     const char *ns = ls;
                     size_t nlen = (size_t)(colon - ls);
                     const char *vs = colon + 1;
-                    size_t vlen = cb_buf_len(&line) - (size_t)(vs - ls);
+                    size_t vlen = line.length() - (size_t)(vs - ls);
                     while (nlen > 0 && (ns[nlen - 1] == ' ' || ns[nlen - 1] == '\t')) nlen--;
                     while (vlen > 0 && (vs[0] == ' ' || vs[0] == '\t')) {
                         vs++;
@@ -637,7 +637,7 @@ static CbNetError read_headers(NetConn *c, CbHttpResponse *resp, int *out_status
                     }
                     while (vlen > 0 && (vs[vlen - 1] == ' ' || vs[vlen - 1] == '\t')) vlen--;
                     if (resp_add_header(resp, ns, nlen, vs, vlen) != 0) {
-                        cb_buf_drop(&line);
+                        line.drop();
                         return CB_NET_ERR_OOM;
                     }
                 }
@@ -649,25 +649,25 @@ static CbNetError read_headers(NetConn *c, CbHttpResponse *resp, int *out_status
             continue;
         }
         *out_status = status;
-        cb_buf_drop(&line);
+        line.drop();
         return CB_NET_OK;
     }
 }
 
 static CbNetError read_chunked_body(NetConn *c, CbBuf *body, double deadline) {
     CbBuf line;
-    cb_buf_init(&line);
+    line.init();
     for (;;) {
         int rc = conn_read_line(c, &line, deadline);
         char * CPLUS_NULLABLE endp = NULL;
         unsigned long long size;
         if (rc != 0) {
-            cb_buf_drop(&line);
+            line.drop();
             return rc == 1 ? CB_NET_ERR_RECV : (CbNetError)rc;
         }
-        size = strtoull(cb_buf_cstr(&line), &endp, 16);
-        if (endp == cb_buf_cstr(&line)) {
-            cb_buf_drop(&line);
+        size = strtoull(line.cstr(), &endp, 16);
+        if (endp == line.cstr()) {
+            line.drop();
             return CB_NET_ERR_HTTP;
         }
         if (size == 0) {
@@ -675,29 +675,29 @@ static CbNetError read_chunked_body(NetConn *c, CbBuf *body, double deadline) {
             for (;;) {
                 int rt = conn_read_line(c, &line, deadline);
                 if (rt != 0) break;
-                if (cb_buf_len(&line) == 0) break;
+                if (line.length() == 0) break;
             }
             break;
         }
         if (size > (unsigned long long)0x7fffffff) {
-            cb_buf_drop(&line);
+            line.drop();
             return CB_NET_ERR_HTTP;
         }
         {
             CbNetError rr = conn_read_append(c, body, (size_t)size, deadline);
             if (rr != CB_NET_OK) {
-                cb_buf_drop(&line);
+                line.drop();
                 return rr;
             }
         }
         /* trailing CRLF after the chunk payload */
         rc = conn_read_line(c, &line, deadline);
         if (rc != 0) {
-            cb_buf_drop(&line);
+            line.drop();
             return rc == 1 ? CB_NET_OK : (CbNetError)rc;
         }
     }
-    cb_buf_drop(&line);
+    line.drop();
     return CB_NET_OK;
 }
 
@@ -705,7 +705,7 @@ static CbNetError read_response_body(NetConn *c, const CbHttpResponse *resp, int
                                      double deadline) {
     const char *te = resp_header(resp, "Transfer-Encoding");
     const char *cl = resp_header(resp, "Content-Length");
-    cb_buf_clear(body);
+    body->clear();
     if (status == 204 || status == 304 || (status >= 100 && status < 200)) return CB_NET_OK;
     if (te && strcasestr(te, "chunked")) {
         return read_chunked_body(c, body, deadline);
@@ -736,22 +736,22 @@ static int net_local_path(const char *url, CbBuf *path_out) {
     if (!url) return 0;
     if (net_starts_with_ci(url, "file://")) {
         const char *p = url + 7;
-        cb_buf_clear(path_out);
+        path_out->clear();
         if (strncasecmp(p, "localhost/", 10) == 0) p += 9;
-        cb_buf_puts(path_out, p);
+        path_out->puts(p);
         return 1;
     }
     if (strstr(url, "://")) return 0;
     if (url[0] == '/' || (url[0] == '.' && (url[1] == '/' || url[1] == '.')) || url[0] == '~') {
-        cb_buf_clear(path_out);
-        cb_buf_puts(path_out, url);
+        path_out->clear();
+        path_out->puts(url);
         return 1;
     }
     {
         struct stat st;
         if (stat(url, &st) == 0 && S_ISREG(st.st_mode)) {
-            cb_buf_clear(path_out);
-            cb_buf_puts(path_out, url);
+            path_out->clear();
+            path_out->puts(url);
             return 1;
         }
     }
@@ -767,10 +767,10 @@ static int net_tidy_url(const char *input, CbBuf *out) {
     len = strlen(s);
     while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' || s[len - 1] == '\r' || s[len - 1] == '\n'))
         len--;
-    cb_buf_clear(out);
+    out->clear();
     if (len == 0) return -1;
     if (strstr(s, "://")) {
-        cb_buf_append(out, s, len);
+        out->append(s, len);
         return 0;
     }
     /* Check for a leading host[:port] to detect localhost. */
@@ -790,8 +790,8 @@ static int net_tidy_url(const char *input, CbBuf *out) {
                 char *host = net_strndup(s + 1, close - 1);
                 int local = host && net_is_localhost_name(host);
                 free(host);
-                cb_buf_puts(out, local ? "http://" : "https://");
-                cb_buf_append(out, s, len);
+                out->puts(local ? "http://" : "https://");
+                out->append(s, len);
                 return 0;
             }
         }
@@ -802,8 +802,8 @@ static int net_tidy_url(const char *input, CbBuf *out) {
             if (colon) *colon = '\0';
             local = net_is_localhost_name(host);
             free(host);
-            cb_buf_puts(out, local ? "http://" : "https://");
-            cb_buf_append(out, s, len);
+            out->puts(local ? "http://" : "https://");
+            out->append(s, len);
             return 0;
         }
     }
@@ -838,19 +838,19 @@ CbNetError cb_net_read_file(const char *path, CbBuf *out) {
     size_t n;
     CbNetError rc = CB_NET_OK;
     if (!out) return CB_NET_ERR_OOM;
-    cb_buf_clear(out);
+    out->clear();
     if (!path) return CB_NET_ERR_IO;
     f = fopen(path, "rb");
     if (!f) return CB_NET_ERR_IO;
     while ((n = fread(chunk, 1, sizeof(chunk), f)) > 0) {
-        if (cb_buf_append(out, (const char *)chunk, n) != 0) {
+        if (out->append((const char *)chunk, n) != 0) {
             rc = CB_NET_ERR_OOM;
             break;
         }
     }
     if (rc == CB_NET_OK && ferror(f)) rc = CB_NET_ERR_IO;
     fclose(f);
-    if (rc != CB_NET_OK) cb_buf_clear(out);
+    if (rc != CB_NET_OK) out->clear();
     return rc;
 }
 
@@ -858,26 +858,26 @@ static CbNetError net_fetch_file(const char *path, const char *orig_url, CbHttpR
                                  char *err, size_t err_len) {
     CbBuf buf;
     CbNetError rc;
-    cb_buf_init(&buf);
+    buf.init();
     rc = cb_net_read_file(path, &buf);
     if (rc != CB_NET_OK) {
-        cb_buf_drop(&buf);
+        buf.drop();
         net_set_err(err, err_len, "could not read local file");
         return rc;
     }
     resp->status = 200;
     resp->final_url = net_strdup(orig_url ? orig_url : path);
     resp->content_type = net_strdup(net_content_type_for_path(path));
-    resp->body_len = cb_buf_len(&buf);
+    resp->body_len = buf.length();
     resp->body = (unsigned char *)malloc(resp->body_len ? resp->body_len : 1);
     if (!resp->body || !resp->final_url || !resp->content_type) {
-        cb_buf_drop(&buf);
+        buf.drop();
         cb_http_response_drop(resp);
         return CB_NET_ERR_OOM;
     }
-    if (resp->body_len > 0) memcpy(resp->body, cb_buf_cstr(&buf), resp->body_len);
+    if (resp->body_len > 0) memcpy(resp->body, buf.cstr(), resp->body_len);
     resp_add_header(resp, "Content-Type", 12, resp->content_type, strlen(resp->content_type));
-    cb_buf_drop(&buf);
+    buf.drop();
     return CB_NET_OK;
 }
 
@@ -924,20 +924,20 @@ CbNetError cb_http_fetch(const char *url, const CbHttpOpts *opts, CbCookieJar *j
         return CB_NET_ERR_UNSUPPORTED;
     }
 
-    cb_buf_init(&cur_url);
-    cb_buf_init(&file_path);
-    cb_buf_init(&req);
-    cb_buf_init(&raw_body);
-    cb_buf_init(&decoded);
+    cur_url.init();
+    file_path.init();
+    req.init();
+    raw_body.init();
+    decoded.init();
     conn_reset(&conn);
 
     if (net_local_path(url, &file_path)) {
-        rc = net_fetch_file(cb_buf_cstr(&file_path), url, resp, err, err_len);
-        cb_buf_drop(&cur_url);
-        cb_buf_drop(&file_path);
-        cb_buf_drop(&req);
-        cb_buf_drop(&raw_body);
-        cb_buf_drop(&decoded);
+        rc = net_fetch_file(file_path.cstr(), url, resp, err, err_len);
+        cur_url.drop();
+        file_path.drop();
+        req.drop();
+        raw_body.drop();
+        decoded.drop();
         return rc;
     }
 
@@ -950,7 +950,7 @@ CbNetError cb_http_fetch(const char *url, const CbHttpOpts *opts, CbCookieJar *j
     for (;;) {
         CbUrl u;
         int status = 0;
-        rc = cb_url_parse(&u, cb_buf_cstr(&cur_url));
+        rc = cb_url_parse(&u, cur_url.cstr());
         if (rc != CB_NET_OK) {
             net_set_err(err, err_len, "invalid URL");
             goto cleanup;
@@ -975,7 +975,7 @@ CbNetError cb_http_fetch(const char *url, const CbHttpOpts *opts, CbCookieJar *j
             cb_url_drop(&u);
             goto cleanup;
         }
-        rc = conn_write_all(&conn, cb_buf_cstr(&req), cb_buf_len(&req), deadline);
+        rc = conn_write_all(&conn, req.cstr(), req.length(), deadline);
         if (rc != CB_NET_OK) {
             net_set_err(err, err_len, rc == CB_NET_ERR_TIMEOUT ? "timeout" : "send failed");
             conn_close(&conn);
@@ -1012,9 +1012,9 @@ CbNetError cb_http_fetch(const char *url, const CbHttpOpts *opts, CbCookieJar *j
             const char *loc = resp_header(resp, "Location");
             if (loc && loc[0]) {
                 CbBuf next_url;
-                cb_buf_init(&next_url);
+                next_url.init();
                 if (redirects >= max_redirects) {
-                    cb_buf_drop(&next_url);
+                    next_url.drop();
                     net_set_err(err, err_len, "too many redirects");
                     conn_close(&conn);
                     cb_url_drop(&u);
@@ -1022,8 +1022,8 @@ CbNetError cb_http_fetch(const char *url, const CbHttpOpts *opts, CbCookieJar *j
                     goto cleanup;
                 }
                 rc = cb_url_resolve(&u, loc, &next_url);
-                if (rc != CB_NET_OK || cb_buf_len(&next_url) == 0) {
-                    cb_buf_drop(&next_url);
+                if (rc != CB_NET_OK || next_url.length() == 0) {
+                    next_url.drop();
                     net_set_err(err, err_len, "invalid redirect location");
                     conn_close(&conn);
                     cb_url_drop(&u);
@@ -1035,9 +1035,9 @@ CbNetError cb_http_fetch(const char *url, const CbHttpOpts *opts, CbCookieJar *j
                     body = NULL;
                     body_len = 0;
                 }
-                cb_buf_clear(&cur_url);
-                cb_buf_append(&cur_url, cb_buf_cstr(&next_url), cb_buf_len(&next_url));
-                cb_buf_drop(&next_url);
+                cur_url.clear();
+                cur_url.append(next_url.cstr(), next_url.length());
+                next_url.drop();
                 redirects++;
                 conn_close(&conn);
                 cb_url_drop(&u);
@@ -1061,8 +1061,8 @@ CbNetError cb_http_fetch(const char *url, const CbHttpOpts *opts, CbCookieJar *j
         {
             const char *ce = resp_header(resp, "Content-Encoding");
             if (ce && ce[0]) {
-                rc = cb_net_decode_body(ce, (const unsigned char *)cb_buf_cstr(&raw_body),
-                                        cb_buf_len(&raw_body), &decoded);
+                rc = cb_net_decode_body(ce, (const unsigned char *)raw_body.cstr(),
+                                        raw_body.length(), &decoded);
                 if (rc != CB_NET_OK) {
                     net_set_err(err, err_len,
                                 rc == CB_NET_ERR_UNSUPPORTED ? "unsupported content encoding"
@@ -1070,26 +1070,26 @@ CbNetError cb_http_fetch(const char *url, const CbHttpOpts *opts, CbCookieJar *j
                     cb_url_drop(&u);
                     goto cleanup;
                 }
-                resp->body_len = cb_buf_len(&decoded);
+                resp->body_len = decoded.length();
                 resp->body = (unsigned char *)malloc(resp->body_len ? resp->body_len : 1);
                 if (!resp->body) {
                     rc = CB_NET_ERR_OOM;
                     cb_url_drop(&u);
                     goto cleanup;
                 }
-                if (resp->body_len > 0) memcpy(resp->body, cb_buf_cstr(&decoded), resp->body_len);
+                if (resp->body_len > 0) memcpy(resp->body, decoded.cstr(), resp->body_len);
             } else {
-                resp->body_len = cb_buf_len(&raw_body);
+                resp->body_len = raw_body.length();
                 resp->body = (unsigned char *)malloc(resp->body_len ? resp->body_len : 1);
                 if (!resp->body) {
                     rc = CB_NET_ERR_OOM;
                     cb_url_drop(&u);
                     goto cleanup;
                 }
-                if (resp->body_len > 0) memcpy(resp->body, cb_buf_cstr(&raw_body), resp->body_len);
+                if (resp->body_len > 0) memcpy(resp->body, raw_body.cstr(), resp->body_len);
             }
         }
-        resp->final_url = net_strdup(cb_buf_cstr(&cur_url));
+        resp->final_url = net_strdup(cur_url.cstr());
         if (!resp->final_url) {
             rc = CB_NET_ERR_OOM;
             cb_url_drop(&u);
@@ -1102,11 +1102,11 @@ CbNetError cb_http_fetch(const char *url, const CbHttpOpts *opts, CbCookieJar *j
 
 cleanup:
     conn_close(&conn);
-    cb_buf_drop(&cur_url);
-    cb_buf_drop(&file_path);
-    cb_buf_drop(&req);
-    cb_buf_drop(&raw_body);
-    cb_buf_drop(&decoded);
+    cur_url.drop();
+    file_path.drop();
+    req.drop();
+    raw_body.drop();
+    decoded.drop();
     if (rc != CB_NET_OK) {
         cb_http_response_drop(resp);
     }

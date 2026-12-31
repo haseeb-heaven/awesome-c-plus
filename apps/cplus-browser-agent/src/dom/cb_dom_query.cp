@@ -36,7 +36,7 @@ static const char *q_trim_right(const char *s, const char *start) {
 }
 
 static int q_has_class(const CbDom *dom, uint32_t node, const char *name, size_t len) {
-    const char *cls = cb_dom_attr(dom, node, "class");
+    const char *cls = dom->attr(node, "class");
     size_t i = 0;
     while (cls[i]) {
         size_t start;
@@ -52,7 +52,7 @@ static int q_has_class(const CbDom *dom, uint32_t node, const char *name, size_t
 static int q_match_compound(const CbDom *dom, uint32_t node, const char *s, size_t len) {
     size_t i = 0;
     const char *tag;
-    if (cb_dom_node_const(dom, node) == NULL || !cb_dom_is_element(dom, node)) return 0;
+    if (dom->node_const(node) == NULL || !dom->is_element(node)) return 0;
     {
         const char *end = s + len;
         s = q_trim_left(s, end);
@@ -66,7 +66,7 @@ static int q_match_compound(const CbDom *dom, uint32_t node, const char *s, size
     } else if (s[0] != '.' && s[0] != '#' && s[0] != '[') {
         size_t start = 0;
         while (start < len && s[start] != '.' && s[start] != '#' && s[start] != '[') start++;
-        tag = cb_dom_tag(dom, node);
+        tag = dom->tag(node);
         if (strlen(tag) != start || !q_ieqn(tag, s, start)) return 0;
         i = start;
     }
@@ -79,7 +79,7 @@ static int q_match_compound(const CbDom *dom, uint32_t node, const char *s, size
             size_t start = ++i;
             while (i < len && s[i] != '.' && s[i] != '#' && s[i] != '[') i++;
             {
-                const char *id = cb_dom_attr(dom, node, "id");
+                const char *id = dom->attr(node, "id");
                 if (strlen(id) != i - start || memcmp(id, s + start, i - start) != 0) return 0;
             }
         } else if (s[i] == '[') {
@@ -112,7 +112,7 @@ static int q_match_compound(const CbDom *dom, uint32_t node, const char *s, size
                         if (nlen >= sizeof(name)) return 0;
                         memcpy(name, nm, nlen);
                         name[nlen] = 0;
-                        if (!cb_dom_has_attr(dom, node, name)) return 0;
+                        if (!dom->has_attr(node, name)) return 0;
                     }
                 } else {
                     int op = 0;
@@ -140,9 +140,9 @@ static int q_match_compound(const CbDom *dom, uint32_t node, const char *s, size
                         val++;
                         vlen -= 2;
                     }
-                    if (!cb_dom_has_attr(dom, node, name)) return 0;
+                    if (!dom->has_attr(node, name)) return 0;
                     {
-                        const char *av = cb_dom_attr(dom, node, name);
+                        const char *av = dom->attr(node, name);
                         size_t alen = strlen(av);
                         if (op == '=') {
                             if (alen != vlen || memcmp(av, val, vlen) != 0) return 0;
@@ -223,13 +223,13 @@ static int q_split_complex(const char *s, size_t len, size_t *left_len, char *co
     *comb = split_comb;
     {
         const char *lend = q_trim_right(s, s + split);
-        *left_len = (size_t)(lend - s);
+        *left_len = (size_t)((uintptr_t)lend - (uintptr_t)s);
     }
     {
         const char *rs = q_trim_left(s + split, s + len);
         /* skip over > and spaces */
         while (rs < s + len && (*rs == '>' || q_isspace((unsigned char)*rs))) rs++;
-        *right_start = (size_t)(rs - s);
+        *right_start = (size_t)((uintptr_t)rs - (uintptr_t)s);
     }
     return 1;
 }
@@ -251,15 +251,15 @@ static int q_match_complex(const CbDom *dom, uint32_t node, const char *s, size_
     if (!q_match_compound(dom, node, s + right_start, len - right_start)) return 0;
     if (left_len == 0) return 0;
     if (comb == '>') {
-        uint32_t parent = cb_dom_parent(dom, node);
+        uint32_t parent = dom->parent(node);
         if (parent == CB_NODE_NONE) return 0;
         return q_match_complex(dom, parent, s, left_len);
     }
     {
-        uint32_t anc = cb_dom_parent(dom, node);
+        uint32_t anc = dom->parent(node);
         while (anc != CB_NODE_NONE) {
             if (q_match_complex(dom, anc, s, left_len)) return 1;
-            anc = cb_dom_parent(dom, anc);
+            anc = dom->parent(anc);
         }
     }
     return 0;
@@ -270,7 +270,7 @@ int cb_dom_matches_selector(const CbDom *dom, uint32_t node, const char *selecto
     size_t depth = 0;
     const char *start;
     if (!dom || !selector || node == CB_NODE_NONE || node >= dom->node_count) return 0;
-    if (!cb_dom_is_element(dom, node)) return 0;
+    if (!dom->is_element(node)) return 0;
     start = s;
     while (*s) {
         if (*s == '[' || *s == '(') depth++;
@@ -298,7 +298,7 @@ void cb_dom_query_selector(const CbDom *dom, uint32_t root, const char *selector
         uint32_t id = stack[--sp];
         const CbNode *n = &dom->nodes[id];
         if (n->type == CB_NT_ELEMENT && cb_dom_matches_selector(dom, id, selector)) {
-            cb_node_list_push(out, id);
+            out->push(id);
         }
         {
             uint32_t child = n->last_child;
@@ -324,10 +324,10 @@ void cb_dom_query_selector(const CbDom *dom, uint32_t root, const char *selector
 uint32_t cb_dom_query_first(const CbDom *dom, uint32_t root, const char *selector) {
     CbNodeList list;
     uint32_t id = CB_NODE_NONE;
-    cb_node_list_init(&list);
+    list.init();
     cb_dom_query_selector(dom, root, selector, &list);
     if (list.count > 0) id = list.items[0];
-    cb_node_list_drop(&list);
+    list.drop();
     return id;
 }
 
@@ -356,23 +356,23 @@ typedef struct QFrame {
 } QFrame;
 
 static void q_emit_nl(CbBuf *out) {
-    if (cb_buf_len(out) > 0 && cb_buf_cstr(out)[cb_buf_len(out) - 1] != '\n') {
-        cb_buf_putc(out, '\n');
+    if (out->length() > 0 && out->cstr()[out->length() - 1] != '\n') {
+        out->putc('\n');
     }
 }
 
 static void q_emit_text(CbBuf *out, const char *s) {
     size_t i = 0;
-    int start_of_line = (cb_buf_len(out) == 0) || cb_buf_cstr(out)[cb_buf_len(out) - 1] == '\n';
+    int start_of_line = (out->length() == 0) || out->cstr()[out->length() - 1] == '\n';
     while (s[i]) {
         unsigned char c = (unsigned char)s[i];
         if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f') {
             if (!start_of_line) {
-                cb_buf_putc(out, ' ');
+                out->putc(' ');
                 start_of_line = 0;
             }
         } else {
-            cb_buf_putc(out, (char)c);
+            out->putc((char)c);
             start_of_line = 0;
         }
         i++;
@@ -394,7 +394,7 @@ void cb_dom_inner_text(const CbDom *dom, uint32_t node, CbBuf *out) {
         const CbNode *n = &dom->nodes[f.node];
         if (f.close) {
             if (n->type == CB_NT_ELEMENT) {
-                const char *tag = cb_intern_str(&dom->intern, n->tag);
+                const char *tag = dom->intern_str(n->tag);
                 if (strcmp(tag, "br") == 0) {
                     q_emit_nl(out);
                 } else if (q_is_block_tag(tag)) {
@@ -404,12 +404,12 @@ void cb_dom_inner_text(const CbDom *dom, uint32_t node, CbBuf *out) {
             continue;
         }
         if (n->type == CB_NT_TEXT || n->type == CB_NT_CDATA) {
-            q_emit_text(out, cb_intern_str(&dom->intern, n->text));
+            q_emit_text(out, dom->intern_str(n->text));
             continue;
         }
         if (n->type == CB_NT_ELEMENT) {
-            const char *tag = cb_intern_str(&dom->intern, n->tag);
-            if (q_skip_tag(tag) || cb_dom_has_attr(dom, f.node, "hidden")) continue;
+            const char *tag = dom->intern_str(n->tag);
+            if (q_skip_tag(tag) || dom->has_attr(f.node, "hidden")) continue;
             if (strcmp(tag, "br") == 0) {
                 q_emit_nl(out);
                 continue;

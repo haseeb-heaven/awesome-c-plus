@@ -19,9 +19,11 @@ static CbFontFace *cb_face_for(const CbFontDb *db, CbFontId id) {
 }
 
 int cb_font_db_init(CbFontDb *db) {
+    CbIntern *intern;
     if (!db) return -1;
     memset(db, 0, sizeof(*db));
-    if (cb_intern_init(&db->intern, 4096) != 0) return -1;
+    intern = &db->intern;
+    if (intern->init(4096) != 0) return -1;
     return 0;
 }
 
@@ -33,7 +35,10 @@ void cb_font_db_drop(CbFontDb *db) {
     db->faces = NULL;
     db->face_count = 0;
     db->face_capacity = 0;
-    cb_intern_drop(&db->intern);
+    {
+        CbIntern *intern = &db->intern;
+        intern->drop();
+    }
     db->scanned = 0;
 }
 

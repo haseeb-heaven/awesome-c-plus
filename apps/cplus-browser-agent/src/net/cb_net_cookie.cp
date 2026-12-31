@@ -348,20 +348,20 @@ static int ck_hexval(int c) {
 static int ck_js_string(CkJson *j, CbBuf *out) {
     if (*j->p != '"') return -1;
     j->p++;
-    cb_buf_clear(out);
+    out->clear();
     while (*j->p && *j->p != '"') {
         unsigned char ch = (unsigned char)*j->p++;
         if (ch == '\\') {
             char e = *j->p++;
             switch (e) {
-                case '"': cb_buf_putc(out, '"'); break;
-                case '\\': cb_buf_putc(out, '\\'); break;
-                case '/': cb_buf_putc(out, '/'); break;
-                case 'b': cb_buf_putc(out, '\b'); break;
-                case 'f': cb_buf_putc(out, '\f'); break;
-                case 'n': cb_buf_putc(out, '\n'); break;
-                case 'r': cb_buf_putc(out, '\r'); break;
-                case 't': cb_buf_putc(out, '\t'); break;
+                case '"': out->putc('"'); break;
+                case '\\': out->putc('\\'); break;
+                case '/': out->putc('/'); break;
+                case 'b': out->putc('\b'); break;
+                case 'f': out->putc('\f'); break;
+                case 'n': out->putc('\n'); break;
+                case 'r': out->putc('\r'); break;
+                case 't': out->putc('\t'); break;
                 case 'u': {
                     int h0 = ck_hexval(j->p[0]), h1 = ck_hexval(j->p[1]), h2 = ck_hexval(j->p[2]),
                         h3 = ck_hexval(j->p[3]);
@@ -370,21 +370,21 @@ static int ck_js_string(CkJson *j, CbBuf *out) {
                     cp = (unsigned)((h0 << 12) | (h1 << 8) | (h2 << 4) | h3);
                     j->p += 4;
                     if (cp < 0x80) {
-                        cb_buf_putc(out, (char)cp);
+                        out->putc((char)cp);
                     } else if (cp < 0x800) {
-                        cb_buf_putc(out, (char)(0xC0 | (cp >> 6)));
-                        cb_buf_putc(out, (char)(0x80 | (cp & 0x3F)));
+                        out->putc((char)(0xC0 | (cp >> 6)));
+                        out->putc((char)(0x80 | (cp & 0x3F)));
                     } else {
-                        cb_buf_putc(out, (char)(0xE0 | (cp >> 12)));
-                        cb_buf_putc(out, (char)(0x80 | ((cp >> 6) & 0x3F)));
-                        cb_buf_putc(out, (char)(0x80 | (cp & 0x3F)));
+                        out->putc((char)(0xE0 | (cp >> 12)));
+                        out->putc((char)(0x80 | ((cp >> 6) & 0x3F)));
+                        out->putc((char)(0x80 | (cp & 0x3F)));
                     }
                     break;
                 }
                 default: return -1;
             }
         } else {
-            cb_buf_putc(out, (char)ch);
+            out->putc((char)ch);
         }
     }
     if (*j->p != '"') return -1;
@@ -398,18 +398,18 @@ static void ck_js_skip_value(CkJson *j) {
     CbBuf tmp;
     ck_js_ws(j);
     if (*j->p == '"') {
-        cb_buf_init(&tmp);
+        tmp.init();
         ck_js_string(j, &tmp);
-        cb_buf_drop(&tmp);
+        tmp.drop();
     } else if (*j->p == '{' || *j->p == '[') {
         char open = *j->p;
         char close = open == '{' ? '}' : ']';
         int depth = 0;
         while (*j->p) {
             if (*j->p == '"') {
-                cb_buf_init(&tmp);
+                tmp.init();
                 ck_js_string(j, &tmp);
-                cb_buf_drop(&tmp);
+                tmp.drop();
                 continue;
             }
             if (*j->p == open) depth++;
@@ -447,15 +447,16 @@ static CbNetError ck_json_object(CbCookieJar *jar, CkJson *j, int default_secure
     char * CPLUS_NULLABLE path = NULL;
     int64_t expires = 0;
     int secure = default_secure, http_only = 0;
-    CbBuf key, str;
+    CbBuf key;
+    CbBuf str;
     CbNetError rc = CB_NET_OK;
 
-    cb_buf_init(&key);
-    cb_buf_init(&str);
+    key.init();
+    str.init();
     ck_js_ws(j);
     if (*j->p != '{') {
-        cb_buf_drop(&key);
-        cb_buf_drop(&str);
+        key.drop();
+        str.drop();
         return CB_NET_ERR_URL;
     }
     j->p++;
@@ -473,48 +474,48 @@ static CbNetError ck_json_object(CbCookieJar *jar, CkJson *j, int default_secure
         }
         j->p++;
         ck_js_ws(j);
-        if (strcmp(cb_buf_cstr(&key), "name") == 0 || strcmp(cb_buf_cstr(&key), "value") == 0 ||
-            strcmp(cb_buf_cstr(&key), "domain") == 0 || strcmp(cb_buf_cstr(&key), "path") == 0) {
+        if (strcmp(key.cstr(), "name") == 0 || strcmp(key.cstr(), "value") == 0 ||
+            strcmp(key.cstr(), "domain") == 0 || strcmp(key.cstr(), "path") == 0) {
             if (ck_js_string(j, &str) != 0) {
                 rc = CB_NET_ERR_URL;
                 goto done;
             }
-            if (strcmp(cb_buf_cstr(&key), "name") == 0) {
+            if (strcmp(key.cstr(), "name") == 0) {
                 free(name);
-                name = ck_strdup(cb_buf_cstr(&str));
-            } else if (strcmp(cb_buf_cstr(&key), "value") == 0) {
+                name = ck_strdup(str.cstr());
+            } else if (strcmp(key.cstr(), "value") == 0) {
                 free(value);
-                value = ck_strdup(cb_buf_cstr(&str));
-            } else if (strcmp(cb_buf_cstr(&key), "domain") == 0) {
+                value = ck_strdup(str.cstr());
+            } else if (strcmp(key.cstr(), "domain") == 0) {
                 free(domain);
-                domain = ck_strdup(cb_buf_cstr(&str));
+                domain = ck_strdup(str.cstr());
             } else {
                 free(path);
-                path = ck_strdup(cb_buf_cstr(&str));
+                path = ck_strdup(str.cstr());
             }
-        } else if (strcmp(cb_buf_cstr(&key), "expires") == 0 ||
-                   strcmp(cb_buf_cstr(&key), "expires_unix") == 0 ||
-                   strcmp(cb_buf_cstr(&key), "max_age") == 0) {
+        } else if (strcmp(key.cstr(), "expires") == 0 ||
+                   strcmp(key.cstr(), "expires_unix") == 0 ||
+                   strcmp(key.cstr(), "max_age") == 0) {
             double num = 0;
             if (*j->p == '"') {
-                if (ck_js_string(j, &str) == 0) num = strtod(cb_buf_cstr(&str), NULL);
+                if (ck_js_string(j, &str) == 0) num = strtod(str.cstr(), NULL);
             } else {
                 ck_js_skip_number_or_bool(j, &num);
             }
-            if (strcmp(cb_buf_cstr(&key), "max_age") == 0) {
+            if (strcmp(key.cstr(), "max_age") == 0) {
                 expires = (int64_t)time(NULL) + (int64_t)num;
             } else {
                 expires = (int64_t)num;
             }
-        } else if (strcmp(cb_buf_cstr(&key), "secure") == 0) {
+        } else if (strcmp(key.cstr(), "secure") == 0) {
             if (*j->p == 't') {
                 secure = 1;
                 j->p += 4;
             } else {
                 ck_js_skip_number_or_bool(j, NULL);
             }
-        } else if (strcmp(cb_buf_cstr(&key), "http_only") == 0 ||
-                   strcmp(cb_buf_cstr(&key), "httpOnly") == 0) {
+        } else if (strcmp(key.cstr(), "http_only") == 0 ||
+                   strcmp(key.cstr(), "httpOnly") == 0) {
             if (*j->p == 't') {
                 http_only = 1;
                 j->p += 4;
@@ -549,8 +550,8 @@ done:
     free(value);
     free(domain);
     free(path);
-    cb_buf_drop(&key);
-    cb_buf_drop(&str);
+    key.drop();
+    str.drop();
     return rc;
 }
 
@@ -582,34 +583,35 @@ static CbNetError ck_json_load(CbCookieJar *jar, const char *text) {
         CbBuf key;
         int is_cookie_obj = 0;
         probe.p++;
-        cb_buf_init(&key);
+        key.init();
         ck_js_ws(&probe);
         if (*probe.p == '"' && ck_js_string(&probe, &key) == 0) {
-            if (strcmp(cb_buf_cstr(&key), "name") == 0 || strcmp(cb_buf_cstr(&key), "value") == 0 ||
-                strcmp(cb_buf_cstr(&key), "domain") == 0 || strcmp(cb_buf_cstr(&key), "path") == 0 ||
-                strcmp(cb_buf_cstr(&key), "secure") == 0 || strcmp(cb_buf_cstr(&key), "expires") == 0 ||
-                strcmp(cb_buf_cstr(&key), "http_only") == 0 || strcmp(cb_buf_cstr(&key), "httpOnly") == 0)
+            if (strcmp(key.cstr(), "name") == 0 || strcmp(key.cstr(), "value") == 0 ||
+                strcmp(key.cstr(), "domain") == 0 || strcmp(key.cstr(), "path") == 0 ||
+                strcmp(key.cstr(), "secure") == 0 || strcmp(key.cstr(), "expires") == 0 ||
+                strcmp(key.cstr(), "http_only") == 0 || strcmp(key.cstr(), "httpOnly") == 0)
                 is_cookie_obj = 1;
         }
-        cb_buf_drop(&key);
+        key.drop();
         if (is_cookie_obj) return ck_json_object(jar, &j, 0);
         /* Mapping of name -> value string or cookie object. */
         j.p++;
         ck_js_ws(&j);
         while (*j.p && *j.p != '}') {
-            CbBuf keybuf, valbuf;
-            cb_buf_init(&keybuf);
-            cb_buf_init(&valbuf);
+            CbBuf keybuf;
+            CbBuf valbuf;
+            keybuf.init();
+            valbuf.init();
             ck_js_ws(&j);
             if (ck_js_string(&j, &keybuf) != 0) {
-                cb_buf_drop(&keybuf);
-                cb_buf_drop(&valbuf);
+                keybuf.drop();
+                valbuf.drop();
                 return CB_NET_ERR_URL;
             }
             ck_js_ws(&j);
             if (*j.p != ':') {
-                cb_buf_drop(&keybuf);
-                cb_buf_drop(&valbuf);
+                keybuf.drop();
+                valbuf.drop();
                 return CB_NET_ERR_URL;
             }
             j.p++;
@@ -620,29 +622,29 @@ static CbNetError ck_json_load(CbCookieJar *jar, const char *text) {
                 CkJson sub = j;
                 rc = ck_json_object(jar, &sub, 0);
                 if (rc != CB_NET_OK) {
-                    cb_buf_drop(&keybuf);
-                    cb_buf_drop(&valbuf);
+                    keybuf.drop();
+                    valbuf.drop();
                     return rc;
                 }
                 j.p = text + (sub.p - text);
                 (void)start_pos;
             } else if (*j.p == '"') {
                 if (ck_js_string(&j, &valbuf) != 0) {
-                    cb_buf_drop(&keybuf);
-                    cb_buf_drop(&valbuf);
+                    keybuf.drop();
+                    valbuf.drop();
                     return CB_NET_ERR_URL;
                 }
-                rc = ck_append(jar, cb_buf_cstr(&keybuf), cb_buf_cstr(&valbuf), "", "/", 0, 0, 0);
+                rc = ck_append(jar, keybuf.cstr(), valbuf.cstr(), "", "/", 0, 0, 0);
                 if (rc != CB_NET_OK) {
-                    cb_buf_drop(&keybuf);
-                    cb_buf_drop(&valbuf);
+                    keybuf.drop();
+                    valbuf.drop();
                     return rc;
                 }
             } else {
                 ck_js_skip_value(&j);
             }
-            cb_buf_drop(&keybuf);
-            cb_buf_drop(&valbuf);
+            keybuf.drop();
+            valbuf.drop();
             ck_js_ws(&j);
             if (*j.p == ',') {
                 j.p++;
@@ -862,7 +864,7 @@ int cb_cookie_jar_header(const CbCookieJar *jar, const CbUrl *url, CbBuf *out) {
     int count = 0;
     int64_t now;
     int is_https;
-    if (out) cb_buf_clear(out);
+    if (out) out->clear();
     if (!jar || !url || !out) return 0;
     now = (int64_t)time(NULL);
     is_https = url->scheme && strcmp(url->scheme, "https") == 0;
@@ -872,10 +874,10 @@ int cb_cookie_jar_header(const CbCookieJar *jar, const CbUrl *url, CbBuf *out) {
         if (c->secure && !is_https) continue;
         if (!ck_domain_matches(c->domain, url->host)) continue;
         if (!ck_path_matches(c->path, url->path)) continue;
-        if (count > 0) cb_buf_puts(out, "; ");
-        cb_buf_puts(out, c->name);
-        cb_buf_putc(out, '=');
-        cb_buf_puts(out, c->value);
+        if (count > 0) out->puts("; ");
+        out->puts(c->name);
+        out->putc('=');
+        out->puts(c->value);
         count++;
     }
     return count;

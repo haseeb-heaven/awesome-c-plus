@@ -13,6 +13,28 @@
 #include "../include/cb_dom.hp"
 #include "../include/cb_html.hp"
 
+/* ASCII helpers shared by the tokenizer methods. */
+static int tok_ws(int c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
+}
+
+static int tok_lower(int c) {
+    if (c >= 'A' && c <= 'Z') return c + 32;
+    return c;
+}
+
+static int tok_is_alpha(int c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+static void tok_append_cp(CbBuf *out, unsigned char c) {
+    if (c == 0) {
+        out->puts("\xEF\xBF\xBD");
+    } else {
+        out->putc((char)c);
+    }
+}
+
 /* ---- encoding helpers (cb_html_enc.cp) ---- */
 
 /* Windows-1252 byte -> Unicode code point (0x80..0x9F table; others map to
@@ -56,7 +78,7 @@ typedef struct CbTokAttr {
     size_t value_len;
 } CbTokAttr;
 
-typedef struct CbToken {
+class CbToken {
     int type;
     int self_closing;
     CbBuf name; /* tag name (lowercased) or doctype name */
@@ -66,9 +88,110 @@ typedef struct CbToken {
     CbTokAttr *attrs;
     uint32_t attr_count;
     uint32_t attr_cap;
-} CbToken;
 
-typedef struct CbTokenizer {
+    void init() {
+        if (!self) return;
+        memset(self, 0, sizeof(CbToken));
+        self->name.init();
+        self->text.init();
+        self->doctype_public.init();
+        self->doctype_system.init();
+    }
+
+    void reset() {
+        uint32_t i;
+        if (!self) return;
+        self->name.clear();
+        self->text.clear();
+        self->doctype_public.clear();
+        self->doctype_system.clear();
+        for (i = 0; i < self->attr_count; i++) {
+            if (self->attrs[i].name) free(self->attrs[i].name);
+            if (self->attrs[i].value) free(self->attrs[i].value);
+        }
+        self->attr_count = 0;
+        self->self_closing = 0;
+        self->type = CB_TOK_EOF;
+    }
+
+    void drop() {
+        uint32_t i;
+        if (!self) return;
+        for (i = 0; i < self->attr_count; i++) {
+            if (self->attrs[i].name) free(self->attrs[i].name);
+            if (self->attrs[i].value) free(self->attrs[i].value);
+        }
+        if (self->attrs) free(self->attrs);
+        self->attrs = NULL;
+        self->attr_cap = 0;
+        self->attr_count = 0;
+        self->name.drop();
+        self->text.drop();
+        self->doctype_public.drop();
+        self->doctype_system.drop();
+        self->type = CB_TOK_EOF;
+    }
+
+    void clear_buffers(void) {
+        self->name.clear();
+        self->text.clear();
+    }
+
+    const char *name_ptr(void) {
+        return self->name.data_ptr();
+    }
+
+    size_t name_len(void) {
+        return self->name.length();
+    }
+
+    const char *text_ptr(void) {
+        return self->text.data_ptr();
+    }
+
+    size_t text_len(void) {
+        return self->text.length();
+    }
+
+    int add_attr(const char *name, size_t name_len, const char *value, size_t value_len) {
+        uint32_t i;
+        char *ncopy;
+        char *vcopy;
+        if (!self || !name) return -1;
+        for (i = 0; i < self->attr_count; i++) {
+            if (strlen(self->attrs[i].name) == name_len &&
+                memcmp(self->attrs[i].name, name, name_len) == 0) {
+                return 0; /* first attribute wins */
+            }
+        }
+        if (self->attr_count >= self->attr_cap) {
+            uint32_t ncap = self->attr_cap ? self->attr_cap * 2 : 8;
+            CbTokAttr *grown = (CbTokAttr *)realloc(self->attrs, (size_t)ncap * sizeof(CbTokAttr));
+            if (!grown) return -1;
+            self->attrs = grown;
+            self->attr_cap = ncap;
+        }
+        ncopy = (char *)malloc(name_len + 1);
+        vcopy = (char *)malloc(value_len + 1);
+        if (!ncopy || !vcopy) {
+            if (ncopy) free(ncopy);
+            if (vcopy) free(vcopy);
+            return -1;
+        }
+        memcpy(ncopy, name, name_len);
+        ncopy[name_len] = 0;
+        if (value && value_len > 0) memcpy(vcopy, value, value_len);
+        vcopy[value_len] = 0;
+        self->attrs[self->attr_count].name = ncopy;
+        self->attrs[self->attr_count].value = vcopy;
+        self->attrs[self->attr_count].name_len = name_len;
+        self->attrs[self->attr_count].value_len = value_len;
+        self->attr_count++;
+        return 0;
+    }
+};
+
+class CbTokenizer {
     const char *src;
     size_t len;
     size_t pos;
@@ -77,23 +200,577 @@ typedef struct CbTokenizer {
     char raw_tag[32];
     size_t raw_tag_len;
     int done;
-} CbTokenizer;
 
-void cb_token_init(CbToken *t);
-void cb_token_drop(CbToken *t);
-void cb_token_reset(CbToken *t);
-int cb_token_add_attr(CbToken *t, const char *name, size_t name_len, const char *value,
-                      size_t value_len);
+    void init(const char *input, size_t len, int scripting) {
+        if (!self) return;
+        memset(self, 0, sizeof(CbTokenizer));
+        self->src = input ? input : "";
+        self->len = input ? len : 0;
+        self->pos = 0;
+        self->state = 0;
+        self->scripting = scripting ? 1 : 0;
+        self->done = 0;
+        self->raw_tag[0] = 0;
+        self->raw_tag_len = 0;
+    }
 
-void cb_tokenizer_init(CbTokenizer *tk, const char *input, size_t len, int scripting);
+    void force_state(const char *tag, int rcdata) {
+        size_t n;
+        if (!self || !tag) return;
+        n = strlen(tag);
+        if (n >= sizeof(self->raw_tag)) n = sizeof(self->raw_tag) - 1;
+        {
+            size_t i;
+            for (i = 0; i < n; i++) self->raw_tag[i] = (char)tok_lower((unsigned char)tag[i]);
+        }
+        self->raw_tag[n] = 0;
+        self->raw_tag_len = n;
+        self->state = rcdata ? 1 : 2;
+    }
+
+    void drop() {
+        if (!self) return;
+        self->src = NULL;
+        self->len = 0;
+        self->pos = 0;
+    }
+
+    int next(CbToken *tok) {
+        if (!self || !tok) return 0;
+        tok->reset();
+        if (self->pos >= self->len) {
+            tok->type = CB_TOK_EOF;
+            self->done = 1;
+            return 0;
+        }
+        if (self->state != 0) {
+            self->scan_raw(tok);
+        } else {
+            self->scan_data(tok);
+        }
+        if (tok->type == CB_TOK_EOF) {
+            self->done = 1;
+            return 0;
+        }
+        return 1;
+    }
+
+    int match_ci(size_t at, const char *lit) {
+        size_t n = strlen(lit);
+        size_t i;
+        if (at + n > self->len) return 0;
+        for (i = 0; i < n; i++) {
+            if (tok_lower((unsigned char)self->src[at + i]) != tok_lower((unsigned char)lit[i])) {
+                return 0;
+            }
+        }
+        return 1;
+    }
+
+    void set_raw(const char *tag, int raw) {
+        /* state 0 = data, 1 = RCDATA, 2 = RAWTEXT, 3 = plaintext */
+        if (raw == 3) {
+            self->raw_tag[0] = 0;
+            self->raw_tag_len = 0;
+            self->state = 3;
+            return;
+        }
+        {
+            size_t n = strlen(tag);
+            if (n >= sizeof(self->raw_tag)) n = sizeof(self->raw_tag) - 1;
+            memcpy(self->raw_tag, tag, n);
+            self->raw_tag[n] = 0;
+            self->raw_tag_len = n;
+            self->state = raw;
+        }
+    }
+
+    void comment(CbToken *tok) {
+        size_t i = self->pos + 4;
+        size_t start = i;
+        tok->type = CB_TOK_COMMENT;
+        if (i < self->len && self->src[i] == '>') {
+            self->pos = i + 1;
+            return;
+        }
+        if (i + 1 < self->len && self->src[i] == '-' && self->src[i + 1] == '>') {
+            self->pos = i + 2;
+            return;
+        }
+        while (i < self->len) {
+            if (i + 2 < self->len && self->src[i] == '-' && self->src[i + 1] == '-' &&
+                self->src[i + 2] == '>') {
+                tok->text.append(self->src + start, i - start);
+                self->pos = i + 3;
+                return;
+            }
+            if (i + 3 < self->len && self->src[i] == '-' && self->src[i + 1] == '-' &&
+                self->src[i + 2] == '!' && self->src[i + 3] == '>') {
+                tok->text.append(self->src + start, i - start);
+                self->pos = i + 4;
+                return;
+            }
+            i++;
+        }
+        tok->text.append(self->src + start, self->len - start);
+        self->pos = self->len;
+    }
+
+    void bogus_comment(CbToken *tok, size_t start) {
+        size_t i = start;
+        tok->type = CB_TOK_COMMENT;
+        while (i < self->len && self->src[i] != '>') {
+            tok_append_cp(&tok->text, (unsigned char)self->src[i]);
+            i++;
+        }
+        if (i < self->len && self->src[i] == '>') i++;
+        self->pos = i;
+    }
+
+    void read_quoted(size_t *i, CbBuf *out) {
+        char q = self->src[*i];
+        (*i)++;
+        while (*i < self->len && self->src[*i] != q) {
+            tok_append_cp(out, (unsigned char)self->src[*i]);
+            (*i)++;
+        }
+        if (*i < self->len) (*i)++;
+    }
+
+    void doctype(CbToken *tok) {
+        size_t i = self->pos + 9; /* after "<!DOCTYPE" */
+        tok->type = CB_TOK_DOCTYPE;
+        while (i < self->len && tok_ws((unsigned char)self->src[i])) i++;
+        {
+            size_t start = i;
+            while (i < self->len && !tok_ws((unsigned char)self->src[i]) && self->src[i] != '>') i++;
+            {
+                size_t k;
+                for (k = start; k < i; k++) {
+                    tok->name.putc((char)tok_lower((unsigned char)self->src[k]));
+                }
+            }
+        }
+        /* Skip the identifier list, capturing PUBLIC/SYSTEM quoted values. */
+        while (i < self->len && self->src[i] != '>') {
+            while (i < self->len && tok_ws((unsigned char)self->src[i])) i++;
+            if (i >= self->len || self->src[i] == '>') break;
+            if (self->match_ci(i, "PUBLIC")) {
+                i += 6;
+                while (i < self->len && tok_ws((unsigned char)self->src[i])) i++;
+                if (i < self->len && (self->src[i] == '"' || self->src[i] == '\'')) {
+                    self->read_quoted(&i, &tok->doctype_public);
+                }
+                while (i < self->len && tok_ws((unsigned char)self->src[i])) i++;
+                if (i < self->len && (self->src[i] == '"' || self->src[i] == '\'')) {
+                    self->read_quoted(&i, &tok->doctype_system);
+                }
+            } else if (self->match_ci(i, "SYSTEM")) {
+                i += 6;
+                while (i < self->len && tok_ws((unsigned char)self->src[i])) i++;
+                if (i < self->len && (self->src[i] == '"' || self->src[i] == '\'')) {
+                    self->read_quoted(&i, &tok->doctype_system);
+                }
+            } else {
+                /* bogus doctype: skip one char */
+                i++;
+            }
+        }
+        if (i < self->len && self->src[i] == '>') i++;
+        self->pos = i;
+    }
+
+    int try_markup(CbToken *tok) {
+        size_t i;
+        CbBuf an;
+        CbBuf av;
+        if (self->pos + 1 >= self->len) return 0;
+        i = self->pos + 1;
+        {
+            char c = self->src[i];
+            if (c == '!') {
+                if (self->match_ci(i, "!--")) {
+                    self->comment(tok);
+                    return 1;
+                }
+                if (self->match_ci(i + 1, "DOCTYPE") &&
+                    (i + 8 >= self->len || tok_ws((unsigned char)self->src[i + 8]) ||
+                     self->src[i + 8] == '>')) {
+                    self->doctype(tok);
+                    return 1;
+                }
+                self->bogus_comment(tok, self->pos + 2);
+                return 1;
+            }
+            if (c == '/') {
+                if (self->pos + 2 >= self->len) return 0;
+                if (tok_is_alpha((unsigned char)self->src[i + 1])) {
+                    /* end tag */
+                    size_t j = i + 1;
+                    while (j < self->len && !tok_ws((unsigned char)self->src[j]) &&
+                           self->src[j] != '/' && self->src[j] != '>') {
+                        tok->name.putc((char)tok_lower((unsigned char)self->src[j]));
+                        j++;
+                    }
+                    if (tok->name.length() == 0) {
+                        tok->type = CB_TOK_EOF;
+                        self->pos = self->len;
+                        return 2;
+                    }
+                    while (j < self->len && self->src[j] != '>') j++;
+                    if (j >= self->len) {
+                        /* EOF inside an end tag: drop the token */
+                        self->pos = self->len;
+                        return 2;
+                    }
+                    self->pos = j + 1;
+                    tok->type = CB_TOK_END;
+                    return 1;
+                }
+                if (self->src[i + 1] == '>') {
+                    self->pos = i + 2;
+                    return 2;
+                }
+                self->bogus_comment(tok, self->pos + 2);
+                return 1;
+            }
+            if (c == '?') {
+                self->bogus_comment(tok, i);
+                return 1;
+            }
+            if (!tok_is_alpha((unsigned char)c)) return 0;
+        }
+        /* Start tag. */
+        {
+            size_t j = i;
+            while (j < self->len && !tok_ws((unsigned char)self->src[j]) && self->src[j] != '/' &&
+                   self->src[j] != '>') {
+                tok->name.putc((char)tok_lower((unsigned char)self->src[j]));
+                j++;
+            }
+            if (j >= self->len) {
+                self->pos = self->len;
+                return 2;
+            }
+            tok->type = CB_TOK_START;
+            /* Attributes */
+            for (;;) {
+                while (j < self->len && tok_ws((unsigned char)self->src[j])) j++;
+                if (j >= self->len) {
+                    self->pos = self->len;
+                    tok->type = CB_TOK_EOF;
+                    return 2;
+                }
+                if (self->src[j] == '>') {
+                    j++;
+                    self->pos = j;
+                    break;
+                }
+                if (self->src[j] == '/') {
+                    if (j + 1 < self->len && self->src[j + 1] == '>') {
+                        tok->self_closing = 1;
+                        j += 2;
+                        self->pos = j;
+                        break;
+                    }
+                    j++;
+                    continue;
+                }
+                {
+                    size_t ns = j;
+                    size_t nl;
+                    an.init();
+                    av.init();
+                    while (j < self->len && !tok_ws((unsigned char)self->src[j]) &&
+                           self->src[j] != '=' && self->src[j] != '>' && self->src[j] != '/') {
+                        an.putc((char)tok_lower((unsigned char)self->src[j]));
+                        j++;
+                    }
+                    nl = j - ns;
+                    if (nl == 0) {
+                        /* stray '=' or similar: skip a byte and keep going */
+                        an.drop();
+                        av.drop();
+                        j++;
+                        continue;
+                    }
+                    while (j < self->len && tok_ws((unsigned char)self->src[j])) j++;
+                    if (j < self->len && self->src[j] == '=') {
+                        j++;
+                        while (j < self->len && tok_ws((unsigned char)self->src[j])) j++;
+                        if (j >= self->len) {
+                            an.drop();
+                            av.drop();
+                            self->pos = self->len;
+                            tok->type = CB_TOK_EOF;
+                            return 2;
+                        }
+                        if (self->src[j] == '"' || self->src[j] == '\'') {
+                            char q = self->src[j++];
+                            while (j < self->len && self->src[j] != q) {
+                                if (self->src[j] == '&') {
+                                    size_t used = cb_html_entity_decode_ex(self->src + j, self->len - j,
+                                                                           &av, 1);
+                                    if (used > 0) {
+                                        j += used;
+                                        continue;
+                                    }
+                                }
+                                tok_append_cp(&av, (unsigned char)self->src[j]);
+                                j++;
+                            }
+                            if (j >= self->len) {
+                                an.drop();
+                                av.drop();
+                                self->pos = self->len;
+                                tok->type = CB_TOK_EOF;
+                                return 2;
+                            }
+                            j++;
+                        } else {
+                            while (j < self->len && !tok_ws((unsigned char)self->src[j]) &&
+                                   self->src[j] != '>') {
+                                if (self->src[j] == '&') {
+                                    size_t used = cb_html_entity_decode_ex(self->src + j, self->len - j,
+                                                                           &av, 1);
+                                    if (used > 0) {
+                                        j += used;
+                                        continue;
+                                    }
+                                }
+                                tok_append_cp(&av, (unsigned char)self->src[j]);
+                                j++;
+                            }
+                        }
+                    }
+                    tok->add_attr(an.data_ptr(), an.length(), av.data_ptr(), av.length());
+                    an.drop();
+                    av.drop();
+                }
+            }
+        }
+        /* Switch to rawtext / rcdata for the content of these elements. */
+        {
+            const char *tag = tok->name.data_ptr();
+            if (strcmp(tag, "plaintext") == 0) {
+                self->set_raw(tag, 3);
+            } else if (cb_html_is_rcdata_tag(tag)) {
+                self->set_raw(tag, 1);
+            } else if (cb_html_is_rawtext_tag(tag)) {
+                if (strcmp(tag, "noscript") == 0) {
+                    if (self->scripting) self->set_raw(tag, 2);
+                } else {
+                    self->set_raw(tag, 2);
+                }
+            }
+        }
+        return 1;
+    }
+
+    int match_end_tag(size_t at) {
+        /* self->raw_tag must match at `at + 2` (case-insensitive), followed by a
+         * delimiter or '>' or EOF. */
+        size_t n = self->raw_tag_len;
+        size_t k;
+        if (at + 2 + n > self->len) return 0;
+        if (self->src[at] != '<' || self->src[at + 1] != '/') return 0;
+        for (k = 0; k < n; k++) {
+            if (tok_lower((unsigned char)self->src[at + 2 + k]) !=
+                tok_lower((unsigned char)self->raw_tag[k])) {
+                return 0;
+            }
+        }
+        if (at + 2 + n < self->len) {
+            unsigned char nx = (unsigned char)self->src[at + 2 + n];
+            if (!(tok_ws(nx) || nx == '/' || nx == '>')) return 0;
+        }
+        return 1;
+    }
+
+    void scan_raw(CbToken *tok) {
+        size_t i = self->pos;
+        if (self->state == 3) {
+            /* plaintext: the rest is text */
+            if (i < self->len) {
+                tok->text.append(self->src + i, self->len - i);
+                tok->type = CB_TOK_TEXT;
+            } else {
+                tok->type = CB_TOK_EOF;
+            }
+            self->pos = self->len;
+            return;
+        }
+        while (i < self->len) {
+            if (self->src[i] == '<' && self->match_end_tag(i)) {
+                if (i > self->pos) {
+                    /* emit the text before the end tag first */
+                    size_t k;
+                    if (self->state == 1) {
+                        /* RCDATA decodes character references */
+                        size_t j = self->pos;
+                        while (j < i) {
+                            if (self->src[j] == '&') {
+                                size_t used = cb_html_entity_decode_ex(self->src + j, self->len - j,
+                                                                       &tok->text, 0);
+                                if (used > 0) {
+                                    j += used;
+                                    continue;
+                                }
+                            }
+                            tok_append_cp(&tok->text, (unsigned char)self->src[j]);
+                            j++;
+                        }
+                    } else {
+                        for (k = self->pos; k < i; k++) {
+                            tok_append_cp(&tok->text, (unsigned char)self->src[k]);
+                        }
+                    }
+                    self->pos = i;
+                    tok->type = CB_TOK_TEXT;
+                    return;
+                }
+                /* Parse the end tag. */
+                {
+                    size_t j = i + 2 + self->raw_tag_len;
+                    while (j < self->len && self->src[j] != '>') j++;
+                    if (j >= self->len) {
+                        /* No closing '>': treat the rest as text. */
+                        size_t k;
+                        if (self->state == 1) {
+                            while (i < self->len) {
+                                if (self->src[i] == '&') {
+                                    size_t used = cb_html_entity_decode_ex(self->src + i, self->len - i,
+                                                                           &tok->text, 0);
+                                    if (used > 0) {
+                                        i += used;
+                                        continue;
+                                    }
+                                }
+                                tok_append_cp(&tok->text, (unsigned char)self->src[i]);
+                                i++;
+                            }
+                        } else {
+                            for (k = self->pos; k < self->len; k++) {
+                                tok_append_cp(&tok->text, (unsigned char)self->src[k]);
+                            }
+                        }
+                        self->pos = self->len;
+                        self->state = 0;
+                        if (tok->text.length() > 0) {
+                            tok->type = CB_TOK_TEXT;
+                        } else {
+                            tok->type = CB_TOK_EOF;
+                        }
+                        return;
+                    }
+                    tok->name.append(self->raw_tag, self->raw_tag_len);
+                    self->pos = j + 1;
+                    self->state = 0;
+                    tok->type = CB_TOK_END;
+                    return;
+                }
+            }
+            i++;
+        }
+        /* No end tag: everything left is text. */
+        {
+            size_t k;
+            if (self->state == 1) {
+                size_t j = self->pos;
+                while (j < self->len) {
+                    if (self->src[j] == '&') {
+                        size_t used = cb_html_entity_decode_ex(self->src + j, self->len - j, &tok->text,
+                                                               0);
+                        if (used > 0) {
+                            j += used;
+                            continue;
+                        }
+                    }
+                    tok_append_cp(&tok->text, (unsigned char)self->src[j]);
+                    j++;
+                }
+            } else {
+                for (k = self->pos; k < self->len; k++) {
+                    tok_append_cp(&tok->text, (unsigned char)self->src[k]);
+                }
+            }
+            if (tok->text.length() > 0) {
+                tok->type = CB_TOK_TEXT;
+            } else {
+                tok->type = CB_TOK_EOF;
+            }
+            self->pos = self->len;
+            self->state = 0;
+        }
+    }
+
+    void scan_data(CbToken *tok) {
+        while (self->pos < self->len) {
+            char c = self->src[self->pos];
+            if (c == '<') {
+                int r;
+                if (tok->text.length() > 0 && self->pos + 1 < self->len) {
+                    unsigned char n = (unsigned char)self->src[self->pos + 1];
+                    if (n == '!' || n == '/' || n == '?' || tok_is_alpha(n)) {
+                        tok->type = CB_TOK_TEXT;
+                        return;
+                    }
+                }
+                r = self->try_markup(tok);
+                if (r == 1) return;
+                if (r == 2) {
+                    if (tok->text.length() > 0) {
+                        tok->type = CB_TOK_TEXT;
+                        return;
+                    }
+                    continue;
+                }
+                /* Plain '<' text. */
+                tok->text.putc('<');
+                self->pos++;
+                continue;
+            }
+            if (c == '&') {
+                size_t used = cb_html_entity_decode_ex(self->src + self->pos, self->len - self->pos,
+                                                       &tok->text, 0);
+                if (used > 0) {
+                    self->pos += used;
+                } else {
+                    tok->text.putc('&');
+                    self->pos++;
+                }
+                continue;
+            }
+            if (c == 0) {
+                tok->text.puts("\xEF\xBF\xBD");
+                self->pos++;
+                continue;
+            }
+            {
+                size_t start = self->pos;
+                while (self->pos < self->len) {
+                    char d = self->src[self->pos];
+                    if (d == '<' || d == '&' || d == 0) break;
+                    self->pos++;
+                }
+                tok->text.append(self->src + start, self->pos - start);
+            }
+        }
+        if (tok->text.length() > 0) {
+            tok->type = CB_TOK_TEXT;
+        } else {
+            tok->type = CB_TOK_EOF;
+            self->done = 1;
+        }
+    }
+};
+
+
 /* Force a rawtext/rcdata state before the first token (fragment parsing in a
  * <title>, <style>, <script> or <textarea> context). `rcdata` != 0 selects
  * RCDATA instead of RAWTEXT. */
-void cb_tokenizer_force_state(CbTokenizer *tk, const char *tag, int rcdata);
-void cb_tokenizer_drop(CbTokenizer *tk);
 /* Fills `tok` with the next token. Returns 0 when the stream ended (the token
  * type is CB_TOK_EOF), 1 otherwise. */
-int cb_tokenizer_next(CbTokenizer *tk, CbToken *tok);
 
 /* ---- tree builder (cb_html_tree.cp) ---- */
 

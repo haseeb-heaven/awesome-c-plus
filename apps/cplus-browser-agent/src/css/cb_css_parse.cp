@@ -125,7 +125,7 @@ uint32_t cb_css__intern_slice(CbIntern *intern, const char *s, size_t len) {
     uint32_t l = 0;
     if (!intern || !s) return 0;
     cb_css__trim_range(s, len, &a, &l);
-    return cb_intern_getn(intern, s + a, l);
+    return intern->getn(s + a, l);
 }
 
 uint32_t cb_css__intern_lower_slice(CbIntern *intern, const char *s, size_t len) {
@@ -147,7 +147,7 @@ uint32_t cb_css__intern_lower_slice(CbIntern *intern, const char *s, size_t len)
         else buf[i] = (char)c;
     }
     buf[l] = 0;
-    id = cb_intern_getn(intern, buf, l);
+    id = intern->getn(buf, l);
     if (buf != stack) free(buf);
     return id;
 }
@@ -159,7 +159,8 @@ uint32_t cb_css__intern_lower_slice(CbIntern *intern, const char *s, size_t len)
 int cb_css_stylesheet_init(CbStylesheet *sheet, CbIntern *intern, uint32_t origin) {
     if (!sheet || !intern) return -1;
     memset(sheet, 0, sizeof(*sheet));
-    if (cb_arena_init(&sheet->arena, 1024) != 0) return -1;
+    CbArena *arena = &sheet->arena;
+    if (arena->init(1024) != 0) return -1;
     sheet->intern = intern;
     sheet->origin = origin;
     sheet->next_order = 0;
@@ -168,8 +169,10 @@ int cb_css_stylesheet_init(CbStylesheet *sheet, CbIntern *intern, uint32_t origi
 }
 
 void cb_css_stylesheet_drop(CbStylesheet *sheet) {
+    CbArena *arena;
     if (!sheet) return;
-    cb_arena_drop(&sheet->arena);
+    arena = &sheet->arena;
+    arena->drop();
     free(sheet->rules);
     free(sheet->decls);
     free(sheet->selectors);
@@ -401,8 +404,8 @@ static int parse_decl_list_raw(const char *s, size_t len, CbIntern *intern, CbDe
                         strip_important(s + va, vlen2, &vlen2, &important);
                         while (vlen2 > 0 && cb_css__is_ws((unsigned char)s[va + vlen2 - 1])) vlen2--;
                         if (vlen2 > 0) {
-                            uint32_t pid = cb_intern_getn(intern, propbuf, (size_t)proplen);
-                            uint32_t vid = cb_intern_getn(intern, s + va, vlen2);
+                            uint32_t pid = intern->getn(propbuf, (size_t)proplen);
+                            uint32_t vid = intern->getn(s + va, vlen2);
                             if (decl_push(&vec, pid, vid, important ? CB_DECL_IMPORTANT : 0) != 0) {
                                 free(vec.items);
                                 return -1;
@@ -446,6 +449,7 @@ void cb_css__free_decls(CbCssDecl *decls) { free(decls); }
 /* ------------------------------------------------------------------ */
 
 static int append_selector(CbStylesheet *sheet, const char *seltext, uint32_t sel_len) {
+    CbArena *arena = &sheet->arena;
     uint32_t spec = 0;
     uint32_t flags = 0;
     uint32_t tid;
@@ -454,7 +458,7 @@ static int append_selector(CbStylesheet *sheet, const char *seltext, uint32_t se
     if (sel_len == 0) return -1;
     if (cb_css__sel_validate(seltext, sel_len, &spec, &flags) != 0) return -1;
     if (ensure_sel_cap(sheet) != 0) return -1;
-    p = (unsigned char *)cb_arena_alloc(&sheet->arena, (size_t)sel_len + 1, 1);
+    p = (unsigned char *)arena->alloc((size_t)sel_len + 1, 1);
     if (!p) return -1;
     memcpy(p, seltext, sel_len);
     p[sel_len] = 0;
@@ -492,29 +496,30 @@ static uint32_t combine_media(CbStylesheet *sheet, uint32_t outer, const char *q
     uint32_t a = 0;
     uint32_t l = 0;
     uint32_t id;
+    CbIntern *in = sheet->intern;
     cb_css__trim_range(q, qlen, &a, &l);
     if (l == 0) {
         if (outer != 0) {
-            const char *os = cb_intern_str(sheet->intern, outer);
-            return cb_intern_get(sheet->intern, os ? os : "");
+            const char *os = in->str(outer);
+            return in->get(os ? os : "");
         }
         return 0;
     }
     if (outer == 0) {
         if (l == 3 && cb_css__ieqn(q + a, l, "all", 3)) return 0;
-        return cb_intern_getn(sheet->intern, q + a, l);
+        return in->getn(q + a, l);
     }
     {
-        const char *os = cb_intern_str(sheet->intern, outer);
-        size_t ol = cb_intern_len(sheet->intern, outer);
+        const char *os = in->str(outer);
+        size_t ol = in->length_of(outer);
         char buf[512];
-        if (ol + l + 16 >= sizeof(buf)) return cb_intern_getn(sheet->intern, q + a, l);
+        if (ol + l + 16 >= sizeof(buf)) return in->getn(q + a, l);
         memcpy(buf, "(", 1);
         memcpy(buf + 1, os, ol);
         memcpy(buf + 1 + ol, ") and (", 7);
         memcpy(buf + 8 + ol, q + a, l);
         buf[8 + ol + l] = ')';
-        id = cb_intern_getn(sheet->intern, buf, 9 + ol + l);
+        id = in->getn(buf, 9 + ol + l);
         return id;
     }
 }
@@ -565,6 +570,7 @@ static int handle_at_rule(CbStylesheet *sheet, const char *text, size_t len, siz
 
 static int emit_rule(CbStylesheet *sheet, const char *text, size_t prelude_start, size_t prelude_end,
                      size_t block_start, size_t block_end, uint32_t media_id) {
+    CbArena *arena = &sheet->arena;
     CbCssSlice ranges[128];
     int nseg;
     int i;
@@ -669,6 +675,7 @@ int cb_css_parse(CbStylesheet *sheet, const char *text, size_t len) {
 
 int cb_css_parse_inline(CbStylesheet *sheet, const char *text, size_t len) {
     CbDeclVec decls;
+    CbArena *arena = &sheet->arena;
     uint32_t count = 0;
     uint32_t i;
     uint32_t sel_index;
@@ -685,7 +692,7 @@ int cb_css_parse_inline(CbStylesheet *sheet, const char *text, size_t len) {
         free(decls.items);
         return -1;
     }
-    p = (unsigned char *)cb_arena_alloc(&sheet->arena, 2, 1);
+    p = (unsigned char *)arena->alloc(2, 1);
     if (!p) {
         free(decls.items);
         return -1;
@@ -735,8 +742,8 @@ static int lh_emit(CbLonghandVec *out, CbIntern *intern, const char *prop, const
     uint32_t a = 0;
     uint32_t l = 0;
     cb_css__trim_range(value, vlen, &a, &l);
-    pid = cb_intern_get(intern, prop);
-    vid = l > 0 ? cb_intern_getn(intern, value + a, l) : cb_intern_get(intern, "");
+    pid = intern->get(prop);
+    vid = l > 0 ? intern->getn(value + a, l) : intern->get("");
     if (out->count == out->capacity) {
         uint32_t ncap = out->capacity ? out->capacity * 2 : 16;
         CbLonghand *g = (CbLonghand *)realloc(out->items, (size_t)ncap * sizeof(CbLonghand));
@@ -992,7 +999,7 @@ int cb_css__expand_decl(CbIntern *intern, uint32_t prop, const char *value, size
     CbCssSlice parts[16];
     int nparts;
     if (!intern) return -1;
-    name = cb_intern_str(intern, prop);
+    name = intern->str(prop);
     if (!name) name = "";
     nparts = cb_css__split_components(value, len, parts, 16);
     if (strcmp(name, "margin") == 0 || strcmp(name, "padding") == 0) {

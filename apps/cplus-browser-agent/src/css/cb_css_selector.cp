@@ -138,7 +138,7 @@ uint32_t cb_css__sel_intern_text(const char *text, size_t len) {
     CbSelTextEntry *grown;
     size_t off;
     if (!g_sel_text_init) {
-        cb_buf_init(&g_sel_text);
+        g_sel_text.init();
         g_sel_text_init = 1;
     }
     if (g_sel_entry_count == g_sel_entry_cap) {
@@ -149,7 +149,7 @@ uint32_t cb_css__sel_intern_text(const char *text, size_t len) {
         g_sel_entry_cap = cap;
     }
     off = g_sel_text.len;
-    if (cb_buf_append(&g_sel_text, text, len) != 0) return 0;
+    if (g_sel_text.append(text, len) != 0) return 0;
     g_sel_entries[g_sel_entry_count].off = (uint32_t)off;
     g_sel_entries[g_sel_entry_count].len = (uint32_t)len;
     g_sel_entry_count++;
@@ -162,7 +162,7 @@ const char *cb_css__sel_text(uint32_t id, size_t *len) {
         return "";
     }
     if (len) *len = g_sel_entries[id - 1].len;
-    return cb_buf_data(&g_sel_text) + g_sel_entries[id - 1].off;
+    return g_sel_text.data_ptr() + g_sel_entries[id - 1].off;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1303,8 +1303,8 @@ static uint32_t first_element_child(const CbDom *dom, uint32_t id) {
 }
 
 static const char *node_tag(const CbDom *dom, const CbNode *n, size_t *len) {
-    const char *s = cb_intern_str(&dom->intern, n->tag);
-    if (len) *len = cb_intern_len(&dom->intern, n->tag);
+    const char *s = dom->intern_str(n->tag);
+    if (len) *len = dom->intern_len(n->tag);
     return s ? s : "";
 }
 
@@ -1316,11 +1316,11 @@ static CPLUS_NULLABLE const char *attr_value(const CbDom *dom, uint32_t node, co
     if (!n || n->type != CB_NT_ELEMENT) return NULL;
     for (i = 0; i < n->attr_count; i++) {
         const CbAttr *a = &dom->attrs[n->attr_offset + i];
-        const char *an = cb_intern_str(&dom->intern, a->name);
-        size_t al = cb_intern_len(&dom->intern, a->name);
+        const char *an = dom->intern_str(a->name);
+        size_t al = dom->intern_len(a->name);
         if (an && cb_css__ieqn(an, al, name, strlen(name))) {
-            const char *v = cb_intern_str(&dom->intern, a->value);
-            if (out_len) *out_len = cb_intern_len(&dom->intern, a->value);
+            const char *v = dom->intern_str(a->value);
+            if (out_len) *out_len = dom->intern_len(a->value);
             return v ? v : "";
         }
     }
@@ -1630,7 +1630,7 @@ static int match_pseudo(const CbDom *dom, const char *text, uint32_t node, const
                 const CbNode *cn = node_at(dom, ch);
                 if (!cn) break;
                 if (cn->type == CB_NT_ELEMENT) return 0;
-                if (cn->type == CB_NT_TEXT && cb_intern_len(&dom->intern, cn->text) > 0) return 0;
+                if (cn->type == CB_NT_TEXT && dom->intern_len(cn->text) > 0) return 0;
                 ch = cn->next;
             }
             return 1;

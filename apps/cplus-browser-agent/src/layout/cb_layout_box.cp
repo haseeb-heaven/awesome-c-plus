@@ -149,9 +149,10 @@ static float cb_lay_pct_factor(CbLayoutCtx *ctx, uint32_t node, uint32_t prop) {
 static uint32_t cb_lay_prop(CbLayoutCtx *ctx, const char *name) {
     CbIntern *in;
     if (!ctx || !ctx->dom) return 0;
-    in = cb_dom_intern((CbDom *)ctx->dom);
+    CbDom *dom_mut = (CbDom *)ctx->dom;
+    in = dom_mut->intern_table();
     if (!in) return 0;
-    return cb_intern_get(in, name);
+    return in->get(name);
 }
 
 /* ------------------------------------------------------------------ */
@@ -520,9 +521,10 @@ void cb_lay_style_from_node(CbLayoutCtx *ctx, CbBoxStyle *st, uint32_t node) {
 }
 
 uint8_t cb_lay_style_node_for(CbLayoutCtx *ctx, uint32_t node) {
+    const CbDom *dom = ctx->dom;
     const CbNode *n;
     if (!ctx || !ctx->dom || node == CB_NODE_NONE) return 0;
-    n = cb_dom_node_const(ctx->dom, node);
+    n = dom->node_const(node);
     if (!n) return 0;
     if (n->type == CB_NT_TEXT && n->parent != CB_NODE_NONE) return (uint8_t)0; /* caller uses parent */
     return (uint8_t)0;
@@ -662,6 +664,7 @@ static uint32_t cb_lay_box_type_for(uint8_t disp, uint8_t position) {
 }
 
 static void cb_lay_resolve_image_intrinsic(CbLayoutCtx *ctx, uint32_t dnode, CbBoxStyle *st) {
+    const CbDom *dom = ctx->dom;
     const char *url;
     const char *aw;
     const char *ah;
@@ -673,11 +676,11 @@ static void cb_lay_resolve_image_intrinsic(CbLayoutCtx *ctx, uint32_t dnode, CbB
     st->has_img_intrinsic = 0;
     st->img_w = 300.0f;
     st->img_h = 150.0f;
-    aw = cb_dom_attr(ctx->dom, dnode, "width");
-    ah = cb_dom_attr(ctx->dom, dnode, "height");
+    aw = dom->attr(dnode, "width");
+    ah = dom->attr(dnode, "height");
     if (aw && cb_lay_parse_number(aw, &awf) && awf > 0.0f) st->img_attr_w = awf;
     if (ah && cb_lay_parse_number(ah, &ahf) && ahf > 0.0f) st->img_attr_h = ahf;
-    url = cb_dom_attr(ctx->dom, dnode, "src");
+    url = dom->attr(dnode, "src");
     if (ctx->load_image && url && url[0] != '\0') {
         if (ctx->load_image(ctx->loader_ctx, url, &img, &w, &h) == 0 && w > 0 && h > 0) {
             loaded = 1;
@@ -811,7 +814,8 @@ static void cb_lay_wrap_inline_runs(CbLayoutCtx *ctx, uint32_t parent) {
 
 static uint32_t cb_lay_build_node(CbLayoutCtx *ctx, uint32_t dnode, uint32_t parent_box,
                                   int parent_flex) {
-    const CbNode *n = cb_dom_node_const(ctx->dom, dnode);
+    const CbDom *dom = ctx->dom;
+    const CbNode *n = dom->node_const(dnode);
     uint32_t idx;
     CbBoxStyle st;
     const char *tag;
@@ -820,7 +824,7 @@ static uint32_t cb_lay_build_node(CbLayoutCtx *ctx, uint32_t dnode, uint32_t par
 
     if (n->type == CB_NT_TEXT) {
         uint32_t text;
-        const char *s = cb_dom_text(ctx->dom, dnode);
+        const char *s = dom->text(dnode);
         uint8_t parent_style_node = n->parent;
         if (!s || s[0] == '\0') return CB_INDEX_NONE;
         if (parent_flex) {
@@ -881,7 +885,7 @@ static uint32_t cb_lay_build_node(CbLayoutCtx *ctx, uint32_t dnode, uint32_t par
     memset(&st, 0, sizeof(st));
     cb_lay_style_from_node(ctx, &st, dnode);
     if (st.disp == CB_DISP_NONE) return CB_INDEX_NONE;
-    tag = cb_dom_tag(ctx->dom, dnode);
+    tag = dom->tag(dnode);
     /* When the cascade has no explicit display for an element, infer from tag. */
     if (st.disp == CB_DISP_INLINE && ctx->styles) {
         if (cb_style_raw(ctx->styles, dnode, ctx->props.display) &&
@@ -926,7 +930,7 @@ static uint32_t cb_lay_build_node(CbLayoutCtx *ctx, uint32_t dnode, uint32_t par
     if (ctx->bstyles[idx].disp == CB_DISP_FLEX) {
         c = n->first_child;
         while (c != CB_NODE_NONE) {
-            const CbNode *cn = cb_dom_node_const(ctx->dom, c);
+            const CbNode *cn = dom->node_const(c);
             if (cn && cn->type == CB_NT_ELEMENT) {
                 cb_lay_build_node(ctx, c, idx, 1);
             } else if (cn && cn->type == CB_NT_TEXT) {
@@ -939,7 +943,7 @@ static uint32_t cb_lay_build_node(CbLayoutCtx *ctx, uint32_t dnode, uint32_t par
 
     c = n->first_child;
     while (c != CB_NODE_NONE) {
-        const CbNode *cn = cb_dom_node_const(ctx->dom, c);
+        const CbNode *cn = dom->node_const(c);
         cb_lay_build_node(ctx, c, idx, 0);
         c = cn ? cn->next : CB_NODE_NONE;
     }
@@ -1106,7 +1110,7 @@ int cb_layout_compute(CbLayout *layout, const CbDom *dom, const CbStyleTable *st
 
     cb_lay_init_props(&ctx);
 
-    doc = cb_dom_node_const(dom, dom->root);
+    doc = dom->node_const(dom->root);
     if (!doc) {
         free(ctx.bstyles);
         free(ctx.runs);
@@ -1137,7 +1141,7 @@ int cb_layout_compute(CbLayout *layout, const CbDom *dom, const CbStyleTable *st
     {
         uint32_t c = doc->first_child;
         while (c != CB_NODE_NONE) {
-            const CbNode *cn = cb_dom_node_const(dom, c);
+            const CbNode *cn = dom->node_const(c);
             cb_lay_build_node(&ctx, c, root, 0);
             c = cn ? cn->next : CB_NODE_NONE;
         }
@@ -1210,7 +1214,7 @@ static uint32_t cb_lay_hit_rec(const CbLayout *layout, uint32_t idx, float x, fl
     if (idx == 0 || idx >= layout->box_count) return CB_INDEX_NONE;
     b = &layout->boxes[idx];
     if (b->rect.w <= 0.0f || b->rect.h <= 0.0f) return CB_INDEX_NONE;
-    if (!cb_rect_contains(&b->rect, x, y)) return CB_INDEX_NONE;
+    if (!cb_rect_contains(&(b->rect), x, y)) return CB_INDEX_NONE;
     /* Children are painted in order; later siblings sit on top. */
     c = b->last_child;
     while (c != CB_INDEX_NONE) {

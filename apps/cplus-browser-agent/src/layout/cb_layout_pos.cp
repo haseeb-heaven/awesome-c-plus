@@ -25,9 +25,7 @@ static void cb_pos_containing_block(CbLayoutCtx *ctx, uint32_t box, CbRect *out)
         CbBoxStyle *ps = cb_lay_bstyle(ctx, p);
         if (!pb || !ps) break;
         if (ps->position != CB_POS_STATIC) {
-            *out = cb_rect_make(pb->rect.x + pb->border.left, pb->rect.y + pb->border.top,
-                                pb->rect.w - pb->border.left - pb->border.right,
-                                pb->rect.h - pb->border.top - pb->border.bottom);
+            *out = cb_rect_make(pb->rect.x + pb->border.left, pb->rect.y + pb->border.top, pb->rect.w - pb->border.left - pb->border.right, pb->rect.h - pb->border.top - pb->border.bottom);
             return;
         }
         p = pb->parent;

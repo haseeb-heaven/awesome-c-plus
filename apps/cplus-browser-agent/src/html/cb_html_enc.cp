@@ -30,22 +30,22 @@ void cb_html_append_utf8(CbBuf *out, uint32_t cp) {
     if (cp == 0 || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) cp = 0xFFFDu;
     if (cp < 0x80u) {
         buf[0] = (unsigned char)cp;
-        cb_buf_append(out, (const char *)buf, 1);
+        out->append((const char *)buf, 1);
     } else if (cp < 0x800u) {
         buf[0] = (unsigned char)(0xC0u | (cp >> 6));
         buf[1] = (unsigned char)(0x80u | (cp & 0x3Fu));
-        cb_buf_append(out, (const char *)buf, 2);
+        out->append((const char *)buf, 2);
     } else if (cp < 0x10000u) {
         buf[0] = (unsigned char)(0xE0u | (cp >> 12));
         buf[1] = (unsigned char)(0x80u | ((cp >> 6) & 0x3Fu));
         buf[2] = (unsigned char)(0x80u | (cp & 0x3Fu));
-        cb_buf_append(out, (const char *)buf, 3);
+        out->append((const char *)buf, 3);
     } else {
         buf[0] = (unsigned char)(0xF0u | (cp >> 18));
         buf[1] = (unsigned char)(0x80u | ((cp >> 12) & 0x3Fu));
         buf[2] = (unsigned char)(0x80u | ((cp >> 6) & 0x3Fu));
         buf[3] = (unsigned char)(0x80u | (cp & 0x3Fu));
-        cb_buf_append(out, (const char *)buf, 4);
+        out->append((const char *)buf, 4);
     }
 }
 
@@ -140,18 +140,18 @@ static int enc_isspace(int c) {
 /* Parses an attribute value from `s` starting at `*pos`, appending to `out`. */
 static void enc_read_meta_value(const char *s, size_t len, size_t *pos, CbBuf *out) {
     size_t i = *pos;
-    cb_buf_clear(out);
+    out->clear();
     while (i < len && enc_isspace((unsigned char)s[i])) i++;
     if (i < len && (s[i] == '"' || s[i] == '\'')) {
         char q = s[i++];
         while (i < len && s[i] != q) {
-            cb_buf_putc(out, s[i]);
+            out->putc(s[i]);
             i++;
         }
         if (i < len) i++;
     } else {
         while (i < len && !enc_isspace((unsigned char)s[i]) && s[i] != '>') {
-            cb_buf_putc(out, s[i]);
+            out->putc(s[i]);
             i++;
         }
     }
@@ -207,8 +207,8 @@ static CPLUS_NULLABLE const char *enc_sniff_meta(const char *bytes, size_t len) 
             char charset_label[64];
             int have_pragma = 0;
             CbBuf content;
-            cb_buf_init(&value);
-            cb_buf_init(&content);
+            value.init();
+            content.init();
             charset_label[0] = 0;
             while (j < limit && bytes[j] != '>') {
                 size_t ns = j;
@@ -240,50 +240,50 @@ static CPLUS_NULLABLE const char *enc_sniff_meta(const char *bytes, size_t len) 
                     j++;
                     enc_read_meta_value(bytes, limit, &j, &value);
                 } else {
-                    cb_buf_clear(&value);
+                    value.clear();
                 }
                 if (strcmp(attr_name, "charset") == 0) {
-                    size_t n = cb_buf_len(&value);
+                    size_t n = value.length();
                     if (n >= sizeof(charset_label)) n = sizeof(charset_label) - 1;
-                    memcpy(charset_label, cb_buf_data(&value), n);
+                    memcpy(charset_label, value.data_ptr(), n);
                     charset_label[n] = 0;
                     have_charset = 1;
                 } else if (strcmp(attr_name, "http-equiv") == 0) {
-                    if (strcmp(cb_buf_data(&value), "content-type") == 0 ||
-                        strcmp(cb_buf_data(&value), "Content-Type") == 0) {
+                    if (strcmp(value.data_ptr(), "content-type") == 0 ||
+                        strcmp(value.data_ptr(), "Content-Type") == 0) {
                         have_pragma = 1;
                     }
                 } else if (strcmp(attr_name, "content") == 0) {
-                    cb_buf_clear(&content);
-                    cb_buf_append(&content, cb_buf_data(&value), cb_buf_len(&value));
+                    content.clear();
+                    content.append(value.data_ptr(), value.length());
                 }
             }
             if (have_charset && charset_label[0]) {
                 const char *canon = cb_html_encoding_canonical(charset_label);
                 if (canon) {
-                    cb_buf_drop(&value);
-                    cb_buf_drop(&content);
+                    value.drop();
+                    content.drop();
                     return canon;
                 }
             }
-            if (have_pragma && cb_buf_len(&content) > 0) {
+            if (have_pragma && content.length() > 0) {
                 size_t st = 0, n = 0;
-                if (enc_charset_in_content(cb_buf_data(&content), cb_buf_len(&content), &st, &n) &&
+                if (enc_charset_in_content(content.data_ptr(), content.length(), &st, &n) &&
                     n > 0 && n < 64) {
                     char label[64];
                     const char *canon;
-                    memcpy(label, cb_buf_data(&content) + st, n);
+                    memcpy(label, content.data_ptr() + st, n);
                     label[n] = 0;
                     canon = cb_html_encoding_canonical(label);
                     if (canon) {
-                        cb_buf_drop(&value);
-                        cb_buf_drop(&content);
+                        value.drop();
+                        content.drop();
                         return canon;
                     }
                 }
             }
-            cb_buf_drop(&value);
-            cb_buf_drop(&content);
+            value.drop();
+            content.drop();
             i = j;
         }
         i++;
@@ -426,7 +426,7 @@ int cb_html_decode(const char *bytes, size_t len, const char *encoding, CbBuf *o
     const char *canon;
     const unsigned char *b = (const unsigned char *)bytes;
     if (!out) return -1;
-    cb_buf_clear(out);
+    out->clear();
     if (!bytes) bytes = "";
     if (!encoding) encoding = cb_html_sniff_encoding(bytes, len);
     canon = cb_html_encoding_canonical(encoding);

@@ -54,7 +54,7 @@ int cb_html_is_block_tag(const char *tag) {
 int cb_dom_is_tag(const CbDom *dom, uint32_t node, const char *tag) {
     const char *t;
     if (!dom || !tag) return 0;
-    t = cb_dom_tag(dom, node);
+    t = dom->tag(node);
     return strcmp(t, tag) == 0;
 }
 
@@ -82,15 +82,15 @@ static void esc_common(CbBuf *out, const char *s, size_t len, int attr, int xml)
             skip = 2;
         }
         if (rep) {
-            if (i > start) cb_buf_append(out, s + start, i - start);
-            cb_buf_puts(out, rep);
+            if (i > start) out->append(s + start, i - start);
+            out->puts(rep);
             i += skip;
             start = i;
         } else {
             i++;
         }
     }
-    if (start < len) cb_buf_append(out, s + start, len - start);
+    if (start < len) out->append(s + start, len - start);
 }
 
 void cb_html_escape_text(CbBuf *out, const char *s, size_t len) {
@@ -109,62 +109,62 @@ static int ser_is_literal_parent(const CbDom *dom, uint32_t parent) {
     const CbNode *n;
     const char *tag;
     if (parent == CB_NODE_NONE) return 0;
-    n = cb_dom_node_const(dom, parent);
+    n = dom->node_const(parent);
     if (!n || n->type != CB_NT_ELEMENT) return 0;
-    tag = cb_dom_tag(dom, parent);
+    tag = dom->tag(parent);
     return cb_html_is_rawtext_tag(tag);
 }
 
 static int ser_is_void(const CbDom *dom, uint32_t node) {
     const char *tag;
-    if (!cb_dom_is_element(dom, node)) return 0;
-    tag = cb_dom_tag(dom, node);
+    if (!dom->is_element(node)) return 0;
+    tag = dom->tag(node);
     return cb_html_is_void_tag(tag);
 }
 
 static void ser_leaf(const CbDom *dom, uint32_t node, CbBuf *out, int xml) {
-    const CbNode *n = cb_dom_node_const(dom, node);
+    const CbNode *n = dom->node_const(node);
     const char *text;
     if (!n) return;
     switch (n->type) {
         case CB_NT_TEXT:
-            text = cb_dom_text(dom, node);
+            text = dom->text(node);
             if (!xml && ser_is_literal_parent(dom, n->parent)) {
-                cb_buf_puts(out, text);
+                out->puts(text);
             } else {
                 esc_common(out, text, strlen(text), 0, xml);
             }
             break;
         case CB_NT_CDATA:
-            text = cb_dom_text(dom, node);
+            text = dom->text(node);
             if (xml) {
-                cb_buf_puts(out, "<![CDATA[");
-                cb_buf_puts(out, text);
-                cb_buf_puts(out, "]]>");
+                out->puts("<![CDATA[");
+                out->puts(text);
+                out->puts("]]>");
             } else if (ser_is_literal_parent(dom, n->parent)) {
-                cb_buf_puts(out, text);
+                out->puts(text);
             } else {
                 esc_common(out, text, strlen(text), 0, xml);
             }
             break;
         case CB_NT_COMMENT:
-            cb_buf_puts(out, "<!--");
-            cb_buf_puts(out, cb_dom_text(dom, node));
-            cb_buf_puts(out, "-->");
+            out->puts("<!--");
+            out->puts(dom->text(node));
+            out->puts("-->");
             break;
         case CB_NT_PI:
-            cb_buf_puts(out, "<?");
-            cb_buf_puts(out, cb_intern_str(&dom->intern, n->tag));
-            if (cb_intern_len(&dom->intern, n->text) > 0) {
-                cb_buf_putc(out, ' ');
-                cb_buf_puts(out, cb_dom_text(dom, node));
+            out->puts("<?");
+            out->puts(dom->intern_str(n->tag));
+            if (dom->intern_len(n->text) > 0) {
+                out->putc(' ');
+                out->puts(dom->text(node));
             }
-            cb_buf_puts(out, "?>");
+            out->puts("?>");
             break;
         case CB_NT_DOCTYPE:
-            cb_buf_puts(out, "<!DOCTYPE ");
-            cb_buf_puts(out, cb_intern_str(&dom->intern, n->tag));
-            cb_buf_putc(out, '>');
+            out->puts("<!DOCTYPE ");
+            out->puts(dom->intern_str(n->tag));
+            out->putc('>');
             break;
         default:
             break;
@@ -182,27 +182,27 @@ static void ser_push(CbBuf *out, uint32_t node) {
 }
 
 static void ser_open_tag(const CbDom *dom, uint32_t node, CbBuf *out, int xml) {
-    const CbNode *n = cb_dom_node_const(dom, node);
+    const CbNode *n = dom->node_const(node);
     uint32_t i;
     const char *tag;
     const char *ns;
     if (!n) return;
-    tag = cb_dom_tag(dom, node);
-    ns = cb_intern_str(&dom->intern, n->ns);
-    cb_buf_putc(out, '<');
+    tag = dom->tag(node);
+    ns = dom->intern_str(n->ns);
+    out->putc('<');
     if (ns && ns[0]) {
-        cb_buf_puts(out, ns);
-        cb_buf_putc(out, ':');
+        out->puts(ns);
+        out->putc(':');
     }
-    cb_buf_puts(out, tag);
+    out->puts(tag);
     for (i = 0; i < n->attr_count; i++) {
-        const char *an = cb_dom_attr_name(dom, node, i);
-        const char *av = cb_dom_attr_value_at(dom, node, i);
-        cb_buf_putc(out, ' ');
-        cb_buf_puts(out, an);
-        cb_buf_puts(out, "=\"");
+        const char *an = dom->attr_name(node, i);
+        const char *av = dom->attr_value_at(node, i);
+        out->putc(' ');
+        out->puts(an);
+        out->puts("=\"");
         esc_common(out, av, strlen(av), 1, xml);
-        cb_buf_putc(out, '"');
+        out->putc('"');
     }
 }
 
@@ -252,18 +252,18 @@ static void ser_node(const CbDom *dom, uint32_t root, CbBuf *out, int xml, int i
         SerFrame f = stack[--sp];
         const CbNode *n = &dom->nodes[f.node];
         if (f.closing) {
-            cb_buf_puts(out, "</");
-            cb_buf_puts(out, cb_dom_tag(dom, f.node));
-            cb_buf_putc(out, '>');
+            out->puts("</");
+            out->puts(dom->tag(f.node));
+            out->putc('>');
             continue;
         }
         if (n->type == CB_NT_ELEMENT) {
             ser_open_tag(dom, f.node, out, xml);
             if (xml && n->first_child == CB_NODE_NONE) {
-                cb_buf_puts(out, "/>");
+                out->puts("/>");
                 continue;
             }
-            cb_buf_putc(out, '>');
+            out->putc('>');
             if (!xml && ser_is_void(dom, f.node)) continue;
             {
                 uint32_t child = n->last_child;

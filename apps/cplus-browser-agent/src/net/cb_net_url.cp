@@ -236,42 +236,42 @@ static int cb_url_is_default_port(const CbUrl *url) {
 static void cb_url_write_authority(const CbUrl *url, CbBuf *out) {
     char portbuf[16];
     if (url->userinfo && url->userinfo[0]) {
-        cb_buf_puts(out, url->userinfo);
-        cb_buf_putc(out, '@');
+        out->puts(url->userinfo);
+        out->putc('@');
     }
     if (url->host && strchr(url->host, ':')) {
-        cb_buf_putc(out, '[');
-        cb_buf_puts(out, url->host);
-        cb_buf_putc(out, ']');
+        out->putc('[');
+        out->puts(url->host);
+        out->putc(']');
     } else if (url->host) {
-        cb_buf_puts(out, url->host);
+        out->puts(url->host);
     }
     if (!cb_url_is_default_port(url)) {
         snprintf(portbuf, sizeof(portbuf), ":%u", (unsigned)url->port);
-        cb_buf_puts(out, portbuf);
+        out->puts(portbuf);
     }
 }
 
 void cb_url_to_string(const CbUrl *url, CbBuf *out) {
     if (!out) return;
-    cb_buf_clear(out);
+    out->clear();
     if (!url || !url->scheme) return;
-    cb_buf_puts(out, url->scheme);
-    cb_buf_puts(out, "://");
+    out->puts(url->scheme);
+    out->puts("://");
     cb_url_write_authority(url, out);
     if (url->path && url->path[0]) {
-        if (url->path[0] != '/') cb_buf_putc(out, '/');
-        cb_buf_puts(out, url->path);
+        if (url->path[0] != '/') out->putc('/');
+        out->puts(url->path);
     } else {
-        cb_buf_putc(out, '/');
+        out->putc('/');
     }
     if (url->query) {
-        cb_buf_putc(out, '?');
-        cb_buf_puts(out, url->query);
+        out->putc('?');
+        out->puts(url->query);
     }
     if (url->fragment) {
-        cb_buf_putc(out, '#');
-        cb_buf_puts(out, url->fragment);
+        out->putc('#');
+        out->puts(url->fragment);
     }
 }
 
@@ -281,10 +281,10 @@ static void cb_url_normalize_path(const char *path, CbBuf *out) {
     size_t start = 0;
     int trailing_slash = 0;
     size_t len = strlen(p);
-    cb_buf_clear(out);
+    out->clear();
     if (len == 0 || p[0] != '/') {
-        cb_buf_putc(out, '/');
-        if (len > 0) cb_buf_puts(out, p);
+        out->putc('/');
+        if (len > 0) out->puts(p);
         return;
     }
     if (len > 1 && p[len - 1] == '/') trailing_slash = 1;
@@ -304,7 +304,7 @@ static void cb_url_normalize_path(const char *path, CbBuf *out) {
             /* skip */
         } else if (seglen == 2 && seg[0] == '.' && seg[1] == '.') {
             /* pop last segment from out */
-            size_t olen = cb_buf_len(out);
+            size_t olen = out->length();
             while (olen > 0 && out->data[olen - 1] != '/') olen--;
             if (olen > 0) olen--;
             if (out->data && olen < out->len) {
@@ -312,13 +312,13 @@ static void cb_url_normalize_path(const char *path, CbBuf *out) {
                 if (out->data) out->data[olen] = '\0';
             }
         } else {
-            cb_buf_putc(out, '/');
-            cb_buf_append(out, seg, seglen);
+            out->putc('/');
+            out->append(seg, seglen);
         }
         start = end;
     }
-    if (cb_buf_len(out) == 0) cb_buf_putc(out, '/');
-    if (trailing_slash && cb_buf_len(out) > 1) cb_buf_putc(out, '/');
+    if (out->length() == 0) out->putc('/');
+    if (trailing_slash && out->length() > 1) out->putc('/');
 }
 
 CbNetError cb_url_resolve(const CbUrl *base, const char *href, CbBuf *out) {
@@ -330,7 +330,7 @@ CbNetError cb_url_resolve(const CbUrl *base, const char *href, CbBuf *out) {
     char * CPLUS_NULLABLE keepq = NULL;
 
     if (!out) return CB_NET_ERR_URL;
-    cb_buf_clear(out);
+    out->clear();
     if (!href) return CB_NET_ERR_URL;
     while (*href == ' ' || *href == '\t' || *href == '\r' || *href == '\n') href++;
     hlen = strlen(href);
@@ -343,71 +343,71 @@ CbNetError cb_url_resolve(const CbUrl *base, const char *href, CbBuf *out) {
     prefix = cb_url_scheme_prefix(h);
     if (prefix > 0) {
         /* Absolute URL with a scheme (http, https, mailto, data, ...). */
-        cb_buf_append(out, h, hlen);
+        out->append(h, hlen);
         free(h);
         return CB_NET_OK;
     }
 
     if (!base || !base->scheme || !base->host) {
-        cb_buf_append(out, h, hlen);
+        out->append(h, hlen);
         free(h);
         return CB_NET_OK;
     }
 
-    cb_buf_init(&tmp);
+    tmp.init();
 
     if (hlen == 0) {
-        cb_buf_puts(out, base->scheme);
-        cb_buf_puts(out, "://");
+        out->puts(base->scheme);
+        out->puts("://");
         cb_url_write_authority(base, out);
         cb_url_normalize_path(base->path ? base->path : "/", &tmp);
-        cb_buf_puts(out, cb_buf_cstr(&tmp));
+        out->puts(tmp.cstr());
         if (base->query) {
-            cb_buf_putc(out, '?');
-            cb_buf_puts(out, base->query);
+            out->putc('?');
+            out->puts(base->query);
         }
-        cb_buf_drop(&tmp);
+        tmp.drop();
         free(h);
         return CB_NET_OK;
     }
 
     if (h[0] == '/' && h[1] == '/') {
-        cb_buf_puts(out, base->scheme);
-        cb_buf_putc(out, ':');
+        out->puts(base->scheme);
+        out->putc(':');
         p = strchr(h, '#');
         if (p) {
-            cb_buf_append(out, h, (size_t)(p - h));
-            cb_buf_append(out, p, hlen - (size_t)(p - h));
+            out->append(h, (size_t)(p - h));
+            out->append(p, hlen - (size_t)(p - h));
         } else {
-            cb_buf_append(out, h, hlen);
+            out->append(h, hlen);
         }
-        cb_buf_drop(&tmp);
+        tmp.drop();
         free(h);
         return CB_NET_OK;
     }
 
-    cb_buf_puts(out, base->scheme);
-    cb_buf_puts(out, "://");
+    out->puts(base->scheme);
+    out->puts("://");
     cb_url_write_authority(base, out);
 
     if (h[0] == '#') {
         cb_url_normalize_path(base->path ? base->path : "/", &tmp);
-        cb_buf_puts(out, cb_buf_cstr(&tmp));
+        out->puts(tmp.cstr());
         if (base->query) {
-            cb_buf_putc(out, '?');
-            cb_buf_puts(out, base->query);
+            out->putc('?');
+            out->puts(base->query);
         }
-        cb_buf_append(out, h, hlen);
-        cb_buf_drop(&tmp);
+        out->append(h, hlen);
+        tmp.drop();
         free(h);
         return CB_NET_OK;
     }
 
     if (h[0] == '?') {
         cb_url_normalize_path(base->path ? base->path : "/", &tmp);
-        cb_buf_puts(out, cb_buf_cstr(&tmp));
-        cb_buf_append(out, h, hlen);
-        cb_buf_drop(&tmp);
+        out->puts(tmp.cstr());
+        out->append(h, hlen);
+        tmp.drop();
         free(h);
         return CB_NET_OK;
     }
@@ -420,12 +420,12 @@ CbNetError cb_url_resolve(const CbUrl *base, const char *href, CbBuf *out) {
             keepq = cut;
         }
         cb_url_normalize_path(h, &tmp);
-        cb_buf_puts(out, cb_buf_cstr(&tmp));
+        out->puts(tmp.cstr());
         if (keepq) {
-            cb_buf_putc(out, '?');
-            cb_buf_puts(out, keepq + 1);
+            out->putc('?');
+            out->puts(keepq + 1);
         }
-        cb_buf_drop(&tmp);
+        tmp.drop();
         free(h);
         return CB_NET_OK;
     }
@@ -445,7 +445,7 @@ CbNetError cb_url_resolve(const CbUrl *base, const char *href, CbBuf *out) {
         merged = (char *)malloc(dirlen + strlen(h) + 2);
         if (!merged) {
             free(h);
-            cb_buf_drop(&tmp);
+            tmp.drop();
             return CB_NET_ERR_OOM;
         }
         if (!lastslash) {
@@ -456,15 +456,15 @@ CbNetError cb_url_resolve(const CbUrl *base, const char *href, CbBuf *out) {
             strcpy(merged + dirlen, h);
         }
         cb_url_normalize_path(merged, &tmp);
-        cb_buf_puts(out, cb_buf_cstr(&tmp));
+        out->puts(tmp.cstr());
         if (keepq) {
-            cb_buf_putc(out, '?');
-            cb_buf_puts(out, keepq + 1);
+            out->putc('?');
+            out->puts(keepq + 1);
         }
         free(merged);
     }
 
-    cb_buf_drop(&tmp);
+    tmp.drop();
     free(h);
     return rc;
 }

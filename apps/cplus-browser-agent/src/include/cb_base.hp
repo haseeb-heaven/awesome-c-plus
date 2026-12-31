@@ -8,8 +8,8 @@
  * Data model (same shape as upstream blood-browser):
  *   - arenas and uint32_t indexes, never owning raw pointers across modules
  *   - interned strings for tag, attribute, CSS property and keyword names
- *   - every type is plain C+ struct (no hidden C++ state); explicit *_init /
- *     *_drop pairs own their memory
+ *   - every type is a Modern C+ class: state and behaviour live together,
+ *     the owning classes have constructors/destructors (`drop`)
  *
  * Include order: cb_base.hp first in every other header.
  */
@@ -19,6 +19,8 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <stdlib.h>
+#include <string.h>
 #include <cplus/cplus.h>
 
 #define CB_VERSION "0.1.0"
@@ -34,6 +36,10 @@
 /* Geometry and colour                                                 */
 /* ------------------------------------------------------------------ */
 
+/* Value records are plain aggregates: C+ 0.4.0-alpha rewrites class-typed
+ * by-value parameters to pointers across translation units, so the geometry
+ * and colour records stay C-style POD structs with their operations as
+ * header-inline helpers. */
 typedef struct CbPoint {
     float x;
     float y;
@@ -52,6 +58,40 @@ typedef struct CbRect {
     float h;
 } CbRect;
 
+static CbRect cb_rect_make(float px, float py, float pw, float ph) {
+    CbRect r;
+    r.x = px;
+    r.y = py;
+    r.w = pw < 0.0f ? 0.0f : pw;
+    r.h = ph < 0.0f ? 0.0f : ph;
+    return r;
+}
+
+static CbRect cb_rect_empty(void) {
+    return cb_rect_make(0.0f, 0.0f, 0.0f, 0.0f);
+}
+
+static int cb_rect_is_empty(const CbRect *r) {
+    if (!r) return 1;
+    return r->w <= 0.0f || r->h <= 0.0f;
+}
+
+static int cb_rect_contains(const CbRect *r, float px, float py) {
+    if (!r) return 0;
+    return px >= r->x && py >= r->y && px < r->x + r->w && py < r->y + r->h;
+}
+
+static CbRect cb_rect_intersect(const CbRect *a, const CbRect *b) {
+    float x0, y0, x1, y1;
+    if (!a || !b) return cb_rect_empty();
+    x0 = a->x > b->x ? a->x : b->x;
+    y0 = a->y > b->y ? a->y : b->y;
+    x1 = (a->x + a->w) < (b->x + b->w) ? (a->x + a->w) : (b->x + b->w);
+    y1 = (a->y + a->h) < (b->y + b->h) ? (a->y + a->h) : (b->y + b->h);
+    if (x1 <= x0 || y1 <= y0) return cb_rect_empty();
+    return cb_rect_make(x0, y0, x1 - x0, y1 - y0);
+}
+
 /* Four edges in CSS order: top, right, bottom, left. */
 typedef struct CbEdge {
     float top;
@@ -68,6 +108,19 @@ typedef struct CbColor {
     float a;
 } CbColor;
 
+static CbColor cb_color_rgba8(uint8_t r8, uint8_t g8, uint8_t b8, uint8_t a8) {
+    CbColor c;
+    c.r = (float)r8 / 255.0f;
+    c.g = (float)g8 / 255.0f;
+    c.b = (float)b8 / 255.0f;
+    c.a = (float)a8 / 255.0f;
+    return c;
+}
+
+static CbColor cb_color_transparent(void) {
+    return cb_color_rgba8(0, 0, 0, 0);
+}
+
 /* 2x3 affine matrix for row vectors: [x y 1] * M.
  *   x' = x*a + y*c + e
  *   y' = x*b + y*d + f
@@ -81,17 +134,32 @@ typedef struct CbAffine {
     float f;
 } CbAffine;
 
-CbRect cb_rect_make(float x, float y, float w, float h);
-CbRect cb_rect_empty(void);
-int cb_rect_is_empty(const CbRect *r);
-int cb_rect_contains(const CbRect *r, float x, float y);
-CbRect cb_rect_intersect(const CbRect *a, const CbRect *b);
-CbColor cb_color_rgba8(uint8_t r, uint8_t g, uint8_t b, uint8_t a);
-CbColor cb_color_transparent(void);
-CbAffine cb_affine_identity(void);
-CbAffine cb_affine_mul(const CbAffine *lhs, const CbAffine *rhs);
-CbAffine cb_affine_translate(float tx, float ty);
-CbAffine cb_affine_scale(float sx, float sy);
+static CbAffine cb_affine_make(float aa, float bb, float cc, float dd, float ee, float ff) {
+    CbAffine m;
+    m.a = aa;
+    m.b = bb;
+    m.c = cc;
+    m.d = dd;
+    m.e = ee;
+    m.f = ff;
+    return m;
+}
+
+static CbAffine cb_affine_identity(void) {
+    return cb_affine_make(1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+}
+
+static CbAffine cb_affine_mul(const CbAffine *lhs, const CbAffine *rhs) {
+    CbAffine out;
+    if (!lhs || !rhs) return cb_affine_identity();
+    out.a = lhs->a * rhs->a + lhs->b * rhs->c;
+    out.b = lhs->a * rhs->b + lhs->b * rhs->d;
+    out.c = lhs->c * rhs->a + lhs->d * rhs->c;
+    out.d = lhs->c * rhs->b + lhs->d * rhs->d;
+    out.e = lhs->e * rhs->a + lhs->f * rhs->c + rhs->e;
+    out.f = lhs->e * rhs->b + lhs->f * rhs->d + rhs->f;
+    return out;
+}
 
 /* ------------------------------------------------------------------ */
 /* Growable byte arena                                                 */
@@ -99,41 +167,108 @@ CbAffine cb_affine_scale(float sx, float sy);
 
 /* Bump allocator over a single malloc-backed block. `data` is reallocated
  * (doubling) when an allocation does not fit, so a pointer handed out by
- * cb_arena_alloc is valid until the next cb_arena_alloc/cb_arena_drop only
- * if the arena never grew; callers that need stable pointers across growth
- * should use indexes (the convention everywhere else in this codebase).
+ * alloc is valid until the next alloc/drop only if the arena never grew;
+ * callers that need stable pointers across growth should use indexes (the
+ * convention everywhere else in this codebase).
  * Alignment must be a power of two (1, 2, 4, 8, 16). */
-typedef struct CbArena {
+class CbArena {
     unsigned char *data;
     size_t capacity;
     size_t used;
     size_t high_water;
     size_t allocations;
-} CbArena;
 
-/* Returns 0 on success, -1 when the initial block cannot be allocated. */
-int cb_arena_init(CbArena *a, size_t initial_capacity);
-CPLUS_NULLABLE void *cb_arena_alloc(CbArena *a, size_t size, size_t alignment);
-void cb_arena_reset(CbArena *a);
-void cb_arena_drop(CbArena *a);
-size_t cb_arena_used(const CbArena *a);
-size_t cb_arena_capacity(const CbArena *a);
+    /* Returns 0 on success, -1 when the initial block cannot be allocated. */
+    int init(size_t initial_capacity) {
+        if (!self) return -1;
+        if (initial_capacity < 256) initial_capacity = 256;
+        self->data = (unsigned char *)malloc(initial_capacity);
+        if (!self->data) {
+            self->capacity = 0;
+            self->used = 0;
+            self->high_water = 0;
+            self->allocations = 0;
+            return -1;
+        }
+        self->capacity = initial_capacity;
+        self->used = 0;
+        self->high_water = 0;
+        self->allocations = 0;
+        return 0;
+    }
+
+    CPLUS_NULLABLE void *alloc(size_t size, size_t alignment) {
+        size_t start, end, ncap;
+        unsigned char *grown;
+        void *ptr;
+        if (!self || !self->data) return NULL;
+        if (alignment == 0) alignment = 1;
+        if ((alignment & (alignment - 1)) != 0) return NULL;
+        start = (self->used + alignment - 1) & ~(alignment - 1);
+        if (start < self->used) return NULL;
+        if (size > (size_t)-1 - start) return NULL;
+        end = start + size;
+        if (end > self->capacity) {
+            ncap = self->capacity ? self->capacity : 256;
+            while (ncap < end) {
+                if (ncap > ((size_t)-1) / 2) {
+                    ncap = end;
+                    break;
+                }
+                ncap *= 2;
+            }
+            grown = (unsigned char *)realloc(self->data, ncap);
+            if (!grown) return NULL;
+            self->data = grown;
+            self->capacity = ncap;
+        }
+        ptr = self->data + start;
+        if (size > 0) memset(ptr, 0, size);
+        self->used = end;
+        if (self->used > self->high_water) self->high_water = self->used;
+        self->allocations++;
+        return ptr;
+    }
+
+    void reset(void) {
+        if (!self) return;
+        self->used = 0;
+    }
+
+    void drop(void) {
+        if (!self) return;
+        if (self->data) free(self->data);
+        self->data = NULL;
+        self->capacity = 0;
+        self->used = 0;
+        self->high_water = 0;
+        self->allocations = 0;
+    }
+
+    size_t used_bytes(void) {
+        return self ? self->used : 0;
+    }
+
+    size_t capacity_bytes(void) {
+        return self ? self->capacity : 0;
+    }
+};
 
 /* ------------------------------------------------------------------ */
 /* Interned strings                                                    */
 /* ------------------------------------------------------------------ */
 
 /* A CbIntern maps byte strings to non-zero uint32_t ids. Id 0 is the empty
- * string: cb_intern_str(in, 0) == "" and cb_intern_len(in, 0) == 0.
+ * string: str(0) == "" and len(0) == 0.
  * Interned bytes live in `bytes` for the lifetime of the table. Strings are
  * compared by id; the table never frees individual entries (clear() resets
  * everything). Ids are handed out 1, 2, 3, ... in first-seen order. */
-typedef struct CbInternSlot {
+class CbInternSlot {
     uint32_t hash;
     uint32_t id;
-} CbInternSlot;
+};
 
-typedef struct CbIntern {
+class CbIntern {
     CbArena bytes;        /* NUL-terminated string bytes */
     uint32_t *entries;    /* id -> byte offset in `bytes` (index 0 unused) */
     uint32_t entry_capacity;
@@ -141,41 +276,308 @@ typedef struct CbIntern {
     uint32_t slot_capacity;
     uint32_t slot_count;
     uint32_t count;       /* number of interned strings; valid ids are 1..count */
-} CbIntern;
 
-int cb_intern_init(CbIntern *in, size_t initial_bytes);
-void cb_intern_drop(CbIntern *in);
-void cb_intern_clear(CbIntern *in);
-uint32_t cb_intern_get(CbIntern *in, const char *s);
-uint32_t cb_intern_getn(CbIntern *in, const char *s, size_t len);
-CPLUS_NULLABLE const char *cb_intern_str(const CbIntern *in, uint32_t id);
-uint32_t cb_intern_len(const CbIntern *in, uint32_t id);
-uint32_t cb_intern_count(const CbIntern *in);
+    uint32_t hash_bytes(const char *s, size_t len) {
+        uint32_t h = 2166136261u;
+        size_t i;
+        for (i = 0; i < len; i++) {
+            h ^= (uint32_t)(unsigned char)s[i];
+            h *= 16777619u;
+        }
+        if (h == 0) h = 1;
+        return h;
+    }
+
+    int init(size_t initial_bytes) {
+        if (!self) return -1;
+        if (initial_bytes < 1024) initial_bytes = 1024;
+        self->entries = NULL;
+        self->entry_capacity = 0;
+        self->slots = NULL;
+        self->slot_capacity = 0;
+        self->slot_count = 0;
+        self->count = 0;
+        if (self->bytes.init(initial_bytes) != 0) return -1;
+        self->slot_capacity = 64;
+        self->slots = (CbInternSlot *)calloc(self->slot_capacity, sizeof(CbInternSlot));
+        self->entry_capacity = 64;
+        self->entries = (uint32_t *)calloc(self->entry_capacity + 1, sizeof(uint32_t));
+        if (!self->slots || !self->entries) {
+            if (self->slots) free(self->slots);
+            if (self->entries) free(self->entries);
+            self->slots = NULL;
+            self->entries = NULL;
+            self->slot_capacity = 0;
+            self->entry_capacity = 0;
+            self->bytes.drop();
+            return -1;
+        }
+        return 0;
+    }
+
+    void clear(void) {
+        if (!self) return;
+        self->bytes.reset();
+        if (self->slots) memset(self->slots, 0, (size_t)self->slot_capacity * sizeof(CbInternSlot));
+        if (self->entries) memset(self->entries, 0, ((size_t)self->entry_capacity + 1) * sizeof(uint32_t));
+        self->slot_count = 0;
+        self->count = 0;
+    }
+
+    void drop(void) {
+        if (!self) return;
+        if (self->slots) free(self->slots);
+        if (self->entries) free(self->entries);
+        self->slots = NULL;
+        self->entries = NULL;
+        self->slot_capacity = 0;
+        self->entry_capacity = 0;
+        self->slot_count = 0;
+        self->count = 0;
+        self->bytes.drop();
+    }
+
+    int grow_slots(void) {
+        uint32_t newcap = self->slot_capacity ? self->slot_capacity * 2 : 64;
+        CbInternSlot *next = (CbInternSlot *)calloc(newcap, sizeof(CbInternSlot));
+        uint32_t i;
+        if (!next) return -1;
+        for (i = 0; i < self->slot_capacity; i++) {
+            if (self->slots[i].id != 0) {
+                uint32_t pos = self->slots[i].hash & (newcap - 1);
+                while (next[pos].id != 0) pos = (pos + 1) & (newcap - 1);
+                next[pos] = self->slots[i];
+            }
+        }
+        free(self->slots);
+        self->slots = next;
+        self->slot_capacity = newcap;
+        return 0;
+    }
+
+    int grow_entries(uint32_t wanted) {
+        uint32_t newcap = self->entry_capacity ? self->entry_capacity : 64;
+        uint32_t *next;
+        while (newcap < wanted) newcap *= 2;
+        if (newcap == self->entry_capacity) return 0;
+        next = (uint32_t *)realloc(self->entries, ((size_t)newcap + 1) * sizeof(uint32_t));
+        if (!next) return -1;
+        memset(next + self->entry_capacity + 1, 0,
+               ((size_t)newcap - self->entry_capacity) * sizeof(uint32_t));
+        self->entries = next;
+        self->entry_capacity = newcap;
+        return 0;
+    }
+
+    uint32_t getn(const char *s, size_t len) {
+        uint32_t hash, pos, id, off;
+        char *stored;
+        if (!self || !self->slots) return CB_INTERN_NONE;
+        if (!s || len == 0) return CB_INTERN_NONE;
+        hash = self->hash_bytes(s, len);
+        pos = hash & (self->slot_capacity - 1);
+        for (;;) {
+            CbInternSlot *slot = &self->slots[pos];
+            if (slot->id == 0) break;
+            if (slot->hash == hash) {
+                const char *existing = (const char *)self->bytes.data + self->entries[slot->id];
+                if (strlen(existing) == len && memcmp(existing, s, len) == 0) return slot->id;
+            }
+            pos = (pos + 1) & (self->slot_capacity - 1);
+        }
+        if (self->slot_count + 1 > self->slot_capacity - (self->slot_capacity >> 2)) {
+            if (self->grow_slots() != 0) return CB_INTERN_NONE;
+            pos = hash & (self->slot_capacity - 1);
+            while (self->slots[pos].id != 0) pos = (pos + 1) & (self->slot_capacity - 1);
+        }
+        id = self->count + 1;
+        if (self->grow_entries(id) != 0) return CB_INTERN_NONE;
+        off = (uint32_t)self->bytes.used;
+        stored = (char *)self->bytes.alloc(len + 1, 1);
+        if (!stored) return CB_INTERN_NONE;
+        memcpy(stored, s, len);
+        stored[len] = 0;
+        self->entries[id] = off;
+        self->slots[pos].hash = hash;
+        self->slots[pos].id = id;
+        self->slot_count++;
+        self->count = id;
+        return id;
+    }
+
+    uint32_t get(const char *s) {
+        if (!self || !s) return CB_INTERN_NONE;
+        return self->getn(s, strlen(s));
+    }
+
+    CPLUS_NULLABLE const char *str(uint32_t id) {
+        if (!self || id == 0 || id > self->count || !self->bytes.data) return "";
+        return (const char *)self->bytes.data + self->entries[id];
+    }
+
+    uint32_t length_of(uint32_t id) {
+        if (!self || id == 0 || id > self->count || !self->bytes.data) return 0;
+        return (uint32_t)strlen((const char *)self->bytes.data + self->entries[id]);
+    }
+
+    uint32_t size(void) {
+        return self ? self->count : 0;
+    }
+
+    /* Intern an ASCII-lowercased copy of `s` (tag, attribute and keyword
+     * names are matched case-insensitively). */
+    uint32_t get_lower(const char *s, size_t len) {
+        char stack[128];
+        char *tmp;
+        uint32_t id;
+        size_t i;
+        if (!self || !s || len == 0) return CB_INTERN_NONE;
+        if (len < sizeof(stack)) {
+            tmp = stack;
+        } else {
+            tmp = (char *)malloc(len + 1);
+            if (!tmp) return CB_INTERN_NONE;
+        }
+        for (i = 0; i < len; i++) {
+            int c = (unsigned char)s[i];
+            if (c >= 'A' && c <= 'Z') c += 32;
+            tmp[i] = (char)c;
+        }
+        tmp[len] = 0;
+        id = self->getn(tmp, len);
+        if (tmp != stack) free(tmp);
+        return id;
+    }
+};
 
 /* ------------------------------------------------------------------ */
 /* Growable byte buffer (output sink)                                  */
 /* ------------------------------------------------------------------ */
 
-/* Always NUL-terminated after cb_buf_append/puts/putc when the allocation
+/* Always NUL-terminated after append/puts/putc when the allocation
  * succeeds. `len` excludes the terminator. Used by html serialize, extract
  * output, raster image encoders and the CLI emitter. */
-typedef struct CbBuf {
+class CbBuf {
     char *data;
     size_t len;
     size_t cap;
-} CbBuf;
 
-void cb_buf_init(CbBuf *b);
-void cb_buf_drop(CbBuf *b);
-void cb_buf_clear(CbBuf *b);
-int cb_buf_reserve(CbBuf *b, size_t extra);
-int cb_buf_append(CbBuf *b, const char *s, size_t len);
-int cb_buf_puts(CbBuf *b, const char *s);
-int cb_buf_putc(CbBuf *b, char c);
-const char *cb_buf_cstr(const CbBuf *b);
-const char *cb_buf_data(const CbBuf *b);
-size_t cb_buf_len(const CbBuf *b);
-/* Appends `s` as a JSON string literal (with surrounding quotes). */
-int cb_buf_append_json_string(CbBuf *b, const char *s, size_t len);
+    void init(void) {
+        if (!self) return;
+        self->data = NULL;
+        self->len = 0;
+        self->cap = 0;
+    }
+
+    void drop(void) {
+        if (!self) return;
+        if (self->data) free(self->data);
+        self->data = NULL;
+        self->len = 0;
+        self->cap = 0;
+    }
+
+    void clear(void) {
+        if (!self) return;
+        self->len = 0;
+        if (self->data && self->cap > 0) self->data[0] = 0;
+    }
+
+    int reserve(size_t extra) {
+        size_t need, ncap;
+        char *grown;
+        if (!self) return -1;
+        if (extra > (size_t)-1 - self->len - 1) return -1;
+        need = self->len + extra + 1;
+        if (need <= self->cap) return 0;
+        ncap = self->cap ? self->cap : 64;
+        while (ncap < need) {
+            if (ncap > ((size_t)-1) / 2) {
+                ncap = need;
+                break;
+            }
+            ncap *= 2;
+        }
+        grown = (char *)realloc(self->data, ncap);
+        if (!grown) return -1;
+        self->data = grown;
+        self->cap = ncap;
+        return 0;
+    }
+
+    int append(const char *s, size_t len) {
+        if (!self) return -1;
+        if (len == 0) {
+            if (!self->data && self->reserve(0) != 0) return -1;
+            self->data[self->len] = 0;
+            return 0;
+        }
+        if (!s) return -1;
+        if (self->reserve(len) != 0) return -1;
+        memcpy(self->data + self->len, s, len);
+        self->len += len;
+        self->data[self->len] = 0;
+        return 0;
+    }
+
+    int puts(const char *s) {
+        if (!s) return 0;
+        return self->append(s, strlen(s));
+    }
+
+    int putc(char c) {
+        return self->append(&c, 1);
+    }
+
+    const char *cstr(void) {
+        if (!self) return "";
+        return self->data ? self->data : "";
+    }
+
+    const char *data_ptr(void) {
+        return self->cstr();
+    }
+
+    size_t length(void) {
+        return self ? self->len : 0;
+    }
+
+    /* Appends `s` as a JSON string literal (with surrounding quotes). */
+    int append_json_string(const char *s, size_t len) {
+        static const char *hex = "0123456789abcdef";
+        size_t i;
+        if (!self) return -1;
+        if (self->putc('"') != 0) return -1;
+        if (s) {
+            for (i = 0; i < len; i++) {
+                unsigned char c = (unsigned char)s[i];
+                if (c == '"') {
+                    if (self->append("\\\"", 2) != 0) return -1;
+                } else if (c == '\\') {
+                    if (self->append("\\\\", 2) != 0) return -1;
+                } else if (c == '\n') {
+                    if (self->append("\\n", 2) != 0) return -1;
+                } else if (c == '\r') {
+                    if (self->append("\\r", 2) != 0) return -1;
+                } else if (c == '\t') {
+                    if (self->append("\\t", 2) != 0) return -1;
+                } else if (c < 0x20) {
+                    char esc[7];
+                    esc[0] = '\\';
+                    esc[1] = 'u';
+                    esc[2] = '0';
+                    esc[3] = '0';
+                    esc[4] = hex[(c >> 4) & 15];
+                    esc[5] = hex[c & 15];
+                    esc[6] = 0;
+                    if (self->append(esc, 6) != 0) return -1;
+                } else {
+                    if (self->putc((char)c) != 0) return -1;
+                }
+            }
+        }
+        return self->putc('"');
+    }
+};
 
 #endif /* CB_BASE_HP */

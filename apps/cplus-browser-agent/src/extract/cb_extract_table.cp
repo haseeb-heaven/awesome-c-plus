@@ -56,9 +56,9 @@ static int cells_push(CbxCellList *l, CbxCell c) {
 }
 
 static int table_has_th(const CbDom *dom, uint32_t table) {
-    uint32_t at = cb_dom_first_child(dom, table);
+    uint32_t at = dom->first_child(table);
     while (at != CB_NODE_NONE) {
-        const CbNode *n = cb_dom_node_const(dom, at);
+        const CbNode *n = dom->node_const(at);
         if (!n) break;
         if (n->type == CB_NT_ELEMENT) {
             const char *nm = cbx_tag_name(dom, at);
@@ -68,19 +68,19 @@ static int table_has_th(const CbDom *dom, uint32_t table) {
                 continue;
             }
         }
-        at = cb_dom_next_sibling(dom, at);
+        at = dom->next_sibling(at);
     }
     return 0;
 }
 
 static int table_two_columns(const CbDom *dom, uint32_t table) {
-    uint32_t at = cb_dom_first_child(dom, table);
+    uint32_t at = dom->first_child(table);
     /* pre-order walk within table, skipping nested tables */
     int cells = 0;
     int depth = 0;
     uint32_t cur = at;
     while (cur != CB_NODE_NONE && depth < 64) {
-        const CbNode *n = cb_dom_node_const(dom, cur);
+        const CbNode *n = dom->node_const(cur);
         if (!n) break;
         if (n->type == CB_NT_ELEMENT) {
             const char *nm = cbx_tag_name(dom, cur);
@@ -99,7 +99,7 @@ static int table_two_columns(const CbDom *dom, uint32_t table) {
             continue;
         }
         while (cur != table) {
-            const CbNode *c = cb_dom_node_const(dom, cur);
+            const CbNode *c = dom->node_const(cur);
             if (c && c->next != CB_NODE_NONE) {
                 cur = c->next;
                 break;
@@ -120,17 +120,17 @@ static int table_is_data(const CbDom *dom, uint32_t table) {
     if (!table_two_columns(dom, table)) return 0;
     /* Count rows and cells along with nested tables/headings. */
     {
-        uint32_t cur = cb_dom_first_child(dom, table);
+        uint32_t cur = dom->first_child(table);
         int rows = 0, nested = 0, titled = 0;
         int depth = 0;
         while (cur != CB_NODE_NONE) {
-            const CbNode *n = cb_dom_node_const(dom, cur);
+            const CbNode *n = dom->node_const(cur);
             if (!n) break;
             if (n->type == CB_NT_ELEMENT && (n->ns == 0 || 1)) {
                 const char *nm = cbx_tag_name(dom, cur);
                 if (strcmp(nm, "table") == 0 && cur != table) {
                     nested = 1;
-                    cur = cb_dom_next_sibling(dom, cur);
+                    cur = dom->next_sibling(cur);
                     continue;
                 }
                 if (strcmp(nm, "tr") == 0) rows++;
@@ -141,7 +141,7 @@ static int table_is_data(const CbDom *dom, uint32_t table) {
                 }
             }
             (void)depth;
-            cur = cb_dom_next_sibling(dom, cur);
+            cur = dom->next_sibling(cur);
         }
         if (nested || titled) return 0;
         return rows >= 2;
@@ -154,12 +154,12 @@ static int collect_cells(const CbDom *dom, const CbStyleTable *styles, uint32_t 
     uint32_t rows = 0;
     int nested = 0;
     /* pre-order walk inside the table, skipping nested tables */
-    uint32_t cur = cb_dom_first_child(dom, table);
+    uint32_t cur = dom->first_child(table);
     int depth = 0;
     uint32_t limit = dom->node_count + 16;
     uint32_t visited = 0;
     while (cur != CB_NODE_NONE && visited < limit) {
-        const CbNode *n = cb_dom_node_const(dom, cur);
+        const CbNode *n = dom->node_const(cur);
         if (!n) break;
         visited++;
         if (n->type == CB_NT_ELEMENT) {
@@ -182,13 +182,13 @@ static int collect_cells(const CbDom *dom, const CbStyleTable *styles, uint32_t 
                 c.rows = rspan;
                 c.head = strcmp(nm, "th") == 0;
                 c.align = 0;
-                cb_buf_init(&text);
+                text.init();
                 cbx_visible_text(dom, styles, cur, 0, 1, &text);
                 if (tvals_push(values, text.data ? text.data : "") != 0) {
-                    cb_buf_drop(&text);
+                    text.drop();
                     return -1;
                 }
-                cb_buf_drop(&text);
+                text.drop();
                 if (cells_push(cells, c) != 0) return -1;
             }
         }
@@ -198,7 +198,7 @@ static int collect_cells(const CbDom *dom, const CbStyleTable *styles, uint32_t 
             continue;
         }
         while (cur != table) {
-            const CbNode *c = cb_dom_node_const(dom, cur);
+            const CbNode *c = dom->node_const(cur);
             if (c && c->next != CB_NODE_NONE) {
                 cur = c->next;
                 break;
@@ -216,14 +216,14 @@ static int collect_cells(const CbDom *dom, const CbStyleTable *styles, uint32_t 
 
 static void csv_value(CbBuf *out, const char *v) {
     if (strchr(v, ',') || strchr(v, '\n') || strchr(v, '\r') || strchr(v, '"')) {
-        cb_buf_putc(out, '"');
+        out->putc('"');
         for (; *v; v++) {
-            if (*v == '"') cb_buf_putc(out, '"');
-            cb_buf_putc(out, *v);
+            if (*v == '"') out->putc('"');
+            out->putc(*v);
         }
-        cb_buf_putc(out, '"');
+        out->putc('"');
     } else {
-        cb_buf_puts(out, v);
+        out->puts(v);
     }
 }
 
@@ -231,18 +231,18 @@ static void write_matrix(CbBuf *out, const CbxGrid *g, const CbxTableValues *val
     size_t i, j;
     size_t total_entries = g->width * g->row_count;
     int fill = total_entries <= values->count * 8 + 20000;
-    if (json) cb_buf_putc(out, '[');
+    if (json) out->putc('[');
     for (i = 0; i < g->row_count; i++) {
         size_t width;
         if (json) {
-            if (i > 0) cb_buf_putc(out, ',');
-            cb_buf_putc(out, '[');
+            if (i > 0) out->putc(',');
+            out->putc('[');
         }
         width = fill ? g->width : (g->row_end[i] - g->row_start[i]);
         for (j = 0; j < width; j++) {
             uint32_t e;
             const char *v = "";
-            if (j > 0) cb_buf_putc(out, ',');
+            if (j > 0) out->putc(',');
             e = cbx_grid_entry(g, (uint32_t)i, j);
             if (e != CBX_NO_CELL && !(e & CBX_BY_COL)) {
                 uint32_t idx = e & CBX_CELL_BITS;
@@ -255,21 +255,21 @@ static void write_matrix(CbBuf *out, const CbxGrid *g, const CbxTableValues *val
             }
         }
         if (json) {
-            cb_buf_putc(out, ']');
+            out->putc(']');
         } else {
-            cb_buf_append(out, "\r\n", 2);
+            out->append("\r\n", 2);
         }
     }
-    if (json) cb_buf_putc(out, ']');
+    if (json) out->putc(']');
 }
 
 static int tables_walk(const CbDom *dom, const CbStyleTable *styles, uint32_t node, int json, CbBuf *out,
                        size_t *count, int depth) {
     uint32_t child;
     if (depth > 400) return -1;
-    child = cb_dom_first_child(dom, node);
+    child = dom->first_child(node);
     while (child != CB_NODE_NONE) {
-        const CbNode *n = cb_dom_node_const(dom, child);
+        const CbNode *n = dom->node_const(child);
         if (!n) break;
         if (n->type == CB_NT_ELEMENT) {
             CbxTag tag = cbx_tag_of(dom, child);
@@ -296,7 +296,7 @@ static int tables_walk(const CbDom *dom, const CbStyleTable *styles, uint32_t no
                                     free(cells.items);
                                     return -1;
                                 }
-                                if (*count > 0) cb_buf_append(out, json ? "," : "\r\n", json ? 1 : 2);
+                                if (*count > 0) out->append(json ? "," : "\r\n", json ? 1 : 2);
                                 (*count)++;
                                 write_matrix(out, &grid, &values, json);
                                 cbx_grid_drop(&grid);
@@ -310,7 +310,7 @@ static int tables_walk(const CbDom *dom, const CbStyleTable *styles, uint32_t no
                 }
             }
         }
-        child = cb_dom_next_sibling(dom, child);
+        child = dom->next_sibling(child);
     }
     return 0;
 }
@@ -325,16 +325,16 @@ int cb_extract_tables(const CbDom *dom, const CbStyleTable *styles, const CbExtr
     if (!dom || !out) return -1;
     cb_extract_opts_init(&local);
     if (opts) local = *opts;
-    cb_buf_clear(out);
+    out->clear();
     json = !(format && strcmp(format, "csv") == 0);
     root = local.root;
     if (root == CB_NODE_NONE) root = dom->root;
     if (root == CB_NODE_NONE || root >= dom->node_count) {
-        cb_buf_append(out, json ? "[]" : "", json ? 2 : 0);
+        out->append(json ? "[]" : "", json ? 2 : 0);
         return 0;
     }
-    if (json) cb_buf_putc(out, '[');
+    if (json) out->putc('[');
     rc = tables_walk(dom, styles, root, json, out, &count, 0);
-    if (json) cb_buf_putc(out, ']');
+    if (json) out->putc(']');
     return rc;
 }

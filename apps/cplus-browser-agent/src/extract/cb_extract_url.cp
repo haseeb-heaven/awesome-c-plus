@@ -12,27 +12,37 @@ static unsigned char url_lower(unsigned char c) {
 }
 
 void cbx_base_init(CbxBase *b) {
+    CbBuf *scheme = &b->scheme;
+    CbBuf *host = &b->host;
+    CbBuf *dir = &b->dir;
+    CbBuf *path = &b->path;
+    CbBuf *query = &b->query;
     memset(b, 0, sizeof(*b));
-    cb_buf_init(&b->scheme);
-    cb_buf_init(&b->host);
-    cb_buf_init(&b->dir);
-    cb_buf_init(&b->path);
-    cb_buf_init(&b->query);
+    scheme->init();
+    host->init();
+    dir->init();
+    path->init();
+    query->init();
     b->ok = 0;
 }
 
 void cbx_base_drop(CbxBase *b) {
-    cb_buf_drop(&b->scheme);
-    cb_buf_drop(&b->host);
-    cb_buf_drop(&b->dir);
-    cb_buf_drop(&b->path);
-    cb_buf_drop(&b->query);
+    CbBuf *scheme = &b->scheme;
+    CbBuf *host = &b->host;
+    CbBuf *dir = &b->dir;
+    CbBuf *path = &b->path;
+    CbBuf *query = &b->query;
+    scheme->drop();
+    host->drop();
+    dir->drop();
+    path->drop();
+    query->drop();
     memset(b, 0, sizeof(*b));
 }
 
 static void base_set(CbxBase *b, const char *s, size_t len, CbBuf *slot) {
-    cb_buf_clear(slot);
-    cb_buf_append(slot, s, len);
+    slot->clear();
+    slot->append(s, len);
 }
 
 static int special_scheme(const char *s, size_t len) {
@@ -83,14 +93,14 @@ static void url_encode(CbBuf *out, const char *s, size_t len, int how) {
     for (i = 0; i < len; i++) {
         unsigned char c = (unsigned char)s[i];
         if (!unsafe_byte(c, how)) continue;
-        cb_buf_append(out, s + from, i - from);
+        out->append(s + from, i - from);
         from = i + 1;
         if (c == '\t' || c == '\n' || c == '\r') continue;
-        cb_buf_putc(out, '%');
-        cb_buf_putc(out, HEX[c >> 4]);
-        cb_buf_putc(out, HEX[c & 15]);
+        out->putc('%');
+        out->putc(HEX[c >> 4]);
+        out->putc(HEX[c & 15]);
     }
-    cb_buf_append(out, s + from, len - from);
+    out->append(s + from, len - from);
 }
 
 static size_t dots_count(const char *seg, size_t len) {
@@ -128,7 +138,7 @@ static void push_path(CbBuf *out, size_t root, const char *s, size_t len, int ba
             }
         } else if (d == 0) {
             url_encode(out, s + i, j - i, ENC_PATH);
-            if (!last) cb_buf_putc(out, '/');
+            if (!last) out->putc('/');
         }
         if (last) return;
         i = j + 1;
@@ -139,18 +149,18 @@ static void push_query(CbBuf *out, const char *s, size_t len) {
     size_t f = find_any(s, 0, len, "#");
     url_encode(out, s, f, ENC_QUERY);
     if (f < len) {
-        cb_buf_putc(out, '#');
+        out->putc('#');
         url_encode(out, s + f + 1, len - f - 1, ENC_FRAG);
     }
 }
 
 static void push_doc(CbBuf *out, const CbxBase *b) {
     if (!b->ok) return;
-    cb_buf_append(out, b->scheme.data, b->scheme.len);
-    cb_buf_append(out, "://", 3);
-    cb_buf_append(out, b->host.data, b->host.len);
-    cb_buf_append(out, b->path.data, b->path.len);
-    cb_buf_append(out, b->query.data, b->query.len);
+    out->append(b->scheme.data, b->scheme.len);
+    out->append("://", 3);
+    out->append(b->host.data, b->host.len);
+    out->append(b->path.data, b->path.len);
+    out->append(b->query.data, b->query.len);
 }
 
 static void push_rest(CbBuf *out, const char *s, size_t len, const char *scheme, size_t scheme_len_v) {
@@ -171,11 +181,11 @@ static void push_rest(CbBuf *out, const char *s, size_t len, const char *scheme,
     for (k = 0; k < cut; k++) {
         unsigned char c = (unsigned char)s[k];
         if (c > ' ' && c != '<' && c != '>' && c != '"') {
-            cb_buf_putc(out, (char)(k >= at ? url_lower(c) : c));
+            out->putc((char)(k >= at ? url_lower(c) : c));
         }
     }
     root = out->len;
-    cb_buf_putc(out, '/');
+    out->putc('/');
     q = find_any(s, h, len, "?#");
     if (q > h) push_path(out, root, s + h + 1, q - h - 1, 1);
     push_query(out, s + q, len - q);
@@ -191,12 +201,12 @@ static int resolve_impl(CbBuf *out, const CbxBase *b, const char *s, size_t len)
             if (s[j] == '\n' || s[j] == '\r' || s[j] == '\t') {
                 CbBuf clean;
                 int kind;
-                cb_buf_init(&clean);
+                clean.init();
                 for (size_t k = i; k < n; k++) {
-                    if (s[k] != '\n' && s[k] != '\r' && s[k] != '\t') cb_buf_putc(&clean, s[k]);
+                    if (s[k] != '\n' && s[k] != '\r' && s[k] != '\t') clean.putc(s[k]);
                 }
                 kind = resolve_impl(out, b, clean.data ? clean.data : "", clean.len);
-                cb_buf_drop(&clean);
+                clean.drop();
                 return kind;
             }
             if (s[j] == ':' || s[j] == '/' || s[j] == '?' || s[j] == '#') break;
@@ -211,7 +221,7 @@ static int resolve_impl(CbBuf *out, const CbxBase *b, const char *s, size_t len)
         sch[slen] = 0;
         if ((slen == 4 && strcmp(sch, "data") == 0) || (slen == 4 && strcmp(sch, "blob") == 0) ||
             (slen == 8 && strcmp(sch, "vbscript") == 0) || (slen == 10 && strcmp(sch, "javascript") == 0)) {
-            cb_buf_append(out, s + i, n - i);
+            out->append(s + i, n - i);
             return CBX_HREF_INERT;
         }
         if (slen > 0 && special_scheme(sch, slen)) {
@@ -223,13 +233,13 @@ static int resolve_impl(CbBuf *out, const CbxBase *b, const char *s, size_t len)
             if (slashes == 0 && b->ok && b->scheme.len == slen && strncmp(b->scheme.data, sch, slen) == 0) {
                 return resolve_rel(out, b, s + at, n - at);
             }
-            cb_buf_append(out, sch, slen);
-            cb_buf_append(out, "://", 3);
+            out->append(sch, slen);
+            out->append("://", 3);
             if (slen == 4 && strcmp(sch, "file") == 0 && slashes >= 3) at -= 1;
             push_rest(out, s + at, n - at, sch, slen);
             return CBX_HREF_WEB;
         }
-        for (k = 0; k < sl; k++) cb_buf_putc(out, (char)url_lower((unsigned char)s[i + k]));
+        for (k = 0; k < sl; k++) out->putc((char)url_lower((unsigned char)s[i + k]));
         url_encode(out, s + i + sl, n - i - sl, ENC_FRAG);
         return CBX_HREF_OTHER;
     }
@@ -259,26 +269,26 @@ static int resolve_rel(CbBuf *out, const CbxBase *b, const char *s, size_t len) 
         push_query(out, s, len);
         return CBX_HREF_FRAGMENT;
     }
-    cb_buf_append(out, b->scheme.data, b->scheme.len);
+    out->append(b->scheme.data, b->scheme.len);
     if (slash && len > 1 && (s[1] == '/' || s[1] == '\\')) {
-        cb_buf_append(out, "://", 3);
+        out->append("://", 3);
         push_rest(out, s + 2, len - 2, b->scheme.data, b->scheme.len);
         return CBX_HREF_WEB;
     }
-    cb_buf_append(out, "://", 3);
-    cb_buf_append(out, b->host.data, b->host.len);
+    out->append("://", 3);
+    out->append(b->host.data, b->host.len);
     root = out->len;
     if (s[0] == '?') {
-        cb_buf_append(out, b->path.data, b->path.len);
+        out->append(b->path.data, b->path.len);
         push_query(out, s, len);
         return CBX_HREF_WEB;
     }
     q = find_any(s, 0, len, "?#");
     if (slash) {
-        cb_buf_putc(out, '/');
+        out->putc('/');
         push_path(out, root, s + 1, q - 1, 1);
     } else {
-        cb_buf_append(out, b->dir.data, b->dir.len);
+        out->append(b->dir.data, b->dir.len);
         push_path(out, root, s, q, 1);
     }
     push_query(out, s + q, len - q);
@@ -307,19 +317,19 @@ int cbx_parse_base(const char *url, CbxBase *b) {
     const char *u;
     size_t ulen;
     cbx_base_init(b);
-    cb_buf_init(&out);
+    out.init();
     cbx_base_init(&none);
     kind = cbx_resolve_url(&none, url ? url : "", &out);
     cbx_base_drop(&none);
     if (kind != CBX_HREF_WEB) {
-        cb_buf_drop(&out);
+        out.drop();
         return 0;
     }
     u = out.data ? out.data : "";
     ulen = out.len;
     sl = scheme_len(u, ulen);
     if (sl == 0 || sl + 3 > ulen) {
-        cb_buf_drop(&out);
+        out.drop();
         return 0;
     }
     host = sl + 3;
@@ -338,20 +348,20 @@ int cbx_parse_base(const char *url, CbxBase *b) {
     while (cut > 0 && b->path.data[cut - 1] != '/') cut--;
     base_set(b, b->path.data ? b->path.data : "", cut, &b->dir);
     b->ok = 1;
-    cb_buf_drop(&out);
+    out.drop();
     return 1;
 }
 
 void cbx_url_value(const CbxBase *base, const char *href, CbBuf *out) {
     CbBuf tmp;
     int kind;
-    cb_buf_clear(out);
-    cb_buf_init(&tmp);
+    out->clear();
+    tmp.init();
     kind = cbx_resolve_url(base, href, &tmp);
     if (kind != CBX_HREF_INERT && kind != CBX_HREF_EMPTY && tmp.data) {
-        cb_buf_append(out, tmp.data, tmp.len);
+        out->append(tmp.data, tmp.len);
     }
-    cb_buf_drop(&tmp);
+    tmp.drop();
 }
 
 int cbx_base_of(const CbDom *dom, const char *given, CbxBase *b) {
@@ -360,12 +370,12 @@ int cbx_base_of(const CbDom *dom, const char *given, CbxBase *b) {
         uint32_t head, base, html;
         if (cbx_parse_base(dom->source_url, b)) {
             html = dom->root;
-            head = cb_dom_find_first_tag(dom, html, "head");
+            head = dom->find_first_tag(html, "head");
             if (head != CB_NODE_NONE) {
-                base = cb_dom_find_first_tag(dom, head, "base");
-                if (base != CB_NODE_NONE && cb_dom_has_attr(dom, base, "href")) {
+                base = dom->find_first_tag(head, "base");
+                if (base != CB_NODE_NONE && dom->has_attr(base, "href")) {
                     CbBuf resolved;
-                    cb_buf_init(&resolved);
+                    resolved.init();
                     const char *href = cbx_attr(dom, base, "href");
                     if (cbx_resolve_url(b, href, &resolved) == CBX_HREF_WEB && resolved.data) {
                         CbxBase nb;
@@ -375,7 +385,7 @@ int cbx_base_of(const CbDom *dom, const char *given, CbxBase *b) {
                             cbx_base_drop(&old);
                         }
                     }
-                    cb_buf_drop(&resolved);
+                    resolved.drop();
                 }
             }
             return 1;
@@ -387,7 +397,7 @@ int cbx_base_of(const CbDom *dom, const char *given, CbxBase *b) {
 int cb_extract_resolve_url(const char *base_url, const char *href, CbBuf *out) {
     CbxBase b;
     if (!out) return -1;
-    cb_buf_clear(out);
+    out->clear();
     cbx_base_init(&b);
     cbx_parse_base(base_url ? base_url : "", &b);
     cbx_resolve_url(&b, href ? href : "", out);

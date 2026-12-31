@@ -473,7 +473,7 @@ int cb_css__parse_value(CbIntern *intern, const char *text, size_t len, float em
     cb_css__trim_range(text, len, &a, &l);
     if (l == 0) return 0;
     s = text + a;
-    out->raw = cb_intern_getn(intern, s, l);
+    out->raw = intern->getn(s, l);
     {
         int single_ident = 1;
         uint32_t i;
@@ -518,7 +518,7 @@ int cb_css__parse_value(CbIntern *intern, const char *text, size_t len, float em
         }
     }
     if ((out->flags & CB_VAL__HAS_KEYWORD) && out->keyword != 0) {
-        const char *kw = cb_intern_str(intern, out->keyword);
+        const char *kw = intern->str(out->keyword);
         if (kw) {
             if (strcmp(kw, "thin") == 0) {
                 out->px = 1.0f;
@@ -582,8 +582,9 @@ int cb_css__node_set(CbStyleTable *table, uint32_t node, uint32_t prop, const Cb
 }
 
 uint32_t cb_css__prop_id(CbStyleTable *table, const char *name) {
+    CbIntern *in = table->intern;
     if (!table || !table->intern || !name) return 0;
-    return cb_intern_get(table->intern, name);
+    return in->get(name);
 }
 
 /* ------------------------------------------------------------------ */
@@ -616,7 +617,10 @@ int cb_style_keyword_is(const CbStyleTable *table, uint32_t node, uint32_t prop,
     v = cb_css__node_value(table, node, prop);
     if (!v) return 0;
     if (!(v->flags & CB_VAL__HAS_KEYWORD) || v->keyword == 0) return 0;
-    kw = cb_intern_str(table->intern, v->keyword);
+    {
+        CbIntern *in = table->intern;
+        kw = in->str(v->keyword);
+    }
     if (!kw) return 0;
     return cb_css__ieq(kw, strlen(kw), keyword);
 }
@@ -650,14 +654,15 @@ int cb_style_number(const CbStyleTable *table, uint32_t node, uint32_t prop, flo
 }
 
 int cb_style_color(const CbStyleTable *table, uint32_t node, uint32_t prop, CbColor *out) {
+    CbIntern *in = table->intern;
     const CbCssValue *v;
     table = cb_css__resolve_table(table);
     if (!table) return 0;
     v = cb_css__node_value(table, node, prop);
     if (!v && prop != 0) {
-        const char *name = cb_intern_str(table->intern, prop);
+        const char *name = in->str(prop);
         if (name && strcmp(name, "background") == 0) {
-            uint32_t bg = cb_intern_get(table->intern, "background-color");
+            uint32_t bg = in->get("background-color");
             v = cb_css__node_value(table, node, bg);
         }
     }
@@ -670,32 +675,35 @@ int cb_style_color(const CbStyleTable *table, uint32_t node, uint32_t prop, CbCo
 }
 
 const char *cb_style_raw(const CbStyleTable *table, uint32_t node, uint32_t prop) {
+    CbIntern *in = table->intern;
     const CbCssValue *v;
     table = cb_css__resolve_table(table);
     if (!table) return "";
     v = cb_css__node_value(table, node, prop);
     if (!v || v->raw == 0) return "";
     {
-        const char *s = cb_intern_str(table->intern, v->raw);
+        const char *s = in->str(v->raw);
         return s ? s : "";
     }
 }
 
 int cb_style_display_none(const CbStyleTable *table, uint32_t node) {
+    CbIntern *in = table->intern;
     table = cb_css__resolve_table(table);
     if (!table || !table->intern) return 0;
     {
-        uint32_t p = cb_intern_get(table->intern, "display");
+        uint32_t p = in->get("display");
         return cb_style_keyword_is(table, node, p, "none");
     }
 }
 
 int cb_style_visible(const CbStyleTable *table, uint32_t node) {
+    CbIntern *in = table->intern;
     table = cb_css__resolve_table(table);
     if (!table || !table->intern) return 0;
     if (cb_style_display_none(table, node)) return 0;
     {
-        uint32_t p = cb_intern_get(table->intern, "visibility");
+        uint32_t p = in->get("visibility");
         if (cb_style_keyword_is(table, node, p, "hidden")) return 0;
         if (cb_style_keyword_is(table, node, p, "collapse")) return 0;
     }

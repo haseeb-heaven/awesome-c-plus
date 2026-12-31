@@ -33,7 +33,7 @@ static void md_ready(CbxMd *m) {
             if (m->out->data) m->out->data[newlen] = 0;
             while (trailing < m->out->len && m->out->data[m->out->len - 1 - trailing] == '\n') trailing++;
             while (trailing < want) {
-                cb_buf_putc(m->out, '\n');
+                m->out->putc('\n');
                 trailing++;
             }
         }
@@ -51,7 +51,7 @@ static void md_flush_space(CbxMd *m) {
     if (m->space) {
         if (m->out->len > 0) {
             char last = m->out->data[m->out->len - 1];
-            if (last != ' ' && last != '\n') cb_buf_putc(m->out, ' ');
+            if (last != ' ' && last != '\n') m->out->putc(' ');
         }
         m->space = 0;
     }
@@ -60,7 +60,7 @@ static void md_flush_space(CbxMd *m) {
 static void md_mark(CbxMd *m, const char *s) {
     md_ready(m);
     md_flush_space(m);
-    cb_buf_puts(m->out, s);
+    m->out->puts(s);
     m->space = 0;
 }
 
@@ -80,8 +80,8 @@ static void md_emit_text(CbxMd *m, const char *s, size_t len) {
             md_flush_space(m);
             while (i < len && !cbx_is_ws((unsigned char)s[i])) i++;
             for (j = a; j < i; j++) {
-                if (s[j] == '<') cb_buf_putc(m->out, '\\');
-                cb_buf_putc(m->out, s[j]);
+                if (s[j] == '<') m->out->putc('\\');
+                m->out->putc(s[j]);
             }
             m->space = 0;
         }
@@ -91,8 +91,8 @@ static void md_emit_text(CbxMd *m, const char *s, size_t len) {
 static void md_escape_into(CbBuf *out, const char *s, size_t len) {
     size_t i;
     for (i = 0; i < len; i++) {
-        if (s[i] == '<') cb_buf_putc(out, '\\');
-        cb_buf_putc(out, s[i]);
+        if (s[i] == '<') out->putc('\\');
+        out->putc(s[i]);
     }
 }
 
@@ -134,31 +134,31 @@ static void md_wrapped(CbxMd *m, const char *open, CbBuf *inner, const char *clo
     if (len == 0) return;
     md_ready(m);
     md_flush_space(m);
-    cb_buf_puts(m->out, open);
-    cb_buf_append(m->out, inner->data + start, len);
-    cb_buf_puts(m->out, close);
+    m->out->puts(open);
+    m->out->append(inner->data + start, len);
+    m->out->puts(close);
     m->space = 0;
 }
 
 static void collect_raw_text(const CbDom *dom, uint32_t node, CbBuf *out, int depth) {
     uint32_t child;
     if (depth > 200) return;
-    child = cb_dom_first_child(dom, node);
+    child = dom->first_child(node);
     while (child != CB_NODE_NONE) {
-        const CbNode *n = cb_dom_node_const(dom, child);
+        const CbNode *n = dom->node_const(child);
         if (!n) break;
         if (n->type == CB_NT_TEXT || n->type == CB_NT_CDATA) {
-            const char *t = cb_dom_text(dom, child);
-            if (t) cb_buf_puts(out, t);
+            const char *t = dom->text(child);
+            if (t) out->puts(t);
         } else if (n->type == CB_NT_ELEMENT) {
             const char *nm = cbx_tag_name(dom, child);
             if (strcmp(nm, "br") == 0) {
-                cb_buf_putc(out, '\n');
+                out->putc('\n');
             } else if (strcmp(nm, "script") != 0 && strcmp(nm, "style") != 0) {
                 collect_raw_text(dom, child, out, depth + 1);
             }
         }
-        child = cb_dom_next_sibling(dom, child);
+        child = dom->next_sibling(child);
     }
 }
 
@@ -168,18 +168,18 @@ static void md_pre(CbxMd *m, uint32_t node, int depth) {
     size_t start = 0, len = 0, i;
     const char *cls;
     lang[0] = 0;
-    cb_buf_init(&raw);
+    raw.init();
     collect_raw_text(m->dom, node, &raw, 0);
     cls = cbx_attr(m->dom, node, "class");
     if (!cls[0]) {
-        uint32_t first = cb_dom_first_child(m->dom, node);
+        uint32_t first = m->dom->first_child(node);
         while (first != CB_NODE_NONE) {
-            const CbNode *fn = cb_dom_node_const(m->dom, first);
+            const CbNode *fn = m->dom->node_const(first);
             if (fn && fn->type == CB_NT_ELEMENT) {
                 cls = cbx_attr(m->dom, first, "class");
                 break;
             }
-            first = cb_dom_next_sibling(m->dom, first);
+            first = m->dom->next_sibling(first);
         }
     }
     if (cls && cls[0]) {
@@ -200,36 +200,37 @@ static void md_pre(CbxMd *m, uint32_t node, int depth) {
     }
     md_break(m, 2);
     md_ready(m);
-    cb_buf_puts(m->out, "```");
-    cb_buf_puts(m->out, lang);
-    cb_buf_putc(m->out, '\n');
+    m->out->puts("```");
+    m->out->puts(lang);
+    m->out->putc('\n');
     md_trim_buf(&raw, &start, &len);
     if (len > 0) {
-        cb_buf_append(m->out, raw.data + start, len);
-        if (m->out->data[m->out->len - 1] != '\n') cb_buf_putc(m->out, '\n');
+        m->out->append(raw.data + start, len);
+        if (m->out->data[m->out->len - 1] != '\n') m->out->putc('\n');
     }
-    cb_buf_puts(m->out, "```");
+    m->out->puts("```");
     m->space = 0;
     m->pending = 0;
     md_break(m, 2);
     (void)i;
-    cb_buf_drop(&raw);
+    raw.drop();
     (void)depth;
 }
 
 static void md_inline_code(CbxMd *m, uint32_t node) {
-    CbBuf raw, collapsed;
+    CbBuf raw;
+    CbBuf collapsed;
     size_t start = 0, len = 0;
     int backticks = 0;
     size_t i;
-    cb_buf_init(&raw);
-    cb_buf_init(&collapsed);
+    raw.init();
+    collapsed.init();
     collect_raw_text(m->dom, node, &raw, 0);
     cbx_collapse(raw.data ? raw.data : "", raw.len, &collapsed);
     md_trim_buf(&collapsed, &start, &len);
     if (len == 0) {
-        cb_buf_drop(&raw);
-        cb_buf_drop(&collapsed);
+        raw.drop();
+        collapsed.drop();
         return;
     }
     for (i = 0; i < len; i++) {
@@ -237,23 +238,24 @@ static void md_inline_code(CbxMd *m, uint32_t node) {
     }
     md_ready(m);
     md_flush_space(m);
-    cb_buf_putc(m->out, '`');
-    if (backticks) cb_buf_putc(m->out, '`');
-    cb_buf_append(m->out, collapsed.data + start, len);
-    if (backticks) cb_buf_putc(m->out, '`');
-    cb_buf_putc(m->out, '`');
+    m->out->putc('`');
+    if (backticks) m->out->putc('`');
+    m->out->append(collapsed.data + start, len);
+    if (backticks) m->out->putc('`');
+    m->out->putc('`');
     m->space = 0;
-    cb_buf_drop(&raw);
-    cb_buf_drop(&collapsed);
+    raw.drop();
+    collapsed.drop();
 }
 
 static void md_link(CbxMd *m, uint32_t node, int depth) {
     const char *href = cbx_attr(m->dom, node, "href");
-    CbBuf url, inner;
+    CbBuf url;
+    CbBuf inner;
     size_t start = 0, len = 0;
     int kind;
-    cb_buf_init(&url);
-    cb_buf_init(&inner);
+    url.init();
+    inner.init();
     if (m->links && href && href[0]) {
         kind = cbx_resolve_url(m->base, href, &url);
         if (kind == CBX_HREF_WEB || kind == CBX_HREF_OTHER || kind == CBX_HREF_FRAGMENT) {
@@ -262,14 +264,14 @@ static void md_link(CbxMd *m, uint32_t node, int depth) {
             if (len > 0 && url.data) {
                 md_ready(m);
                 md_flush_space(m);
-                cb_buf_putc(m->out, '[');
-                cb_buf_append(m->out, inner.data + start, len);
-                cb_buf_puts(m->out, "](");
-                cb_buf_puts(m->out, url.data);
-                cb_buf_putc(m->out, ')');
+                m->out->putc('[');
+                m->out->append(inner.data + start, len);
+                m->out->puts("](");
+                m->out->puts(url.data);
+                m->out->putc(')');
                 m->space = 0;
-                cb_buf_drop(&url);
-                cb_buf_drop(&inner);
+                url.drop();
+                inner.drop();
                 return;
             }
         }
@@ -279,41 +281,42 @@ static void md_link(CbxMd *m, uint32_t node, int depth) {
     if (len > 0) {
         md_ready(m);
         md_flush_space(m);
-        cb_buf_append(m->out, inner.data + start, len);
+        m->out->append(inner.data + start, len);
         m->space = 0;
     }
-    cb_buf_drop(&url);
-    cb_buf_drop(&inner);
+    url.drop();
+    inner.drop();
 }
 
 static void md_image(CbxMd *m, uint32_t node) {
     const char *src;
-    CbBuf url, alt;
+    CbBuf url;
+    CbBuf alt;
     int kind;
     size_t start = 0, len = 0;
     if (!m->images) return;
     src = cbx_attr(m->dom, node, "src");
     if (!src[0]) return;
-    cb_buf_init(&url);
-    cb_buf_init(&alt);
+    url.init();
+    alt.init();
     kind = cbx_resolve_url(m->base, src, &url);
     if (kind == CBX_HREF_INERT || kind == CBX_HREF_EMPTY || !url.data) {
-        cb_buf_drop(&url);
-        cb_buf_drop(&alt);
+        url.drop();
+        alt.drop();
         return;
     }
     cbx_collapse(cbx_attr(m->dom, node, "alt"), strlen(cbx_attr(m->dom, node, "alt")), &alt);
     md_trim_buf(&alt, &start, &len);
     md_ready(m);
     md_flush_space(m);
-    cb_buf_puts(m->out, "![");
-    if (len > 0) cb_buf_append(m->out, alt.data + start, len);
-    cb_buf_puts(m->out, "](");
-    cb_buf_puts(m->out, url.data);
-    cb_buf_putc(m->out, ')');
+    m->out->puts("![");
+    if (len > 0) m->out->append(alt.data + start, len);
+    m->out->puts("](");
+    m->out->puts(url.data);
+    m->out->putc(')');
     m->space = 0;
-    cb_buf_drop(&url);
-    cb_buf_drop(&alt);
+    url.drop();
+    alt.drop();
 }
 
 /* ------------------------------------------------------------------ */
@@ -329,14 +332,14 @@ typedef struct CbxMdList {
 static void md_list(CbxMd *m, uint32_t node, int ordered, int depth);
 
 static void md_li_children(CbxMd *m, uint32_t li, int depth) {
-    uint32_t child = cb_dom_first_child(m->dom, li);
+    uint32_t child = m->dom->first_child(li);
     int saved_item = m->in_item;
     m->in_item = 1;
     while (child != CB_NODE_NONE && depth < 400) {
-        const CbNode *n = cb_dom_node_const(m->dom, child);
+        const CbNode *n = m->dom->node_const(child);
         if (!n) break;
         if (n->type == CB_NT_TEXT || n->type == CB_NT_CDATA) {
-            const char *t = cb_dom_text(m->dom, child);
+            const char *t = m->dom->text(child);
             if (t) md_emit_text(m, t, strlen(t));
         } else if (n->type == CB_NT_ELEMENT) {
             CbxTag tag = cbx_tag_of(m->dom, child);
@@ -352,7 +355,7 @@ static void md_li_children(CbxMd *m, uint32_t li, int depth) {
                 cbx_md_node(m, child, depth + 1);
             }
         }
-        child = cb_dom_next_sibling(m->dom, child);
+        child = m->dom->next_sibling(child);
     }
     m->in_item = saved_item;
 }
@@ -380,9 +383,9 @@ static void md_list(CbxMd *m, uint32_t node, int ordered, int depth) {
             if (any && v > -999999999L && v < 999999999L) num = v;
         }
     }
-    child = cb_dom_first_child(m->dom, node);
+    child = m->dom->first_child(node);
     while (child != CB_NODE_NONE) {
-        const CbNode *n = cb_dom_node_const(m->dom, child);
+        const CbNode *n = m->dom->node_const(child);
         if (!n) break;
         if (n->type == CB_NT_ELEMENT && cbx_tag_of(m->dom, child) == CBX_TAG_LI) {
             const char *val = cbx_attr(m->dom, child, "value");
@@ -401,21 +404,21 @@ static void md_list(CbxMd *m, uint32_t node, int ordered, int depth) {
             }
             md_ready(m);
             md_flush_space(m);
-            if (m->out->len > 0 && m->out->data[m->out->len - 1] != '\n') cb_buf_putc(m->out, '\n');
-            for (int sp = 0; sp < indent; sp++) cb_buf_putc(m->out, ' ');
+            if (m->out->len > 0 && m->out->data[m->out->len - 1] != '\n') m->out->putc('\n');
+            for (int sp = 0; sp < indent; sp++) m->out->putc(' ');
             if (ordered) {
                 char numbuf[32];
                 snprintf(numbuf, sizeof(numbuf), "%ld. ", num);
-                cb_buf_puts(m->out, numbuf);
+                m->out->puts(numbuf);
                 num++;
             } else {
-                cb_buf_puts(m->out, "- ");
+                m->out->puts("- ");
             }
             m->space = 0;
             md_li_children(m, child, depth + 1);
             md_break(m, 1);
         }
-        child = cb_dom_next_sibling(m->dom, child);
+        child = m->dom->next_sibling(child);
     }
     if (indent == 0) md_break(m, 2);
     else md_break(m, 1);
@@ -451,9 +454,9 @@ static void md_table(CbxMd *m, uint32_t node, int depth) {
     cells = (CbxMdTableCell *)calloc(cell_cap, sizeof(CbxMdTableCell));
     row_head = (char *)calloc(row_head_cap, 1);
     if (!cells || !row_head) goto done;
-    cur = cb_dom_first_child(m->dom, node);
+    cur = m->dom->first_child(node);
     while (cur != CB_NODE_NONE && visited < limit) {
-        const CbNode *n = cb_dom_node_const(m->dom, cur);
+        const CbNode *n = m->dom->node_const(cur);
         if (!n) break;
         visited++;
         if (n->type == CB_NT_ELEMENT) {
@@ -465,9 +468,9 @@ static void md_table(CbxMd *m, uint32_t node, int depth) {
                 {
                     /* row is a header when in thead or every cell is th */
                     int in_head = 0, all_th = 1, th_seen = 0;
-                    uint32_t p = cb_dom_parent(m->dom, cur);
+                    uint32_t p = m->dom->parent(cur);
                     while (p != CB_NODE_NONE) {
-                        const CbNode *pn = cb_dom_node_const(m->dom, p);
+                        const CbNode *pn = m->dom->node_const(p);
                         if (!pn) break;
                         if (pn->type == CB_NT_ELEMENT && cbx_tag_of(m->dom, p) == CBX_TAG_ROWGROUP &&
                             strcmp(cbx_tag_name(m->dom, p), "thead") == 0) {
@@ -478,7 +481,7 @@ static void md_table(CbxMd *m, uint32_t node, int depth) {
                         p = pn->parent;
                     }
                     {
-                        uint32_t c = cb_dom_next_sibling(m->dom, cur);
+                        uint32_t c = m->dom->next_sibling(cur);
                         (void)c;
                     }
                     if (row_head) row_head[rows] = (char)(in_head ? 4 : 0);
@@ -509,7 +512,7 @@ static void md_table(CbxMd *m, uint32_t node, int depth) {
                         *rh = 5;
                     }
                 }
-                cb_buf_init(&content);
+                content.init();
                 md_capture_children(m, cur, &content, depth);
                 md_trim_buf(&content, &st, &ln);
                 t.text = (char *)malloc(ln + 1);
@@ -518,7 +521,7 @@ static void md_table(CbxMd *m, uint32_t node, int depth) {
                     if (ln > 0) memcpy(tp, content.data + st, ln);
                     tp[ln] = 0;
                 }
-                cb_buf_drop(&content);
+                content.drop();
                 if (cell_count >= cell_cap) {
                     if (t.text) free(t.text);
                     break;
@@ -531,7 +534,7 @@ static void md_table(CbxMd *m, uint32_t node, int depth) {
             continue;
         }
         while (cur != node) {
-            const CbNode *c = cb_dom_node_const(m->dom, cur);
+            const CbNode *c = m->dom->node_const(cur);
             if (c && strcmp(cbx_tag_name(m->dom, cur), "table") == 0 && cur != node) nested--;
             if (c && c->next != CB_NODE_NONE) {
                 cur = c->next;
@@ -569,12 +572,12 @@ static void md_table(CbxMd *m, uint32_t node, int depth) {
     md_break(m, 2);
     md_ready(m);
     /* header rows merged into one markdown header row */
-    cb_buf_putc(m->out, '|');
+    m->out->putc('|');
     for (j = 0; j < grid.width; j++) {
         CbBuf merged;
         int any = 0;
         int h;
-        cb_buf_init(&merged);
+        merged.init();
         for (h = 0; h < heads; h++) {
             uint32_t e = cbx_grid_entry(&grid, (uint32_t)h, j);
             uint32_t idx;
@@ -584,25 +587,25 @@ static void md_table(CbxMd *m, uint32_t node, int depth) {
             if (idx >= cell_count) continue;
             v = (cells && cells[idx].text) ? (cells[idx].text ? cells[idx].text : "") : "";
             if (!v[0]) continue;
-            if (any) cb_buf_putc(&merged, ' ');
-            cb_buf_puts(&merged, v);
+            if (any) merged.putc(' ');
+            merged.puts(v);
             any = 1;
         }
-        cb_buf_putc(m->out, ' ');
+        m->out->putc(' ');
         if (merged.len > 0) {
-            cb_buf_append(m->out, merged.data, merged.len);
-            cb_buf_puts(m->out, " |");
+            m->out->append(merged.data, merged.len);
+            m->out->puts(" |");
         } else {
-            cb_buf_putc(m->out, '|');
+            m->out->putc('|');
         }
-        cb_buf_drop(&merged);
+        merged.drop();
     }
-    cb_buf_putc(m->out, '\n');
-    cb_buf_putc(m->out, '|');
-    for (j = 0; j < grid.width; j++) cb_buf_puts(m->out, " --- |");
+    m->out->putc('\n');
+    m->out->putc('|');
+    for (j = 0; j < grid.width; j++) m->out->puts(" --- |");
     for (i = (size_t)heads; i < grid.row_count; i++) {
-        cb_buf_putc(m->out, '\n');
-        cb_buf_putc(m->out, '|');
+        m->out->putc('\n');
+        m->out->putc('|');
         for (j = 0; j < grid.width; j++) {
             uint32_t e = cbx_grid_entry(&grid, (uint32_t)i, j);
             const char *v = "";
@@ -610,12 +613,12 @@ static void md_table(CbxMd *m, uint32_t node, int depth) {
                 uint32_t idx = e & CBX_CELL_BITS;
                 if (cells && idx < cell_count && cells[idx].text) v = cells[idx].text;
             }
-            cb_buf_putc(m->out, ' ');
+            m->out->putc(' ');
             if (v[0]) {
-                cb_buf_puts(m->out, v);
-                cb_buf_puts(m->out, " |");
+                m->out->puts(v);
+                m->out->puts(" |");
             } else {
-                cb_buf_putc(m->out, '|');
+                m->out->putc('|');
             }
         }
     }
@@ -639,10 +642,10 @@ void cbx_md_node(CbxMd *m, uint32_t node, int depth) {
     const CbNode *n;
     CbxTag tag;
     if (depth > 400) return;
-    n = cb_dom_node_const(m->dom, node);
+    n = m->dom->node_const(node);
     if (!n) return;
     if (n->type == CB_NT_TEXT || n->type == CB_NT_CDATA) {
-        const char *t = cb_dom_text(m->dom, node);
+        const char *t = m->dom->text(node);
         if (t) md_emit_text(m, t, strlen(t));
         return;
     }
@@ -671,14 +674,14 @@ void cbx_md_node(CbxMd *m, uint32_t node, int depth) {
             if (level > 6) level = 6;
             md_break(m, 2);
             md_ready(m);
-            for (int k = 0; k < level; k++) cb_buf_putc(m->out, '#');
-            cb_buf_putc(m->out, ' ');
+            for (int k = 0; k < level; k++) m->out->putc('#');
+            m->out->putc(' ');
             m->space = 0;
-            cb_buf_init(&inner);
+            inner.init();
             md_capture_children(m, node, &inner, depth);
             md_trim_buf(&inner, &st, &ln);
-            if (ln > 0) cb_buf_append(m->out, inner.data + st, ln);
-            cb_buf_drop(&inner);
+            if (ln > 0) m->out->append(inner.data + st, ln);
+            inner.drop();
             m->space = 0;
             md_break(m, 2);
             return;
@@ -688,7 +691,7 @@ void cbx_md_node(CbxMd *m, uint32_t node, int depth) {
         case CBX_TAG_FIGCAPTION:
         case CBX_TAG_SUMMARY:
         case CBX_TAG_DIALOG: {
-            if (tag == CBX_TAG_DIALOG && !m->styles && !cb_dom_has_attr(m->dom, node, "open")) return;
+            if (tag == CBX_TAG_DIALOG && !m->styles && !m->dom->has_attr(node, "open")) return;
             if (m->in_item) {
                 md_break(m, 1);
                 md_walk_children(m, node, depth);
@@ -706,7 +709,7 @@ void cbx_md_node(CbxMd *m, uint32_t node, int depth) {
         case CBX_TAG_HR:
             md_break(m, 2);
             md_ready(m);
-            cb_buf_puts(m->out, "---");
+            m->out->puts("---");
             m->space = 0;
             md_break(m, 2);
             return;
@@ -718,7 +721,7 @@ void cbx_md_node(CbxMd *m, uint32_t node, int depth) {
                 m->out->len = nl;
                 if (m->out->data) m->out->data[nl] = 0;
             }
-            cb_buf_puts(m->out, "  \n");
+            m->out->puts("  \n");
             m->space = 0;
             m->pending = 0;
             return;
@@ -732,7 +735,7 @@ void cbx_md_node(CbxMd *m, uint32_t node, int depth) {
             /* a stray li outside a list */
             md_break(m, 1);
             md_ready(m);
-            cb_buf_puts(m->out, "- ");
+            m->out->puts("- ");
             md_walk_children(m, node, depth);
             md_break(m, 1);
             return;
@@ -740,19 +743,19 @@ void cbx_md_node(CbxMd *m, uint32_t node, int depth) {
             CbBuf inner;
             size_t i, line_start = 1;
             md_break(m, 2);
-            cb_buf_init(&inner);
+            inner.init();
             md_capture_children(m, node, &inner, depth);
             md_ready(m);
             (void)i;
             for (i = 0; i < inner.len; i++) {
                 if (line_start) {
-                    cb_buf_puts(m->out, "> ");
+                    m->out->puts("> ");
                     line_start = 0;
                 }
-                cb_buf_putc(m->out, inner.data[i]);
+                m->out->putc(inner.data[i]);
                 if (inner.data[i] == '\n') line_start = 1;
             }
-            cb_buf_drop(&inner);
+            inner.drop();
             m->space = 0;
             md_break(m, 2);
             return;
@@ -765,26 +768,26 @@ void cbx_md_node(CbxMd *m, uint32_t node, int depth) {
             return;
         case CBX_TAG_STRONG: {
             CbBuf inner;
-            cb_buf_init(&inner);
+            inner.init();
             md_capture_children(m, node, &inner, depth);
             md_wrapped(m, "**", &inner, "**");
-            cb_buf_drop(&inner);
+            inner.drop();
             return;
         }
         case CBX_TAG_EM: {
             CbBuf inner;
-            cb_buf_init(&inner);
+            inner.init();
             md_capture_children(m, node, &inner, depth);
             md_wrapped(m, "*", &inner, "*");
-            cb_buf_drop(&inner);
+            inner.drop();
             return;
         }
         case CBX_TAG_DEL: {
             CbBuf inner;
-            cb_buf_init(&inner);
+            inner.init();
             md_capture_children(m, node, &inner, depth);
             md_wrapped(m, "~~", &inner, "~~");
-            cb_buf_drop(&inner);
+            inner.drop();
             return;
         }
         case CBX_TAG_CODE:
@@ -792,18 +795,18 @@ void cbx_md_node(CbxMd *m, uint32_t node, int depth) {
             return;
         case CBX_TAG_Q: {
             CbBuf inner;
-            cb_buf_init(&inner);
+            inner.init();
             md_capture_children(m, node, &inner, depth);
             md_wrapped(m, "\xe2\x80\x9c", &inner, "\xe2\x80\x9d");
-            cb_buf_drop(&inner);
+            inner.drop();
             return;
         }
         case CBX_TAG_RT: {
             CbBuf inner;
-            cb_buf_init(&inner);
+            inner.init();
             md_capture_children(m, node, &inner, depth);
             md_wrapped(m, "(", &inner, ")");
-            cb_buf_drop(&inner);
+            inner.drop();
             return;
         }
         case CBX_TAG_TABLE:
@@ -817,16 +820,16 @@ void cbx_md_node(CbxMd *m, uint32_t node, int depth) {
         case CBX_TAG_DT: {
             CbBuf inner;
             md_break(m, 2);
-            cb_buf_init(&inner);
+            inner.init();
             md_capture_children(m, node, &inner, depth);
             md_wrapped(m, "**", &inner, "**");
-            cb_buf_drop(&inner);
+            inner.drop();
             md_break(m, 2);
             return;
         }
         case CBX_TAG_DD:
             md_break(m, 1);
-            cb_buf_puts(m->out, ": ");
+            m->out->puts(": ");
             md_walk_children(m, node, depth);
             md_break(m, 1);
             return;
@@ -847,32 +850,32 @@ void cbx_md_node(CbxMd *m, uint32_t node, int depth) {
 static void md_walk_children(CbxMd *m, uint32_t node, int depth) {
     uint32_t child;
     if (depth > 400) return;
-    child = cb_dom_first_child(m->dom, node);
+    child = m->dom->first_child(node);
     while (child != CB_NODE_NONE) {
-        const CbNode *n = cb_dom_node_const(m->dom, child);
+        const CbNode *n = m->dom->node_const(child);
         if (!n) break;
         if (n->type == CB_NT_TEXT || n->type == CB_NT_CDATA) {
-            const char *t = cb_dom_text(m->dom, child);
+            const char *t = m->dom->text(child);
             if (t) md_emit_text(m, t, strlen(t));
         } else if (n->type == CB_NT_ELEMENT) {
             cbx_md_node(m, child, depth + 1);
         }
-        child = cb_dom_next_sibling(m->dom, child);
+        child = m->dom->next_sibling(child);
     }
 }
 
 static int node_excluded_md(const CbDom *dom, const CbStyleTable *styles, uint32_t root, CbxTag tag) {
-    uint32_t p = cb_dom_parent(dom, root);
+    uint32_t p = dom->parent(root);
     if (tag == CBX_TAG_SKIP || tag == CBX_TAG_SCRIPT) return 1;
     if (cbx_node_shows(dom, styles, root, tag) == CBX_VIS_NO) return 1;
     while (p != CB_NODE_NONE) {
-        const CbNode *pn = cb_dom_node_const(dom, p);
+        const CbNode *pn = dom->node_const(p);
         if (pn && pn->type == CB_NT_ELEMENT) {
             CbxTag pt = cbx_tag_of(dom, p);
             int vis = cbx_node_shows(dom, styles, p, pt);
             if (pt == CBX_TAG_SKIP || pt == CBX_TAG_SCRIPT || vis == CBX_VIS_NO || vis == CBX_VIS_MARK) return 1;
         }
-        p = cb_dom_parent(dom, p);
+        p = dom->parent(p);
     }
     return 0;
 }
@@ -904,7 +907,7 @@ int cb_extract_markdown(const CbDom *dom, const CbStyleTable *styles, const CbEx
     if (!dom || !out) return -1;
     cb_extract_opts_init(&local);
     if (opts) local = *opts;
-    cb_buf_clear(out);
+    out->clear();
     root = local.root;
     if (root == CB_NODE_NONE) root = dom->root;
     if (root == CB_NODE_NONE || root >= dom->node_count) return 0;
@@ -932,7 +935,7 @@ int cb_extract_markdown(const CbDom *dom, const CbStyleTable *styles, const CbEx
         m.pending = 0;
         cbx_base_drop(&base);
     }
-    if (out->len > 0) cb_buf_putc(out, '\n');
+    if (out->len > 0) out->putc('\n');
     rc = 0;
     return rc;
 }

@@ -44,12 +44,12 @@ int cbx_prefix_ci(const char *s, const char *prefix) {
 }
 
 const char *cbx_attr(const CbDom *dom, uint32_t node, const char *name) {
-    const char *v = cb_dom_attr(dom, node, name);
+    const char *v = dom->attr(node, name);
     return v ? v : "";
 }
 
 const char *cbx_tag_name(const CbDom *dom, uint32_t node) {
-    const char *t = cb_dom_tag(dom, node);
+    const char *t = dom->tag(node);
     return t ? t : "";
 }
 
@@ -87,7 +87,7 @@ static const char *const CBX_ROWGROUP_NAMES[] = {"tbody", "thead", "tfoot", NULL
 static const char *const CBX_CELL_NAMES[] = {"td", "th", NULL};
 
 CbxTag cbx_tag_of(const CbDom *dom, uint32_t node) {
-    const CbNode *n = cb_dom_node_const(dom, node);
+    const CbNode *n = dom->node_const(node);
     const char *name;
     if (!n || n->type != CB_NT_ELEMENT) return CBX_TAG_INLINE;
     name = cbx_tag_name(dom, node);
@@ -162,9 +162,9 @@ void cbx_collapse(const char *s, size_t len, CbBuf *out) {
     while (i < len) {
         while (i < len && cbx_is_ws((unsigned char)s[i])) i++;
         if (i >= len) break;
-        if (any) cb_buf_putc(out, ' ');
+        if (any) out->putc(' ');
         while (i < len && !cbx_is_ws((unsigned char)s[i])) {
-            cb_buf_putc(out, s[i]);
+            out->putc(s[i]);
             i++;
         }
         any = 1;
@@ -173,7 +173,7 @@ void cbx_collapse(const char *s, size_t len, CbBuf *out) {
 
 void cbx_json_append(CbBuf *b, const char *s) {
     if (!s) s = "";
-    cb_buf_append_json_string(b, s, strlen(s));
+    b->append_json_string(s, strlen(s));
 }
 
 /* ------------------------------------------------------------------ */
@@ -241,10 +241,10 @@ static int cbx_class_token_hit(const CbDom *dom, uint32_t node) {
 }
 
 int cbx_node_shows(const CbDom *dom, const CbStyleTable *styles, uint32_t node, CbxTag tag) {
-    const CbNode *n = cb_dom_node_const(dom, node);
+    const CbNode *n = dom->node_const(node);
     if (!n) return CBX_VIS_NO;
     if (n->flags & CB_NF_HIDDEN) return CBX_VIS_NO;
-    if (cb_dom_has_attr(dom, node, "hidden")) return CBX_VIS_NO;
+    if (dom->has_attr(node, "hidden")) return CBX_VIS_NO;
     if (cbx_class_token_hit(dom, node)) return CBX_VIS_NO;
     if (strcmp(cbx_attr(dom, node, "aria-hidden"), "true") == 0) {
         if (!(tag == CBX_TAG_BLOCK || tag == CBX_TAG_P || tag == CBX_TAG_TABLE || tag == CBX_TAG_UL ||
@@ -264,12 +264,12 @@ int cbx_node_shows(const CbDom *dom, const CbStyleTable *styles, uint32_t node, 
 static int has_text_walk(const CbDom *dom, uint32_t node, int depth) {
     uint32_t c;
     if (depth > 64) return 0;
-    c = cb_dom_first_child(dom, node);
+    c = dom->first_child(node);
     while (c != CB_NODE_NONE) {
-        const CbNode *n = cb_dom_node_const(dom, c);
+        const CbNode *n = dom->node_const(c);
         if (!n) break;
         if (n->type == CB_NT_TEXT || n->type == CB_NT_CDATA) {
-            const char *t = cb_dom_text(dom, c);
+            const char *t = dom->text(c);
             size_t i;
             if (t) {
                 for (i = 0; t[i]; i++) {
@@ -279,7 +279,7 @@ static int has_text_walk(const CbDom *dom, uint32_t node, int depth) {
         } else if (n->type == CB_NT_ELEMENT) {
             if (has_text_walk(dom, c, depth + 1)) return 1;
         }
-        c = cb_dom_next_sibling(dom, c);
+        c = dom->next_sibling(c);
     }
     return 0;
 }

@@ -91,13 +91,13 @@ int main(int argc, char **argv) {
     }
     cb_path_drop(&p);
 
-    cb_buf_init(&buf);
+    buf.init();
     if (cb_image_encode_png(&c, &buf) == 0) {
         snprintf(path, sizeof(path), "%s/out.png", outdir);
         write_all(path, buf.data, buf.len);
         printf("png_bytes=%lu\n", (unsigned long)buf.len);
     }
-    cb_buf_clear(&buf);
+    buf.clear();
     if (cb_image_encode_jpeg(&c, 85, &buf) == 0) {
         snprintf(path, sizeof(path), "%s/out.jpg", outdir);
         write_all(path, buf.data, buf.len);
@@ -110,7 +110,7 @@ int main(int argc, char **argv) {
             if (rc == 0) cb_image_free(&jimg);
         }
     }
-    cb_buf_drop(&buf);
+    buf.drop();
     cb_canvas_drop(&c);
 
     {
@@ -125,12 +125,12 @@ int main(int argc, char **argv) {
                 CbCanvas c2;
                 cb_canvas_init(&c2, 12, 12);
                 cb_canvas_draw_image(&c2, &small, 2, 2, 1.0f, CB_BLEND_NORMAL);
-                cb_buf_init(&buf);
+                buf.init();
                 if (cb_image_encode_png(&c2, &buf) == 0) {
                     snprintf(path, sizeof(path), "%s/out_resized.png", outdir);
                     write_all(path, buf.data, buf.len);
                 }
-                cb_buf_drop(&buf);
+                buf.drop();
                 cb_canvas_drop(&c2);
             }
             cb_image_free(&small);
