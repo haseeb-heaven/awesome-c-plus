@@ -1,214 +1,527 @@
-/* cb_math.hp — vector and matrix math for cblender.
+/* cb_math.hp — vector, matrix and ray math for cblender.
  *
  * Matrices are row-major, column-vector convention: p' = M * p.
- * Every helper is pure and allocation-free, so the geometry and render
- * headers stay static-inline and compile into a single translation unit.
+ * Vec3, Mat4 and Ray are C+ classes with member functions; the small
+ * heap helpers below go through the checked allocator.
  */
 #ifndef CB_MATH_HP
 #define CB_MATH_HP
 
+#include <cplus/cplus.h>
 #include <math.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
-typedef struct Vec3 {
+static void *cb_xmalloc(size_t n) {
+    size_t want = n == 0u ? 1u : n;
+    void *p = malloc(want);
+    if (p == (void *)0) abort();
+    return p;
+}
+
+static void *cb_xcalloc(size_t count, size_t size) {
+    size_t want = count == 0u ? 1u : count;
+    if (want > 0xFFFFFFFFFFFFFFFFu / (size == 0u ? 1u : size)) abort();
+    void *p = calloc(want, size == 0u ? 1u : size);
+    if (p == (void *)0) abort();
+    return p;
+}
+
+static void *cb_xrealloc(void *p, size_t n) {
+    size_t want = n == 0u ? 1u : n;
+    if (p == (void *)0) return cb_xmalloc(want);
+    void *np = realloc(p, want);
+    if (np == (void *)0) abort();
+    return np;
+}
+
+static char *cb_xstrdup(const char *s) {
+    if (s == (const char *)0) s = "";
+    size_t n = strlen(s);
+    char *p = (char *)cb_xmalloc(n + 1u);
+    memcpy(p, s, n + 1u);
+    return p;
+}
+
+static char *cb_xstrndup(const char *s, size_t n) {
+    char *p = (char *)cb_xmalloc(n + 1u);
+    if (n > 0u) memcpy(p, s, n);
+    p[n] = 0;
+    return p;
+}
+
+static void cb_release_ptr(void *p) {
+    if (p != (void *)0) free(p);
+}
+
+class Vec3 {
     float x;
     float y;
     float z;
-} Vec3;
 
-static inline Vec3 v3(float x, float y, float z) {
-    Vec3 v;
-    v.x = x;
-    v.y = y;
-    v.z = z;
+    Vec3() {
+        this->x = 0.0f;
+        this->y = 0.0f;
+        this->z = 0.0f;
+    }
+
+    Vec3(float px, float py, float pz) {
+        this->x = px;
+        this->y = py;
+        this->z = pz;
+    }
+
+    Vec3 add(Vec3 o) { return Vec3(this->x + o.x, this->y + o.y, this->z + o.z); }
+    Vec3 sub(Vec3 o) { return Vec3(this->x - o.x, this->y - o.y, this->z - o.z); }
+    Vec3 mul(Vec3 o) { return Vec3(this->x * o.x, this->y * o.y, this->z * o.z); }
+    Vec3 scale(float s) { return Vec3(this->x * s, this->y * s, this->z * s); }
+
+    float dot(Vec3 o) { return this->x * o.x + this->y * o.y + this->z * o.z; }
+
+    Vec3 cross(Vec3 o) {
+        return Vec3(this->y * o.z - this->z * o.y,
+                    this->z * o.x - this->x * o.z,
+                    this->x * o.y - this->y * o.x);
+    }
+
+    float len2() { return this->dot(Vec3(this->x, this->y, this->z)); }
+
+    float len() { return sqrtf(this->len2()); }
+
+    Vec3 norm() {
+        float l = this->len();
+        if (l < 1e-12f) return Vec3(0.0f, 0.0f, 0.0f);
+        return this->scale(1.0f / l);
+    }
+
+    Vec3 lerp(Vec3 o, float t) {
+        return Vec3(this->x + (o.x - this->x) * t,
+                    this->y + (o.y - this->y) * t,
+                    this->z + (o.z - this->z) * t);
+    }
+
+    Vec3 vmin(Vec3 o) {
+        return Vec3(this->x < o.x ? this->x : o.x,
+                    this->y < o.y ? this->y : o.y,
+                    this->z < o.z ? this->z : o.z);
+    }
+
+    Vec3 vmax(Vec3 o) {
+        return Vec3(this->x > o.x ? this->x : o.x,
+                    this->y > o.y ? this->y : o.y,
+                    this->z > o.z ? this->z : o.z);
+    }
+};
+
+static inline Vec3 cb_v3(float x, float y, float z) {
+    Vec3 v = Vec3(x, y, z);
     return v;
 }
 
-static inline Vec3 v3_add(Vec3 a, Vec3 b) { return v3(a.x + b.x, a.y + b.y, a.z + b.z); }
-static inline Vec3 v3_sub(Vec3 a, Vec3 b) { return v3(a.x - b.x, a.y - b.y, a.z - b.z); }
-static inline Vec3 v3_mul(Vec3 a, Vec3 b) { return v3(a.x * b.x, a.y * b.y, a.z * b.z); }
-static inline Vec3 v3_scale(Vec3 a, float s) { return v3(a.x * s, a.y * s, a.z * s); }
-static inline float v3_dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
-static inline Vec3 v3_cross(Vec3 a, Vec3 b) {
-    return v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
+static inline Vec3 cb_v3_zero(void) {
+    Vec3 v = Vec3(0.0f, 0.0f, 0.0f);
+    return v;
 }
-static inline float v3_len2(Vec3 a) { return v3_dot(a, a); }
-static inline float v3_len(Vec3 a) { return sqrtf(v3_len2(a)); }
-static inline Vec3 v3_norm(Vec3 a) {
-    float l = v3_len(a);
-    if (l < 1e-12f) return v3(0.0f, 0.0f, 0.0f);
-    return v3_scale(a, 1.0f / l);
-}
-static inline Vec3 v3_lerp(Vec3 a, Vec3 b, float t) {
-    return v3(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t);
-}
-static inline Vec3 v3_min(Vec3 a, Vec3 b) {
-    return v3(a.x < b.x ? a.x : b.x, a.y < b.y ? a.y : b.y, a.z < b.z ? a.z : b.z);
-}
-static inline Vec3 v3_max(Vec3 a, Vec3 b) {
-    return v3(a.x > b.x ? a.x : b.x, a.y > b.y ? a.y : b.y, a.z > b.z ? a.z : b.z);
-}
+
 static inline float cb_clampf(float v, float lo, float hi) {
     if (v < lo) return lo;
     if (v > hi) return hi;
     return v;
 }
+
 static inline float cb_radians(float deg) { return deg * 0.017453292519943295f; }
+
 static inline float cb_smoothstep(float e0, float e1, float x) {
     float t = cb_clampf((x - e0) / (e1 - e0), 0.0f, 1.0f);
     return t * t * (3.0f - 2.0f * t);
 }
 
 /* Row-major 4x4: element (row r, col c) lives at m[r * 4 + c]. */
-typedef struct Mat4 {
+class Mat4 {
     float m[16];
-} Mat4;
 
-static inline Mat4 m4_identity(void) {
-    Mat4 r;
-    memset(r.m, 0, sizeof(r.m));
-    r.m[0] = 1.0f;
-    r.m[5] = 1.0f;
-    r.m[10] = 1.0f;
-    r.m[15] = 1.0f;
-    return r;
-}
-
-static inline Mat4 m4_mul(Mat4 a, Mat4 b) {
-    Mat4 r;
-    for (int i = 0; i < 4; i++) {
-        for (int j = 0; j < 4; j++) {
-            float s = 0.0f;
-            for (int k = 0; k < 4; k++) s += a.m[i * 4 + k] * b.m[k * 4 + j];
-            r.m[i * 4 + j] = s;
-        }
+    Mat4() {
+        for (int i = 0; i < 16; i++) this->m[i] = 0.0f;
     }
-    return r;
-}
 
-static inline Mat4 m4_translate(float x, float y, float z) {
-    Mat4 r = m4_identity();
-    r.m[3] = x;
-    r.m[7] = y;
-    r.m[11] = z;
-    return r;
-}
+    void set_identity(void) {
+        for (int i = 0; i < 16; i++) this->m[i] = 0.0f;
+        this->m[0] = 1.0f;
+        this->m[5] = 1.0f;
+        this->m[10] = 1.0f;
+        this->m[15] = 1.0f;
+    }
 
-static inline Mat4 m4_scale(float x, float y, float z) {
-    Mat4 r = m4_identity();
-    r.m[0] = x;
-    r.m[5] = y;
-    r.m[10] = z;
-    return r;
-}
+    void set_translate(float x, float y, float z) {
+        this->set_identity();
+        this->m[3] = x;
+        this->m[7] = y;
+        this->m[11] = z;
+    }
 
-static inline Mat4 m4_rot_x(float deg) {
-    float c = cosf(cb_radians(deg));
-    float s = sinf(cb_radians(deg));
-    Mat4 r = m4_identity();
-    r.m[5] = c;
-    r.m[6] = -s;
-    r.m[9] = s;
-    r.m[10] = c;
-    return r;
-}
+    void set_scale(float x, float y, float z) {
+        this->set_identity();
+        this->m[0] = x;
+        this->m[5] = y;
+        this->m[10] = z;
+    }
 
-static inline Mat4 m4_rot_y(float deg) {
-    float c = cosf(cb_radians(deg));
-    float s = sinf(cb_radians(deg));
-    Mat4 r = m4_identity();
-    r.m[0] = c;
-    r.m[2] = s;
-    r.m[8] = -s;
-    r.m[10] = c;
-    return r;
-}
+    void set_rot_x(float deg) {
+        float c = cosf(cb_radians(deg));
+        float s = sinf(cb_radians(deg));
+        this->set_identity();
+        this->m[5] = c;
+        this->m[6] = -s;
+        this->m[9] = s;
+        this->m[10] = c;
+    }
 
-static inline Mat4 m4_rot_z(float deg) {
-    float c = cosf(cb_radians(deg));
-    float s = sinf(cb_radians(deg));
-    Mat4 r = m4_identity();
-    r.m[0] = c;
-    r.m[1] = -s;
-    r.m[4] = s;
-    r.m[5] = c;
-    return r;
-}
+    void set_rot_y(float deg) {
+        float c = cosf(cb_radians(deg));
+        float s = sinf(cb_radians(deg));
+        this->set_identity();
+        this->m[0] = c;
+        this->m[2] = s;
+        this->m[8] = -s;
+        this->m[10] = c;
+    }
 
-/* T * Ry * Rx * Rz * S — Blender-style XYZ Euler order (X applied first). */
-static inline Mat4 m4_trs(Vec3 pos, Vec3 rot_deg, Vec3 scale) {
-    Mat4 t = m4_translate(pos.x, pos.y, pos.z);
-    Mat4 ry = m4_rot_y(rot_deg.y);
-    Mat4 rx = m4_rot_x(rot_deg.x);
-    Mat4 rz = m4_rot_z(rot_deg.z);
-    Mat4 s = m4_scale(scale.x, scale.y, scale.z);
-    return m4_mul(m4_mul(m4_mul(m4_mul(t, ry), rx), rz), s);
-}
+    void set_rot_z(float deg) {
+        float c = cosf(cb_radians(deg));
+        float s = sinf(cb_radians(deg));
+        this->set_identity();
+        this->m[0] = c;
+        this->m[1] = -s;
+        this->m[4] = s;
+        this->m[5] = c;
+    }
 
-static inline Vec3 m4_point(Mat4 a, Vec3 p) {
-    float x = a.m[0] * p.x + a.m[1] * p.y + a.m[2] * p.z + a.m[3];
-    float y = a.m[4] * p.x + a.m[5] * p.y + a.m[6] * p.z + a.m[7];
-    float z = a.m[8] * p.x + a.m[9] * p.y + a.m[10] * p.z + a.m[11];
-    float w = a.m[12] * p.x + a.m[13] * p.y + a.m[14] * p.z + a.m[15];
-    if (fabsf(w) > 1e-12f && fabsf(w - 1.0f) > 1e-6f) return v3(x / w, y / w, z / w);
-    return v3(x, y, z);
-}
+    Mat4 mul(Mat4 b) {
+        Mat4 r;
+        for (int i = 0; i < 4; i++) {
+            for (int j = 0; j < 4; j++) {
+                float s = 0.0f;
+                for (int k = 0; k < 4; k++) s += this->m[i * 4 + k] * b.m[k * 4 + j];
+                r.m[i * 4 + j] = s;
+            }
+        }
+        return r;
+    }
 
-static inline Vec3 m4_dir(Mat4 a, Vec3 d) {
-    return v3(a.m[0] * d.x + a.m[1] * d.y + a.m[2] * d.z,
-              a.m[4] * d.x + a.m[5] * d.y + a.m[6] * d.z,
-              a.m[8] * d.x + a.m[9] * d.y + a.m[10] * d.z);
-}
+    /* T * Ry * Rx * Rz * S — Blender-style XYZ Euler order (X applied first). */
+    void set_trs(Vec3 pos, Vec3 rot_deg, Vec3 scale) {
+        float t[16];
+        float ry[16];
+        float rx[16];
+        float rz[16];
+        float sc[16];
+        for (int i = 0; i < 16; i++) {
+            t[i] = 0.0f;
+            ry[i] = 0.0f;
+            rx[i] = 0.0f;
+            rz[i] = 0.0f;
+            sc[i] = 0.0f;
+        }
+        t[0] = 1.0f; t[5] = 1.0f; t[10] = 1.0f; t[15] = 1.0f;
+        t[3] = pos.x; t[7] = pos.y; t[11] = pos.z;
+        float cx = cosf(cb_radians(rot_deg.x));
+        float sx = sinf(cb_radians(rot_deg.x));
+        rx[0] = 1.0f; rx[5] = cx; rx[6] = -sx; rx[9] = sx; rx[10] = cx; rx[15] = 1.0f;
+        float cy = cosf(cb_radians(rot_deg.y));
+        float sy = sinf(cb_radians(rot_deg.y));
+        ry[0] = cy; ry[2] = sy; ry[5] = 1.0f; ry[8] = -sy; ry[10] = cy; ry[15] = 1.0f;
+        float cz = cosf(cb_radians(rot_deg.z));
+        float sz = sinf(cb_radians(rot_deg.z));
+        rz[0] = cz; rz[1] = -sz; rz[4] = sz; rz[5] = cz; rz[10] = 1.0f; rz[15] = 1.0f;
+        sc[0] = scale.x; sc[5] = scale.y; sc[10] = scale.z; sc[15] = 1.0f;
+        float a[16];
+        float b[16];
+        float c[16];
+        float d[16];
+        for (int i = 0; i < 4; i++) {
+            for (int j = 0; j < 4; j++) {
+                float sum = 0.0f;
+                for (int k = 0; k < 4; k++) sum += t[i * 4 + k] * ry[k * 4 + j];
+                a[i * 4 + j] = sum;
+            }
+        }
+        for (int i = 0; i < 4; i++) {
+            for (int j = 0; j < 4; j++) {
+                float sum = 0.0f;
+                for (int k = 0; k < 4; k++) sum += a[i * 4 + k] * rx[k * 4 + j];
+                b[i * 4 + j] = sum;
+            }
+        }
+        for (int i = 0; i < 4; i++) {
+            for (int j = 0; j < 4; j++) {
+                float sum = 0.0f;
+                for (int k = 0; k < 4; k++) sum += b[i * 4 + k] * rz[k * 4 + j];
+                c[i * 4 + j] = sum;
+            }
+        }
+        for (int i = 0; i < 4; i++) {
+            for (int j = 0; j < 4; j++) {
+                float sum = 0.0f;
+                for (int k = 0; k < 4; k++) sum += c[i * 4 + k] * sc[k * 4 + j];
+                d[i * 4 + j] = sum;
+            }
+        }
+        for (int i = 0; i < 16; i++) this->m[i] = d[i];
+    }
 
-/* Transform a normal by the inverse-transpose of the upper-left 3x3:
- * the cofactor matrix (adjugate transpose) scaled by any nonzero factor. */
-static inline Vec3 m4_normal(Mat4 a, Vec3 n) {
-    float c00 = a.m[5] * a.m[10] - a.m[6] * a.m[9];
-    float c01 = -(a.m[4] * a.m[10] - a.m[6] * a.m[8]);
-    float c02 = a.m[4] * a.m[9] - a.m[5] * a.m[8];
-    float c10 = -(a.m[1] * a.m[10] - a.m[2] * a.m[9]);
-    float c11 = a.m[0] * a.m[10] - a.m[2] * a.m[8];
-    float c12 = -(a.m[0] * a.m[9] - a.m[1] * a.m[8]);
-    float c20 = a.m[1] * a.m[6] - a.m[2] * a.m[5];
-    float c21 = -(a.m[0] * a.m[6] - a.m[2] * a.m[4]);
-    float c22 = a.m[0] * a.m[5] - a.m[1] * a.m[4];
-    Vec3 r = v3(c00 * n.x + c01 * n.y + c02 * n.z,
-                c10 * n.x + c11 * n.y + c12 * n.z,
-                c20 * n.x + c21 * n.y + c22 * n.z);
-    return v3_norm(r);
-}
+    Vec3 point(Vec3 p) {
+        float x = this->m[0] * p.x + this->m[1] * p.y + this->m[2] * p.z + this->m[3];
+        float y = this->m[4] * p.x + this->m[5] * p.y + this->m[6] * p.z + this->m[7];
+        float z = this->m[8] * p.x + this->m[9] * p.y + this->m[10] * p.z + this->m[11];
+        float w = this->m[12] * p.x + this->m[13] * p.y + this->m[14] * p.z + this->m[15];
+        if (fabsf(w) > 1e-12f && fabsf(w - 1.0f) > 1e-6f) return Vec3(x / w, y / w, z / w);
+        return Vec3(x, y, z);
+    }
 
-typedef struct Ray {
+    Vec3 dir(Vec3 d) {
+        return Vec3(this->m[0] * d.x + this->m[1] * d.y + this->m[2] * d.z,
+                    this->m[4] * d.x + this->m[5] * d.y + this->m[6] * d.z,
+                    this->m[8] * d.x + this->m[9] * d.y + this->m[10] * d.z);
+    }
+
+    /* Transform a normal by the inverse-transpose of the upper-left 3x3:
+     * the cofactor matrix (adjugate transpose) scaled by any nonzero factor. */
+    Vec3 normal(Vec3 n) {
+        float c00 = this->m[5] * this->m[10] - this->m[6] * this->m[9];
+        float c01 = -(this->m[4] * this->m[10] - this->m[6] * this->m[8]);
+        float c02 = this->m[4] * this->m[9] - this->m[5] * this->m[8];
+        float c10 = -(this->m[1] * this->m[10] - this->m[2] * this->m[9]);
+        float c11 = this->m[0] * this->m[10] - this->m[2] * this->m[8];
+        float c12 = -(this->m[0] * this->m[9] - this->m[1] * this->m[8]);
+        float c20 = this->m[1] * this->m[6] - this->m[2] * this->m[5];
+        float c21 = -(this->m[0] * this->m[6] - this->m[2] * this->m[4]);
+        float c22 = this->m[0] * this->m[5] - this->m[1] * this->m[4];
+        float rx = c00 * n.x + c01 * n.y + c02 * n.z;
+        float ry = c10 * n.x + c11 * n.y + c12 * n.z;
+        float rz = c20 * n.x + c21 * n.y + c22 * n.z;
+        float l = sqrtf(rx * rx + ry * ry + rz * rz);
+        if (l < 1e-12f) return Vec3(0.0f, 0.0f, 0.0f);
+        return Vec3(rx / l, ry / l, rz / l);
+    }
+};
+
+class Ray {
     Vec3 o;
     Vec3 d;
-} Ray;
 
-static inline Ray ray_make(Vec3 o, Vec3 d) {
-    Ray r;
-    r.o = o;
-    r.d = v3_norm(d);
+    Ray() {
+        this->o = Vec3(0.0f, 0.0f, 0.0f);
+        this->d = Vec3(0.0f, 0.0f, 0.0f);
+    }
+
+    Ray(Vec3 po, Vec3 pd) {
+        this->o = po;
+        float l = sqrtf(pd.x * pd.x + pd.y * pd.y + pd.z * pd.z);
+        if (l < 1e-12f) {
+            this->d = Vec3(0.0f, 0.0f, 0.0f);
+        } else {
+            this->d = Vec3(pd.x / l, pd.y / l, pd.z / l);
+        }
+    }
+
+    Vec3 at(float t) { return this->o.add(this->d.scale(t)); }
+
+    /* Möller–Trumbore ray/triangle. Returns 1 on hit with *t and barycentrics. */
+    int triangle(Vec3 a, Vec3 b, Vec3 c, float *t_out, float *u_out, float *v_out) {
+        float e1x = b.x - a.x;
+        float e1y = b.y - a.y;
+        float e1z = b.z - a.z;
+        float e2x = c.x - a.x;
+        float e2y = c.y - a.y;
+        float e2z = c.z - a.z;
+        float pvx = this->d.y * e2z - this->d.z * e2y;
+        float pvy = this->d.z * e2x - this->d.x * e2z;
+        float pvz = this->d.x * e2y - this->d.y * e2x;
+        float det = e1x * pvx + e1y * pvy + e1z * pvz;
+        if (fabsf(det) < 1e-12f) return 0;
+        float inv = 1.0f / det;
+        float tvx = this->o.x - a.x;
+        float tvy = this->o.y - a.y;
+        float tvz = this->o.z - a.z;
+        float u = (tvx * pvx + tvy * pvy + tvz * pvz) * inv;
+        if (u < 0.0f || u > 1.0f) return 0;
+        float qvx = tvy * e1z - tvz * e1y;
+        float qvy = tvz * e1x - tvx * e1z;
+        float qvz = tvx * e1y - tvy * e1x;
+        float v = (this->d.x * qvx + this->d.y * qvy + this->d.z * qvz) * inv;
+        if (v < 0.0f || u + v > 1.0f) return 0;
+        float t = (e2x * qvx + e2y * qvy + e2z * qvz) * inv;
+        if (t < 1e-5f) return 0;
+        *t_out = t;
+        *u_out = u;
+        *v_out = v;
+        return 1;
+    }
+
+    int box(Vec3 mn, Vec3 mx, float tmax) {
+        float t0 = 0.0f;
+        float t1 = tmax;
+        if (fabsf(this->d.x) < 1e-12f) {
+            if (this->o.x < mn.x || this->o.x > mx.x) return 0;
+        } else {
+            float inv = 1.0f / this->d.x;
+            float a = (mn.x - this->o.x) * inv;
+            float b = (mx.x - this->o.x) * inv;
+            if (a > b) {
+                float tmp = a;
+                a = b;
+                b = tmp;
+            }
+            if (a > t0) t0 = a;
+            if (b < t1) t1 = b;
+            if (t0 > t1) return 0;
+        }
+        if (fabsf(this->d.y) < 1e-12f) {
+            if (this->o.y < mn.y || this->o.y > mx.y) return 0;
+        } else {
+            float inv = 1.0f / this->d.y;
+            float a = (mn.y - this->o.y) * inv;
+            float b = (mx.y - this->o.y) * inv;
+            if (a > b) {
+                float tmp = a;
+                a = b;
+                b = tmp;
+            }
+            if (a > t0) t0 = a;
+            if (b < t1) t1 = b;
+            if (t0 > t1) return 0;
+        }
+        if (fabsf(this->d.z) < 1e-12f) {
+            if (this->o.z < mn.z || this->o.z > mx.z) return 0;
+        } else {
+            float inv = 1.0f / this->d.z;
+            float a = (mn.z - this->o.z) * inv;
+            float b = (mx.z - this->o.z) * inv;
+            if (a > b) {
+                float tmp = a;
+                a = b;
+                b = tmp;
+            }
+            if (a > t0) t0 = a;
+            if (b < t1) t1 = b;
+            if (t0 > t1) return 0;
+        }
+        return 1;
+    }
+};
+
+static inline Ray cb_make_ray(const Vec3 *o, const Vec3 *d) {
+    Ray r = Ray(*o, *d);
     return r;
 }
 
-static inline Vec3 ray_at(Ray r, float t) { return v3_add(r.o, v3_scale(r.d, t)); }
+static inline Mat4 cb_m4_trs(const Vec3 *pos, const Vec3 *rot_deg, const Vec3 *scale) {
+    float t[16];
+    float ry[16];
+    float rx[16];
+    float rz[16];
+    float sc[16];
+    Mat4 out;
+    for (int i = 0; i < 16; i++) {
+        t[i] = 0.0f;
+        ry[i] = 0.0f;
+        rx[i] = 0.0f;
+        rz[i] = 0.0f;
+        sc[i] = 0.0f;
+    }
+    t[0] = 1.0f; t[5] = 1.0f; t[10] = 1.0f; t[15] = 1.0f;
+    t[3] = pos->x; t[7] = pos->y; t[11] = pos->z;
+    float cx = cosf(cb_radians(rot_deg->x));
+    float sx = sinf(cb_radians(rot_deg->x));
+    rx[0] = 1.0f; rx[5] = cx; rx[6] = -sx; rx[9] = sx; rx[10] = cx; rx[15] = 1.0f;
+    float cy = cosf(cb_radians(rot_deg->y));
+    float sy = sinf(cb_radians(rot_deg->y));
+    ry[0] = cy; ry[2] = sy; ry[5] = 1.0f; ry[8] = -sy; ry[10] = cy; ry[15] = 1.0f;
+    float cz = cosf(cb_radians(rot_deg->z));
+    float sz = sinf(cb_radians(rot_deg->z));
+    rz[0] = cz; rz[1] = -sz; rz[4] = sz; rz[5] = cz; rz[10] = 1.0f; rz[15] = 1.0f;
+    sc[0] = scale->x; sc[5] = scale->y; sc[10] = scale->z; sc[15] = 1.0f;
+    float a[16];
+    float b[16];
+    float c[16];
+    float d[16];
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) {
+        float sum = 0.0f;
+        for (int k = 0; k < 4; k++) sum += t[i * 4 + k] * ry[k * 4 + j];
+        a[i * 4 + j] = sum;
+    }
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) {
+        float sum = 0.0f;
+        for (int k = 0; k < 4; k++) sum += a[i * 4 + k] * rx[k * 4 + j];
+        b[i * 4 + j] = sum;
+    }
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) {
+        float sum = 0.0f;
+        for (int k = 0; k < 4; k++) sum += b[i * 4 + k] * rz[k * 4 + j];
+        c[i * 4 + j] = sum;
+    }
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) {
+        float sum = 0.0f;
+        for (int k = 0; k < 4; k++) sum += c[i * 4 + k] * sc[k * 4 + j];
+        d[i * 4 + j] = sum;
+    }
+    for (int i = 0; i < 16; i++) out.m[i] = d[i];
+    return out;
+}
 
-/* Möller–Trumbore ray/triangle. Returns 1 on hit with *t and barycentrics. */
-static inline int ray_triangle(Ray r, Vec3 a, Vec3 b, Vec3 c, float *t_out,
-                               float *u_out, float *v_out) {
-    Vec3 e1 = v3_sub(b, a);
-    Vec3 e2 = v3_sub(c, a);
-    Vec3 pv = v3_cross(r.d, e2);
-    float det = v3_dot(e1, pv);
+static inline Vec3 cb_m4_apply_point(const Mat4 *a, const Vec3 *p) {
+    float x = a->m[0] * p->x + a->m[1] * p->y + a->m[2] * p->z + a->m[3];
+    float y = a->m[4] * p->x + a->m[5] * p->y + a->m[6] * p->z + a->m[7];
+    float z = a->m[8] * p->x + a->m[9] * p->y + a->m[10] * p->z + a->m[11];
+    float w = a->m[12] * p->x + a->m[13] * p->y + a->m[14] * p->z + a->m[15];
+    if (fabsf(w) > 1e-12f && fabsf(w - 1.0f) > 1e-6f) return cb_v3(x / w, y / w, z / w);
+    return cb_v3(x, y, z);
+}
+
+static inline Vec3 cb_m4_apply_normal(const Mat4 *a, const Vec3 *n) {
+    float c00 = a->m[5] * a->m[10] - a->m[6] * a->m[9];
+    float c01 = -(a->m[4] * a->m[10] - a->m[6] * a->m[8]);
+    float c02 = a->m[4] * a->m[9] - a->m[5] * a->m[8];
+    float c10 = -(a->m[1] * a->m[10] - a->m[2] * a->m[9]);
+    float c11 = a->m[0] * a->m[10] - a->m[2] * a->m[8];
+    float c12 = -(a->m[0] * a->m[9] - a->m[1] * a->m[8]);
+    float c20 = a->m[1] * a->m[6] - a->m[2] * a->m[5];
+    float c21 = -(a->m[0] * a->m[6] - a->m[2] * a->m[4]);
+    float c22 = a->m[0] * a->m[5] - a->m[1] * a->m[4];
+    float rx = c00 * n->x + c01 * n->y + c02 * n->z;
+    float ry = c10 * n->x + c11 * n->y + c12 * n->z;
+    float rz = c20 * n->x + c21 * n->y + c22 * n->z;
+    float l = sqrtf(rx * rx + ry * ry + rz * rz);
+    if (l < 1e-12f) return cb_v3(0.0f, 0.0f, 0.0f);
+    return cb_v3(rx / l, ry / l, rz / l);
+}
+
+static inline int cb_ray_tri(const Ray *r, const Vec3 *a, const Vec3 *b, const Vec3 *c,
+                             float *t_out, float *u_out, float *v_out) {
+    float e1x = b->x - a->x;
+    float e1y = b->y - a->y;
+    float e1z = b->z - a->z;
+    float e2x = c->x - a->x;
+    float e2y = c->y - a->y;
+    float e2z = c->z - a->z;
+    float pvx = r->d.y * e2z - r->d.z * e2y;
+    float pvy = r->d.z * e2x - r->d.x * e2z;
+    float pvz = r->d.x * e2y - r->d.y * e2x;
+    float det = e1x * pvx + e1y * pvy + e1z * pvz;
     if (fabsf(det) < 1e-12f) return 0;
     float inv = 1.0f / det;
-    Vec3 tv = v3_sub(r.o, a);
-    float u = v3_dot(tv, pv) * inv;
+    float tvx = r->o.x - a->x;
+    float tvy = r->o.y - a->y;
+    float tvz = r->o.z - a->z;
+    float u = (tvx * pvx + tvy * pvy + tvz * pvz) * inv;
     if (u < 0.0f || u > 1.0f) return 0;
-    Vec3 qv = v3_cross(tv, e1);
-    float v = v3_dot(r.d, qv) * inv;
+    float qvx = tvy * e1z - tvz * e1y;
+    float qvy = tvz * e1x - tvx * e1z;
+    float qvz = tvx * e1y - tvy * e1x;
+    float v = (r->d.x * qvx + r->d.y * qvy + r->d.z * qvz) * inv;
     if (v < 0.0f || u + v > 1.0f) return 0;
-    float t = v3_dot(e2, qv) * inv;
+    float t = (e2x * qvx + e2y * qvy + e2z * qvz) * inv;
     if (t < 1e-5f) return 0;
     *t_out = t;
     *u_out = u;
