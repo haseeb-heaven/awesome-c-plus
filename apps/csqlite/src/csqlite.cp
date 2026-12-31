@@ -7,6 +7,7 @@
  * the interactive shell and a pipe runs the script on standard input.
  */
 #include "engine.hp"
+#include "stdlib/string.hp"
 
 static void cmdlist_release(const char **a) { if (a != (const char **)0) free(a); }
 
@@ -18,7 +19,7 @@ static void cmdlist_release(const char **a) { if (a != (const char **)0) free(a)
 #define MODE_JSON 3
 #define MODE_LINE 4
 
-typedef struct CliOpts {
+class CliOpts {
     int mode;
     int header;
     char separator[16];
@@ -27,51 +28,85 @@ typedef struct CliOpts {
     int bail;
     int quiet;
     int readonly;
-} CliOpts;
 
-typedef struct CliCell {
+    void init(void);
+};
+
+class CliCell {
     int type;
     int is_null;
     int64_t inum;
     double dnum;
     char *text;
-} CliCell;
 
-typedef struct CliResult {
+    void drop(void);
+};
+
+class CliResult {
     int ncols;
     char **names;
     int nrows;
     CliCell **rows;
-} CliResult;
 
-static void cli_result_free(CliResult *r) {
-    for (int i = 0; i < r->nrows; i++) {
-        if (r->rows[i] != (CliCell *)0) {
-            for (int c = 0; c < r->ncols; c++) {
-                if (r->rows[i][c].text != (char *)0) free(r->rows[i][c].text);
-            }
-            free(r->rows[i]);
-        }
-    }
-    free(r->rows);
-    r->rows = (CliCell **)0;
-    r->nrows = 0;
-    r->ncols = 0;
+    void init(void);
+    void drop(void);
+    void add_row(csqlite_stmt *st);
+    void print(const CliOpts *o);
+};
+
+void CliOpts::init(void) {
+    this->mode = MODE_TABLE;
+    this->header = -1;
+    snprintf(this->separator, sizeof(this->separator), "|");
+    this->nullvalue[0] = 0;
+    this->stats = 0;
+    this->bail = -1;
+    this->quiet = 0;
+    this->readonly = 0;
 }
 
-static void cli_result_add_row(CliResult *r, csqlite_stmt *st) {
-    if ((r->nrows & (r->nrows - 1)) == 0 && r->nrows > 0) {
-        int ncap = r->nrows * 2;
-        CliCell **nr = (CliCell **)realloc(r->rows, sizeof(CliCell *) * (size_t)ncap);
-        if (nr != (CliCell **)0) r->rows = nr;
-        else abort();
-    } else if (r->nrows == 0) {
-        r->rows = (CliCell **)malloc(sizeof(CliCell *));
-        if (r->rows == (CliCell **)0) abort();
+void CliCell::drop(void) {
+    if (this->text != (char *)0) {
+        free(this->text);
+        this->text = (char *)0;
     }
-    CliCell *cells = (CliCell *)malloc(sizeof(CliCell) * (size_t)r->ncols);
+}
+
+void CliResult::init(void) {
+    this->ncols = 0;
+    this->names = (char **)0;
+    this->nrows = 0;
+    this->rows = (CliCell **)0;
+}
+
+void CliResult::drop(void) {
+    for (int i = 0; i < this->nrows; i++) {
+        if (this->rows[i] != (CliCell *)0) {
+            for (int c = 0; c < this->ncols; c++) {
+                if (this->rows[i][c].text != (char *)0) free(this->rows[i][c].text);
+            }
+            free(this->rows[i]);
+        }
+    }
+    free(this->rows);
+    this->rows = (CliCell **)0;
+    this->nrows = 0;
+    this->ncols = 0;
+}
+
+void CliResult::add_row(csqlite_stmt *st) {
+    if ((this->nrows & (this->nrows - 1)) == 0 && this->nrows > 0) {
+        int ncap = this->nrows * 2;
+        CliCell **nr = (CliCell **)realloc(this->rows, sizeof(CliCell *) * (size_t)ncap);
+        if (nr != (CliCell **)0) this->rows = nr;
+        else abort();
+    } else if (this->nrows == 0) {
+        this->rows = (CliCell **)malloc(sizeof(CliCell *));
+        if (this->rows == (CliCell **)0) abort();
+    }
+    CliCell *cells = (CliCell *)malloc(sizeof(CliCell) * (size_t)this->ncols);
     if (cells == (CliCell *)0) abort();
-    for (int c = 0; c < r->ncols; c++) {
+    for (int c = 0; c < this->ncols; c++) {
         CliCell *cell = &cells[c];
         cell->type = csqlite_column_type(st, c);
         cell->is_null = cell->type == CSQLITE_NULL ? 1 : 0;
@@ -111,8 +146,8 @@ static void cli_result_add_row(CliResult *r, csqlite_stmt *st) {
             cell->text = p;
         }
     }
-    r->rows[r->nrows] = cells;
-    r->nrows++;
+    this->rows[this->nrows] = cells;
+    this->nrows++;
 }
 
 static void buf_json_escape(Buf *b, const char *s) {
@@ -130,14 +165,14 @@ static void buf_json_escape(Buf *b, const char *s) {
     b->append_ch('"');
 }
 
-static void cli_print_result(CliResult *r, CliOpts *o) {
-    if (r->ncols == 0) return;
+void CliResult::print(const CliOpts *o) {
+    if (this->ncols == 0) return;
     if (o->mode == MODE_TABLE) {
         int width[CSQL_MAX_COLS];
-        for (int c = 0; c < r->ncols; c++) {
-            int w = r->names[c] != (char *)0 ? (int)strlen(r->names[c]) : 0;
-            for (int i = 0; i < r->nrows; i++) {
-                CliCell *cell = &r->rows[i][c];
+        for (int c = 0; c < this->ncols; c++) {
+            int w = this->names[c] != (char *)0 ? (int)strlen(this->names[c]) : 0;
+            for (int i = 0; i < this->nrows; i++) {
+                CliCell *cell = &this->rows[i][c];
                 const char *s = cell->is_null ? o->nullvalue : cell->text;
                 int l = (int)strlen(s);
                 if (l > w) w = l;
@@ -146,15 +181,15 @@ static void cli_print_result(CliResult *r, CliOpts *o) {
         }
         Buf line = Buf();
         line.append_ch('+');
-        for (int c = 0; c < r->ncols; c++) {
+        for (int c = 0; c < this->ncols; c++) {
             for (int k = 0; k < width[c] + 2; k++) line.append_ch('-');
             line.append_ch('+');
         }
         printf("%s\n", line.cstr());
         line.reset();
         line.append_ch('|');
-        for (int c = 0; c < r->ncols; c++) {
-            const char *s = r->names[c] != (char *)0 ? r->names[c] : "";
+        for (int c = 0; c < this->ncols; c++) {
+            const char *s = this->names[c] != (char *)0 ? this->names[c] : "";
             line.append_ch(' ');
             line.append(s);
             for (int k = (int)strlen(s); k < width[c]; k++) line.append_ch(' ');
@@ -164,15 +199,15 @@ static void cli_print_result(CliResult *r, CliOpts *o) {
         printf("%s\n", line.cstr());
         line.reset();
         line.append_ch('+');
-        for (int c = 0; c < r->ncols; c++) {
+        for (int c = 0; c < this->ncols; c++) {
             for (int k = 0; k < width[c] + 2; k++) line.append_ch('-');
             line.append_ch('+');
         }
         printf("%s\n", line.cstr());
-        for (int i = 0; i < r->nrows; i++) {
+        for (int i = 0; i < this->nrows; i++) {
             printf("|");
-            for (int c = 0; c < r->ncols; c++) {
-                CliCell *cell = &r->rows[i][c];
+            for (int c = 0; c < this->ncols; c++) {
+                CliCell *cell = &this->rows[i][c];
                 const char *s = cell->is_null ? o->nullvalue : cell->text;
                 int l = (int)strlen(s);
                 printf(" %s", s);
@@ -181,30 +216,30 @@ static void cli_print_result(CliResult *r, CliOpts *o) {
             }
             printf("\n");
         }
-        if (r->nrows > 0) printf("%s\n", line.cstr());
+        if (this->nrows > 0) printf("%s\n", line.cstr());
         else printf("(0 rows)\n");
         line.drop();
     } else if (o->mode == MODE_LIST) {
         if (o->header) {
-            for (int c = 0; c < r->ncols; c++) {
+            for (int c = 0; c < this->ncols; c++) {
                 if (c > 0) printf("%s", o->separator);
-                printf("%s", r->names[c] != (char *)0 ? r->names[c] : "");
+                printf("%s", this->names[c] != (char *)0 ? this->names[c] : "");
             }
             printf("\n");
         }
-        for (int i = 0; i < r->nrows; i++) {
-            for (int c = 0; c < r->ncols; c++) {
+        for (int i = 0; i < this->nrows; i++) {
+            for (int c = 0; c < this->ncols; c++) {
                 if (c > 0) printf("%s", o->separator);
-                CliCell *cell = &r->rows[i][c];
+                CliCell *cell = &this->rows[i][c];
                 printf("%s", cell->is_null ? o->nullvalue : cell->text);
             }
             printf("\n");
         }
     } else if (o->mode == MODE_CSV) {
         if (o->header) {
-            for (int c = 0; c < r->ncols; c++) {
+            for (int c = 0; c < this->ncols; c++) {
                 if (c > 0) printf(",");
-                const char *s = r->names[c] != (char *)0 ? r->names[c] : "";
+                const char *s = this->names[c] != (char *)0 ? this->names[c] : "";
                 int need = strchr(s, ',') != (char *)0 || strchr(s, '"') != (char *)0 || strchr(s, '\n') != (char *)0;
                 if (need) {
                     printf("\"");
@@ -217,10 +252,10 @@ static void cli_print_result(CliResult *r, CliOpts *o) {
             }
             printf("\n");
         }
-        for (int i = 0; i < r->nrows; i++) {
-            for (int c = 0; c < r->ncols; c++) {
+        for (int i = 0; i < this->nrows; i++) {
+            for (int c = 0; c < this->ncols; c++) {
                 if (c > 0) printf(",");
-                CliCell *cell = &r->rows[i][c];
+                CliCell *cell = &this->rows[i][c];
                 const char *s = cell->is_null ? o->nullvalue : cell->text;
                 int need = strchr(s, ',') != (char *)0 || strchr(s, '"') != (char *)0 || strchr(s, '\n') != (char *)0 ||
                            strchr(s, '\r') != (char *)0;
@@ -238,14 +273,14 @@ static void cli_print_result(CliResult *r, CliOpts *o) {
     } else if (o->mode == MODE_JSON) {
         Buf b = Buf();
         b.append_ch('[');
-        for (int i = 0; i < r->nrows; i++) {
+        for (int i = 0; i < this->nrows; i++) {
             if (i > 0) b.append_ch(',');
             b.append_ch('{');
-            for (int c = 0; c < r->ncols; c++) {
+            for (int c = 0; c < this->ncols; c++) {
                 if (c > 0) b.append_ch(',');
-                buf_json_escape(&b, r->names[c] != (char *)0 ? r->names[c] : "");
+                buf_json_escape(&b, this->names[c] != (char *)0 ? this->names[c] : "");
                 b.append_ch(':');
-                CliCell *cell = &r->rows[i][c];
+                CliCell *cell = &this->rows[i][c];
                 if (cell->is_null) b.append("null");
                 else if (cell->type == CSQLITE_INTEGER) b.printf("%lld", (long long)cell->inum);
                 else if (cell->type == CSQLITE_FLOAT) b.printf("%.15g", cell->dnum);
@@ -257,13 +292,13 @@ static void cli_print_result(CliResult *r, CliOpts *o) {
         printf("%s", b.cstr());
         b.drop();
     } else {
-        for (int i = 0; i < r->nrows; i++) {
-            for (int c = 0; c < r->ncols; c++) {
-                CliCell *cell = &r->rows[i][c];
-                printf("%s = %s\n", r->names[c] != (char *)0 ? r->names[c] : "",
+        for (int i = 0; i < this->nrows; i++) {
+            for (int c = 0; c < this->ncols; c++) {
+                CliCell *cell = &this->rows[i][c];
+                printf("%s = %s\n", this->names[c] != (char *)0 ? this->names[c] : "",
                        cell->is_null ? o->nullvalue : cell->text);
             }
-            if (i + 1 < r->nrows) printf("\n");
+            if (i + 1 < this->nrows) printf("\n");
         }
     }
 }
@@ -287,7 +322,7 @@ static int cli_exec_statement(csqlite *db, const char *sql, CliOpts *o) {
         return -1;
     }
     CliResult res;
-    memset(&res, 0, sizeof(res));
+    res.init();
     res.ncols = csqlite_column_count(st);
     res.names = (char **)malloc(sizeof(char *) * (size_t)(res.ncols > 0 ? res.ncols : 1));
     if (res.names == (char **)0) abort();
@@ -297,7 +332,7 @@ static int cli_exec_statement(csqlite *db, const char *sql, CliOpts *o) {
     for (;;) {
         int sr = csqlite_step(st);
         if (sr == CSQLITE_ROW) {
-            cli_result_add_row(&res, st);
+            res.add_row(st);
             continue;
         }
         if (sr == CSQLITE_DONE) break;
@@ -306,9 +341,9 @@ static int cli_exec_statement(csqlite *db, const char *sql, CliOpts *o) {
         break;
     }
     double ms = now_ms() - t0;
-    if (!err && res.ncols > 0) cli_print_result(&res, o);
+    if (!err && res.ncols > 0) res.print(o);
     if (o->stats) cli_stats(ms, res.nrows, csqlite_changes(db));
-    cli_result_free(&res);
+    res.drop();
     free(res.names);
     csqlite_finalize(st);
     return err ? -1 : 0;
@@ -339,11 +374,7 @@ static void cli_quote_sql_val(Buf *b, const Val *v) {
     }
 }
 
-static const char *cli_index_col_name(TableDef *t, int ci) {
-    if (t == (TableDef *)0) return "";
-    if (ci < 0 || ci >= t->ncols) return "";
-    return t->cols[ci].name;
-}
+
 
 static void cli_print_schema_table(csqlite *db, TableDef *t) {
     Buf b = Buf();
@@ -449,10 +480,11 @@ static void cli_dot_command(csqlite *db, CliOpts *o, const char *line, int depth
                     IndexDef *ix = &db->indexes[x];
                     Buf b = Buf();
                     b.printf("CREATE %sINDEX %s ON %s (", ix->unique ? "UNIQUE " : "", ix->name, ix->table);
-                    TableDef *t = schema_find_table(db, ix->table);
+                    TableDef *t = db->find_table(ix->table);
                     for (int i = 0; i < ix->ncols; i++) {
                         if (i > 0) b.append(", ");
-                        const char *cn = cli_index_col_name(t, ix->cols[i]);
+                        const char *cn = "";
+                        if (t != (TableDef *)0) cn = t->column_name(ix->cols[i]);
                         if (cn[0] != 0) b.append(cn);
                         else b.printf("%d", ix->cols[i]);
                     }
@@ -462,7 +494,7 @@ static void cli_dot_command(csqlite *db, CliOpts *o, const char *line, int depth
                 }
             }
         } else {
-            TableDef *t = schema_find_table(db, arg);
+            TableDef *t = db->find_table(arg);
             if (t != (TableDef *)0) cli_print_schema_table(db, t);
             for (int x = 0; x < db->nindexes; x++) {
                 IndexDef *ix = &db->indexes[x];
@@ -471,7 +503,8 @@ static void cli_dot_command(csqlite *db, CliOpts *o, const char *line, int depth
                 b.printf("CREATE %sINDEX %s ON %s (", ix->unique ? "UNIQUE " : "", ix->name, ix->table);
                 for (int i = 0; i < ix->ncols; i++) {
                     if (i > 0) b.append(", ");
-                    const char *cn = cli_index_col_name(t, ix->cols[i]);
+                    const char *cn = "";
+                    if (t != (TableDef *)0) cn = t->column_name(ix->cols[i]);
                     if (cn[0] != 0) b.append(cn);
                     else b.printf("%d", ix->cols[i]);
                 }
@@ -522,14 +555,14 @@ static void cli_dot_command(csqlite *db, CliOpts *o, const char *line, int depth
             if (!db->tables[t].used) continue;
             TableDef *td = &db->tables[t];
             cli_print_schema_table(db, td);
-            BTree tb = table_tree(db, td);
+            BTree tb = db->table_tree(td);
             BCursor c;
             c.t = &tb;
-            if (bc_first(&c) == 0) {
+            if (c.first() == 0) {
                 Val row[CSQL_MAX_COLS];
                 while (c.valid) {
                     int rl = 0;
-                    const uint8_t *rec = bc_val(&c, &rl);
+                    const uint8_t *rec = c.val(&rl);
                     if (record_decode(rec, rl, td->ncols, row) == 0) {
                         Buf b = Buf();
                         b.printf("INSERT INTO %s (", td->name);
@@ -545,21 +578,22 @@ static void cli_dot_command(csqlite *db, CliOpts *o, const char *line, int depth
                         b.append(");");
                         printf("%s\n", b.cstr());
                         b.drop();
-                        for (int i = 0; i < td->ncols; i++) val_free(&row[i]);
+                        for (int i = 0; i < td->ncols; i++) row[i].clear();
                     }
-                    bc_next(&c);
+                    c.next();
                 }
             }
         }
         for (int x = 0; x < db->nindexes; x++) {
             IndexDef *ix = &db->indexes[x];
             if (!ix->used || ix->auto_index) continue;
-            TableDef *t = schema_find_table(db, ix->table);
+            TableDef *t = db->find_table(ix->table);
             Buf b = Buf();
             b.printf("CREATE %sINDEX %s ON %s (", ix->unique ? "UNIQUE " : "", ix->name, ix->table);
             for (int i = 0; i < ix->ncols; i++) {
                 if (i > 0) b.append(", ");
-                const char *cn = cli_index_col_name(t, ix->cols[i]);
+                const char *cn = "";
+                if (t != (TableDef *)0) cn = t->column_name(ix->cols[i]);
                 if (cn[0] != 0) b.append(cn);
                 else b.printf("%d", ix->cols[i]);
             }
@@ -583,16 +617,16 @@ static void cli_dot_command(csqlite *db, CliOpts *o, const char *line, int depth
             fprintf(stderr, "Error: cannot open %s\n", arg);
             return;
         }
-        Buf b = Buf();
+        string content = string("");
         char chunk[4096];
         for (;;) {
             size_t got = fread(chunk, 1, sizeof(chunk), f);
             if (got == 0) break;
-            b.append_n(chunk, got);
+            for (size_t i = 0; i < got; i++) content.push_back(chunk[i]);
         }
         fclose(f);
-        cli_run_text(db, o, b.cstr(), depth + 1);
-        b.drop();
+        cli_run_text(db, o, content.c_str(), depth + 1);
+        content.drop();
         return;
     }
     if (strcmp(cmd, "mode") == 0) {
@@ -843,24 +877,17 @@ static void print_help(void) {
     printf("     UPDATE / DELETE / BEGIN / COMMIT / ROLLBACK / EXPLAIN QUERY PLAN.\n");
 }
 
-static CPLUS_NULLABLE char *cli_read_file(const char *path) {
+static int cli_read_file(const char *path, string *out) {
     FILE *f = fopen(path, "rb");
-    if (f == (FILE *)0) return (char *)0;
-    Buf b = Buf();
+    if (f == (FILE *)0) return 0;
     char chunk[4096];
     for (;;) {
         size_t got = fread(chunk, 1, sizeof(chunk), f);
         if (got == 0) break;
-        b.append_n(chunk, got);
+        for (size_t i = 0; i < got; i++) out->push_back(chunk[i]);
     }
     fclose(f);
-    size_t n = b.size();
-    char *out = (char *)malloc(n + 1u);
-    if (out == (char *)0) abort();
-    memcpy(out, b.cstr(), n);
-    out[n] = 0;
-    b.drop();
-    return out;
+    return 1;
 }
 
 static int is_complete_sql(const char *s) {
@@ -872,12 +899,7 @@ static int is_complete_sql(const char *s) {
 
 int main(int argc, char **argv) {
     CliOpts opts;
-    memset(&opts, 0, sizeof(opts));
-    opts.mode = MODE_TABLE;
-    opts.header = -1;
-    snprintf(opts.separator, sizeof(opts.separator), "|");
-    opts.nullvalue[0] = 0;
-    opts.bail = -1;
+    opts.init();
     int selftest = 0;
     CPLUS_NULLABLE const char *dbpath = 0;
     int ncmds = 0;
@@ -1071,14 +1093,15 @@ int main(int argc, char **argv) {
         if (opts.bail < 0) opts.bail = 1;
         for (int i = 0; i < ncmds && !had_error; i++) {
             if (strcmp(cmd_kind[i], "file") == 0) {
-                char *text = cli_read_file(cmd_text[i]);
-                if (text == (char *)0) {
+                string text = string("");
+                if (!cli_read_file(cmd_text[i], &text)) {
                     fprintf(stderr, "csqlite: cannot open %s\n", cmd_text[i]);
                     had_error = 1;
+                    text.drop();
                     break;
                 }
-                if (cli_run_text(db, &opts, text, 0) != 0) had_error = 1;
-                free(text);
+                if (cli_run_text(db, &opts, text.c_str(), 0) != 0) had_error = 1;
+                text.drop();
             } else {
                 if (cli_run_text(db, &opts, cmd_text[i], 0) != 0) had_error = 1;
             }

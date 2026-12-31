@@ -70,36 +70,36 @@ static int cs_tcp_connect(const char *host, int port, int timeout, char *err, si
 }
 
 /* Opens a TCP transport: connect, identification exchange and key exchange. */
-static int cs_connect_transport(struct CsTransport *tr, const char *host, int port, int timeout,
-                                struct CsVerifyCtx *verify) {
+static int cs_connect_transport(CsTransport *tr, const char *host, int port, int timeout,
+                                CsVerifyCtx *verify) {
     char err[256];
     err[0] = 0;
     int fd = cs_tcp_connect(host, port, timeout, err, sizeof(err));
     if (fd < 0)
-        return tr_fail(tr, "%s", err);
+        return tr->fail( "%s", err);
     tr->st.kind = CS_STREAM_SOCKET;
     tr->st.fd = fd;
-    tr_debug(tr, "connected to %s port %d", host, port);
-    if (tr_version_exchange(tr) != 0)
+    tr->debug( "connected to %s port %d", host, port);
+    if (tr->version_exchange() != 0)
         return -1;
-    if (tr_kex(tr, verify) != 0)
+    if (tr->kex( verify) != 0)
         return -1;
-    tr_debug(tr, "kex complete, session id established");
+    tr->debug( "kex complete, session id established");
     return 0;
 }
 
 /* ---------------- user authentication ---------------- */
 
-static int auth_wait(struct CsTransport *tr, struct Buf *out) {
+static int auth_wait(CsTransport *tr, Buf *out) {
     while (1) {
-        if (tr_read_message(tr, out) != 0)
+        if (tr->read_message( out) != 0)
             return -1;
         int type = out->data[0];
         if (type == SSH_MSG_USERAUTH_BANNER) {
-            struct Rd r;
-            rd_init(&r, out->data + 1, out->len - 1);
+            Rd r;
+            r.init(out->data + 1, out->len - 1);
             char msg[512];
-            if (rd_cstr(&r, msg, sizeof(msg)) && tr->verbose)
+            if (r.cstr(msg, sizeof(msg)) && tr->verbose)
                 fprintf(stderr, "debug: banner: %s\n", msg);
             continue;
         }
@@ -108,7 +108,7 @@ static int auth_wait(struct CsTransport *tr, struct Buf *out) {
             return 0;
         if (type == SSH_MSG_EXT_INFO || type == SSH_MSG_IGNORE || type == SSH_MSG_DEBUG)
             continue;
-        return tr_fail(tr, "unexpected message %d during authentication", type);
+        return tr->fail( "unexpected message %d during authentication", type);
     }
 }
 
@@ -130,117 +130,117 @@ static int auth_methods_allow(const char *methods, const char *name) {
     return 0;
 }
 
-static void auth_build_pubkey_attempt(struct Buf *b, const char *user, const unsigned char *pubblob, size_t pubblob_len,
+static void auth_build_pubkey_attempt(Buf *b, const char *user, const unsigned char *pubblob, size_t pubblob_len,
                                       const unsigned char *sigblob, size_t sigblob_len) {
-    buf_put_u8(b, SSH_MSG_USERAUTH_REQUEST);
-    buf_put_sstr(b, user);
-    buf_put_sstr(b, "ssh-connection");
-    buf_put_sstr(b, "publickey");
-    buf_put_u8(b, sigblob != NULL ? 1u : 0u);
-    buf_put_sstr(b, "ssh-ed25519");
-    buf_put_str(b, pubblob, pubblob_len);
+    b->put_u8(SSH_MSG_USERAUTH_REQUEST);
+    b->put_sstr(user);
+    b->put_sstr("ssh-connection");
+    b->put_sstr("publickey");
+    b->put_u8(sigblob != NULL ? 1u : 0u);
+    b->put_sstr("ssh-ed25519");
+    b->put_str(pubblob, pubblob_len);
     if (sigblob != NULL)
-        buf_put_str(b, sigblob, sigblob_len);
+        b->put_str(sigblob, sigblob_len);
 }
 
 /* Tries one ed25519 identity. Returns 1 authenticated, 0 rejected, -1 transport error. */
-static int auth_try_publickey(struct CsTransport *tr, const char *user, const char *path, char *methods, size_t mcap,
+static int auth_try_publickey(CsTransport *tr, const char *user, const char *path, char *methods, size_t mcap,
                               int *got_reply) {
-    struct CsEd25519Key key;
-    if (cssh_load_identity(path, &key) != 0) {
+    CsEd25519Key key;
+    if (key.load(path) != 0) {
         if (tr->verbose)
             fprintf(stderr, "debug: identity %s not usable (missing or encrypted/unsupported format)\n", path);
         return 0;
     }
-    struct Buf pubblob;
-    buf_init(&pubblob);
+    Buf pubblob;
+    pubblob.init();
     cssh_pubblob(key.pub, &pubblob);
-    struct Buf req;
-    buf_init(&req);
+    Buf req;
+    req.init();
     auth_build_pubkey_attempt(&req, user, pubblob.data, pubblob.len, NULL, 0);
-    int rc = tr_send_packet(tr, req.data, req.len);
-    buf_free(&req);
+    int rc = tr->send_packet( req.data, req.len);
+    req.free();
     if (rc != 0) {
-        buf_free(&pubblob);
+        pubblob.free();
         return -1;
     }
-    struct Buf rep;
-    buf_init(&rep);
+    Buf rep;
+    rep.init();
     if (auth_wait(tr, &rep) != 0) {
-        buf_free(&rep);
-        buf_free(&pubblob);
+        rep.free();
+        pubblob.free();
         return -1;
     }
     int type = rep.data[0];
     if (type == SSH_MSG_USERAUTH_FAILURE) {
-        struct Rd r;
-        rd_init(&r, rep.data + 1, rep.len - 1);
-        rd_cstr(&r, methods, mcap);
+        Rd r;
+        r.init(rep.data + 1, rep.len - 1);
+        r.cstr(methods, mcap);
         *got_reply = 1;
-        buf_free(&rep);
-        buf_free(&pubblob);
-        tr_debug(tr, "identity %s rejected", path);
+        rep.free();
+        pubblob.free();
+        tr->debug( "identity %s rejected", path);
         return 0;
     }
     if (type != SSH_MSG_USERAUTH_PK_OK) {
-        buf_free(&rep);
-        buf_free(&pubblob);
-        return tr_fail(tr, "unexpected reply %d to publickey query", type);
+        rep.free();
+        pubblob.free();
+        return tr->fail( "unexpected reply %d to publickey query", type);
     }
     /* sign the request */
-    struct Buf signed_data;
-    buf_init(&signed_data);
-    buf_put_str(&signed_data, tr->session_id, 32);
-    buf_put_u8(&signed_data, SSH_MSG_USERAUTH_REQUEST);
-    buf_put_sstr(&signed_data, user);
-    buf_put_sstr(&signed_data, "ssh-connection");
-    buf_put_sstr(&signed_data, "publickey");
-    buf_put_u8(&signed_data, 1);
-    buf_put_sstr(&signed_data, "ssh-ed25519");
-    buf_put_str(&signed_data, pubblob.data, pubblob.len);
+    Buf signed_data;
+    signed_data.init();
+    signed_data.put_str(tr->session_id, 32);
+    signed_data.put_u8(SSH_MSG_USERAUTH_REQUEST);
+    signed_data.put_sstr(user);
+    signed_data.put_sstr("ssh-connection");
+    signed_data.put_sstr("publickey");
+    signed_data.put_u8(1);
+    signed_data.put_sstr("ssh-ed25519");
+    signed_data.put_str(pubblob.data, pubblob.len);
     unsigned char sig[64];
     int sok = cs_ed25519_sign(key.seed, signed_data.data, signed_data.len, sig);
-    buf_free(&signed_data);
+    signed_data.free();
     if (!sok) {
-        buf_free(&rep);
-        buf_free(&pubblob);
-        return tr_fail(tr, "ed25519 signing failed");
+        rep.free();
+        pubblob.free();
+        return tr->fail( "ed25519 signing failed");
     }
-    struct Buf sigblob;
-    buf_init(&sigblob);
-    buf_put_sstr(&sigblob, "ssh-ed25519");
-    buf_put_str(&sigblob, sig, 64);
-    struct Buf req2;
-    buf_init(&req2);
+    Buf sigblob;
+    sigblob.init();
+    sigblob.put_sstr("ssh-ed25519");
+    sigblob.put_str(sig, 64);
+    Buf req2;
+    req2.init();
     auth_build_pubkey_attempt(&req2, user, pubblob.data, pubblob.len, sigblob.data, sigblob.len);
-    rc = tr_send_packet(tr, req2.data, req2.len);
-    buf_free(&req2);
-    buf_free(&sigblob);
-    buf_free(&pubblob);
+    rc = tr->send_packet( req2.data, req2.len);
+    req2.free();
+    sigblob.free();
+    pubblob.free();
     if (rc != 0) {
-        buf_free(&rep);
+        rep.free();
         return -1;
     }
-    buf_reset(&rep);
+    rep.reset();
     if (auth_wait(tr, &rep) != 0) {
-        buf_free(&rep);
+        rep.free();
         return -1;
     }
     type = rep.data[0];
     if (type == SSH_MSG_USERAUTH_SUCCESS) {
-        buf_free(&rep);
+        rep.free();
         return 1;
     }
     if (type == SSH_MSG_USERAUTH_FAILURE) {
-        struct Rd r;
-        rd_init(&r, rep.data + 1, rep.len - 1);
-        rd_cstr(&r, methods, mcap);
-        buf_free(&rep);
+        Rd r;
+        r.init(rep.data + 1, rep.len - 1);
+        r.cstr(methods, mcap);
+        rep.free();
         *got_reply = 1;
         return 0;
     }
-    buf_free(&rep);
-    return tr_fail(tr, "unexpected reply %d to publickey auth", type);
+    rep.free();
+    return tr->fail( "unexpected reply %d to publickey auth", type);
 }
 
 static int read_password_tty(const char *prompt, char *out, size_t cap) {
@@ -268,143 +268,143 @@ static int read_password_tty(const char *prompt, char *out, size_t cap) {
     return 0;
 }
 
-static int auth_try_keyboard_interactive(struct CsTransport *tr, const char *user, const char *password, int have_pw,
+static int auth_try_keyboard_interactive(CsTransport *tr, const char *user, const char *password, int have_pw,
                                          char *methods, size_t mcap) {
-    struct Buf req;
-    buf_init(&req);
-    buf_put_u8(&req, SSH_MSG_USERAUTH_REQUEST);
-    buf_put_sstr(&req, user);
-    buf_put_sstr(&req, "ssh-connection");
-    buf_put_sstr(&req, "keyboard-interactive");
-    buf_put_sstr(&req, "");
-    buf_put_sstr(&req, "");
-    int rc = tr_send_packet(tr, req.data, req.len);
-    buf_free(&req);
+    Buf req;
+    req.init();
+    req.put_u8(SSH_MSG_USERAUTH_REQUEST);
+    req.put_sstr(user);
+    req.put_sstr("ssh-connection");
+    req.put_sstr("keyboard-interactive");
+    req.put_sstr("");
+    req.put_sstr("");
+    int rc = tr->send_packet( req.data, req.len);
+    req.free();
     if (rc != 0)
         return -1;
     for (int round = 0; round < 8; round++) {
-        struct Buf rep;
-        buf_init(&rep);
+        Buf rep;
+        rep.init();
         if (auth_wait(tr, &rep) != 0) {
-            buf_free(&rep);
+            rep.free();
             return -1;
         }
         int type = rep.data[0];
         if (type == SSH_MSG_USERAUTH_SUCCESS) {
-            buf_free(&rep);
+            rep.free();
             return 1;
         }
         if (type == SSH_MSG_USERAUTH_FAILURE) {
-            struct Rd r;
-            rd_init(&r, rep.data + 1, rep.len - 1);
-            rd_cstr(&r, methods, mcap);
-            buf_free(&rep);
+            Rd r;
+            r.init(rep.data + 1, rep.len - 1);
+            r.cstr(methods, mcap);
+            rep.free();
             return 0;
         }
         if (type != SSH_MSG_USERAUTH_INFO_REQUEST) {
-            buf_free(&rep);
-            return tr_fail(tr, "unexpected reply %d to keyboard-interactive", type);
+            rep.free();
+            return tr->fail( "unexpected reply %d to keyboard-interactive", type);
         }
-        struct Rd r;
-        rd_init(&r, rep.data + 1, rep.len - 1);
+        Rd r;
+        r.init(rep.data + 1, rep.len - 1);
         char name[256];
         char instruction[512];
         char lang[64];
         name[0] = 0;
         instruction[0] = 0;
         lang[0] = 0;
-        rd_cstr(&r, name, sizeof(name));
-        rd_cstr(&r, instruction, sizeof(instruction));
-        rd_cstr(&r, lang, sizeof(lang));
-        uint32_t nprompts = rd_u32(&r);
+        r.cstr(name, sizeof(name));
+        r.cstr(instruction, sizeof(instruction));
+        r.cstr(lang, sizeof(lang));
+        uint32_t nprompts = r.u32();
         if (r.err || nprompts > 16) {
-            buf_free(&rep);
-            return tr_fail(tr, "malformed keyboard-interactive request");
+            rep.free();
+            return tr->fail( "malformed keyboard-interactive request");
         }
         if (tr->verbose && (name[0] || instruction[0]))
             fprintf(stderr, "debug: keyboard-interactive: %s %s\n", name, instruction);
-        struct Buf ans;
-        buf_init(&ans);
-        buf_put_u8(&ans, SSH_MSG_USERAUTH_INFO_RESPONSE);
-        buf_put_u32(&ans, nprompts);
+        Buf ans;
+        ans.init();
+        ans.put_u8(SSH_MSG_USERAUTH_INFO_RESPONSE);
+        ans.put_u32(nprompts);
         for (uint32_t i = 0; i < nprompts; i++) {
             char prompt[256];
             prompt[0] = 0;
-            rd_cstr(&r, prompt, sizeof(prompt));
-            int echo = rd_u8(&r);
+            r.cstr(prompt, sizeof(prompt));
+            int echo = r.u8();
             if (r.err) {
-                buf_free(&ans);
-                buf_free(&rep);
-                return tr_fail(tr, "malformed keyboard-interactive prompt");
+                ans.free();
+                rep.free();
+                return tr->fail( "malformed keyboard-interactive prompt");
             }
             if (echo == 0 && have_pw) {
-                buf_put_sstr(&ans, password);
+                ans.put_sstr(password);
             } else {
-                buf_put_sstr(&ans, "");
+                ans.put_sstr("");
             }
         }
-        buf_free(&rep);
-        rc = tr_send_packet(tr, ans.data, ans.len);
-        buf_free(&ans);
+        rep.free();
+        rc = tr->send_packet( ans.data, ans.len);
+        ans.free();
         if (rc != 0)
             return -1;
     }
-    return tr_fail(tr, "too many keyboard-interactive rounds");
+    return tr->fail( "too many keyboard-interactive rounds");
 }
 
-static int auth_try_password(struct CsTransport *tr, const char *user, const char *password, char *methods, size_t mcap) {
-    struct Buf req;
-    buf_init(&req);
-    buf_put_u8(&req, SSH_MSG_USERAUTH_REQUEST);
-    buf_put_sstr(&req, user);
-    buf_put_sstr(&req, "ssh-connection");
-    buf_put_sstr(&req, "password");
-    buf_put_u8(&req, 0);
-    buf_put_sstr(&req, password);
-    int rc = tr_send_packet(tr, req.data, req.len);
-    buf_free(&req);
+static int auth_try_password(CsTransport *tr, const char *user, const char *password, char *methods, size_t mcap) {
+    Buf req;
+    req.init();
+    req.put_u8(SSH_MSG_USERAUTH_REQUEST);
+    req.put_sstr(user);
+    req.put_sstr("ssh-connection");
+    req.put_sstr("password");
+    req.put_u8(0);
+    req.put_sstr(password);
+    int rc = tr->send_packet( req.data, req.len);
+    req.free();
     if (rc != 0)
         return -1;
-    struct Buf rep;
-    buf_init(&rep);
+    Buf rep;
+    rep.init();
     if (auth_wait(tr, &rep) != 0) {
-        buf_free(&rep);
+        rep.free();
         return -1;
     }
     int type = rep.data[0];
     if (type == SSH_MSG_USERAUTH_SUCCESS) {
-        buf_free(&rep);
+        rep.free();
         return 1;
     }
     if (type == SSH_MSG_USERAUTH_FAILURE) {
-        struct Rd r;
-        rd_init(&r, rep.data + 1, rep.len - 1);
-        rd_cstr(&r, methods, mcap);
-        buf_free(&rep);
+        Rd r;
+        r.init(rep.data + 1, rep.len - 1);
+        r.cstr(methods, mcap);
+        rep.free();
         return 0;
     }
-    buf_free(&rep);
-    return tr_fail(tr, "unexpected reply %d to password auth", type);
+    rep.free();
+    return tr->fail( "unexpected reply %d to password auth", type);
 }
 
 /* Authenticates the session. Returns 0 on success and stores the method in method_out. */
-static int cs_userauth(struct CsTransport *tr, struct CsOptions *o, const char *password_in, int have_password_in,
+static int cs_userauth(CsTransport *tr, CsOptions *o, const char *password_in, int have_password_in,
                        char *method_out, size_t method_cap) {
-    struct Buf req;
-    buf_init(&req);
-    buf_put_u8(&req, SSH_MSG_SERVICE_REQUEST);
-    buf_put_sstr(&req, "ssh-userauth");
-    int rc = tr_send_packet(tr, req.data, req.len);
-    buf_free(&req);
+    Buf req;
+    req.init();
+    req.put_u8(SSH_MSG_SERVICE_REQUEST);
+    req.put_sstr("ssh-userauth");
+    int rc = tr->send_packet( req.data, req.len);
+    req.free();
     if (rc != 0)
         return -1;
-    struct Buf rep;
-    buf_init(&rep);
-    if (tr_wait_msg(tr, SSH_MSG_SERVICE_ACCEPT, &rep) != 0) {
-        buf_free(&rep);
+    Buf rep;
+    rep.init();
+    if (tr->wait_msg( SSH_MSG_SERVICE_ACCEPT, &rep) != 0) {
+        rep.free();
         return -1;
     }
-    buf_free(&rep);
+    rep.free();
 
     char methods[256];
     cssh_strlcpy(methods, o->preferred_auths, sizeof(methods));
@@ -452,7 +452,7 @@ static int cs_userauth(struct CsTransport *tr, struct CsOptions *o, const char *
                     return -1;
                 if (r == 1) {
                     cssh_strlcpy(method_out, "publickey", method_cap);
-                    tr_debug(tr, "authenticated as %s using publickey (%s)", o->user, o->identities[k]);
+                    tr->debug( "authenticated as %s using publickey (%s)", o->user, o->identities[k]);
                     return 0;
                 }
                 if (!auth_methods_allow(methods, "publickey"))
@@ -477,7 +477,7 @@ static int cs_userauth(struct CsTransport *tr, struct CsOptions *o, const char *
                 return -1;
             if (r == 1) {
                 cssh_strlcpy(method_out, "keyboard-interactive", method_cap);
-                tr_debug(tr, "authenticated as %s using keyboard-interactive", o->user);
+                tr->debug( "authenticated as %s using keyboard-interactive", o->user);
                 return 0;
             }
         } else if (strcmp(m, "password") == 0) {
@@ -499,7 +499,7 @@ static int cs_userauth(struct CsTransport *tr, struct CsOptions *o, const char *
                 return -1;
             if (r == 1) {
                 cssh_strlcpy(method_out, "password", method_cap);
-                tr_debug(tr, "authenticated as %s using password", o->user);
+                tr->debug( "authenticated as %s using password", o->user);
                 return 0;
             }
         }
@@ -507,95 +507,95 @@ static int cs_userauth(struct CsTransport *tr, struct CsOptions *o, const char *
             continue;
     }
     if (attempts == 0)
-        return tr_fail(tr, "no usable authentication method (server allows: %s)", methods[0] ? methods : "none");
-    return tr_fail(tr, "permission denied for %s@%s (tried %d authentication attempts; server allows: %s)", o->user, o->hostname,
+        return tr->fail( "no usable authentication method (server allows: %s)", methods[0] ? methods : "none");
+    return tr->fail( "permission denied for %s@%s (tried %d authentication attempts; server allows: %s)", o->user, o->hostname,
                    attempts, methods[0] ? methods : "none");
 }
 
 /* ---------------- session channels ---------------- */
 
-static int cs_open_session(struct CsTransport *tr, uint32_t *idx) {
-    return chan_open_session(tr, idx);
+static int cs_open_session(CsTransport *tr, uint32_t *idx) {
+    return tr->open_session( idx);
 }
 
-static int cs_request_pty(struct CsTransport *tr, uint32_t idx, const char *term, int cols, int rows) {
-    struct Buf p;
-    buf_init(&p);
-    buf_put_sstr(&p, term);
-    buf_put_u32(&p, (uint32_t)(cols > 0 ? cols : 80));
-    buf_put_u32(&p, (uint32_t)(rows > 0 ? rows : 24));
-    buf_put_u32(&p, 0);
-    buf_put_u32(&p, 0);
-    struct Buf modes;
-    buf_init(&modes);
-    buf_put_u8(&modes, 128); /* TTY_OP_ISPEED */
-    buf_put_u32(&modes, 38400);
-    buf_put_u8(&modes, 129); /* TTY_OP_OSPEED */
-    buf_put_u32(&modes, 38400);
-    buf_put_u8(&modes, 0); /* TTY_OP_END */
-    buf_put_str(&p, modes.data, modes.len);
-    buf_free(&modes);
-    int rc = chan_request(tr, idx, "pty-req", p.data, p.len, 1);
-    buf_free(&p);
+static int cs_request_pty(CsTransport *tr, uint32_t idx, const char *term, int cols, int rows) {
+    Buf p;
+    p.init();
+    p.put_sstr(term);
+    p.put_u32((uint32_t)(cols > 0 ? cols : 80));
+    p.put_u32((uint32_t)(rows > 0 ? rows : 24));
+    p.put_u32(0);
+    p.put_u32(0);
+    Buf modes;
+    modes.init();
+    modes.put_u8(128); /* TTY_OP_ISPEED */
+    modes.put_u32(38400);
+    modes.put_u8(129); /* TTY_OP_OSPEED */
+    modes.put_u32(38400);
+    modes.put_u8(0); /* TTY_OP_END */
+    p.put_str(modes.data, modes.len);
+    modes.free();
+    int rc = tr->request( idx, "pty-req", p.data, p.len, 1);
+    p.free();
     return rc;
 }
 
-static int cs_request_shell(struct CsTransport *tr, uint32_t idx) {
-    return chan_request(tr, idx, "shell", NULL, 0, 1);
+static int cs_request_shell(CsTransport *tr, uint32_t idx) {
+    return tr->request( idx, "shell", NULL, 0, 1);
 }
 
-static int cs_request_exec(struct CsTransport *tr, uint32_t idx, const char *cmd) {
-    struct Buf p;
-    buf_init(&p);
-    buf_put_sstr(&p, cmd);
-    int rc = chan_request(tr, idx, "exec", p.data, p.len, 1);
-    buf_free(&p);
+static int cs_request_exec(CsTransport *tr, uint32_t idx, const char *cmd) {
+    Buf p;
+    p.init();
+    p.put_sstr(cmd);
+    int rc = tr->request( idx, "exec", p.data, p.len, 1);
+    p.free();
     return rc;
 }
 
-static int cs_request_subsystem(struct CsTransport *tr, uint32_t idx, const char *name) {
-    struct Buf p;
-    buf_init(&p);
-    buf_put_sstr(&p, name);
-    int rc = chan_request(tr, idx, "subsystem", p.data, p.len, 1);
-    buf_free(&p);
+static int cs_request_subsystem(CsTransport *tr, uint32_t idx, const char *name) {
+    Buf p;
+    p.init();
+    p.put_sstr(name);
+    int rc = tr->request( idx, "subsystem", p.data, p.len, 1);
+    p.free();
     return rc;
 }
 
-static int cs_window_change(struct CsTransport *tr, uint32_t idx, int cols, int rows) {
-    struct Buf p;
-    buf_init(&p);
-    buf_put_u32(&p, (uint32_t)(cols > 0 ? cols : 80));
-    buf_put_u32(&p, (uint32_t)(rows > 0 ? rows : 24));
-    buf_put_u32(&p, 0);
-    buf_put_u32(&p, 0);
-    int rc = chan_request(tr, idx, "window-change", p.data, p.len, 0);
-    buf_free(&p);
+static int cs_window_change(CsTransport *tr, uint32_t idx, int cols, int rows) {
+    Buf p;
+    p.init();
+    p.put_u32((uint32_t)(cols > 0 ? cols : 80));
+    p.put_u32((uint32_t)(rows > 0 ? rows : 24));
+    p.put_u32(0);
+    p.put_u32(0);
+    int rc = tr->request( idx, "window-change", p.data, p.len, 0);
+    p.free();
     return rc;
 }
 
 /* Opens a "direct-tcpip" channel through the transport (used for ProxyJump). */
-static int cs_open_direct_tcpip(struct CsTransport *tr, const char *host, int port, uint32_t *idx) {
-    int slot = chan_alloc(tr);
+static int cs_open_direct_tcpip(CsTransport *tr, const char *host, int port, uint32_t *idx) {
+    int slot = tr->alloc();
     if (slot < 0)
-        return tr_fail(tr, "no free channel slots");
-    struct CsChan *c = &tr->chans[slot];
-    struct Buf b;
-    buf_init(&b);
-    buf_put_u8(&b, SSH_MSG_CHANNEL_OPEN);
-    buf_put_sstr(&b, "direct-tcpip");
-    buf_put_u32(&b, c->local_id);
-    buf_put_u32(&b, c->local_window);
-    buf_put_u32(&b, c->local_max);
-    buf_put_sstr(&b, host);
-    buf_put_u32(&b, (uint32_t)port);
-    buf_put_sstr(&b, "127.0.0.1");
-    buf_put_u32(&b, 0);
-    int rc = tr_send_packet(tr, b.data, b.len);
-    buf_free(&b);
+        return tr->fail( "no free channel slots");
+    CsChan *c = &tr->chans[slot];
+    Buf b;
+    b.init();
+    b.put_u8(SSH_MSG_CHANNEL_OPEN);
+    b.put_sstr("direct-tcpip");
+    b.put_u32(c->local_id);
+    b.put_u32(c->local_window);
+    b.put_u32(c->local_max);
+    b.put_sstr(host);
+    b.put_u32((uint32_t)port);
+    b.put_sstr("127.0.0.1");
+    b.put_u32(0);
+    int rc = tr->send_packet( b.data, b.len);
+    b.free();
     if (rc != 0)
         return -1;
-    if (chan_wait_open(tr, (uint32_t)slot) != 0)
+    if (tr->wait_open( (uint32_t)slot) != 0)
         return -1;
     *idx = (uint32_t)slot;
     return 0;

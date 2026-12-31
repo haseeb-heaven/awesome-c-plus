@@ -93,8 +93,8 @@ static int parse_fails(const char *src) {
 static int pretty_is(const char *src, const char *want) {
     SNode *s = csql_try_parse(src, (int)strlen(src), 1, 1);
     if (!s) return 0;
-    OutBuf b;
-    ob_init(&b);
+    OutBuf b = OutBuf();
+    b.init();
     emit_pretty(s, &b);
     return b.n == (int)strlen(want) && memcmp(b.p, want, (size_t)b.n) == 0;
 }
@@ -102,10 +102,10 @@ static int pretty_is(const char *src, const char *want) {
 static int json_has(const char *src, const char *needle) {
     SNode *s = csql_try_parse(src, (int)strlen(src), 1, 1);
     if (!s) return 0;
-    OutBuf b;
-    ob_init(&b);
+    OutBuf b = OutBuf();
+    b.init();
     emit_json(s, &b);
-    tb_putc(&b, '\0');
+    b.putc('\0');
     return strstr(b.p, needle) != nullptr;
 }
 
@@ -118,7 +118,7 @@ static int selftest(void) {
         SqlTokVec tv;
         const char *src = "SELECT a, 'it''s', 42, :p FROM t WHERE x >= 1";
         csql_lex(src, (int)strlen(src), 1, 1, &tv);
-        st_check(tv.v[0].type == SQ_WORD && slice_ieq(tv.v[0].text, "SELECT"), "lexer keyword word");
+        st_check(tv.v[0].type == SQ_WORD && slice_lit_ieq(&tv.v[0].text, "SELECT"), "lexer keyword word");
         int n_string = 0, n_num = 0, n_param = 0, n_op = 0;
         for (int i = 0; i < tv.n; i++) {
             if (tv.v[i].type == SQ_STRING) n_string++;
@@ -205,19 +205,20 @@ static int selftest(void) {
             "WHERE c.active = TRUE GROUP BY c.name HAVING sum(r.total) > 100 ORDER BY spent DESC LIMIT 10;";
         SNode *s1 = csql_try_parse(src, (int)strlen(src), 1, 1);
         st_check(s1 != nullptr, "roundtrip parse");
-        OutBuf p1;
-        ob_init(&p1);
+        OutBuf p1 = OutBuf();
+        p1.init();
         emit_pretty(s1, &p1);
         SNode *s2 = csql_try_parse(p1.p, p1.n, 1, 1);
         st_check(s2 != nullptr, "roundtrip reparse");
         if (s2) {
-            OutBuf p2;
-            ob_init(&p2);
+            OutBuf p2 = OutBuf();
+            p2.init();
             emit_pretty(s2, &p2);
             st_check(p1.n == p2.n && memcmp(p1.p, p2.p, (size_t)p1.n) == 0, "pretty idempotent");
-            OutBuf j1, j2;
-            ob_init(&j1);
-            ob_init(&j2);
+            OutBuf j1 = OutBuf();
+        OutBuf j2 = OutBuf();
+            j1.init();
+            j2.init();
             emit_json(s1, &j1);
             emit_json(s2, &j2);
         }
@@ -378,12 +379,12 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    OutBuf b;
-    ob_init(&b);
+    OutBuf b = OutBuf();
+    b.init();
     if (mode == 0) emit_json(script, &b);
     else if (mode == 1) emit_sexp(script, &b);
     else emit_pretty(script, &b);
-    if (b.n == 0 || b.p[b.n - 1] != '\n') tb_putc(&b, '\n');
+    if (b.n == 0 || b.p[b.n - 1] != '\n') b.putc('\n');
     if (fwrite(b.p, 1, (size_t)b.n, stdout) != (size_t)b.n) return 2;
     return 0;
 }

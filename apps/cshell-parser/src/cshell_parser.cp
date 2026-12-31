@@ -90,11 +90,11 @@ static int parse_fails(const char *src) {
 }
 
 static void pretty_of(const char *src, TextBuf *b) {
-    ob_init(b);
+    b->init();
     g_err_jmp_armed = 1;
     if (setjmp(g_err_jmp) != 0) {
         g_err_jmp_armed = 0;
-        tb_puts(b, "<error>");
+        b->puts("<error>");
         return;
     }
     TokVec tv;
@@ -107,7 +107,7 @@ static void pretty_of(const char *src, TextBuf *b) {
 }
 
 static int pretty_is(const char *src, const char *want) {
-    TextBuf b;
+    TextBuf b = TextBuf();
     pretty_of(src, &b);
     int n = b.n;
     if (n > 0 && b.p[n - 1] == '\n') n--;
@@ -154,23 +154,23 @@ static int selftest(void) {
     {
         const char *t = "echo hi | wc -l";
         SNode *s = cshell_try_parse(t, (int)strlen(t), 1, 1);
-        TextBuf b;
-        ob_init(&b);
+        TextBuf b = TextBuf();
+        b.init();
         emit_json(s, &b);
-        tb_putc(&b, '\0');
+        b.putc('\0');
         st_check(strstr(b.p, "\"type\":\"Pipeline\"") != nullptr && strstr(b.p, "\"ops\":[\"|\"]") != nullptr, "json pipeline");
-        ob_init(&b);
+        b.init();
         emit_sexp(s, &b);
-        tb_putc(&b, '\0');
+        b.putc('\0');
         st_check(strstr(b.p, "(script (list (pipe (simple (word (lit \"echo\")) (word (lit \"hi\"))) (simple (word (lit \"wc\")) (word (lit \"-l\")))))") != nullptr, "sexp pipeline");
     }
     {
         const char *t = "x=$((1+2*3)) echo ${a:-b} >out";
         SNode *s = cshell_try_parse(t, (int)strlen(t), 1, 1);
-        TextBuf b;
-        ob_init(&b);
+        TextBuf b = TextBuf();
+        b.init();
         emit_json(s, &b);
-        tb_putc(&b, '\0');
+        b.putc('\0');
         st_check(strstr(b.p, "\"type\":\"Assign\"") != nullptr && strstr(b.p, "\"type\":\"Arith\"") != nullptr, "json assignment + arith");
         st_check(strstr(b.p, "\"name\":\"a\",\"op\":\":-\",\"arg\"") != nullptr, "json param operator");
     }
@@ -216,11 +216,12 @@ static int selftest(void) {
             "cat \"$files\" <<EOF | tr a-z A-Z\n"
             "total: $(echo ${#files})\n"
             "EOF\n";
-        TextBuf p1, p2;
+        TextBuf p1 = TextBuf();
+        TextBuf p2 = TextBuf();
         pretty_of(src, &p1);
-        tb_putc(&p1, '\0');
+        p1.putc('\0');
         pretty_of(p1.p, &p2);
-        tb_putc(&p2, '\0');
+        p2.putc('\0');
         st_check(strcmp(p1.p, p2.p) == 0, "pretty idempotent");
         st_check(strstr(p1.p, "case \"$f\" in") != nullptr && strstr(p1.p, "total: $(echo ${#files})") != nullptr, "pretty preserves compounds");
     }
@@ -388,12 +389,12 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    TextBuf b;
-    ob_init(&b);
+    TextBuf b = TextBuf();
+    b.init();
     if (mode == 0) emit_json(script, &b);
     else if (mode == 1) emit_sexp(script, &b);
     else emit_pretty(script, &b);
-    if (b.n == 0 || b.p[b.n - 1] != '\n') tb_putc(&b, '\n');
+    if (b.n == 0 || b.p[b.n - 1] != '\n') b.putc('\n');
     if (fwrite(b.p, 1, (size_t)b.n, stdout) != (size_t)b.n) return 2;
     return 0;
 }

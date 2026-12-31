@@ -78,102 +78,116 @@ static long long cvi_now_us(void) {
 }
 
 /* Growable, NUL-terminated byte buffer. */
-typedef struct {
+class BStr {
     CPLUS_NULLABLE char *p;
     int len;
     int cap;
-} BStr;
 
-static void bstr_init(BStr *s) {
-    s->p = NULL;
-    s->len = 0;
-    s->cap = 0;
-}
-
-static void bstr_free(BStr *s) {
-    if (s->p != NULL) free(s->p);
-    s->p = NULL;
-    s->len = 0;
-    s->cap = 0;
-}
-
-static void bstr_reserve(BStr *s, int extra) {
-    int need = s->len + extra + 1;
-    if (need <= s->cap) return;
-    int ncap = s->cap > 0 ? s->cap : 32;
-    while (ncap < need) ncap = ncap * 2;
-    CPLUS_NULLABLE char *np = (CPLUS_NULLABLE char *)malloc((size_t)ncap);
-    if (np == NULL) {
-        fprintf(stderr, "cvi: out of memory\n");
-        exit(1);
+    void init(void) {
+        this->p = NULL;
+        this->len = 0;
+        this->cap = 0;
     }
-    if (s->p != NULL) {
-        memcpy(np, s->p, (size_t)s->len);
-        free(s->p);
+
+    void drop(void) {
+        if (this->p != NULL) free(this->p);
+        this->p = NULL;
+        this->len = 0;
+        this->cap = 0;
     }
-    np[s->len] = '\0';
-    s->p = np;
-    s->cap = ncap;
-}
 
-static void bstr_clear(BStr *s) {
-    s->len = 0;
-    if (s->p != NULL) s->p[0] = '\0';
-}
+    void reserve(int extra) {
+        int need = this->len + extra + 1;
+        if (need <= this->cap) return;
+        int ncap = this->cap > 0 ? this->cap : 32;
+        while (ncap < need) ncap = ncap * 2;
+        CPLUS_NULLABLE char *np = (CPLUS_NULLABLE char *)malloc((size_t)ncap);
+        if (np == NULL) {
+            fprintf(stderr, "cvi: out of memory\n");
+            exit(1);
+        }
+        if (this->p != NULL) {
+            memcpy(np, this->p, (size_t)this->len);
+            free(this->p);
+        }
+        np[this->len] = '\0';
+        this->p = np;
+        this->cap = ncap;
+    }
 
-static void bstr_addn(BStr *s, const char *d, int n) {
-    if (n <= 0) return;
-    bstr_reserve(s, n);
-    CPLUS_NULLABLE char *p = s->p;
-    if (p == NULL) return;
-    memcpy(p + s->len, d, (size_t)n);
-    s->len += n;
-    p[s->len] = '\0';
-}
+    void clear(void) {
+        this->len = 0;
+        if (this->p != NULL) this->p[0] = '\0';
+    }
 
-static void bstr_addc(BStr *s, char c) {
-    bstr_reserve(s, 1);
-    CPLUS_NULLABLE char *p = s->p;
-    if (p == NULL) return;
-    p[s->len] = c;
-    s->len++;
-    p[s->len] = '\0';
-}
+    void addn(const char *d, int n) {
+        if (n <= 0) return;
+        this->reserve(n);
+        CPLUS_NULLABLE char *p = this->p;
+        if (p == NULL) return;
+        memcpy(p + this->len, d, (size_t)n);
+        this->len += n;
+        p[this->len] = '\0';
+    }
 
-static void bstr_adds(BStr *s, const char *d) {
-    if (d == NULL) return;
-    bstr_addn(s, d, (int)strlen(d));
-}
+    void addc(char c) {
+        this->reserve(1);
+        CPLUS_NULLABLE char *p = this->p;
+        if (p == NULL) return;
+        p[this->len] = c;
+        this->len++;
+        p[this->len] = '\0';
+    }
 
-static const char *bstr_c(BStr *s) {
-    return s->p != NULL ? s->p : "";
-}
+    void adds(const char *d) {
+        if (d == NULL) return;
+        this->addn(d, (int)strlen(d));
+    }
 
-static int bstr_set(BStr *s, const char *d, int n) {
-    bstr_clear(s);
-    bstr_addn(s, d, n);
-    return s->len;
-}
+    const char *c(void) {
+        return this->p != NULL ? this->p : "";
+    }
 
-/* Format into a BStr using printf-style format (uses a stack scratch). */
-static void bstr_addf(BStr *s, const char *fmt, ...) {
-    char tmp[1024];
-    va_list ap;
-    va_start(ap, fmt);
-    int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
-    va_end(ap);
-    if (n < 0) return;
-    if (n >= (int)sizeof(tmp)) {
-        char *big = (char *)xmalloc((size_t)n + 1);
+    int set(const char *d, int n) {
+        this->clear();
+        this->addn(d, n);
+        return this->len;
+    }
+
+    /* Format into the buffer using printf-style format (uses a stack scratch). */
+    void addf(const char *fmt, ...) {
+        char tmp[1024];
+        va_list ap;
         va_start(ap, fmt);
-        vsnprintf(big, (size_t)n + 1, fmt, ap);
+        int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
         va_end(ap);
-        bstr_addn(s, big, n);
-        free(big);
-        return;
+        if (n < 0) return;
+        if (n >= (int)sizeof(tmp)) {
+            char *big = (char *)xmalloc((size_t)n + 1);
+            va_start(ap, fmt);
+            vsnprintf(big, (size_t)n + 1, fmt, ap);
+            va_end(ap);
+            this->addn(big, n);
+            free(big);
+            return;
+        }
+        this->addn(tmp, n);
     }
-    bstr_addn(s, tmp, n);
-}
+
+    /*
+     * Key encoding for macro/dot-repeat recording and scripted --keys input:
+     *   - bytes 0..255 are stored as themselves, except NUL
+     *   - special keys (>= K_ESC) are stored as 0x00 followed by (key & 0xFF)
+     */
+    void add_key(int key) {
+        if (key >= 0 && key < 256) {
+            if (key != 0) this->addc((char)key);
+            return;
+        }
+        this->addc('\0');
+        this->addc((char)(key & 0xFF));
+    }
+};
 
 /* Snprintf into a fixed buffer (always NUL-terminates). */
 static void cvi_snprintf(char *buf, int cap, const char *fmt, ...) {
@@ -246,20 +260,6 @@ static int utf8_encode_pub(int cp, char *out) {
     out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
     out[3] = (char)(0x80 | (cp & 0x3F));
     return 4;
-}
-
-/*
- * Key encoding for macro/dot-repeat recording and scripted --keys input:
- *   - bytes 0..255 are stored as themselves, except NUL
- *   - special keys (>= K_ESC) are stored as 0x00 followed by (key & 0xFF)
- */
-static void keys_encode_key(BStr *out, int key) {
-    if (key >= 0 && key < 256) {
-        if (key != 0) bstr_addc(out, (char)key);
-        return;
-    }
-    bstr_addc(out, '\0');
-    bstr_addc(out, (char)(key & 0xFF));
 }
 
 /*

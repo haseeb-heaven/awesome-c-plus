@@ -35,6 +35,9 @@
 #ifndef CSHELL_AST_HP
 #define CSHELL_AST_HP
 
+#include "cshell_core.hp"
+#include "cshell_lexer.hp"
+
 typedef enum {
     K_SCRIPT = 1, K_LIST, K_ANDOR, K_PIPELINE, K_SIMPLE, K_SUBSHELL, K_BRACE,
     K_IF, K_WHILE, K_FOR, K_CASE, K_CASE_ITEM, K_FUNC, K_REDIR, K_ASSIGN,
@@ -43,60 +46,121 @@ typedef enum {
 } ShellKind;
 
 typedef struct SNode SNode;
-
-struct SNode {
+class SNode {
+public:
     ShellKind kind;
-    int line, col;
+    int line;
+    int col;
     Slice text;
     Slice op;
     Slice aux;
     Slice raw;
     char *esc; /* per-byte escape flags for Literal nodes (0/1), may be null */
-    int flag, flag2;
-    SNode *a, *b, *c;
-    SNode **v; int nv, capv;
-    SNode **w; int nw, capw;
-    SNode **u; int nu, capu;
-    Slice *sv; int nsv, capsv;
+    int flag;
+    int flag2;
+    SNode *a;
+    SNode *b;
+    SNode *c;
+    SNode **v; int nv; int capv;
+    SNode **w; int nw; int capw;
+    SNode **u; int nu; int capu;
+    Slice *sv; int nsv; int capsv;
+
+    SNode() {
+        this->kind = K_SCRIPT;
+        this->line = 0;
+        this->col = 0;
+        this->text = Slice();
+        this->op = Slice();
+        this->aux = Slice();
+        this->raw = Slice();
+        this->esc = nullptr;
+        this->flag = 0;
+        this->flag2 = 0;
+        this->a = nullptr;
+        this->b = nullptr;
+        this->c = nullptr;
+        this->v = nullptr;
+        this->nv = 0;
+        this->capv = 0;
+        this->w = nullptr;
+        this->nw = 0;
+        this->capw = 0;
+        this->u = nullptr;
+        this->nu = 0;
+        this->capu = 0;
+        this->sv = nullptr;
+        this->nsv = 0;
+        this->capsv = 0;
+    }
+
+    void init(ShellKind k, int line, int col) {
+        this->kind = k;
+        this->line = line;
+        this->col = col;
+        this->text = Slice();
+        this->op = Slice();
+        this->aux = Slice();
+        this->raw = Slice();
+        this->esc = nullptr;
+        this->flag = 0;
+        this->flag2 = 0;
+        this->a = nullptr;
+        this->b = nullptr;
+        this->c = nullptr;
+        this->v = nullptr;
+        this->nv = 0;
+        this->capv = 0;
+        this->w = nullptr;
+        this->nw = 0;
+        this->capw = 0;
+        this->u = nullptr;
+        this->nu = 0;
+        this->capu = 0;
+        this->sv = nullptr;
+        this->nsv = 0;
+        this->capsv = 0;
+    }
+
+    void grow_nodes(SNode ***arr, int *n, int *cap) {
+        int nc = *cap ? *cap * 2 : 4;
+        SNode **na = (SNode **)arena_alloc(sizeof(SNode *) * (size_t)nc);
+        if (*n) memcpy(na, *arr, sizeof(SNode *) * (size_t)*n);
+        *arr = na;
+        *cap = nc;
+    }
+
+    void addv(SNode *c) {
+        if (this->nv == this->capv) this->grow_nodes(&this->v, &this->nv, &this->capv);
+        this->v[this->nv++] = c;
+    }
+
+    void addw(SNode *c) {
+        if (this->nw == this->capw) this->grow_nodes(&this->w, &this->nw, &this->capw);
+        this->w[this->nw++] = c;
+    }
+
+    void addu(SNode *c) {
+        if (this->nu == this->capu) this->grow_nodes(&this->u, &this->nu, &this->capu);
+        this->u[this->nu++] = c;
+    }
+
+    void addsv(Slice s) {
+        if (this->nsv == this->capsv) {
+            int nc = this->capsv ? this->capsv * 2 : 4;
+            Slice *na = (Slice *)arena_alloc(sizeof(Slice) * (size_t)nc);
+            if (this->nsv) memcpy(na, this->sv, sizeof(Slice) * (size_t)this->nsv);
+            this->sv = na;
+            this->capsv = nc;
+        }
+        this->sv[this->nsv++] = s;
+    }
 };
 
 static SNode *sn_new(ShellKind k, int line, int col) {
     SNode *n = (SNode *)arena_alloc(sizeof(SNode));
-    memset(n, 0, sizeof(SNode));
-    n->kind = k;
-    n->line = line;
-    n->col = col;
+    n->init(k, line, col);
     return n;
-}
-
-static void sn_grow(SNode ***arr, int *n, int *cap) {
-    int nc = *cap ? *cap * 2 : 4;
-    SNode **na = (SNode **)arena_alloc(sizeof(SNode *) * (size_t)nc);
-    if (*n) memcpy(na, *arr, sizeof(SNode *) * (size_t)*n);
-    *arr = na;
-    *cap = nc;
-}
-static void sn_addv(SNode *n, SNode *c) {
-    if (n->nv == n->capv) sn_grow(&n->v, &n->nv, &n->capv);
-    n->v[n->nv++] = c;
-}
-static void sn_addw(SNode *n, SNode *c) {
-    if (n->nw == n->capw) sn_grow(&n->w, &n->nw, &n->capw);
-    n->w[n->nw++] = c;
-}
-static void sn_addu(SNode *n, SNode *c) {
-    if (n->nu == n->capu) sn_grow(&n->u, &n->nu, &n->capu);
-    n->u[n->nu++] = c;
-}
-static void sn_addsv(SNode *n, Slice s) {
-    if (n->nsv == n->capsv) {
-        int nc = n->capsv ? n->capsv * 2 : 4;
-        Slice *na = (Slice *)arena_alloc(sizeof(Slice) * (size_t)nc);
-        if (n->nsv) memcpy(na, n->sv, sizeof(Slice) * (size_t)n->nsv);
-        n->sv = na;
-        n->capsv = nc;
-    }
-    n->sv[n->nsv++] = s;
 }
 
 static const char *const RESERVED_WORDS[] = {
@@ -104,9 +168,9 @@ static const char *const RESERVED_WORDS[] = {
     "if", "in", "then", "until", "while", nullptr
 };
 
-static int is_reserved_slice(Slice s) {
+static int is_reserved_slice(Slice *s) {
     for (int i = 0; RESERVED_WORDS[i] != nullptr; i++) {
-        if (slice_eq(s, RESERVED_WORDS[i])) return 1;
+        if (slice_lit_eq(s, RESERVED_WORDS[i])) return 1;
     }
     return 0;
 }
@@ -116,30 +180,7 @@ static int is_reserved_slice(Slice s) {
 /* ------------------------------------------------------------------ */
 
 static SNode *parse_word_raw(const char *p, int len, int line, int col);
-static SNode *parse_script_raw(const char *p, int len, int line, int col);
-
-/* ------------------------------------------------------------------ */
-/* word parts                                                          */
-/* ------------------------------------------------------------------ */
-
-typedef struct {
-    const char *p;
-    int len;
-    int i;
-    int line, col;
-    int start_line, start_col;
-} WScan;
-
-static char ws_cur(WScan *w) { return w->i < w->len ? w->p[w->i] : '\0'; }
-static char ws_at(WScan *w, int k) { return w->i + k < w->len ? w->p[w->i + k] : '\0'; }
-
-static void ws_adv(WScan *w, int n) {
-    for (int k = 0; k < n && w->i < w->len; k++) {
-        if (w->p[w->i] == '\n') { w->line++; w->col = 1; }
-        else w->col++;
-        w->i++;
-    }
-}
+static SNode *parse_nested_raw(const char *p, int len, int line, int col);
 
 static Slice arena_copy(const char *p, int n) {
     char *q = (char *)arena_alloc((size_t)n + 1);
@@ -149,125 +190,176 @@ static Slice arena_copy(const char *p, int n) {
 }
 
 /* use the lexer scanners to find where the construct starting at `from' ends */
-static int scan_end_from(const char *p, int len, int from, int line, int col) {
-    Lexer sub;
-    memset(&sub, 0, sizeof(sub));
-    sub.src = p;
-    sub.len = len;
-    sub.pos = from;
-    sub.line = line;
-    sub.col = col;
-    char c = p[from];
-    if (c == '\'') scan_squote(&sub);
-    else if (c == '"') scan_dquote(&sub);
-    else if (c == '`') scan_backquote(&sub);
-    else if (c == '$') scan_dollar(&sub);
-    else if (c == '\\') sub.pos = from + 2 < len ? from + 2 : len;
-    else sub.pos = from + 1;
-    return sub.pos;
-}
 
-/* position (line, col) reached after consuming w->p[0..idx) from w's start */
-static void ws_pos_at(WScan *w, int idx, int *line, int *col) {
-    int l = w->line, c = w->col;
-    /* w->line / w->col correspond to w->i; rewind by walking from the start */
-    l = w->start_line;
-    c = w->start_col;
-    for (int k = 0; k < idx; k++) {
-        if (w->p[k] == '\n') { l++; c = 1; }
-        else c++;
+/* ------------------------------------------------------------------ */
+/* word parts                                                          */
+/* ------------------------------------------------------------------ */
+
+typedef struct WScan WScan;
+class WScan {
+public:
+    const char *p;
+    int len;
+    int i;
+    int line;
+    int col;
+    int start_line;
+    int start_col;
+
+    WScan() {
+        this->p = "";
+        this->len = 0;
+        this->i = 0;
+        this->line = 0;
+        this->col = 0;
+        this->start_line = 0;
+        this->start_col = 0;
     }
-    *line = l;
-    *col = c;
-}
 
-/* WScan needs the starting position for ws_pos_at */
-typedef struct { int _unused; } WScanPosPatch;
+    void init(const char *q, int n, int line, int col) {
+        this->p = q;
+        this->len = n;
+        this->i = 0;
+        this->line = line;
+        this->col = col;
+        this->start_line = line;
+        this->start_col = col;
+    }
+
+    char cur(void) { return this->i < this->len ? this->p[this->i] : '\0'; }
+    char at(int k) { return this->i + k < this->len ? this->p[this->i + k] : '\0'; }
+
+    void adv(int n) {
+        for (int k = 0; k < n && this->i < this->len; k++) {
+            if (this->p[this->i] == '\n') { this->line++; this->col = 1; }
+            else this->col++;
+            this->i++;
+        }
+    }
+
+    /* position (line, col) reached after consuming this->p[0..idx) from the start */
+    void pos_at(int idx, int *line, int *col) {
+        int l = this->start_line;
+        int c = this->start_col;
+        for (int k = 0; k < idx; k++) {
+            if (this->p[k] == '\n') { l++; c = 1; }
+            else c++;
+        }
+        *line = l;
+        *col = c;
+    }
+
+    int ansi_escape(char *out) {
+        /* this->i is at the backslash of a $'...' string; decode one escape */
+        char c = this->at(1);
+        if (c == 'n') { *out = '\n'; this->adv(2); return 1; }
+        if (c == 't') { *out = '\t'; this->adv(2); return 1; }
+        if (c == 'r') { *out = '\r'; this->adv(2); return 1; }
+        if (c == 'a') { *out = '\a'; this->adv(2); return 1; }
+        if (c == 'b') { *out = '\b'; this->adv(2); return 1; }
+        if (c == 'e' || c == 'E') { *out = 27; this->adv(2); return 1; }
+        if (c == 'f') { *out = '\f'; this->adv(2); return 1; }
+        if (c == 'v') { *out = '\v'; this->adv(2); return 1; }
+        if (c == '\\') { *out = '\\'; this->adv(2); return 1; }
+        if (c == '\'') { *out = '\''; this->adv(2); return 1; }
+        if (c == '"') { *out = '"'; this->adv(2); return 1; }
+        if (c == 'x') {
+            int v = 0, k = 0;
+            while (k < 2 && isxdigit((unsigned char)this->at(2 + k))) {
+                char h = this->at(2 + k);
+                v = v * 16 + (h >= '0' && h <= '9' ? h - '0' : (h >= 'a' && h <= 'f' ? h - 'a' + 10 : h - 'A' + 10));
+                k++;
+            }
+            if (k > 0) { *out = (char)v; this->adv(2 + k); return 1; }
+            *out = 'x'; this->adv(2); return 1;
+        }
+        if (c >= '0' && c <= '7') {
+            int v = 0, k = 0;
+            while (k < 3 && this->at(1 + k) >= '0' && this->at(1 + k) <= '7') {
+                v = v * 8 + (this->at(1 + k) - '0');
+                k++;
+            }
+            *out = (char)v;
+            this->adv(1 + k);
+            return 1;
+        }
+        *out = '\\';
+        this->adv(1);
+        return 1;
+    }
+
+    /* forward-declared construct parsers below in this file */
+    SNode *parse_brace_param(Slice inner, int line, int col);
+    SNode *brace_construct(int line, int col);
+    SNode *backquote_construct(int line, int col);
+    void dollar_into(SNode *word);
+    SNode *dquote_parts(SNode *word);
+    int scan_end(int from);
+};
 
 static int a_name_start(unsigned char c) { return isalpha(c) || c == '_'; }
 static int a_name_cont(unsigned char c) { return isalnum(c) || c == '_'; }
 
-static int ansi_escape(WScan *w, char *out) {
-    /* w->i is at the backslash of a $'...' string; decode one escape */
-    char c = ws_at(w, 1);
-    if (c == 'n') { *out = '\n'; ws_adv(w, 2); return 1; }
-    if (c == 't') { *out = '\t'; ws_adv(w, 2); return 1; }
-    if (c == 'r') { *out = '\r'; ws_adv(w, 2); return 1; }
-    if (c == 'a') { *out = '\a'; ws_adv(w, 2); return 1; }
-    if (c == 'b') { *out = '\b'; ws_adv(w, 2); return 1; }
-    if (c == 'e' || c == 'E') { *out = 27; ws_adv(w, 2); return 1; }
-    if (c == 'f') { *out = '\f'; ws_adv(w, 2); return 1; }
-    if (c == 'v') { *out = '\v'; ws_adv(w, 2); return 1; }
-    if (c == '\\') { *out = '\\'; ws_adv(w, 2); return 1; }
-    if (c == '\'') { *out = '\''; ws_adv(w, 2); return 1; }
-    if (c == '"') { *out = '"'; ws_adv(w, 2); return 1; }
-    if (c == 'x') {
-        int v = 0, k = 0;
-        while (k < 2 && isxdigit((unsigned char)ws_at(w, 2 + k))) {
-            char h = ws_at(w, 2 + k);
-            v = v * 16 + (h >= '0' && h <= '9' ? h - '0' : (h >= 'a' && h <= 'f' ? h - 'a' + 10 : h - 'A' + 10));
-            k++;
-        }
-        if (k > 0) { *out = (char)v; ws_adv(w, 2 + k); return 1; }
-        *out = 'x'; ws_adv(w, 2); return 1;
-    }
-    if (c >= '0' && c <= '7') {
-        int v = 0, k = 0;
-        while (k < 3 && ws_at(w, 1 + k) >= '0' && ws_at(w, 1 + k) <= '7') {
-            v = v * 8 + (ws_at(w, 1 + k) - '0');
-            k++;
-        }
-        *out = (char)v;
-        ws_adv(w, 1 + k);
-        return 1;
-    }
-    *out = '\\';
-    ws_adv(w, 1);
-    return 1;
-}
+
 
 /* growable literal run while scanning a word */
-typedef struct { char *p; char *esc; int has_esc; int n, cap; } CharRun;
-static void run_push_e(CharRun *r, char c, int escaped);
+typedef struct CharRun CharRun;
+class CharRun {
+public:
+    char *p;
+    char *esc;
+    int has_esc;
+    int n;
+    int cap;
 
-static void run_init(CharRun *r) {
-    r->cap = 32;
-    r->n = 0;
-    r->has_esc = 0;
-    r->p = (char *)arena_alloc((size_t)r->cap);
-    r->esc = (char *)arena_alloc((size_t)r->cap);
-}
-static void run_push(CharRun *r, char c) { run_push_e(r, c, 0); }
-static void run_push_e(CharRun *r, char c, int escaped) {
-    if (r->n == r->cap) {
-        int nc = r->cap * 2;
-        char *np = (char *)arena_alloc((size_t)nc);
-        char *ne = (char *)arena_alloc((size_t)nc);
-        memcpy(np, r->p, (size_t)r->n);
-        memcpy(ne, r->esc, (size_t)r->n);
-        r->p = np;
-        r->esc = ne;
-        r->cap = nc;
+    CharRun() {
+        this->p = nullptr;
+        this->esc = nullptr;
+        this->has_esc = 0;
+        this->n = 0;
+        this->cap = 0;
     }
-    r->p[r->n] = c;
-    r->esc[r->n] = (char)(escaped ? 1 : 0);
-    if (escaped) r->has_esc = 1;
-    r->n++;
-}
-static void run_flush(CharRun *r, SNode *word) {
-    if (r->n == 0) return;
-    SNode *lit = sn_new(K_LIT, 0, 0);
-    lit->text = arena_copy(r->p, r->n);
-    if (r->has_esc) lit->esc = arena_copy(r->esc, r->n).p;
-    sn_addv(word, lit);
-    r->n = 0;
-    r->has_esc = 0;
-}
 
-static SNode *make_dquote_parts(WScan *w, SNode *word);
+    void init(void) {
+        this->cap = 32;
+        this->n = 0;
+        this->has_esc = 0;
+        this->p = (char *)arena_alloc((size_t)this->cap);
+        this->esc = (char *)arena_alloc((size_t)this->cap);
+    }
+
+    void push_e(char c, int escaped) {
+        if (this->n == this->cap) {
+            int nc = this->cap * 2;
+            char *np = (char *)arena_alloc((size_t)nc);
+            char *ne = (char *)arena_alloc((size_t)nc);
+            memcpy(np, this->p, (size_t)this->n);
+            memcpy(ne, this->esc, (size_t)this->n);
+            this->p = np;
+            this->esc = ne;
+            this->cap = nc;
+        }
+        this->p[this->n] = c;
+        this->esc[this->n] = (char)(escaped ? 1 : 0);
+        if (escaped) this->has_esc = 1;
+        this->n++;
+    }
+
+    void push(char c) { this->push_e(c, 0); }
+
+    void flush(SNode *word) {
+        if (this->n == 0) return;
+        SNode *lit = sn_new(K_LIT, 0, 0);
+        lit->text = arena_copy(this->p, this->n);
+        if (this->has_esc) lit->esc = (char *)arena_copy(this->esc, this->n).p;
+        word->addv(lit);
+        this->n = 0;
+        this->has_esc = 0;
+    }
+};
 
 /* parse `${...}` content (inner text) into a PARAM node */
-static SNode *parse_brace_param(Slice inner, int line, int col) {
+SNode *WScan::parse_brace_param(Slice inner, int line, int col) {
     SNode *p = sn_new(K_PARAM, line, col);
     p->raw = inner;
     int i = 0;
@@ -325,40 +417,118 @@ static SNode *parse_brace_param(Slice inner, int line, int col) {
 }
 
 /* scan a `${...}` inner span starting at `$' of the outer construct */
-static SNode *parse_brace_construct(WScan *w, int line, int col) {
+int WScan::scan_end(int from) {
+    Lexer sub = Lexer();
+    sub.init(this->p, this->len, this->line, this->col, nullptr);
+    sub.pos = from;
+    char c = this->p[from];
+    if (c == '\'') sub.scan_squote();
+    else if (c == '"') sub.scan_dquote();
+    else if (c == '`') sub.scan_backquote();
+    else if (c == '$') sub.scan_dollar();
+    else if (c == '\\') sub.pos = from + 2 < this->len ? from + 2 : this->len;
+    else sub.pos = from + 1;
+    return sub.pos;
+}
+
+SNode *WScan::brace_construct(int line, int col) {
     int c16 = 0;
-    int from = w->i;
-    int line0 = w->line, col0 = w->col;
+    int from = this->i;
+    int line0 = this->line, col0 = this->col;
     (void)c16;
-    int end = scan_end_from(w->p, w->len, from, w->line, w->col);
-    Slice full = slice(w->p + from, end - from);
-    Slice inner = slice(w->p + from + 2, end - from - 3);
-    SNode *p = parse_brace_param(inner, line, col);
+    int end = this->scan_end(from);
+    Slice full = slice(this->p + from, end - from);
+    Slice inner = slice(this->p + from + 2, end - from - 3);
+    SNode *p = this->parse_brace_param(inner, line, col);
     p->line = line0;
     p->col = col0;
     /* keep the raw source of the full `${...}` for diagnostics / printing */
     p->raw = full;
-    ws_adv(w, end - from);
+    this->adv(end - from);
     return p;
 }
 
 /* arithmetic expression tokenizer + Pratt parser over `$(( ... ))` inner text */
 typedef enum { AT_EOF = 0, AT_NUM, AT_NAME, AT_OP } ATokType;
-typedef struct { ATokType type; Slice raw; int line, col; } ATok;
-typedef struct { ATok *t; int n; int i; } AParser;
+typedef struct ATok ATok;
+class ATok {
+public:
+    ATokType type;
+    Slice raw;
+    int line;
+    int col;
 
-static void a_push(AParser *ap, ATokType type, Slice raw, int line, int col) {
-    ap->t[ap->n].type = type;
-    ap->t[ap->n].raw = raw;
-    ap->t[ap->n].line = line;
-    ap->t[ap->n].col = col;
-    ap->n++;
+    ATok() {
+        this->type = AT_EOF;
+        this->raw = Slice();
+        this->line = 0;
+        this->col = 0;
+    }
+};
+
+
+typedef struct AParser AParser;
+class AParser {
+public:
+    ATok *t;
+    int n;
+    int i;
+
+    AParser() {
+        this->t = nullptr;
+        this->n = 0;
+        this->i = 0;
+    }
+
+    void init(ATok *buf) {
+        this->t = buf;
+        this->n = 0;
+        this->i = 0;
+    }
+
+    void push(ATokType type, Slice raw, int line, int col);
+    int tokenize(const char *p, int len, int line, int col, int max);
+    int is_op(const char *lit);
+    void bin_prec(Slice op, int *prec, int *right_assoc);
+    int peek_op(const char *lit);
+    SNode *parse_primary(void);
+    SNode *parse(int minprec);
+};
+
+void AParser::bin_prec(Slice op, int *prec, int *right_assoc) {
+    *right_assoc = 0;
+    if (op.eq(",")) { *prec = 1; return; }
+    if (op.len == 1 && op.p[0] == '=') { *prec = 2; *right_assoc = 1; return; }
+    if (op.len == 2 && (op.p[0] == '+' || op.p[0] == '-' || op.p[0] == '*' || op.p[0] == '/' || op.p[0] == '%' ||
+                        op.p[0] == '&' || op.p[0] == '|' || op.p[0] == '^' || op.p[0] == '<' || op.p[0] == '>') && op.p[1] == '=') {
+        *prec = 2; *right_assoc = 1; return;
+    }
+    if (op.len == 3 && (op.p[2] == '=')) { *prec = 2; *right_assoc = 1; return; }
+    if (op.eq("||")) { *prec = 4; return; }
+    if (op.eq("&&")) { *prec = 5; return; }
+    if (op.eq("|")) { *prec = 6; return; }
+    if (op.eq("^")) { *prec = 7; return; }
+    if (op.eq("&")) { *prec = 8; return; }
+    if (op.eq("==") || op.eq("!=")) { *prec = 9; return; }
+    if (op.eq("<") || op.eq("<=") || op.eq(">") || op.eq(">=")) { *prec = 10; return; }
+    if (op.eq("<<") || op.eq(">>")) { *prec = 11; return; }
+    if (op.eq("+") || op.eq("-")) { *prec = 12; return; }
+    if (op.eq("*") || op.eq("/") || op.eq("%")) { *prec = 13; return; }
+    *prec = -1;
 }
 
-static int arith_tokenize(const char *p, int len, int line, int col, AParser *ap, int max) {
+void AParser::push(ATokType type, Slice raw, int line, int col) {
+    this->t[this->n].type = type;
+    this->t[this->n].raw = raw;
+    this->t[this->n].line = line;
+    this->t[this->n].col = col;
+    this->n++;
+}
+
+int AParser::tokenize(const char *p, int len, int line, int col, int max) {
     int i = 0, l = line, c = col;
-    ap->n = 0;
-    ap->i = 0;
+    this->n = 0;
+    this->i = 0;
     while (i < len) {
         char ch = p[i];
         if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') {
@@ -373,7 +543,7 @@ static int arith_tokenize(const char *p, int len, int line, int col, AParser *ap
                 if (p[i] == '\n') { l++; c = 1; } else c++;
                 i++;
             }
-            if (ap->n < max) a_push(ap, AT_NUM, slice(p + s, i - s), l0, c0);
+            if (this->n < max) this->push(AT_NUM, slice(p + s, i - s), l0, c0);
             continue;
         }
         if (a_name_start((unsigned char)ch) || ch == '$') {
@@ -395,7 +565,7 @@ static int arith_tokenize(const char *p, int len, int line, int col, AParser *ap
             } else {
                 while (i < len && a_name_cont((unsigned char)p[i])) { c++; i++; }
             }
-            if (ap->n < max) a_push(ap, AT_NAME, slice(p + s, i - s), l0, c0);
+            if (this->n < max) this->push(AT_NAME, slice(p + s, i - s), l0, c0);
             continue;
         }
         /* operators, longest first */
@@ -414,79 +584,56 @@ static int arith_tokenize(const char *p, int len, int line, int col, AParser *ap
                 (a == '<' && (b == '=' || b == '<')) || (a == '>' && (b == '=' || b == '>'))) olen = 2;
         }
         op = slice(p + i, olen);
-        if (ap->n < max) a_push(ap, AT_OP, op, l0, c0);
+        if (this->n < max) this->push(AT_OP, op, l0, c0);
         i += olen;
         c += olen;
     }
-    if (ap->n < max) a_push(ap, AT_EOF, slice("", 0), l, c);
-    return ap->n;
+    if (this->n < max) this->push(AT_EOF, slice("", 0), l, c);
+    return this->n;
 }
 
-static int a_is_op(AParser *ap, const char *lit) {
-    return ap->t[ap->i].type == AT_OP && slice_eq(ap->t[ap->i].raw, lit);
-}
-static int a_peek_op(AParser *ap, const char *lit) {
-    return ap->t[ap->i].type == AT_OP && slice_eq(ap->t[ap->i].raw, lit);
+int AParser::is_op(const char *lit) {
+    return this->t[this->i].type == AT_OP && this->t[this->i].raw.eq(lit);
 }
 
-static void a_bin_prec(Slice op, int *prec, int *right_assoc) {
-    *right_assoc = 0;
-    if (slice_eq(op, ",")) { *prec = 1; return; }
-    if (op.len == 1 && op.p[0] == '=') { *prec = 2; *right_assoc = 1; return; }
-    if (op.len == 2 && (op.p[0] == '+' || op.p[0] == '-' || op.p[0] == '*' || op.p[0] == '/' || op.p[0] == '%' ||
-                        op.p[0] == '&' || op.p[0] == '|' || op.p[0] == '^' || op.p[0] == '<' || op.p[0] == '>') && op.p[1] == '=') {
-        *prec = 2; *right_assoc = 1; return;
-    }
-    if (op.len == 3 && (op.p[2] == '=')) { *prec = 2; *right_assoc = 1; return; }
-    if (slice_eq(op, "||")) { *prec = 4; return; }
-    if (slice_eq(op, "&&")) { *prec = 5; return; }
-    if (slice_eq(op, "|")) { *prec = 6; return; }
-    if (slice_eq(op, "^")) { *prec = 7; return; }
-    if (slice_eq(op, "&")) { *prec = 8; return; }
-    if (slice_eq(op, "==") || slice_eq(op, "!=")) { *prec = 9; return; }
-    if (slice_eq(op, "<") || slice_eq(op, "<=") || slice_eq(op, ">") || slice_eq(op, ">=")) { *prec = 10; return; }
-    if (slice_eq(op, "<<") || slice_eq(op, ">>")) { *prec = 11; return; }
-    if (slice_eq(op, "+") || slice_eq(op, "-")) { *prec = 12; return; }
-    if (slice_eq(op, "*") || slice_eq(op, "/") || slice_eq(op, "%")) { *prec = 13; return; }
-    *prec = -1;
+int AParser::peek_op(const char *lit) {
+    return this->t[this->i].type == AT_OP && this->t[this->i].raw.eq(lit);
 }
 
-static SNode *a_parse(AParser *ap, int minprec);
-
-static SNode *a_parse_primary(AParser *ap) {
-    ATok *t = &ap->t[ap->i];
+SNode *AParser::parse_primary(void) {
+    ATok *t = &this->t[this->i];
     if (t->type == AT_NUM) {
         SNode *n = sn_new(K_A_NUM, t->line, t->col);
         n->text = t->raw;
-        ap->i++;
+        this->i++;
         return n;
     }
     if (t->type == AT_NAME) {
         SNode *n = sn_new(K_A_VAR, t->line, t->col);
         n->text = t->raw;
-        ap->i++;
-        if (a_is_op(ap, "[")) {
-            ap->i++;
-            n->a = a_parse(ap, 1);
-            if (!a_is_op(ap, "]")) syntax_die(t->line, t->col, "expected `]' in arithmetic expression");
-            ap->i++;
+        this->i++;
+        if (this->is_op("[")) {
+            this->i++;
+            n->a = this->parse(1);
+            if (!this->is_op("]")) syntax_die(t->line, t->col, "expected `]' in arithmetic expression");
+            this->i++;
         }
         return n;
     }
-    if (t->type == AT_OP && (slice_eq(t->raw, "("))) {
-        ap->i++;
-        SNode *inner = a_parse(ap, 1);
-        if (!a_is_op(ap, ")")) syntax_die(t->line, t->col, "expected `)' in arithmetic expression");
-        ap->i++;
+    if (t->type == AT_OP && (t->raw.eq("("))) {
+        this->i++;
+        SNode *inner = this->parse(1);
+        if (!this->is_op(")")) syntax_die(t->line, t->col, "expected `)' in arithmetic expression");
+        this->i++;
         SNode *n = sn_new(K_A_PAREN, t->line, t->col);
         n->a = inner;
         return n;
     }
-    if (t->type == AT_OP && (slice_eq(t->raw, "+") || slice_eq(t->raw, "-") || slice_eq(t->raw, "!") ||
-                             slice_eq(t->raw, "~") || slice_eq(t->raw, "++") || slice_eq(t->raw, "--"))) {
+    if (t->type == AT_OP && (t->raw.eq("+") || t->raw.eq("-") || t->raw.eq("!") ||
+                             t->raw.eq("~") || t->raw.eq("++") || t->raw.eq("--"))) {
         Slice op = t->raw;
-        ap->i++;
-        SNode *operand = a_parse(ap, 14);
+        this->i++;
+        SNode *operand = this->parse(14);
         SNode *n = sn_new(K_A_UNARY, t->line, t->col);
         n->text = op;
         n->a = operand;
@@ -496,17 +643,17 @@ static SNode *a_parse_primary(AParser *ap) {
     return nullptr;
 }
 
-static SNode *a_parse(AParser *ap, int minprec) {
-    SNode *left = a_parse_primary(ap);
+SNode *AParser::parse(int minprec) {
+    SNode *left = this->parse_primary();
     while (1) {
-        ATok *t = &ap->t[ap->i];
+        ATok *t = &this->t[this->i];
         if (t->type != AT_OP) break;
-        if (slice_eq(t->raw, "?") && minprec <= 3) {
-            ap->i++;
-            SNode *then_e = a_parse(ap, 1);
-            if (!a_is_op(ap, ":")) syntax_die(t->line, t->col, "expected `:' in arithmetic conditional");
-            ap->i++;
-            SNode *else_e = a_parse(ap, 3);
+        if (slice_lit_eq(&t->raw, "?") && minprec <= 3) {
+            this->i++;
+            SNode *then_e = this->parse(1);
+            if (!this->is_op(":")) syntax_die(t->line, t->col, "expected `:' in arithmetic conditional");
+            this->i++;
+            SNode *else_e = this->parse(3);
             SNode *n = sn_new(K_A_TERNARY, t->line, t->col);
             n->a = left;
             n->b = then_e;
@@ -514,23 +661,23 @@ static SNode *a_parse(AParser *ap, int minprec) {
             left = n;
             continue;
         }
-        if (slice_eq(t->raw, "++") || slice_eq(t->raw, "--")) {
+        if (slice_lit_eq(&t->raw, "++") || slice_lit_eq(&t->raw, "--")) {
             SNode *n = sn_new(K_A_UNARY, t->line, t->col);
             n->text = t->raw;
             n->flag = 1; /* postfix */
             n->a = left;
-            ap->i++;
+            this->i++;
             left = n;
             continue;
         }
         int prec = -1, rassoc = 0;
-        a_bin_prec(t->raw, &prec, &rassoc);
+        this->bin_prec(t->raw, &prec, &rassoc);
         if (prec < 0 || prec < minprec) break;
         Slice op = t->raw;
         int l = t->line, c = t->col;
-        ap->i++;
+        this->i++;
         int next_min = rassoc ? prec : prec + 1;
-        SNode *right = a_parse(ap, next_min);
+        SNode *right = this->parse(next_min);
         SNode *n;
         if (prec == 2) {
             n = sn_new(K_A_ASSIGN, l, c);
@@ -546,11 +693,11 @@ static SNode *a_parse(AParser *ap, int minprec) {
 }
 
 static SNode *parse_arith_raw(const char *p, int len, int line, int col) {
-    AParser ap;
-    ap.t = (ATok *)arena_alloc(sizeof(ATok) * 1024);
-    arith_tokenize(p, len, line, col, &ap, 1024);
+    AParser ap = AParser();
+    ap.init((ATok *)arena_alloc(sizeof(ATok) * 1024));
+    ap.tokenize(p, len, line, col, 1024);
     if (ap.t[0].type == AT_EOF) syntax_die(line, col, "empty arithmetic expansion");
-    SNode *e = a_parse(&ap, 1);
+    SNode *e = ap.parse(1);
     if (ap.t[ap.i].type != AT_EOF) {
         ATok *t = &ap.t[ap.i];
         syntax_die(t->line, t->col, "unexpected token `%.*s' in arithmetic expression", t->raw.len, t->raw.p);
@@ -558,246 +705,220 @@ static SNode *parse_arith_raw(const char *p, int len, int line, int col) {
     return e;
 }
 
-static SNode *parse_backquote_construct(WScan *w, int line, int col) {
-    int from = w->i;
-    int line0 = w->line, col0 = w->col;
-    int end = scan_end_from(w->p, w->len, from, w->line, w->col);
-    Slice inner = slice(w->p + from + 1, end - from - 2);
+SNode *WScan::backquote_construct(int line, int col) {
+    int from = this->i;
+    int line0 = this->line, col0 = this->col;
+    int end = this->scan_end(from);
+    Slice inner = slice(this->p + from + 1, end - from - 2);
     /* unescape \` \$ \\ inside backquotes */
     CharRun un;
-    run_init(&un);
+    un.init();
     for (int i = 0; i < inner.len; i++) {
         if (inner.p[i] == '\\' && i + 1 < inner.len &&
             (inner.p[i + 1] == '`' || inner.p[i + 1] == '$' || inner.p[i + 1] == '\\')) {
-            run_push(&un, inner.p[i + 1]);
+            un.push(inner.p[i + 1]);
             i++;
         } else {
-            run_push(&un, inner.p[i]);
+            un.push(inner.p[i]);
         }
     }
     SNode *n = sn_new(K_BACKQUOTE, line0, col0);
     n->raw = inner;
     Slice decoded = arena_copy(un.p, un.n);
-    n->a = parse_script_raw(decoded.p, decoded.len, line0, col0 + 1);
-    ws_adv(w, end - from);
+    n->a = parse_nested_raw(decoded.p, decoded.len, line0, col0 + 1);
+    this->adv(end - from);
     return n;
 }
 
-/* parse the `$...' construct at w->i (w->i points at `$') and append a part to word */
-static void parse_dollar_into(WScan *w, SNode *word) {
-    int from = w->i;
-    int line0 = w->line, col0 = w->col;
-    char n1 = ws_at(w, 1);
+/* parse the `$...' construct at this->i (this->i points at `$') and append a part to word */
+void WScan::dollar_into(SNode *word) {
+    int from = this->i;
+    int line0 = this->line, col0 = this->col;
+    char n1 = this->at(1);
     if (n1 == '\0') {
         /* trailing literal $ */
         SNode *lit = sn_new(K_LIT, line0, col0);
         lit->text = arena_copy("$", 1);
-        sn_addv(word, lit);
-        ws_adv(w, 1);
+        word->addv(lit);
+        this->adv(1);
         return;
     }
-    if (n1 == '(' && ws_at(w, 2) == '(') {
-        int end = scan_end_from(w->p, w->len, from, w->line, w->col);
-        Slice inner = slice(w->p + from + 3, end - from - 5);
+    if (n1 == '(' && this->at(2) == '(') {
+        int end = this->scan_end(from);
+        Slice inner = slice(this->p + from + 3, end - from - 5);
         SNode *n = sn_new(K_ARITH, line0, col0);
         n->raw = arena_copy(inner.p, inner.len);
         n->a = parse_arith_raw(inner.p, inner.len, line0, col0 + 3);
-        sn_addv(word, n);
-        ws_adv(w, end - from);
+        word->addv(n);
+        this->adv(end - from);
         return;
     }
     if (n1 == '(') {
-        int end = scan_end_from(w->p, w->len, from, w->line, w->col);
-        Slice inner = slice(w->p + from + 2, end - from - 3);
+        int end = this->scan_end(from);
+        Slice inner = slice(this->p + from + 2, end - from - 3);
         SNode *n = sn_new(K_CMDSUB, line0, col0);
         n->raw = arena_copy(inner.p, inner.len);
-        n->a = parse_script_raw(inner.p, inner.len, line0, col0 + 2);
-        sn_addv(word, n);
-        ws_adv(w, end - from);
+        n->a = parse_nested_raw(inner.p, inner.len, line0, col0 + 2);
+        word->addv(n);
+        this->adv(end - from);
         return;
     }
     if (n1 == '{') {
-        SNode *n = parse_brace_construct(w, line0, col0);
-        sn_addv(word, n);
+        SNode *n = this->brace_construct(line0, col0);
+        word->addv(n);
         return;
     }
     if (n1 == '\'') {
-        int end = scan_end_from(w->p, w->len, from, w->line, w->col);
-        Slice inner = slice(w->p + from + 2, end - from - 3);
+        int end = this->scan_end(from);
+        Slice inner = slice(this->p + from + 2, end - from - 3);
         CharRun out;
-        run_init(&out);
-        WScan t;
-        memset(&t, 0, sizeof(t));
-        t.p = inner.p ? inner.p : "";
-        t.len = inner.len;
-        t.i = 0;
-        t.line = line0;
-        t.col = col0;
+        out.init();
+        WScan t = WScan();
+        t.init(inner.p ? inner.p : "", inner.len, line0, col0);
         while (t.i < t.len) {
             if (t.p[t.i] == '\\') {
                 char outch = 0;
-                ansi_escape(&t, &outch);
-                run_push(&out, outch);
+                t.ansi_escape(&outch);
+                out.push(outch);
             } else {
-                run_push(&out, t.p[t.i]);
-                ws_adv(&t, 1);
+                out.push(t.p[t.i]);
+                t.adv(1);
             }
         }
         SNode *n = sn_new(K_ANSI, line0, col0);
         n->text = arena_copy(out.p, out.n);
-        sn_addv(word, n);
-        ws_adv(w, end - from);
+        word->addv(n);
+        this->adv(end - from);
         return;
     }
     if (n1 == '"') {
-        int end = scan_end_from(w->p, w->len, from, w->line, w->col);
-        Slice inner = slice(w->p + from + 2, end - from - 3);
-        WScan t;
-        memset(&t, 0, sizeof(t));
-        t.p = inner.p ? inner.p : "";
-        t.len = inner.len;
-        t.i = 0;
-        t.line = line0;
-        t.col = col0 + 2;
-        t.start_line = t.line;
-        t.start_col = t.col;
+        int end = this->scan_end(from);
+        Slice inner = slice(this->p + from + 2, end - from - 3);
+        WScan t = WScan();
+        t.init(inner.p ? inner.p : "", inner.len, line0, col0 + 2);
         SNode *dq = sn_new(K_DQUOTE, line0, col0);
-        make_dquote_parts(&t, dq);
-        sn_addv(word, dq);
-        ws_adv(w, end - from);
+        t.dquote_parts(dq);
+        word->addv(dq);
+        this->adv(end - from);
         return;
     }
     unsigned char u = (unsigned char)n1;
     if (a_name_start(u)) {
         SNode *p = sn_new(K_PARAM, line0, col0);
         int k = 1;
-        while (ws_at(w, k) && a_name_cont((unsigned char)ws_at(w, k))) k++;
-        p->text = arena_copy(w->p + from + 1, k - 1);
-        p->raw = slice(w->p + from, k);
-        sn_addv(word, p);
-        ws_adv(w, k);
+        while (this->at(k) && a_name_cont((unsigned char)this->at(k))) k++;
+        p->text = arena_copy(this->p + from + 1, k - 1);
+        p->raw = slice(this->p + from, k);
+        word->addv(p);
+        this->adv(k);
         return;
     }
     if (isdigit(u) || n1 == '@' || n1 == '*' || n1 == '#' || n1 == '?' || n1 == '-' || n1 == '$' || n1 == '!') {
         SNode *p = sn_new(K_PARAM, line0, col0);
-        p->text = arena_copy(w->p + from + 1, 1);
-        p->raw = slice(w->p + from, 2);
-        sn_addv(word, p);
-        ws_adv(w, 2);
+        p->text = arena_copy(this->p + from + 1, 1);
+        p->raw = slice(this->p + from, 2);
+        word->addv(p);
+        this->adv(2);
         return;
     }
     SNode *lit = sn_new(K_LIT, line0, col0);
     lit->text = arena_copy("$", 1);
-    sn_addv(word, lit);
-    ws_adv(w, 1);
+    word->addv(lit);
+    this->adv(1);
 }
 
 /* scan double-quote contents (up to but not including the closing quote) into parts */
-static SNode *make_dquote_parts(WScan *w, SNode *word) {
+SNode *WScan::dquote_parts(SNode *word) {
     CharRun run;
-    run_init(&run);
-    while (w->i < w->len) {
-        char c = ws_cur(w);
+    run.init();
+    while (this->i < this->len) {
+        char c = this->cur();
         if (c == '"') {
-            run_flush(&run, word);
-            ws_adv(w, 1);
+            run.flush(word);
+            this->adv(1);
             return word;
         }
         if (c == '\\') {
-            char n = ws_at(w, 1);
+            char n = this->at(1);
             if (n == '$' || n == '`' || n == '"' || n == '\\') {
-                run_push(&run, n);
-                ws_adv(w, 2);
+                run.push(n);
+                this->adv(2);
             } else if (n == '\n') {
-                ws_adv(w, 2);
+                this->adv(2);
             } else {
-                run_push(&run, '\\');
-                ws_adv(w, 1);
+                run.push('\\');
+                this->adv(1);
             }
             continue;
         }
         if (c == '$') {
-            char n = ws_at(w, 1);
+            char n = this->at(1);
             if (n == '\'' || n == '"') {
                 /* inside double quotes `$'` and `$"` are a literal dollar followed by a quote */
-                run_push(&run, '$');
-                ws_adv(w, 1);
+                run.push('$');
+                this->adv(1);
                 continue;
             }
-            run_flush(&run, word);
-            parse_dollar_into(w, word);
+            run.flush(word);
+            this->dollar_into(word);
             continue;
         }
-        if (c == '`') { run_flush(&run, word); sn_addv(word, parse_backquote_construct(w, w->line, w->col)); continue; }
-        run_push(&run, c);
-        ws_adv(w, 1);
+        if (c == '`') { run.flush(word); word->addv(this->backquote_construct(this->line, this->col)); continue; }
+        run.push(c);
+        this->adv(1);
     }
-    run_flush(&run, word);
+    run.flush(word);
     return word;
 }
 
 static SNode *parse_word_raw(const char *p, int len, int line, int col) {
-    WScan w;
-    memset(&w, 0, sizeof(WScan));
-    w.p = p;
-    w.len = len;
-    w.i = 0;
-    w.line = line;
-    w.col = col;
-    w.start_line = line;
-    w.start_col = col;
+    WScan w = WScan();
+    w.init(p, len, line, col);
     SNode *word = sn_new(K_WORD, line, col);
     CharRun run;
-    run_init(&run);
+    run.init();
     while (w.i < w.len) {
-        char c = ws_cur(&w);
+        char c = w.cur();
         if (c == '\'') {
-            run_flush(&run, word);
+            run.flush(word);
             int s = w.i;
             int l0 = w.line, c0 = w.col;
-            int end = scan_end_from(w.p, w.len, s, w.line, w.col);
+            int end = w.scan_end(s);
             SNode *q = sn_new(K_SQUOTE, l0, c0);
             q->text = arena_copy(w.p + s + 1, end - s - 2);
-            sn_addv(word, q);
-            ws_adv(&w, end - s);
+            word->addv(q);
+            w.adv(end - s);
             continue;
         }
         if (c == '"') {
-            run_flush(&run, word);
+            run.flush(word);
             int s = w.i;
             int l0 = w.line, c0 = w.col;
-            int end = scan_end_from(w.p, w.len, s, w.line, w.col);
-            WScan t;
-            memset(&t, 0, sizeof(t));
-            t.p = w.p + s + 1;
-            t.len = end - s - 2;
-            t.i = 0;
-            t.line = l0;
-            t.col = c0 + 1;
-            t.start_line = t.line;
-            t.start_col = t.col;
+            int end = w.scan_end(s);
+            WScan t = WScan();
+            t.init(w.p + s + 1, end - s - 2, l0, c0 + 1);
             SNode *dq = sn_new(K_DQUOTE, l0, c0);
-            make_dquote_parts(&t, dq);
-            sn_addv(word, dq);
-            ws_adv(&w, end - s);
+            t.dquote_parts(dq);
+            word->addv(dq);
+            w.adv(end - s);
             continue;
         }
         if (c == '\\') {
-            char n = ws_at(&w, 1);
+            char n = w.at(1);
             if (n == '\n' || n == '\0') {
-                ws_adv(&w, n == '\n' ? 2 : 1);
+                w.adv(n == '\n' ? 2 : 1);
             } else {
-                run_push_e(&run, n, 1);
-                ws_adv(&w, 2);
+                run.push_e(n, 1);
+                w.adv(2);
             }
             continue;
         }
-        if (c == '$') { run_flush(&run, word); parse_dollar_into(&w, word); continue; }
-        if (c == '`') { run_flush(&run, word); sn_addv(word, parse_backquote_construct(&w, w.line, w.col)); continue; }
-        run_push(&run, c);
-        ws_adv(&w, 1);
+        if (c == '$') { run.flush(word); w.dollar_into(word); continue; }
+        if (c == '`') { run.flush(word); word->addv(w.backquote_construct(w.line, w.col)); continue; }
+        run.push(c);
+        w.adv(1);
     }
-    run_flush(&run, word);
+    run.flush(word);
     return word;
 }
 
@@ -816,43 +937,95 @@ static SNode *parse_word_raw(const char *p, int len, int line, int col) {
 #define STOP_RPAREN 256
 #define STOP_CASE_SEP 512
 
-typedef struct {
+typedef struct Parser Parser;
+class Parser {
+public:
     Token *t;
     int n;
     int i;
     HereDoc *hd;
     int nhd;
     int hidx;
-} Parser;
 
-static Token *cur_t(Parser *p) { return &p->t[p->i]; }
-static Token *peek_t(Parser *p, int k) {
-    int j = p->i + k;
-    if (j >= p->n) j = p->n - 1;
-    return &p->t[j];
+    Parser() {
+        this->t = nullptr;
+        this->n = 0;
+        this->i = 0;
+        this->hd = nullptr;
+        this->nhd = 0;
+        this->hidx = 0;
+    }
+
+    void init(Token *toks, int ntoks, HereDoc *hdocs, int nhd) {
+        this->t = toks;
+        this->n = ntoks;
+        this->i = 0;
+        this->hd = hdocs;
+        this->nhd = nhd;
+        this->hidx = 0;
+    }
+
+    Token *cur(void);
+    Token *peek(int k);
+    void adv(void);
+    int at_op(const char *op);
+    int at_plain(const char *w);
+    int at_any_word(void);
+    void skip_newlines(void);
+    void unexpected(const char *want);
+    int is_stop(int stops);
+    SNode *word_tok(Token *t);
+    SNode *redirect(Slice fd, int fdline, int fdcol);
+    void redirect_list(SNode *owner);
+    SNode *simple(void);
+    SNode *subshell(void);
+    SNode *brace(void);
+    SNode *if_stmt(void);
+    SNode *while_stmt(int until);
+    SNode *for_stmt(void);
+    SNode *case_stmt(void);
+    SNode *func(void);
+    SNode *command(void);
+    SNode *pipeline(void);
+    SNode *andor(void);
+    SNode *list(int stops);
+    SNode *parse_all(void);
+    SNode *parse_nested(const char *p, int len, int line, int col);
+};
+
+Token *Parser::cur(void) { return &this->t[this->i]; }
+Token *Parser::peek(int k) {
+    int j = this->i + k;
+    if (j >= this->n) j = this->n - 1;
+    return &this->t[j];
 }
-static void adv_t(Parser *p) { if (p->t[p->i].type != TK_EOF) p->i++; }
+void Parser::adv(void) { if (this->t[this->i].type != TK_EOF) this->i++; }
 
-static int tok_is_op(Token *t, const char *op) { return t->type == TK_OP && slice_eq(t->raw, op); }
-static int tok_is_plain(Token *t, const char *w) { return t->type == TK_WORD && slice_eq(t->raw, w); }
-static int at_op(Parser *p, const char *op) { return tok_is_op(cur_t(p), op); }
-static int at_plain(Parser *p, const char *w) { return tok_is_plain(cur_t(p), w); }
-static int at_any_word(Parser *p) { return cur_t(p)->type == TK_WORD; }
 
-static void skip_newlines(Parser *p) {
-    while (cur_t(p)->type == TK_NEWLINE) adv_t(p);
+
+int Parser::at_op(const char *op) {
+    Token *t = this->cur();
+    return t->is_op(op);
+}
+int Parser::at_plain(const char *w) {
+    Token *t = this->cur();
+    return t->is_plain(w);
+}
+int Parser::at_any_word() {
+    Token *t = this->cur();
+    return t->type == TK_WORD;
 }
 
-static void tok_desc(Token *t, char *buf, int n) {
-    if (t->type == TK_EOF) { snprintf(buf, (size_t)n, "end of input"); return; }
-    if (t->type == TK_NEWLINE) { snprintf(buf, (size_t)n, "newline"); return; }
-    snprintf(buf, (size_t)n, "`%.*s'", t->raw.len, t->raw.p);
+void Parser::skip_newlines() {
+    while (this->cur()->type == TK_NEWLINE) this->adv();
 }
 
-static void parse_unexpected(Parser *p, const char *want) {
-    Token *t = cur_t(p);
+
+
+void Parser::unexpected(const char *want) {
+    Token *t = this->cur();
     char d[128];
-    tok_desc(t, d, sizeof(d));
+    t->desc(d, sizeof(d));
     if (want && want[0]) syntax_die(t->line, t->col, "unexpected %s (expected %s)", d, want);
     syntax_die(t->line, t->col, "unexpected %s", d);
 }
@@ -860,80 +1033,79 @@ static void parse_unexpected(Parser *p, const char *want) {
 static int is_redirect_op(Token *t) {
     if (t->type != TK_OP) return 0;
     Slice s = t->raw;
-    return slice_eq(s, "<") || slice_eq(s, ">") || slice_eq(s, ">>") || slice_eq(s, "<<") ||
-           slice_eq(s, "<<-") || slice_eq(s, "<<<") || slice_eq(s, "<>") || slice_eq(s, ">|") ||
-           slice_eq(s, ">&") || slice_eq(s, "<&") || slice_eq(s, "&>") || slice_eq(s, "&>>");
+    return slice_lit_eq(&s, "<") || slice_lit_eq(&s, ">") || slice_lit_eq(&s, ">>") || slice_lit_eq(&s, "<<") ||
+           slice_lit_eq(&s, "<<-") || slice_lit_eq(&s, "<<<") || slice_lit_eq(&s, "<>") || slice_lit_eq(&s, ">|") ||
+           slice_lit_eq(&s, ">&") || slice_lit_eq(&s, "<&") || slice_lit_eq(&s, "&>") || slice_lit_eq(&s, "&>>");
 }
 
-static int is_stop(Parser *p, int stops) {
-    Token *t = cur_t(p);
+int Parser::is_stop(int stops) {
+    Token *t = this->cur();
     if (t->type == TK_EOF) return 1;
     if (t->type == TK_OP) {
-        if ((stops & STOP_RPAREN) && tok_is_op(t, ")")) return 1;
-        if ((stops & STOP_CASE_SEP) && (tok_is_op(t, ";;") || tok_is_op(t, ";&") || tok_is_op(t, ";;&"))) return 1;
+        if ((stops & STOP_RPAREN) && t->is_op(")")) return 1;
+        if ((stops & STOP_CASE_SEP) && (t->is_op(";;") || t->is_op(";&") || t->is_op(";;&"))) return 1;
         return 0;
     }
     if (t->type != TK_WORD) return 0;
-    if ((stops & STOP_THEN) && tok_is_plain(t, "then")) return 1;
-    if ((stops & STOP_ELIF) && tok_is_plain(t, "elif")) return 1;
-    if ((stops & STOP_ELSE) && tok_is_plain(t, "else")) return 1;
-    if ((stops & STOP_FI) && tok_is_plain(t, "fi")) return 1;
-    if ((stops & STOP_DO) && tok_is_plain(t, "do")) return 1;
-    if ((stops & STOP_DONE) && tok_is_plain(t, "done")) return 1;
-    if ((stops & STOP_ESAC) && tok_is_plain(t, "esac")) return 1;
-    if ((stops & STOP_BRACE) && tok_is_plain(t, "}")) return 1;
+    if ((stops & STOP_THEN) && t->is_plain("then")) return 1;
+    if ((stops & STOP_ELIF) && t->is_plain("elif")) return 1;
+    if ((stops & STOP_ELSE) && t->is_plain("else")) return 1;
+    if ((stops & STOP_FI) && t->is_plain("fi")) return 1;
+    if ((stops & STOP_DO) && t->is_plain("do")) return 1;
+    if ((stops & STOP_DONE) && t->is_plain("done")) return 1;
+    if ((stops & STOP_ESAC) && t->is_plain("esac")) return 1;
+    if ((stops & STOP_BRACE) && t->is_plain("}")) return 1;
     return 0;
 }
 
-static int valid_name(Slice s) {
-    if (s.len == 0) return 0;
-    if (!a_name_start((unsigned char)s.p[0])) return 0;
-    for (int i = 1; i < s.len; i++) if (!a_name_cont((unsigned char)s.p[i])) return 0;
+static int valid_name(Slice *s) {
+    if (s->len == 0) return 0;
+    if (!a_name_start((unsigned char)s->p[0])) return 0;
+    for (int i = 1; i < s->len; i++) if (!a_name_cont((unsigned char)s->p[i])) return 0;
     return 1;
 }
 
 /* `name=value' or `name+=value' assignment word */
-static int parse_assignment_raw(Slice raw, Slice *name, Slice *value, int *append) {
+static int parse_assignment_raw(Slice *raw, Slice *name, Slice *value, int *append) {
     *append = 0;
-    if (raw.len == 0) return 0;
-    if (!a_name_start((unsigned char)raw.p[0])) return 0;
+    if (raw->len == 0) return 0;
+    if (!a_name_start((unsigned char)raw->p[0])) return 0;
     int i = 1;
-    while (i < raw.len && a_name_cont((unsigned char)raw.p[i])) i++;
+    while (i < raw->len && a_name_cont((unsigned char)raw->p[i])) i++;
     int eq = i;
-    if (eq < raw.len && raw.p[eq] == '+') {
-        if (eq + 1 < raw.len && raw.p[eq + 1] == '=') { *append = 1; eq++; }
+    if (eq < raw->len && raw->p[eq] == '+') {
+        if (eq + 1 < raw->len && raw->p[eq + 1] == '=') { *append = 1; eq++; }
         else return 0;
-    } else if (eq >= raw.len || raw.p[eq] != '=') {
+    } else if (eq >= raw->len || raw->p[eq] != '=') {
         return 0;
     }
-    *name = slice(raw.p, i);
-    *value = slice(raw.p + eq + 1, raw.len - eq - 1);
+    *name = slice(raw->p, i);
+    *value = slice(raw->p + eq + 1, raw->len - eq - 1);
     return 1;
 }
 
-static SNode *parse_word_tok(Parser *p, Token *t) {
-    (void)p;
+SNode *Parser::word_tok(Token *t) {
     return parse_word_raw(t->raw.p, t->raw.len, t->line, t->col);
 }
 
-static SNode *parse_redirect(Parser *p, Slice fd, int fdline, int fdcol) {
-    Token *op = cur_t(p);
+SNode *Parser::redirect(Slice fd, int fdline, int fdcol) {
+    Token *op = this->cur();
     Slice opname = op->raw;
     int l = fd.len ? fdline : op->line;
     int c = fd.len ? fdcol : op->col;
-    adv_t(p);
-    Token *tg = cur_t(p);
+    this->adv();
+    Token *tg = this->cur();
     if (tg->type != TK_WORD) {
-        parse_unexpected(p, "a redirection target");
+        this->unexpected("a redirection target");
     }
     SNode *r = sn_new(K_REDIR, l, c);
     r->text = opname;
     r->aux = fd;
-    r->a = parse_word_tok(p, tg);
-    adv_t(p);
-    if (slice_eq(opname, "<<") || slice_eq(opname, "<<-")) {
-        if (p->hidx >= p->nhd) syntax_die(op->line, op->col, "internal: missing here-document");
-        HereDoc *h = &p->hd[p->hidx++];
+    r->a = this->word_tok(tg);
+    this->adv();
+    if (opname.eq("<<") || opname.eq("<<-")) {
+        if (this->hidx >= this->nhd) syntax_die(op->line, op->col, "internal: missing here-document");
+        HereDoc *h = &this->hd[this->hidx++];
         r->raw = h->body;
         r->op = h->delim;
         r->flag = h->quoted;
@@ -942,48 +1114,46 @@ static SNode *parse_redirect(Parser *p, Slice fd, int fdline, int fdcol) {
     return r;
 }
 
-static void parse_redirect_list(Parser *p, SNode *owner) {
+void Parser::redirect_list(SNode *owner) {
     while (1) {
-        Token *t = cur_t(p);
-        if (t->type == TK_IONUM && peek_t(p, 1)->type == TK_OP && is_redirect_op(peek_t(p, 1))) {
+        Token *t = this->cur();
+        if (t->type == TK_IONUM && this->peek(1)->type == TK_OP && is_redirect_op(this->peek(1))) {
             Slice fd = t->raw;
             int l = t->line, c = t->col;
-            adv_t(p);
-            sn_addu(owner, parse_redirect(p, fd, l, c));
+            this->adv();
+            owner->addu(this->redirect(fd, l, c));
             continue;
         }
         if (t->type == TK_OP && is_redirect_op(t)) {
-            sn_addu(owner, parse_redirect(p, slice("", 0), 0, 0));
+            owner->addu(this->redirect(slice("", 0), 0, 0));
             continue;
         }
         break;
     }
 }
 
-static SNode *parse_list(Parser *p, int stops);
-
-static SNode *parse_simple(Parser *p) {
-    Token *t0 = cur_t(p);
+SNode *Parser::simple(void) {
+    Token *t0 = this->cur();
     SNode *n = sn_new(K_SIMPLE, t0->line, t0->col);
     int have_word = 0;
     while (1) {
-        Token *t = cur_t(p);
-        if (t->type == TK_IONUM && peek_t(p, 1)->type == TK_OP && is_redirect_op(peek_t(p, 1))) {
+        Token *t = this->cur();
+        if (t->type == TK_IONUM && this->peek(1)->type == TK_OP && is_redirect_op(this->peek(1))) {
             Slice fd = t->raw;
             int l = t->line, c = t->col;
-            adv_t(p);
-            sn_addu(n, parse_redirect(p, fd, l, c));
+            this->adv();
+            n->addu(this->redirect(fd, l, c));
             continue;
         }
         if (t->type == TK_OP && is_redirect_op(t)) {
-            sn_addu(n, parse_redirect(p, slice("", 0), 0, 0));
+            n->addu(this->redirect(slice("", 0), 0, 0));
             continue;
         }
         if (t->type == TK_WORD) {
             if (!have_word) {
                 Slice nm, val;
                 int app = 0;
-                if (parse_assignment_raw(t->raw, &nm, &val, &app)) {
+                if (parse_assignment_raw(&t->raw, &nm, &val, &app)) {
                     SNode *as = sn_new(K_ASSIGN, t->line, t->col);
                     as->text = nm;
                     as->flag = app;
@@ -991,260 +1161,260 @@ static SNode *parse_simple(Parser *p) {
                         int vl = t->line, vc = t->col + (int)(val.p - t->raw.p);
                         as->a = parse_word_raw(val.p, val.len, vl, vc);
                     }
-                    sn_addv(n, as);
-                    adv_t(p);
+                    n->addv(as);
+                    this->adv();
                     continue;
                 }
             }
-            sn_addw(n, parse_word_tok(p, t));
+            n->addw(this->word_tok(t));
             have_word = 1;
-            adv_t(p);
+            this->adv();
             continue;
         }
         break;
     }
     if (n->nv == 0 && n->nw == 0 && n->nu == 0) {
-        parse_unexpected(p, "a command");
+        this->unexpected("a command");
     }
     return n;
 }
 
-static SNode *parse_command(Parser *p);
-
-static SNode *parse_subshell(Parser *p) {
-    Token *t = cur_t(p);
-    adv_t(p); /* ( */
+SNode *Parser::subshell(void) {
+    Token *t = this->cur();
+    this->adv(); /* ( */
     SNode *n = sn_new(K_SUBSHELL, t->line, t->col);
-    if (at_op(p, ")")) syntax_die(t->line, t->col, "empty subshell `()'");
-    n->a = parse_list(p, STOP_RPAREN);
-    if (!at_op(p, ")")) parse_unexpected(p, "`)'");
-    adv_t(p);
-    parse_redirect_list(p, n);
+    if (this->at_op(")")) syntax_die(t->line, t->col, "empty subshell `()'");
+    n->a = this->list(STOP_RPAREN);
+    if (!this->at_op(")")) this->unexpected("`)'");
+    this->adv();
+    this->redirect_list(n);
     return n;
 }
 
-static SNode *parse_brace(Parser *p) {
-    Token *t = cur_t(p);
-    adv_t(p); /* { */
+SNode *Parser::brace(void) {
+    Token *t = this->cur();
+    this->adv(); /* { */
     SNode *n = sn_new(K_BRACE, t->line, t->col);
-    if (at_plain(p, "}")) syntax_die(t->line, t->col, "empty brace group `{ }'");
-    n->a = parse_list(p, STOP_BRACE);
-    if (!at_plain(p, "}")) parse_unexpected(p, "`}'");
-    adv_t(p);
-    parse_redirect_list(p, n);
+    if (this->at_plain("}")) syntax_die(t->line, t->col, "empty brace group `{ }'");
+    n->a = this->list(STOP_BRACE);
+    if (!this->at_plain("}")) this->unexpected("`}'");
+    this->adv();
+    this->redirect_list(n);
     return n;
 }
 
-static SNode *parse_if(Parser *p) {
-    Token *t = cur_t(p);
-    adv_t(p);
+SNode *Parser::if_stmt(void) {
+    Token *t = this->cur();
+    this->adv();
     SNode *n = sn_new(K_IF, t->line, t->col);
-    SNode *cond = parse_list(p, STOP_THEN);
-    if (cond == nullptr || cond->nv == 0) parse_unexpected(p, "a command");
-    if (!at_plain(p, "then")) parse_unexpected(p, "`then'");
-    adv_t(p);
-    SNode *body = parse_list(p, STOP_ELIF | STOP_ELSE | STOP_FI);
-    sn_addv(n, cond);
-    sn_addw(n, body);
-    while (at_plain(p, "elif")) {
-        adv_t(p);
-        cond = parse_list(p, STOP_THEN);
-        if (cond == nullptr || cond->nv == 0) parse_unexpected(p, "a command");
-        if (!at_plain(p, "then")) parse_unexpected(p, "`then'");
-        adv_t(p);
-        body = parse_list(p, STOP_ELIF | STOP_ELSE | STOP_FI);
-        sn_addv(n, cond);
-        sn_addw(n, body);
+    SNode *cond = this->list(STOP_THEN);
+    if (cond == nullptr || cond->nv == 0) this->unexpected("a command");
+    if (!this->at_plain("then")) this->unexpected("`then'");
+    this->adv();
+    SNode *body = this->list(STOP_ELIF | STOP_ELSE | STOP_FI);
+    n->addv(cond);
+    n->addw(body);
+    while (this->at_plain("elif")) {
+        this->adv();
+        cond = this->list(STOP_THEN);
+        if (cond == nullptr || cond->nv == 0) this->unexpected("a command");
+        if (!this->at_plain("then")) this->unexpected("`then'");
+        this->adv();
+        body = this->list(STOP_ELIF | STOP_ELSE | STOP_FI);
+        n->addv(cond);
+        n->addw(body);
     }
-    if (at_plain(p, "else")) {
-        adv_t(p);
-        n->b = parse_list(p, STOP_FI);
+    if (this->at_plain("else")) {
+        this->adv();
+        n->b = this->list(STOP_FI);
     }
-    if (!at_plain(p, "fi")) parse_unexpected(p, "`fi'");
-    adv_t(p);
-    parse_redirect_list(p, n);
+    if (!this->at_plain("fi")) this->unexpected("`fi'");
+    this->adv();
+    this->redirect_list(n);
     return n;
 }
 
-static SNode *parse_while(Parser *p, int until) {
-    Token *t = cur_t(p);
-    adv_t(p);
+SNode *Parser::while_stmt(int until) {
+    Token *t = this->cur();
+    this->adv();
     SNode *n = sn_new(K_WHILE, t->line, t->col);
     n->flag = until;
-    n->a = parse_list(p, STOP_DO);
-    if (n->a == nullptr || n->a->nv == 0) parse_unexpected(p, "a command");
-    if (!at_plain(p, "do")) parse_unexpected(p, "`do'");
-    adv_t(p);
-    n->b = parse_list(p, STOP_DONE);
-    if (!at_plain(p, "done")) parse_unexpected(p, "`done'");
-    adv_t(p);
-    parse_redirect_list(p, n);
+    n->a = this->list(STOP_DO);
+    if (n->a == nullptr || n->a->nv == 0) this->unexpected("a command");
+    if (!this->at_plain("do")) this->unexpected("`do'");
+    this->adv();
+    n->b = this->list(STOP_DONE);
+    if (!this->at_plain("done")) this->unexpected("`done'");
+    this->adv();
+    this->redirect_list(n);
     return n;
 }
 
-static SNode *parse_for(Parser *p) {
-    Token *t = cur_t(p);
-    adv_t(p);
-    Token *nm = cur_t(p);
-    if (nm->type != TK_WORD || !valid_name(nm->raw)) parse_unexpected(p, "a variable name after `for'");
+SNode *Parser::for_stmt(void) {
+    Token *t = this->cur();
+    this->adv();
+    Token *nm = this->cur();
+    if (nm->type != TK_WORD || !valid_name(&nm->raw)) this->unexpected("a variable name after `for'");
     SNode *n = sn_new(K_FOR, t->line, t->col);
     n->text = nm->raw;
-    adv_t(p);
+    this->adv();
     /* `for name\n' or `for name;' is legal */
-    while (cur_t(p)->type == TK_NEWLINE) adv_t(p);
-    if (at_plain(p, "in")) {
+    while (this->cur()->type == TK_NEWLINE) this->adv();
+    if (this->at_plain("in")) {
         n->flag = 1;
-        adv_t(p);
-        while (cur_t(p)->type == TK_WORD) {
-            sn_addw(n, parse_word_tok(p, cur_t(p)));
-            adv_t(p);
+        this->adv();
+        while (this->cur()->type == TK_WORD) {
+            n->addw(this->word_tok(this->cur()));
+            this->adv();
         }
-        if (at_op(p, ";")) adv_t(p);
-        else if (cur_t(p)->type == TK_NEWLINE) { /* newline separates */ }
-        else if (!at_plain(p, "do")) parse_unexpected(p, "`;', newline or `do'");
-        while (cur_t(p)->type == TK_NEWLINE) adv_t(p);
-    } else if (at_op(p, ";")) {
-        adv_t(p);
-        while (cur_t(p)->type == TK_NEWLINE) adv_t(p);
+        if (this->at_op(";")) this->adv();
+        else if (this->cur()->type == TK_NEWLINE) { /* newline separates */ }
+        else if (!this->at_plain("do")) this->unexpected("`;', newline or `do'");
+        while (this->cur()->type == TK_NEWLINE) this->adv();
+    } else if (this->at_op(";")) {
+        this->adv();
+        while (this->cur()->type == TK_NEWLINE) this->adv();
     }
-    if (!at_plain(p, "do")) parse_unexpected(p, "`do'");
-    adv_t(p);
-    n->b = parse_list(p, STOP_DONE);
-    if (!at_plain(p, "done")) parse_unexpected(p, "`done'");
-    adv_t(p);
-    parse_redirect_list(p, n);
+    if (!this->at_plain("do")) this->unexpected("`do'");
+    this->adv();
+    n->b = this->list(STOP_DONE);
+    if (!this->at_plain("done")) this->unexpected("`done'");
+    this->adv();
+    this->redirect_list(n);
     return n;
 }
 
-static SNode *parse_case(Parser *p) {
-    Token *t = cur_t(p);
-    adv_t(p);
-    if (cur_t(p)->type != TK_WORD) parse_unexpected(p, "a word after `case'");
+SNode *Parser::case_stmt(void) {
+    Token *t = this->cur();
+    this->adv();
+    if (this->cur()->type != TK_WORD) this->unexpected("a word after `case'");
     SNode *n = sn_new(K_CASE, t->line, t->col);
-    n->a = parse_word_tok(p, cur_t(p));
-    adv_t(p);
-    while (cur_t(p)->type == TK_NEWLINE) adv_t(p);
-    if (!at_plain(p, "in")) parse_unexpected(p, "`in'");
-    adv_t(p);
+    n->a = this->word_tok(this->cur());
+    this->adv();
+    while (this->cur()->type == TK_NEWLINE) this->adv();
+    if (!this->at_plain("in")) this->unexpected("`in'");
+    this->adv();
     while (1) {
-        while (cur_t(p)->type == TK_NEWLINE) adv_t(p);
-        if (at_plain(p, "esac")) { adv_t(p); break; }
-        if (cur_t(p)->type == TK_EOF) parse_unexpected(p, "`esac'");
-        Token *p0 = cur_t(p);
+        while (this->cur()->type == TK_NEWLINE) this->adv();
+        if (this->at_plain("esac")) { this->adv(); break; }
+        if (this->cur()->type == TK_EOF) this->unexpected("`esac'");
+        Token *p0 = this->cur();
         SNode *item = sn_new(K_CASE_ITEM, p0->line, p0->col);
-        if (at_op(p, "(")) { item->flag2 = 1; adv_t(p); }
+        if (this->at_op("(")) { item->flag2 = 1; this->adv(); }
         while (1) {
-            Token *pt = cur_t(p);
+            Token *pt = this->cur();
             if (pt->type != TK_WORD) {
-                if (pt->type == TK_EOF) parse_unexpected(p, "`)' or `esac'");
-                parse_unexpected(p, "a case pattern");
+                if (pt->type == TK_EOF) this->unexpected("`)' or `esac'");
+                this->unexpected("a case pattern");
             }
-            sn_addw(item, parse_word_tok(p, pt));
-            adv_t(p);
-            if (at_op(p, "|")) { adv_t(p); continue; }
+            item->addw(this->word_tok(pt));
+            this->adv();
+            if (this->at_op("|")) { this->adv(); continue; }
             break;
         }
-        if (at_op(p, ")")) adv_t(p);
+        if (this->at_op(")")) this->adv();
         else if (item->flag2) {
             /* POSIX allows `case x in (a|b)` only with the closing paren required */
-            parse_unexpected(p, "`)'");
+            this->unexpected("`)'");
         } else {
             /* POSIX requires `)' after the pattern list */
-            parse_unexpected(p, "`)'");
+            this->unexpected("`)'");
         }
-        skip_newlines(p);
-        if (!(at_op(p, ";;") || at_op(p, ";&") || at_op(p, ";;&")) && !at_plain(p, "esac")) {
-            item->a = parse_list(p, STOP_CASE_SEP | STOP_ESAC);
+        this->skip_newlines();
+        if (!(this->at_op(";;") || this->at_op(";&") || this->at_op(";;&")) && !this->at_plain("esac")) {
+            item->a = this->list(STOP_CASE_SEP | STOP_ESAC);
         }
-        if (at_op(p, ";;") || at_op(p, ";&") || at_op(p, ";;&")) {
-            item->text = cur_t(p)->raw;
-            adv_t(p);
+        if (this->at_op(";;") || this->at_op(";&") || this->at_op(";;&")) {
+            item->text = this->cur()->raw;
+            this->adv();
         }
-        sn_addv(n, item);
+        n->addv(item);
     }
-    parse_redirect_list(p, n);
+    this->redirect_list(n);
     return n;
 }
 
-static SNode *parse_func(Parser *p) {
-    Token *nm = cur_t(p);
+SNode *Parser::func(void) {
+    Token *nm = this->cur();
     SNode *n = sn_new(K_FUNC, nm->line, nm->col);
     n->text = nm->raw;
-    adv_t(p); /* name */
-    adv_t(p); /* ( */
-    adv_t(p); /* ) */
-    skip_newlines(p);
-    Token *b = cur_t(p);
+    this->adv(); /* name */
+    this->adv(); /* ( */
+    this->adv(); /* ) */
+    this->skip_newlines();
+    Token *b = this->cur();
     SNode *body = nullptr;
-    if (tok_is_op(b, "(")) body = parse_subshell(p);
-    else if (tok_is_plain(b, "{") ) body = parse_brace(p);
-    else if (tok_is_plain(b, "if")) body = parse_if(p);
-    else if (tok_is_plain(b, "while")) body = parse_while(p, 0);
-    else if (tok_is_plain(b, "until")) body = parse_while(p, 1);
-    else if (tok_is_plain(b, "for")) body = parse_for(p);
-    else if (tok_is_plain(b, "case")) body = parse_case(p);
-    else parse_unexpected(p, "a compound command as the function body");
+    if (b->is_op("(")) body = this->subshell();
+    else if (b->is_plain("{") ) body = this->brace();
+    else if (b->is_plain("if")) body = this->if_stmt();
+    else if (b->is_plain("while")) body = this->while_stmt(0);
+    else if (b->is_plain("until")) body = this->while_stmt(1);
+    else if (b->is_plain("for")) body = this->for_stmt();
+    else if (b->is_plain("case")) body = this->case_stmt();
+    else this->unexpected("a compound command as the function body");
     n->a = body;
     return n;
 }
 
-static SNode *parse_command(Parser *p) {
-    Token *t = cur_t(p);
-    if (tok_is_op(t, "(")) return parse_subshell(p);
+SNode *Parser::command(void) {
+    Token *t = this->cur();
+    if (t->is_op("(")) return this->subshell();
     if (t->type == TK_WORD) {
-        if (slice_eq(t->raw, "{")) return parse_brace(p);
-        if (slice_eq(t->raw, "if")) return parse_if(p);
-        if (slice_eq(t->raw, "while")) return parse_while(p, 0);
-        if (slice_eq(t->raw, "until")) return parse_while(p, 1);
-        if (slice_eq(t->raw, "for")) return parse_for(p);
-        if (slice_eq(t->raw, "case")) return parse_case(p);
-        if (tok_is_op(peek_t(p, 1), "(") && tok_is_op(peek_t(p, 2), ")") && valid_name(t->raw)) {
-            return parse_func(p);
+        if (t->raw.eq("{")) return this->brace();
+        if (t->raw.eq("if")) return this->if_stmt();
+        if (t->raw.eq("while")) return this->while_stmt(0);
+        if (t->raw.eq("until")) return this->while_stmt(1);
+        if (t->raw.eq("for")) return this->for_stmt();
+        if (t->raw.eq("case")) return this->case_stmt();
+        Token *p1 = this->peek(1);
+        Token *p2 = this->peek(2);
+        if (p1->is_op("(") && p2->is_op(")") && valid_name(&t->raw)) {
+            return this->func();
         }
-        if (slice_eq(t->raw, "then") || slice_eq(t->raw, "elif") || slice_eq(t->raw, "else") ||
-            slice_eq(t->raw, "fi") || slice_eq(t->raw, "do") || slice_eq(t->raw, "done") ||
-            slice_eq(t->raw, "esac") || slice_eq(t->raw, "in") || slice_eq(t->raw, "}")) {
-            parse_unexpected(p, nullptr);
+        if (t->raw.eq("then") || t->raw.eq("elif") || t->raw.eq("else") ||
+            t->raw.eq("fi") || t->raw.eq("do") || t->raw.eq("done") ||
+            t->raw.eq("esac") || t->raw.eq("in") || t->raw.eq("}")) {
+            this->unexpected(nullptr);
         }
     }
-    return parse_simple(p);
+    return this->simple();
 }
 
-static SNode *parse_pipeline(Parser *p) {
+SNode *Parser::pipeline(void) {
     int bang = 0;
-    Token *bt = cur_t(p);
-    while (at_plain(p, "!")) { bang = 1; adv_t(p); }
-    SNode *first = parse_command(p);
-    if (!at_op(p, "|") && !at_op(p, "|&")) {
+    Token *bt = this->cur();
+    while (this->at_plain("!")) { bang = 1; this->adv(); }
+    SNode *first = this->command();
+    if (!this->at_op("|") && !this->at_op("|&")) {
         if (!bang) return first;
         SNode *pl = sn_new(K_PIPELINE, bt->line, bt->col);
         pl->flag = 1;
-        sn_addv(pl, first);
+        pl->addv(first);
         return pl;
     }
     SNode *pl = sn_new(K_PIPELINE, bang ? bt->line : first->line, bang ? bt->col : first->col);
     pl->flag = bang;
-    sn_addv(pl, first);
-    while (at_op(p, "|") || at_op(p, "|&")) {
-        Slice op = cur_t(p)->raw;
-        adv_t(p);
-        skip_newlines(p);
-        if (cur_t(p)->type == TK_EOF) parse_unexpected(p, "a command after `|'");
-        SNode *next = parse_command(p);
-        sn_addsv(pl, op);
-        sn_addv(pl, next);
+    pl->addv(first);
+    while (this->at_op("|") || this->at_op("|&")) {
+        Slice op = this->cur()->raw;
+        this->adv();
+        this->skip_newlines();
+        if (this->cur()->type == TK_EOF) this->unexpected("a command after `|'");
+        SNode *next = this->command();
+        pl->addsv(op);
+        pl->addv(next);
     }
     return pl;
 }
 
-static SNode *parse_andor(Parser *p) {
-    SNode *left = parse_pipeline(p);
-    while (at_op(p, "&&") || at_op(p, "||")) {
-        Token *op = cur_t(p);
-        adv_t(p);
-        skip_newlines(p);
-        if (cur_t(p)->type == TK_EOF) parse_unexpected(p, "a command after `&&'/`||'");
-        SNode *right = parse_pipeline(p);
+SNode *Parser::andor(void) {
+    SNode *left = this->pipeline();
+    while (this->at_op("&&") || this->at_op("||")) {
+        Token *op = this->cur();
+        this->adv();
+        this->skip_newlines();
+        if (this->cur()->type == TK_EOF) this->unexpected("a command after `&&'/`||'");
+        SNode *right = this->pipeline();
         SNode *n = sn_new(K_ANDOR, op->line, op->col);
         n->text = op->raw;
         n->a = left;
@@ -1254,67 +1424,66 @@ static SNode *parse_andor(Parser *p) {
     return left;
 }
 
-static SNode *parse_list(Parser *p, int stops) {
-    Token *t0 = cur_t(p);
+SNode *Parser::list(int stops) {
+    Token *t0 = this->cur();
     SNode *list = sn_new(K_LIST, t0->line, t0->col);
-    skip_newlines(p);
-    while (!is_stop(p, stops)) {
-        SNode *item = parse_andor(p);
-        sn_addv(list, item);
+    this->skip_newlines();
+    while (!this->is_stop(stops)) {
+        SNode *item = this->andor();
+        list->addv(item);
         /* separator */
         int saw_semi = 0, saw_amp = 0, saw_nl = 0;
         while (1) {
-            Token *t = cur_t(p);
-            if (tok_is_op(t, ";")) { saw_semi = 1; adv_t(p); continue; }
-            if (tok_is_op(t, "&")) { saw_amp = 1; adv_t(p); continue; }
-            if (t->type == TK_NEWLINE) { saw_nl = 1; adv_t(p); continue; }
+            Token *t = this->cur();
+            if (t->is_op(";")) { saw_semi = 1; this->adv(); continue; }
+            if (t->is_op("&")) { saw_amp = 1; this->adv(); continue; }
+            if (t->type == TK_NEWLINE) { saw_nl = 1; this->adv(); continue; }
             break;
         }
-        if (saw_amp) sn_addsv(list, slice("&", 1));
-        else if (saw_semi) sn_addsv(list, slice(";", 1));
-        else if (saw_nl) sn_addsv(list, slice("\n", 1));
-        else sn_addsv(list, slice("", 0));
-        if (is_stop(p, stops)) break;
+        if (saw_amp) list->addsv(slice("&", 1));
+        else if (saw_semi) list->addsv(slice(";", 1));
+        else if (saw_nl) list->addsv(slice("\n", 1));
+        else list->addsv(slice("", 0));
+        if (this->is_stop(stops)) break;
         if (!saw_semi && !saw_amp && !saw_nl) {
-            parse_unexpected(p, "a command separator or end of input");
+            this->unexpected("a command separator or end of input");
         }
     }
     return list;
 }
 
-static SNode *parse_tokens(Token *toks, int ntoks, HereDoc *hd, int nhd) {
-    Parser p;
-    p.t = toks;
-    p.n = ntoks;
-    p.i = 0;
-    p.hd = hd;
-    p.nhd = nhd;
-    p.hidx = 0;
+SNode *Parser::parse_all(void) {
     SNode *script = sn_new(K_SCRIPT, 1, 1);
-    skip_newlines(&p);
-    while (cur_t(&p)->type != TK_EOF) {
-        SNode *list = parse_list(&p, 0);
-        sn_addv(script, list);
-        skip_newlines(&p);
-        if (cur_t(&p)->type != TK_EOF && list->nv == 0) parse_unexpected(&p, "a command");
+    this->skip_newlines();
+    while (this->cur()->type != TK_EOF) {
+        SNode *list = this->list(0);
+        script->addv(list);
+        this->skip_newlines();
+        if (this->cur()->type != TK_EOF && list->nv == 0) this->unexpected("a command");
     }
     return script;
 }
 
+static SNode *parse_tokens(Token *toks, int ntoks, HereDoc *hd, int nhd) {
+    Parser p = Parser();
+    p.init(toks, ntoks, hd, nhd);
+    return p.parse_all();
+}
+
 /* lex + parse a complete script held in memory (used for `$(...)` / backquotes) */
-static SNode *parse_script_raw(const char *p, int len, int line, int col) {
-    TokVec tv;
-    memset(&tv, 0, sizeof(tv));
-    Lexer lx;
-    memset(&lx, 0, sizeof(lx));
-    lx.src = p;
-    lx.len = len;
-    lx.pos = 0;
-    lx.line = line;
-    lx.col = col;
-    lx.tv = &tv;
-    lex_run(&lx);
-    return parse_tokens(tv.v, tv.n, lx.hd, lx.nhd);
+static SNode *parse_nested_raw(const char *p, int len, int line, int col) {
+    Parser pr = Parser();
+    return pr.parse_nested(p, len, line, col);
+}
+
+SNode *Parser::parse_nested(const char *p, int len, int line, int col) {
+    TokVec tv = TokVec();
+    Lexer lx = Lexer();
+    lx.init(p, len, line, col, &tv);
+    lx.run();
+    Parser parser = Parser();
+    parser.init(tv.v, tv.n, lx.hd, lx.nhd);
+    return parser.parse_all();
 }
 
 #endif

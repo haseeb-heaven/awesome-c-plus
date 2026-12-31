@@ -19,18 +19,7 @@
 
 /* lex a source buffer into tokens + here-docs (arena allocated) */
 static void cshell_lex(const char *src, int len, int line, int col, TokVec *tv, HereDoc **hd, int *nhd) {
-    memset(tv, 0, sizeof(*tv));
-    Lexer lx;
-    memset(&lx, 0, sizeof(lx));
-    lx.src = src;
-    lx.len = len;
-    lx.pos = 0;
-    lx.line = line;
-    lx.col = col;
-    lx.tv = tv;
-    lex_run(&lx);
-    *hd = lx.hd;
-    *nhd = lx.nhd;
+    lex_source(src, len, line, col, tv, hd, nhd);
 }
 
 /* parse a script; returns a K_SCRIPT node or nullptr with g_err set */
@@ -41,7 +30,7 @@ static SNode *cshell_try_parse(const char *src, int len, int line, int col) {
         g_err_jmp_armed = 0;
         return nullptr;
     }
-    TokVec tv;
+    TokVec tv = TokVec();
     HereDoc *hd = nullptr;
     int nhd = 0;
     cshell_lex(src, len, line, col, &tv, &hd, &nhd);

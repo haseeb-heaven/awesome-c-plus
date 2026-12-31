@@ -141,12 +141,13 @@ static const char ct_embed_queries_json_symbols[] =
 "; Symbol query for the JSON grammar: every object key.\n"
 "(pair key: (STRING) @definition.property)\n";
 
-typedef struct CtBuiltin {
+class CtBuiltin {
+public:
     const char *name;
     const char *grammar;
     const char *highlights;
     const char *symbols;
-} CtBuiltin;
+};
 
 static const CtBuiltin CT_BUILTINS[] = {
     {"c", ct_embed_grammar_c, ct_embed_queries_c_highlights, ct_embed_queries_c_symbols},

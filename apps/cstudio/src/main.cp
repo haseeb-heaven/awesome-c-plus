@@ -8,14 +8,14 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include "cplus/cplus.h"
-#include "studio.h"
+#include "studio.hp"
 
 /* module sources (single translation unit, C+ default safe mode) */
-#include "studio_core.cp"
-#include "studio_proc.cp"
+#include "studio_core.hp"
+#include "studio_proc.hp"
 
 #ifndef CSA_NO_GUI
-#include "studio_gui.cp"
+#include "studio_gui.hp"
 #else
 int studio_gui_run(const char *path) {
     (void)path;
@@ -98,7 +98,7 @@ static int csa_cmd_highlight(const char *file) {
 
 static int csa_cmd_build(const char *dir, int run_tests, int json) {
     StudioConfig cfg;
-    studio_config_load(dir, &cfg);
+    cfg.load(dir);
     const char *cmd = run_tests ? cfg.test_cmd : cfg.build_cmd;
     char out[CSA_PROC_CAP];
     int rc = -1;
@@ -116,7 +116,7 @@ static int csa_cmd_build(const char *dir, int run_tests, int json) {
     int n = studio_parse_diagnostics(out, dir, diags, CSA_MAX_DIAGS);
     int errors = 0;
     for (int i = 0; i < n; i++) {
-        studio_diag_print(&diags[i], json);
+        diags[i].show(json);
         if (diags[i].severity == 1) errors++;
     }
     printf("BUILD %s (exit %d, %d diagnostics, %d errors)\n", rc == 0 && errors == 0 ? "OK" : "FAILED", rc, n, errors);
@@ -126,23 +126,23 @@ static int csa_cmd_build(const char *dir, int run_tests, int json) {
 static int csa_cmd_edit(const char *file, const char *old_s, const char *new_s, int all, int save) {
     CPLUS_NULLABLE StudioDoc *d = studio_doc_new();
     if (d == NULL) return 1;
-    if (!studio_doc_load(d, file)) {
+    if (!d->load(file)) {
         fprintf(stderr, "cstudio: cannot open %s\n", file);
-        studio_doc_free(d);
+        d->dispose(); free(d);
         return 1;
     }
     int changed = 0;
     if (old_s != NULL && new_s != NULL) {
-        if (all) changed = studio_replace_all(d, old_s, new_s);
+        if (all) changed = d->replace_all(old_s, new_s);
         else {
             int at = 0;
-            changed = studio_replace_one(d, old_s, new_s, 0, &at) ? 1 : 0;
+            changed = d->replace_one(old_s, new_s, 0, &at) ? 1 : 0;
         }
     }
     int saved = 0;
-    if (save) saved = studio_doc_save(d);
-    printf("changed=%d saved=%d dirty=%d len=%d lines=%d\n", changed, saved, d->dirty, d->len, studio_line_count(d));
-    studio_doc_free(d);
+    if (save) saved = d->save();
+    printf("changed=%d saved=%d dirty=%d len=%d lines=%d\n", changed, saved, d->dirty, d->len, d->line_count());
+    d->dispose(); free(d);
     return 0;
 }
 
@@ -158,22 +158,22 @@ static int csa_cmd_term_probe(int argc, char **argv, int start) {
         return 1;
     }
     StudioPty pty;
-    if (!studio_pty_start(&pty, NULL, cmd, 100, 30)) {
+    if (!pty.start(NULL, cmd, 100, 30)) {
         fprintf(stderr, "cstudio: cannot start pty\n");
         return 1;
     }
     long long deadline = studio_now_ms() + 10000;
     while (!pty.done && studio_now_ms() < deadline) {
-        studio_pty_update(&pty);
+        pty.update();
         if (pty.done) break;
         usleep(10000);
     }
-    if (!pty.done) studio_pty_close(&pty);
-    studio_pty_update(&pty);
+    if (!pty.done) pty.close();
+    pty.update();
     size_t wrote = fwrite(pty.out, 1, (size_t)pty.out_len, stdout);
     (void)wrote;
     int rc = pty.exit_code;
-    studio_pty_close(&pty);
+    pty.close();
     printf("\nTERM_EXIT %d\n", rc);
     return rc == 0 ? 0 : 1;
 }
@@ -183,42 +183,42 @@ static int csa_cmd_term_probe(int argc, char **argv, int start) {
 static int csa_test_buffer(void) {
     CPLUS_NULLABLE StudioDoc *d = studio_doc_new();
     if (d == NULL) return 0;
-    studio_doc_set_text(d, "hello", 5);
+    d->set_text("hello", 5);
     d->cursor = 5;
-    studio_insert_text(d, " world", 6);
+    d->insert_text(" world", 6);
     int ok = d->len == 11 && strcmp(d->data, "hello world") == 0;
     d->cursor = 11;
-    studio_backspace(d);
+    d->backspace();
     ok = ok && d->len == 10 && strcmp(d->data, "hello worl") == 0;
-    studio_undo(d);
+    d->undo();
     ok = ok && d->len == 11 && strcmp(d->data, "hello world") == 0;
-    studio_redo(d);
+    d->redo();
     ok = ok && d->len == 10;
     d->cursor = 0;
-    studio_delete_fwd(d);
+    d->delete_fwd();
     ok = ok && strcmp(d->data, "ello worl") == 0;
-    studio_doc_free(d);
+    d->dispose(); free(d);
     return ok;
 }
 
 static int csa_test_linecol(void) {
     CPLUS_NULLABLE StudioDoc *d = studio_doc_new();
     if (d == NULL) return 0;
-    studio_doc_set_text(d, "abc\ndef\nghi", 11);
+    d->set_text("abc\ndef\nghi", 11);
     int ln = 0;
     int col = 0;
-    studio_cursor_line_col(d, 5, &ln, &col);
-    int off = studio_offset_of(d, 2, 2);
-    int ok = ln == 1 && col == 1 && off == 10 && studio_line_count(d) == 3 && studio_line_len(d, 1) == 3;
+    d->cursor_line_col(5, &ln, &col);
+    int off = d->offset_of(2, 2);
+    int ok = ln == 1 && col == 1 && off == 10 && d->line_count() == 3 && d->line_len(1) == 3;
     d->cursor = 5;
-    studio_move_vertical(d, 1);
+    d->move_vertical(1);
     ok = ok && d->cursor == 9;
     d->cursor = 5;
-    studio_move_home(d);
+    d->move_home();
     ok = ok && d->cursor == 4;
-    studio_move_end(d);
+    d->move_end();
     ok = ok && d->cursor == 7;
-    studio_doc_free(d);
+    d->dispose(); free(d);
     return ok;
 }
 
@@ -227,31 +227,31 @@ static int csa_test_roundtrip(const char *tmpdir) {
     studio_join_path(path, (int)sizeof path, tmpdir, "round.txt");
     CPLUS_NULLABLE StudioDoc *d = studio_doc_new();
     if (d == NULL) return 0;
-    studio_doc_set_text(d, "round trip data\n", 16);
-    int saved = studio_doc_save_as(d, path);
+    d->set_text("round trip data\n", 16);
+    int saved = d->save_as(path);
     CPLUS_NULLABLE StudioDoc *d2 = studio_doc_new();
     if (d2 == NULL) {
-        studio_doc_free(d);
+        d->dispose(); free(d);
         return 0;
     }
-    int loaded = studio_doc_load(d2, path);
+    int loaded = d2->load(path);
     int ok = saved && loaded && strcmp(d2->data, "round trip data\n") == 0 && d2->dirty == 0;
-    studio_doc_free(d2);
-    studio_doc_free(d);
+    d2->dispose(); free(d2);
+    d->dispose(); free(d);
     return ok;
 }
 
 static int csa_test_findreplace(void) {
     CPLUS_NULLABLE StudioDoc *d = studio_doc_new();
     if (d == NULL) return 0;
-    studio_doc_set_text(d, "foo Bar foo BAR", 15);
+    d->set_text("foo Bar foo BAR", 15);
     int at = 0;
-    int ok = studio_find(d, "bar", 0, &at, 1) && at == 4;
-    int n = studio_replace_all(d, "foo", "baz");
+    int ok = d->find("bar", 0, &at, 1) && at == 4;
+    int n = d->replace_all("foo", "baz");
     ok = ok && n == 2 && strcmp(d->data, "baz Bar baz BAR") == 0;
     int pos = 0;
-    ok = ok && studio_replace_one(d, "bar", "QUX", 0, &pos) && strstr(d->data, "QUX") != NULL;
-    studio_doc_free(d);
+    ok = ok && d->replace_one("bar", "QUX", 0, &pos) && strstr(d->data, "QUX") != NULL;
+    d->dispose(); free(d);
     return ok;
 }
 
@@ -331,22 +331,22 @@ static int csa_test_brackets(void) {
 
 static int csa_test_pty(void) {
     StudioPty pty;
-    int ok = studio_pty_start(&pty, NULL, "printf 'pty-ok'", 80, 24);
+    int ok = pty.start(NULL, "printf 'pty-ok'", 80, 24);
     long long deadline = studio_now_ms() + 5000;
     while (ok && !pty.done && studio_now_ms() < deadline) {
-        studio_pty_update(&pty);
+        pty.update();
         if (pty.done) break;
         usleep(5000);
     }
-    studio_pty_update(&pty);
+    pty.update();
     ok = ok && strstr(pty.out, "pty-ok") != NULL;
-    studio_pty_close(&pty);
+    pty.close();
     return ok;
 }
 
 static int csa_test_config(const char *tmpdir) {
     StudioConfig cfg;
-    studio_config_load(tmpdir, &cfg);
+    cfg.load(tmpdir);
     return strcmp(cfg.theme, "dark") == 0 && cfg.build_cmd[0] != '\0' && cfg.test_cmd[0] != '\0';
 }
 
@@ -455,7 +455,7 @@ int main(int argc, char **argv) {
             int n = studio_run_check(target, base, diags, CSA_MAX_DIAGS, raw, (int)sizeof raw);
             int errors = 0;
             for (int k = 0; k < n; k++) {
-                studio_diag_print(&diags[k], json);
+                diags[k].show(json);
                 if (diags[k].severity == 1) errors++;
             }
             return errors > 0 ? 1 : 0;
@@ -499,13 +499,14 @@ int main(int argc, char **argv) {
         }
         if (strcmp(a, "--config") == 0 && i + 1 < argc) {
             StudioConfig cfg;
-            studio_config_load(argv[++i], &cfg);
-            studio_config_print(&cfg);
+            cfg.load(argv[++i]);
+            cfg.show();
             return 0;
         }
         if (strcmp(a, "--themes") == 0) {
             for (int t = 0; t < studio_theme_count(); t++) {
-                studio_theme_print(studio_theme_get(t));
+                StudioTheme *tptr = (StudioTheme *)studio_theme_get(t);
+                tptr->show();
                 printf("\n");
             }
             return 0;
@@ -523,7 +524,7 @@ int main(int argc, char **argv) {
         if (strcmp(a, "--debug-info") == 0 && i + 1 < argc) {
             const char *dir = argv[++i];
             StudioConfig cfg;
-            studio_config_load(dir, &cfg);
+            cfg.load(dir);
             char bin[CSA_MAX_PATH];
             if (!studio_debug_prepare(dir, cfg.entry, bin, (int)sizeof bin)) return 1;
             printf("%s\n", bin);
