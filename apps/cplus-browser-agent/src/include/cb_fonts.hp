@@ -64,24 +64,139 @@ typedef struct CbGlyph {
     uint32_t cluster; /* byte offset into the source text */
 } CbGlyph;
 
-typedef struct CbGlyphRun {
-    CbGlyph *glyphs;
-    uint32_t count;
-    uint32_t capacity;
-    float width;
-    CbFontId font;
-    float size_px;
-} CbGlyphRun;
+
+/* ---- data-format tables and packed-integer readers ---- */
+
+#define CB_GLYF_MAX_POINTS 10000u
+#define CB_GLYF_MAX_PARTS 64u
+#define CB_GLYF_MAX_DEPTH 8u
+
+typedef struct CbFontTable {
+    uint32_t offset;
+    uint32_t length;
+} CbFontTable;
+
+typedef struct CbFontNameRec {
+    char family[256];
+    char style[128];
+    char full[256];
+    char postscript[256];
+    int have_family;
+} CbFontNameRec;
+
+typedef struct CbGlyfPart {
+    uint32_t glyph;
+    uint32_t flags;
+    int32_t a1;
+    int32_t a2;
+    float xx, xy, yx, yy;
+    size_t next;
+} CbGlyfPart;
+
+static uint16_t cb_font_u16(const uint8_t *p) {
+    return (uint16_t)(((uint32_t)p[0] << 8) | (uint32_t)p[1]);
+}
+
+static int16_t cb_font_i16(const uint8_t *p) {
+    return (int16_t)cb_font_u16(p);
+}
+
+static uint32_t cb_font_u32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static int16_t cb_font_i16_at(const uint8_t *d, size_t size, size_t at) {
+    if (at + 2 > size) return 0;
+    return cb_font_i16(d + at);
+}
+
+static uint16_t cb_font_u16_at(const uint8_t *d, size_t size, size_t at) {
+    if (at + 2 > size) return 0;
+    return cb_font_u16(d + at);
+}
+
+static uint32_t cb_font_u32_at(const uint8_t *d, size_t size, size_t at) {
+    if (at + 4 > size) return 0;
+    return cb_font_u32(d + at);
+}
+
+static uint8_t cb_font_u8_at(const uint8_t *d, size_t size, size_t at) {
+    if (at + 1 > size) return 0;
+    return d[at];
+}
+
+static float cb_f2dot14(const uint8_t *p) {
+    return (float)cb_font_i16(p) / 16384.0f;
+}
 
 typedef struct CbFontFace CbFontFace;
+typedef struct CbFontDb CbFontDb;
+typedef struct CbGlyphRun CbGlyphRun;
+typedef struct CbGlyfPoints CbGlyfPoints;
 
-typedef struct CbFontDb {
-    CbFontFace *faces;
-    uint32_t face_count;
-    uint32_t face_capacity;
-    CbIntern intern; /* family/style names */
-    int scanned;     /* 1 after cb_font_db_scan_system */
-} CbFontDb;
+/* ---- module-private helpers (implemented in the font .cp files) ---- */
+
+CPLUS_NULLABLE char *cb_font_strdup(const char *s);
+int cb_font_read_file(const char *path, uint8_t **out, size_t *out_size);
+void cb_font_fold_key(const char *in, char *out, size_t cap);
+int cb_font_file_offsets(const uint8_t *data, size_t size, uint32_t *out, int cap);
+void cb_font_pick_raw(char *dst, size_t cap, int *score, int next_score, const uint8_t *src, size_t len);
+void cb_font_utf16be(char *dst, size_t cap, const uint8_t *src, size_t len, int *out_score, int score);
+void cb_font_latin1(char *dst, size_t cap, const uint8_t *src, size_t len, int *out_score, int score);
+uint32_t cb_cmap_format0(const uint8_t *d, size_t size, size_t at, uint32_t cp);
+uint32_t cb_cmap_format4(const uint8_t *d, size_t size, size_t at, uint32_t cp);
+uint32_t cb_cmap_format6(const uint8_t *d, size_t size, size_t at, uint32_t cp);
+uint32_t cb_cmap_format12(const uint8_t *d, size_t size, size_t at, uint32_t cp, int constant);
+void glyf_simple(const uint8_t *d, size_t size, size_t off, size_t len, uint32_t n_contours, CbGlyfPoints *out);
+int glyf_read_part(const uint8_t *d, size_t size, size_t stop, size_t at, CbGlyfPart *p);
+void glyf_place_part(const CbGlyfPart *p, uint32_t start, uint32_t from, CbGlyfPoints *out);
+void glyf_contour_to_path(const CbGlyfPoints *c, uint32_t first, uint32_t n, float k, CbPath *out);
+float cb_f2dot14(const uint8_t *p);
+int cb_kern_format0(const uint8_t *d, size_t size, size_t at, size_t avail, uint32_t left, uint32_t right);
+void cb_font_sys_sink(const char *path, void *user);
+size_t cb_utf8_next(const char *s, size_t len, uint32_t *out_cp);
+
+/* Implemented in shims/cb_sysfonts_shim.c. */
+extern int cb_sysfonts_enumerate(void (*sink)(const char *path, void *user), void *user);
+
+#ifdef __APPLE__
+static const char *const CB_CHAIN_SANS[] = {
+    "helvetica", "helvetica neue", "arial", "avenir next", "geneva", "sf pro",
+    "san francisco", ".apple system ui", ".sf ns", "dejavu sans", "liberation sans",
+    "noto sans", NULL
+};
+static const char *const CB_CHAIN_SERIF[] = {
+    "times new roman", "times", "georgia", "palatino", "charter", "dejavu serif",
+    "liberation serif", "noto serif", NULL
+};
+static const char *const CB_CHAIN_MONO[] = {
+    "menlo", "courier new", "courier", "monaco", "sf mono", ".sf ns mono",
+    "dejavu sans mono", "liberation mono", "noto sans mono", NULL
+};
+static const char *const CB_CHAIN_SYSTEM[] = {
+    ".apple system ui", ".sf ns", "sf pro", "sf pro text", "system font", "helvetica neue",
+    "helvetica", "arial", "dejavu sans", NULL
+};
+static const char *const CB_CHAIN_EMOJI[] = {
+    "apple color emoji", "noto color emoji", "segoe ui emoji", NULL
+};
+#else
+static const char *const CB_CHAIN_SANS[] = {
+    "dejavu sans", "liberation sans", "noto sans", "arial", "helvetica", "ubuntu", "cantarell", NULL
+};
+static const char *const CB_CHAIN_SERIF[] = {
+    "dejavu serif", "liberation serif", "noto serif", "times new roman", "times", NULL
+};
+static const char *const CB_CHAIN_MONO[] = {
+    "dejavu sans mono", "liberation mono", "noto sans mono", "courier new", "courier", NULL
+};
+static const char *const CB_CHAIN_SYSTEM[] = {
+    "noto sans", "dejavu sans", "liberation sans", "arial", NULL
+};
+static const char *const CB_CHAIN_EMOJI[] = {
+    "noto color emoji", "apple color emoji", "segoe ui emoji", NULL
+};
+#endif
 
 int cb_font_db_init(CbFontDb *db);
 void cb_font_db_drop(CbFontDb *db);
@@ -131,5 +246,1017 @@ int cb_text_bidi_levels(const char *utf8, size_t len, uint8_t *out_levels, int b
 /* Finds the next line-break opportunity at or after `from` (UAX #14); returns
  * the byte offset of the break or `len`. */
 size_t cb_text_line_break_next(const char *utf8, size_t len, size_t from);
+
+/* A positioned glyph run: state and shaping live together. */
+class CbGlyphRun {
+    CbGlyph *glyphs;
+    uint32_t count;
+    uint32_t capacity;
+    float width;
+    CbFontId font;
+    float size_px;
+
+    void init() {
+    if (!self) return;
+    memset(self, 0, sizeof(*self));
+}
+
+    void drop() {
+    if (!self) return;
+    if (self->glyphs) cb_free_mem(self->glyphs);
+    memset(self, 0, sizeof(*self));
+}
+
+    int push(const CbGlyph *g) {
+    if (self->count == self->capacity) {
+        uint32_t ncap = self->capacity ? self->capacity * 2 : 32;
+        CbGlyph *next = (CbGlyph *)cb_realloc_mem(self->glyphs, (size_t)ncap * sizeof(CbGlyph));
+        if (!next) return -1;
+        self->glyphs = next;
+        self->capacity = ncap;
+    }
+    self->glyphs[self->count++] = *g;
+    return 0;
+}
+};
+
+class CbGlyfPoints {
+    float *xs;
+    float *ys;
+    uint8_t *on;
+    uint32_t count;
+    uint32_t cap;
+    uint32_t *ends;
+    uint32_t end_count;
+    uint32_t end_cap;
+
+    void drop() {
+    if (self->xs) cb_free_mem(self->xs);
+    if (self->ys) cb_free_mem(self->ys);
+    if (self->on) cb_free_mem(self->on);
+    if (self->ends) cb_free_mem(self->ends);
+    memset(self, 0, sizeof(*self));
+}
+
+    int reserve(uint32_t extra) {
+    uint32_t need = self->count + extra;
+    uint32_t cap;
+    if (need > CB_GLYF_MAX_POINTS) return -1;
+    if (need <= self->cap) return 0;
+    cap = self->cap ? self->cap : 64;
+    while (cap < need) cap *= 2;
+    if (cap > CB_GLYF_MAX_POINTS) cap = CB_GLYF_MAX_POINTS;
+    {
+        float *nx = (float *)cb_realloc_mem(self->xs, (size_t)cap * sizeof(float));
+        float *ny;
+        uint8_t *no;
+        if (!nx) return -1;
+        self->xs = nx;
+        ny = (float *)cb_realloc_mem(self->ys, (size_t)cap * sizeof(float));
+        if (!ny) return -1;
+        self->ys = ny;
+        no = (uint8_t *)cb_realloc_mem(self->on, (size_t)cap * sizeof(uint8_t));
+        if (!no) return -1;
+        self->on = no;
+        self->cap = cap;
+    }
+    return 0;
+}
+
+    int push_end(uint32_t end) {
+    if (self->end_count == self->end_cap) {
+        uint32_t ncap = self->end_cap ? self->end_cap * 2 : 16;
+        uint32_t *next = (uint32_t *)cb_realloc_mem(self->ends, (size_t)ncap * sizeof(uint32_t));
+        if (!next) return -1;
+        self->ends = next;
+        self->end_cap = ncap;
+    }
+    self->ends[self->end_count++] = end;
+    return 0;
+}
+};
+
+/* One font face (sfnt table directory, names, metrics and outline reader). */
+class CbFontFace {
+    char *path;            /* owned; NULL for a face not backed by a file */
+    uint8_t *data;         /* lazily (re)loaded file bytes, owned */
+    size_t data_size;
+    int data_loaded;       /* 0 = not yet, 1 = loaded, -1 = load failed */
+    int parsed;            /* metadata (tables, names, metrics) is ready */
+    uint32_t base;         /* sfnt offset inside the file (TTC member) */
+    CbFontTable cmap;
+    CbFontTable head;
+    CbFontTable hhea;
+    CbFontTable hmtx;
+    CbFontTable maxp;
+    CbFontTable os2;
+    CbFontTable name;
+    CbFontTable post;
+    CbFontTable loca;
+    CbFontTable glyf;
+    CbFontTable kern;
+    uint32_t cmap_at;      /* selected cmap subtable file offset */
+    uint32_t cmap_fmt;
+    int symbol;            /* (3,0) symbol cmap: low chars live at U+F000 */
+    uint32_t upem;
+    uint32_t num_glyphs;
+    uint32_t num_hmetrics;
+    int loca_long;
+    uint32_t weight;       /* 100..900 */
+    int italic;
+    int monospace;
+    char *family;          /* owned */
+    char *style;           /* owned */
+    char *full_name;       /* owned */
+    char *postscript;      /* owned */
+    int32_t ascent_units;  /* font units, positive up */
+    int32_t descent_units; /* font units, positive down */
+    int32_t line_gap_units;
+    int32_t x_height_units;
+    int32_t cap_height_units;
+    int32_t underline_pos_units;
+    int32_t underline_size_units;
+    int32_t strike_pos_units;
+    int32_t strike_size_units;
+
+    int load() {
+    uint8_t *buf = NULL;
+    size_t size = 0;
+    if (!self) return -1;
+    if (self->data_loaded == 1) return 0;
+    if (self->data_loaded == -1) return -1;
+    if (!self->path) {
+        self->data_loaded = -1;
+        return -1;
+    }
+    if (cb_font_read_file(self->path, &buf, &size) != 0 || !buf) {
+        self->data_loaded = -1;
+        return -1;
+    }
+    self->data = buf;
+    self->data_size = size;
+    self->data_loaded = 1;
+    return 0;
+}
+
+    void unload() {
+    if (!self) return;
+    if (self->data) cb_free_mem(self->data);
+    self->data = NULL;
+    self->data_size = 0;
+    self->data_loaded = 0;
+}
+
+    void parse_names() {
+    const uint8_t *d = self->data;
+    size_t size = self->data_size;
+    size_t base = self->name.offset;
+    uint16_t count, str_off;
+    int fam_score = -1, sty_score = -1, full_score = -1, ps_score = -1;
+    int tfam_score = -1, tsty_score = -1;
+    char fam[256] = "", sty[128] = "", full[256] = "", ps[256] = "", tfam[256] = "", tsty[128] = "";
+    uint32_t i;
+    if (self->name.length < 6 || base + 6 > size) return;
+    count = cb_font_u16(d + base + 2);
+    str_off = cb_font_u16(d + base + 4);
+    for (i = 0; i < count; i++) {
+        size_t rec = base + 6 + (size_t)i * 12;
+        uint16_t plat, enc, lang, nid, len, soff;
+        size_t at;
+        int score = 0;
+        char tmp[256];
+        int dummy = -1;
+        if (rec + 12 > base + self->name.length || rec + 12 > size) break;
+        plat = cb_font_u16(d + rec);
+        enc = cb_font_u16(d + rec + 2);
+        lang = cb_font_u16(d + rec + 4);
+        nid = cb_font_u16(d + rec + 6);
+        len = cb_font_u16(d + rec + 8);
+        soff = cb_font_u16(d + rec + 10);
+        if (nid != 1 && nid != 2 && nid != 4 && nid != 6 && nid != 16 && nid != 17) continue;
+        at = base + (size_t)str_off + soff;
+        if (at + len > size || at + len > base + self->name.length) continue;
+        if (plat == 3 && (enc == 1 || enc == 10)) {
+            score = (lang == 0x0409) ? 4 : 3;
+            cb_font_utf16be(tmp, sizeof(tmp), d + at, len, &dummy, score);
+        } else if (plat == 0) {
+            score = (lang == 0x0409) ? 2 : 1;
+            cb_font_utf16be(tmp, sizeof(tmp), d + at, len, &dummy, score);
+        } else if (plat == 1 && enc == 0) {
+            score = (lang == 0) ? 1 : 0;
+            if (score == 0) continue;
+            cb_font_latin1(tmp, sizeof(tmp), d + at, len, &dummy, score);
+        } else {
+            continue;
+        }
+        if (tmp[0] == '\0') continue;
+        if (nid == 1) cb_font_pick_raw(fam, sizeof(fam), &fam_score, score, (const uint8_t *)tmp, strlen(tmp));
+        else if (nid == 2) cb_font_pick_raw(sty, sizeof(sty), &sty_score, score, (const uint8_t *)tmp, strlen(tmp));
+        else if (nid == 4) cb_font_pick_raw(full, sizeof(full), &full_score, score, (const uint8_t *)tmp, strlen(tmp));
+        else if (nid == 6) cb_font_pick_raw(ps, sizeof(ps), &ps_score, score, (const uint8_t *)tmp, strlen(tmp));
+        else if (nid == 16) cb_font_pick_raw(tfam, sizeof(tfam), &tfam_score, score, (const uint8_t *)tmp, strlen(tmp));
+        else if (nid == 17) cb_font_pick_raw(tsty, sizeof(tsty), &tsty_score, score, (const uint8_t *)tmp, strlen(tmp));
+    }
+    if (tfam[0] != '\0') {
+        self->family = cb_font_strdup(tfam);
+    } else if (fam[0] != '\0') {
+        self->family = cb_font_strdup(fam);
+    } else if (self->path) {
+        const char *base_name = strrchr(self->path, '/');
+        char stem[256];
+        size_t n, k = 0;
+        base_name = base_name ? base_name + 1 : self->path;
+        n = strlen(base_name);
+        while (k < sizeof(stem) - 1 && k < n) {
+            char c = base_name[k];
+            if (c == '.') break;
+            stem[k] = c;
+            k++;
+        }
+        stem[k] = '\0';
+        self->family = cb_font_strdup(k > 0 ? stem : "unknown");
+    } else {
+        self->family = cb_font_strdup("unknown");
+    }
+    self->style = cb_font_strdup(tsty[0] != '\0' ? tsty : (sty[0] != '\0' ? sty : "Regular"));
+    self->full_name = cb_font_strdup(full[0] != '\0' ? full : self->family);
+    self->postscript = cb_font_strdup(ps[0] != '\0' ? ps : self->family);
+}
+
+    void parse_metrics() {
+    const uint8_t *d = self->data;
+    size_t size = self->data_size;
+    int32_t asc = 0, desc = 0, gap = 0;
+    uint32_t upem = self->upem ? self->upem : 1000;
+    if (self->hhea.length >= 36) {
+        size_t at = self->hhea.offset;
+        asc = (int32_t)cb_font_i16(d + at + 4);
+        desc = (int32_t)cb_font_i16(d + at + 6);
+        gap = (int32_t)cb_font_i16(d + at + 8);
+        self->num_hmetrics = cb_font_u16(d + at + 34);
+    }
+    if (self->os2.length >= 78) {
+        size_t at = self->os2.offset;
+        uint16_t version = cb_font_u16(d + at);
+        uint16_t fs_sel = cb_font_u16(d + at + 62);
+        int use_typo = (fs_sel & 0x80u) != 0;
+        uint32_t wc = cb_font_u16(d + at + 4);
+        if (wc >= 100 && wc <= 900) self->weight = wc;
+        if (fs_sel & 0x01u) self->italic = 1;
+        if (use_typo || (asc == 0 && desc == 0)) {
+            int32_t ta = (int32_t)cb_font_i16(d + at + 68);
+            int32_t td = (int32_t)cb_font_i16(d + at + 70);
+            int32_t tg = (int32_t)cb_font_i16(d + at + 72);
+            if (ta != 0 || td != 0) {
+                asc = ta;
+                desc = td;
+                gap = tg;
+            } else {
+                asc = (int32_t)cb_font_u16(d + at + 74);
+                desc = -(int32_t)cb_font_u16(d + at + 76);
+            }
+        }
+        if (version >= 2 && self->os2.length >= 90) {
+            self->x_height_units = (int32_t)cb_font_i16(d + at + 86);
+            self->cap_height_units = (int32_t)cb_font_i16(d + at + 88);
+        }
+        self->strike_size_units = (int32_t)cb_font_i16(d + at + 26);
+        self->strike_pos_units = (int32_t)cb_font_i16(d + at + 28);
+    }
+    if (self->post.length >= 16) {
+        size_t at = self->post.offset;
+        self->underline_pos_units = (int32_t)cb_font_i16(d + at + 8);
+        self->underline_size_units = (int32_t)cb_font_i16(d + at + 10);
+        if (cb_font_u32(d + at + 12) != 0) self->monospace = 1;
+    }
+    if (asc == 0 && desc == 0) {
+        asc = (int32_t)(upem * 4 / 5);
+        desc = -(int32_t)(upem / 5);
+    }
+    if (desc > 0) desc = -desc;
+    self->ascent_units = asc;
+    self->descent_units = -desc;
+    self->line_gap_units = gap;
+    if (self->x_height_units <= 0) self->x_height_units = (int32_t)(upem / 2);
+    if (self->cap_height_units <= 0) self->cap_height_units = (int32_t)((upem * 7) / 10);
+    if (self->underline_pos_units == 0) self->underline_pos_units = -(int32_t)(upem / 10);
+    if (self->underline_size_units == 0) self->underline_size_units = (int32_t)(upem / 20);
+    if (self->strike_size_units == 0) self->strike_size_units = (int32_t)(upem / 20);
+    if (self->strike_pos_units == 0) self->strike_pos_units = (int32_t)((upem * 3) / 10);
+    (void)size;
+}
+
+    void pick_cmap() {
+    const uint8_t *d = self->data;
+    size_t size = self->data_size;
+    size_t cbase = self->cmap.offset;
+    uint16_t n;
+    uint32_t i;
+    int best = 0;
+    if (self->cmap.length < 4 || cbase + 4 > size) return;
+    n = cb_font_u16(d + cbase + 2);
+    if (n > 1024) n = 1024;
+    for (i = 0; i < n; i++) {
+        size_t rec = cbase + 4 + (size_t)i * 8;
+        uint16_t plat, enc;
+        uint32_t sub, at, fmt;
+        int score = 0;
+        if (rec + 8 > size) break;
+        plat = cb_font_u16(d + rec);
+        enc = cb_font_u16(d + rec + 2);
+        sub = cb_font_u32(d + rec + 4);
+        at = (uint32_t)(cbase + sub);
+        if (at + 6 > size) continue;
+        fmt = cb_font_u16(d + at);
+        if (!(fmt == 0 || fmt == 4 || fmt == 6 || fmt == 12 || fmt == 13)) continue;
+        if (plat == 3 && enc == 10) score = 9;
+        else if (plat == 0 && (enc == 4 || enc == 6)) score = 8;
+        else if (plat == 3 && enc == 1) score = 7;
+        else if (plat == 0 && enc < 4) score = 6;
+        else if (plat == 3 && enc == 0) score = 5;
+        else if (plat == 1 && enc == 0) score = 1;
+        if (score > best) {
+            best = score;
+            self->cmap_at = at;
+            self->cmap_fmt = fmt;
+            self->symbol = (score == 5);
+        }
+    }
+}
+
+    int parse() {
+    const uint8_t *d;
+    size_t size;
+    uint32_t sig, num_tables, i;
+    size_t base;
+    if (!self || !self->data) return -1;
+    d = self->data;
+    size = self->data_size;
+    base = self->base;
+    if (base + 12 > size) return -1;
+    sig = cb_font_u32(d + base);
+    if (!(sig == 0x00010000u || sig == 0x4F54544Fu || sig == 0x74727565u)) return -1;
+    num_tables = cb_font_u16(d + base + 4);
+    if (num_tables > 4096) return -1;
+    if (base + 12 + (size_t)num_tables * 16 > size) return -1;
+    memset(&self->cmap, 0, sizeof(self->cmap));
+    memset(&self->head, 0, sizeof(self->head));
+    memset(&self->hhea, 0, sizeof(self->hhea));
+    memset(&self->hmtx, 0, sizeof(self->hmtx));
+    memset(&self->maxp, 0, sizeof(self->maxp));
+    memset(&self->os2, 0, sizeof(self->os2));
+    memset(&self->name, 0, sizeof(self->name));
+    memset(&self->post, 0, sizeof(self->post));
+    memset(&self->loca, 0, sizeof(self->loca));
+    memset(&self->glyf, 0, sizeof(self->glyf));
+    memset(&self->kern, 0, sizeof(self->kern));
+    for (i = 0; i < num_tables; i++) {
+        size_t rec = base + 12 + (size_t)i * 16;
+        uint32_t tag = cb_font_u32(d + rec);
+        uint32_t off = cb_font_u32(d + rec + 8);
+        uint32_t len = cb_font_u32(d + rec + 12);
+        CbFontTable t;
+        if ((size_t)off > size) continue;
+        if (len > size - (size_t)off) len = (uint32_t)(size - (size_t)off);
+        t.offset = off;
+        t.length = len;
+        switch (tag) {
+            case 0x636D6170u: self->cmap = t; break; /* cmap */
+            case 0x68656164u: self->head = t; break; /* head */
+            case 0x68686561u: self->hhea = t; break; /* hhea */
+            case 0x686D7478u: self->hmtx = t; break; /* hmtx */
+            case 0x6D617870u: self->maxp = t; break; /* maxp */
+            case 0x4F532F32u: self->os2 = t; break;  /* OS/2 */
+            case 0x6E616D65u: self->name = t; break; /* name */
+            case 0x706F7374u: self->post = t; break; /* post */
+            case 0x6C6F6361u: self->loca = t; break; /* loca */
+            case 0x676C7966u: self->glyf = t; break; /* glyf */
+            case 0x6B65726Eu: self->kern = t; break; /* kern */
+            default: break;
+        }
+    }
+    if (self->cmap.length == 0 && self->head.length == 0) return -1;
+    self->upem = 1000;
+    if (self->head.length >= 54) {
+        uint32_t upem = cb_font_u16(d + self->head.offset + 18);
+        uint16_t mac_style = cb_font_u16(d + self->head.offset + 44);
+        if (upem >= 16 && upem <= 16384) self->upem = upem;
+        self->loca_long = cb_font_i16(d + self->head.offset + 50) != 0;
+        if (mac_style & 0x02u) self->italic = 1;
+    }
+    if (self->maxp.length >= 6) {
+        self->num_glyphs = cb_font_u16(d + self->maxp.offset + 4);
+    }
+    self->weight = (self->weight >= 100 && self->weight <= 900) ? self->weight : 400;
+    self->parse_names();
+    self->parse_metrics();
+    self->pick_cmap();
+    if (self->weight == 0) self->weight = 400;
+    if (!self->italic && self->style) {
+        char key[128];
+        cb_font_fold_key(self->style, key, sizeof(key));
+        if (strstr(key, "italic") || strstr(key, "oblique")) self->italic = 1;
+    }
+    if (!self->monospace && self->family) {
+        char key[256];
+        cb_font_fold_key(self->family, key, sizeof(key));
+        if (strstr(key, "mono") || strstr(key, "courier") || strstr(key, "menlo") ||
+            strstr(key, "consol")) {
+            self->monospace = 1;
+        }
+    }
+    self->parsed = 1;
+    return 0;
+}
+
+    int ensure() {
+    if (!self) return -1;
+    if (self->data_loaded != 1) {
+        if (self->load() != 0) return -1;
+    }
+    if (!self->parsed) {
+        if (self->parse() != 0) return -1;
+    }
+    return 0;
+}
+
+    void release() {
+    if (!self) return;
+    if (self->data) cb_free_mem(self->data);
+    self->data = NULL;
+    self->data_size = 0;
+    self->data_loaded = 0;
+    if (self->path) cb_free_mem(self->path);
+    if (self->family) cb_free_mem(self->family);
+    if (self->style) cb_free_mem(self->style);
+    if (self->full_name) cb_free_mem(self->full_name);
+    if (self->postscript) cb_free_mem(self->postscript);
+    self->path = NULL;
+    self->family = NULL;
+    self->style = NULL;
+    self->full_name = NULL;
+    self->postscript = NULL;
+}
+
+    uint32_t cmap_raw(uint32_t at, uint32_t fmt, uint32_t cp) {
+    const uint8_t *d;
+    size_t size;
+    if (!self || !self->data) return 0;
+    d = self->data;
+    size = self->data_size;
+    if ((size_t)at + 4 > size) return 0;
+    if (fmt == 4) return cb_cmap_format4(d, size, (size_t)at, cp);
+    if (fmt == 12) return cb_cmap_format12(d, size, (size_t)at, cp, 0);
+    if (fmt == 13) return cb_cmap_format12(d, size, (size_t)at, cp, 1);
+    if (fmt == 0) return cb_cmap_format0(d, size, (size_t)at, cp);
+    if (fmt == 6) return cb_cmap_format6(d, size, (size_t)at, cp);
+    return 0;
+}
+
+    uint32_t glyph(uint32_t cp) {
+    uint32_t g;
+    if (!self || !self->data || self->cmap_at == 0) return 0;
+    g = self->cmap_raw(self->cmap_at, self->cmap_fmt, cp);
+    if (g == 0 && self->symbol && cp < 0x100u) {
+        g = self->cmap_raw(self->cmap_at, self->cmap_fmt, cp + 0xF000u);
+    }
+    if (self->num_glyphs > 0 && g >= self->num_glyphs) return 0;
+    return g;
+}
+
+    int slice(uint32_t gid, size_t *out_off, size_t *out_len) {
+    const uint8_t *d = self->data;
+    size_t size = self->data_size;
+    uint32_t a, b;
+    if (!d || self->loca.length == 0 || self->glyf.length == 0) return 0;
+    if (self->num_glyphs > 0 && gid >= self->num_glyphs) return 0;
+    if (self->loca_long) {
+        size_t at = (size_t)self->loca.offset + (size_t)gid * 4;
+        if (at + 8 > (size_t)self->loca.offset + self->loca.length || at + 8 > size) return 0;
+        a = cb_font_u32(d + at);
+        b = cb_font_u32(d + at + 4);
+    } else {
+        size_t at = (size_t)self->loca.offset + (size_t)gid * 2;
+        if (at + 4 > (size_t)self->loca.offset + self->loca.length || at + 4 > size) return 0;
+        a = (uint32_t)cb_font_u16(d + at) * 2u;
+        b = (uint32_t)cb_font_u16(d + at + 2) * 2u;
+    }
+    if (b <= a || a >= self->glyf.length) return 0;
+    if (b > self->glyf.length) b = self->glyf.length;
+    *out_off = (size_t)self->glyf.offset + a;
+    *out_len = (size_t)(b - a);
+    return 1;
+}
+
+    void points(uint32_t gid, uint32_t depth, uint32_t *budget, CbGlyfPoints *out) {
+    size_t off = 0, len = 0;
+    const uint8_t *d;
+    int16_t n;
+    if (!self || !self->data || depth > CB_GLYF_MAX_DEPTH || *budget == 0) return;
+    if (!self->slice(gid, &off, &len)) return;
+    if (len < 10) return;
+    *budget -= 1;
+    d = self->data;
+    n = cb_font_i16(d + off);
+    if (n > 0) glyf_simple(d, self->data_size, off, len, (uint32_t)n, out);
+    else if (n < 0) self->composite(d, self->data_size, off, len, depth, budget, out);
+}
+
+    void composite(const uint8_t *d, size_t size, size_t off, size_t len, uint32_t depth, uint32_t *budget, CbGlyfPoints *out) {
+    size_t q = off + 10;
+    size_t stop = off + len;
+    uint32_t start = out->count;
+    if (stop > size) stop = size;
+    while (q + 4 <= stop && *budget > 0) {
+        CbGlyfPart part;
+        uint32_t from;
+        if (!glyf_read_part(d, size, stop, q, &part)) break;
+        q = part.next;
+        from = out->count;
+        self->points(part.glyph, depth + 1, budget, out);
+        glyf_place_part(&part, start, from, out);
+        if ((part.flags & 0x20u) == 0) break;
+    }
+}
+
+    int glyf_path(uint32_t gid, float scale, CbPath *out) {
+    CbGlyfPoints pts;
+    uint32_t budget = CB_GLYF_MAX_PARTS;
+    uint32_t first = 0;
+    uint32_t e;
+    if (!self || !self->data || !out) return -1;
+    if (self->glyf.length == 0 || self->loca.length == 0) return -1;
+    memset(&pts, 0, sizeof(pts));
+    self->points(gid, 0, &budget, &pts);
+    if (pts.count == 0) {
+        CbGlyfPoints *pp = &pts;
+        pp->drop();
+        return -1;
+    }
+    for (e = 0; e < pts.end_count; e++) {
+        uint32_t last = pts.ends[e];
+        if (last >= pts.count) break;
+        if (last >= first) {
+            uint32_t n = last - first + 1;
+            if (n >= 2) glyf_contour_to_path(&pts, first, n, scale, out);
+        }
+        first = last + 1;
+    }
+    {
+        CbGlyfPoints *pp = &pts;
+        pp->drop();
+    }
+    return 0;
+}
+
+    int glyf_bbox(uint32_t gid, int32_t box[4]) {
+    size_t off = 0, len = 0;
+    const uint8_t *d;
+    if (!self || !self->data || !box) return 0;
+    if (!self->slice(gid, &off, &len)) return 0;
+    if (len < 10) return 0;
+    d = self->data;
+    box[0] = (int32_t)cb_font_i16(d + off + 2);
+    box[1] = (int32_t)cb_font_i16(d + off + 4);
+    box[2] = (int32_t)cb_font_i16(d + off + 6);
+    box[3] = (int32_t)cb_font_i16(d + off + 8);
+    return 1;
+}
+
+    int32_t advance_units(uint32_t gid) {
+    uint32_t idx;
+    if (!self || !self->data || self->hmtx.length < 4 || self->num_hmetrics == 0) {
+        if (self && self->upem) return (int32_t)self->upem;
+        return 0;
+    }
+    idx = gid < self->num_hmetrics ? gid : self->num_hmetrics - 1;
+    if ((size_t)idx * 4 + 2 > self->hmtx.length) return 0;
+    return (int32_t)cb_font_u16(self->data + self->hmtx.offset + (size_t)idx * 4);
+}
+
+    int32_t lsb_units(uint32_t gid) {
+    size_t at;
+    if (!self || !self->data || self->hmtx.length < 4) return 0;
+    if (gid < self->num_hmetrics) {
+        at = (size_t)gid * 4 + 2;
+        if (at + 2 > self->hmtx.length) return 0;
+        return (int32_t)cb_font_i16(self->data + self->hmtx.offset + at);
+    }
+    at = (size_t)self->num_hmetrics * 4 + (size_t)(gid - self->num_hmetrics) * 2;
+    if (at + 2 > self->hmtx.length) return 0;
+    return (int32_t)cb_font_i16(self->data + self->hmtx.offset + at);
+}
+
+    int kern_units(uint32_t left, uint32_t right) {
+    const uint8_t *d;
+    size_t size;
+    size_t base, end;
+    uint16_t version, n_tables;
+    uint32_t i;
+    int total = 0;
+    if (!self || !self->data || self->kern.length < 4) return 0;
+    d = self->data;
+    size = self->data_size;
+    base = self->kern.offset;
+    end = base + self->kern.length;
+    if (end > size) end = size;
+    if (base + 4 > end) return 0;
+    version = cb_font_u16(d + base);
+    if (version != 0) return 0;
+    n_tables = cb_font_u16(d + base + 2);
+    {
+        size_t at = base + 4;
+        for (i = 0; i < n_tables && at + 6 <= end; i++) {
+            uint16_t length = cb_font_u16(d + at + 2);
+            uint16_t coverage = cb_font_u16(d + at + 4);
+            size_t sub_end = at + (length > 6 ? length : 6);
+            uint16_t format = (uint16_t)(coverage >> 8);
+            if (sub_end > end) sub_end = end;
+            if ((coverage & 0x0001u) != 0 && format == 0) {
+                total += cb_kern_format0(d, size, at + 6, sub_end - (at + 6), left, right);
+            }
+            at += length > 6 ? length : 6;
+        }
+    }
+    return total;
+}
+
+    int match_score(const char *key, const CbFontDesc *desc, int check_family) {
+    int score = 0;
+    int want_italic;
+    int want_weight;
+    if (check_family) {
+        char folded[256];
+        int matched = 0;
+        cb_font_fold_key(self->family, folded, sizeof(folded));
+        if (strcmp(folded, key) == 0) matched = 1;
+        if (!matched && self->full_name) {
+            cb_font_fold_key(self->full_name, folded, sizeof(folded));
+            if (strcmp(folded, key) == 0) {
+                matched = 1;
+                score += 60;
+            }
+        }
+        if (!matched && self->postscript) {
+            cb_font_fold_key(self->postscript, folded, sizeof(folded));
+            if (strcmp(folded, key) == 0) {
+                matched = 1;
+                score += 80;
+            }
+        }
+        if (!matched) return -1;
+    }
+    want_weight = desc && desc->weight ? desc->weight : 400;
+    if (want_weight < 100) want_weight = 100;
+    if (want_weight > 900) want_weight = 900;
+    {
+        int w = (int)self->weight;
+        int diff = w > want_weight ? w - want_weight : want_weight - w;
+        score += diff;
+        if (want_weight >= 600 && w < 600) score += 200;
+        if (want_weight < 600 && w >= 600) score += 150;
+    }
+    want_italic = desc && desc->style != CB_FONT_STYLE_NORMAL;
+    if (want_italic != (self->italic != 0)) score += 120;
+    if (desc && desc->monospace && !self->monospace) score += 40;
+    if (self->symbol) score += 30;
+    return score;
+}
+
+    float scale(float size_px) {
+    float upem = (float)(self->upem ? self->upem : 1000);
+    if (size_px < 0.0f) size_px = 0.0f;
+    return size_px / upem;
+}
+
+    int has_kern() {
+    return self && self->kern.length >= 6;
+}
+};
+
+/* Font database: faces, family matching and the public metric/glyph API. */
+class CbFontDb {
+    CbFontFace *faces;
+    uint32_t face_count;
+    uint32_t face_capacity;
+    CbIntern intern; /* family/style names */
+    int scanned;     /* 1 after scan_system */
+
+    int init() {
+    CbIntern *intern;
+    if (!self) return -1;
+    memset(self, 0, sizeof(*self));
+    intern = &self->intern;
+    if (intern->init(4096) != 0) return -1;
+    return 0;
+}
+
+    void drop() {
+    uint32_t i;
+    if (!self) return;
+    for (i = 0; i < self->face_count; i++) {
+        CbFontFace *f = &self->faces[i];
+        f->release();
+    }
+    if (self->faces) cb_free_mem(self->faces);
+    self->faces = NULL;
+    self->face_count = 0;
+    self->face_capacity = 0;
+    {
+        CbIntern *intern = &self->intern;
+        intern->drop();
+    }
+    self->scanned = 0;
+}
+
+    CbFontFace * face_for(CbFontId id) {
+    if (!self || id == 0 || id > self->face_count) return NULL;
+    return &self->faces[id - 1];
+}
+
+    int append_face(CbFontFace *face) {
+    if (self->face_count == self->face_capacity) {
+        uint32_t ncap = self->face_capacity ? self->face_capacity * 2 : 32;
+        CbFontFace *next = (CbFontFace *)cb_realloc_mem(self->faces, (size_t)ncap * sizeof(CbFontFace));
+        if (!next) return -1;
+        self->faces = next;
+        self->face_capacity = ncap;
+    }
+    self->faces[self->face_count++] = *face;
+    return 0;
+}
+
+    int has_path(const char *path) {
+    uint32_t i;
+    for (i = 0; i < self->face_count; i++) {
+        if (self->faces[i].path && strcmp(self->faces[i].path, path) == 0) return 1;
+    }
+    return 0;
+}
+
+    int add_file(const char *path) {
+    uint8_t *buf = NULL;
+    size_t len = 0;
+    uint32_t offsets[256];
+    int n, i, added = 0;
+    if (!self || !path || path[0] == '\0') return -1;
+    if (self->has_path(path)) return 0;
+    if (cb_font_read_file(path, &buf, &len) != 0 || !buf) return -1;
+    n = cb_font_file_offsets(buf, len, offsets, 256);
+    if (n <= 0) {
+        cb_free_mem(buf);
+        return -1;
+    }
+    for (i = 0; i < n; i++) {
+        CbFontFace face;
+        memset(&face, 0, sizeof(face));
+        face.path = cb_font_strdup(path);
+        face.data = buf;
+        face.data_size = len;
+        face.data_loaded = 1;
+        face.base = offsets[i];
+        if (face.parse() != 0) {
+            face.data = NULL;
+            face.release();
+            continue;
+        }
+        face.data = NULL;
+        face.data_size = 0;
+        face.data_loaded = 0;
+        if (self->append_face(&face) != 0) {
+            face.release();
+            continue;
+        }
+        added++;
+    }
+    cb_free_mem(buf);
+    if (added == 0) return -1;
+    return added;
+}
+
+    int scan_system() {
+    int found;
+    if (!self) return -1;
+    found = cb_sysfonts_enumerate(cb_font_sys_sink, self);
+    if (found < 0) return -1;
+    self->scanned = 1;
+    return (int)self->face_count;
+}
+
+    const char * family(CbFontId id) {
+    CbFontFace *f = self->face_for(id);
+    if (!f || !f->family) return "";
+    return f->family;
+}
+
+    CbFontId match_family(const char *name, const CbFontDesc *desc) {
+    char key[256];
+    uint32_t i;
+    int best = -1;
+    CbFontId best_id = 0;
+    cb_font_fold_key(name, key, sizeof(key));
+    if (key[0] == '\0') return 0;
+    for (i = 0; i < self->face_count; i++) {
+        CbFontFace *mf = &self->faces[i];
+        int score = mf->match_score(key, desc, 1);
+        if (score < 0) continue;
+        if (best < 0 || score < best) {
+            best = score;
+            best_id = i + 1;
+        }
+    }
+    return best_id;
+}
+
+    CbFontId match_chain(const char *const *chain, const CbFontDesc *desc) {
+    int i;
+    for (i = 0; chain[i] != NULL; i++) {
+        CbFontId id = self->match_family(chain[i], desc);
+        if (id != 0) return id;
+    }
+    return 0;
+}
+
+    CbFontId match_any(const CbFontDesc *desc) {
+    uint32_t i;
+    int best = -1;
+    CbFontId best_id = 0;
+    for (i = 0; i < self->face_count; i++) {
+        CbFontFace *mf = &self->faces[i];
+        int score = mf->match_score("", desc, 0);
+        if (score < 0) continue;
+        if (best < 0 || score < best) {
+            best = score;
+            best_id = i + 1;
+        }
+    }
+    return best_id;
+}
+
+    CbFontId match(const CbFontDesc *desc, const char **out_family) {
+    static const CbFontDesc default_desc = {NULL, 16.0f, 400, CB_FONT_STYLE_NORMAL, 0};
+    const CbFontDesc *d = desc ? desc : &default_desc;
+    char key[256];
+    CbFontId id = 0;
+    CbFontFace *face;
+    if (!self || self->face_count == 0) {
+        if (out_family) *out_family = NULL;
+        return 0;
+    }
+    key[0] = '\0';
+    if (d->family) cb_font_fold_key(d->family, key, sizeof(key));
+    if (key[0] != '\0' && strcmp(key, "serif") != 0 && strcmp(key, "sans-serif") != 0 &&
+        strcmp(key, "sans") != 0 && strcmp(key, "monospace") != 0 &&
+        strcmp(key, "system-ui") != 0 && strcmp(key, "-apple-system") != 0 &&
+        strcmp(key, "blinkmacsystemfont") != 0 && strcmp(key, "ui-sans-serif") != 0 &&
+        strcmp(key, "ui-monospace") != 0 && strcmp(key, "emoji") != 0 &&
+        strcmp(key, "cursive") != 0 && strcmp(key, "fantasy") != 0) {
+        id = self->match_family(d->family, d);
+    }
+    if (id == 0) {
+        if (strcmp(key, "serif") == 0) id = self->match_chain(CB_CHAIN_SERIF, d);
+        else if (strcmp(key, "sans-serif") == 0 || strcmp(key, "sans") == 0)
+            id = self->match_chain(CB_CHAIN_SANS, d);
+        else if (strcmp(key, "monospace") == 0) id = self->match_chain(CB_CHAIN_MONO, d);
+        else if (strcmp(key, "system-ui") == 0 || strcmp(key, "-apple-system") == 0 ||
+                 strcmp(key, "blinkmacsystemfont") == 0 || strcmp(key, "ui-sans-serif") == 0)
+            id = self->match_chain(CB_CHAIN_SYSTEM, d);
+        else if (strcmp(key, "ui-monospace") == 0) id = self->match_chain(CB_CHAIN_MONO, d);
+        else if (strcmp(key, "emoji") == 0) id = self->match_chain(CB_CHAIN_EMOJI, d);
+        else if (strcmp(key, "cursive") == 0 || strcmp(key, "fantasy") == 0)
+            id = self->match_chain(CB_CHAIN_SANS, d);
+    }
+    if (id == 0 && d->monospace) id = self->match_chain(CB_CHAIN_MONO, d);
+    if (id == 0) id = self->match_chain(CB_CHAIN_SANS, d);
+    if (id == 0) id = self->match_chain(CB_CHAIN_SERIF, d);
+    if (id == 0) id = self->match_chain(CB_CHAIN_MONO, d);
+    if (id == 0) id = self->match_any(d);
+    if (id == 0) {
+        if (out_family) *out_family = NULL;
+        return 0;
+    }
+    face = self->face_for(id);
+    if (out_family) *out_family = face && face->family ? face->family : NULL;
+    return id;
+}
+
+    int metrics(CbFontId id, float size_px, CbFontMetrics *out) {
+    CbFontFace *f = self->face_for(id);
+    float k;
+    if (!f || !out) return -1;
+    k = f->scale(size_px);
+    out->ascent = (float)f->ascent_units * k;
+    out->descent = (float)f->descent_units * k;
+    out->line_gap = (float)f->line_gap_units * k;
+    out->x_height = (float)f->x_height_units * k;
+    out->cap_height = (float)f->cap_height_units * k;
+    out->underline_position = -(float)f->underline_pos_units * k;
+    out->underline_thickness = (float)f->underline_size_units * k;
+    out->strikeout_position = -(float)f->strike_pos_units * k;
+    out->strikeout_thickness = (float)f->strike_size_units * k;
+    return 0;
+}
+
+    uint32_t glyph_for(CbFontId id, uint32_t codepoint) {
+    CbFontFace *f = self->face_for(id);
+    if (!f) return 0;
+    if (f->ensure() != 0) return 0;
+    return f->glyph(codepoint);
+}
+
+    int glyph_path(CbFontId id, uint32_t glyph_id, float size_px, CbPath *out) {
+    CbFontFace *f = self->face_for(id);
+    if (!f || !out) return -1;
+    if (f->num_glyphs > 0 && glyph_id >= f->num_glyphs) return -1;
+    if (f->ensure() != 0) return -1;
+    return f->glyf_path(glyph_id, f->scale(size_px), out);
+}
+
+    int glyph_metrics(CbFontId id, uint32_t glyph_id, float size_px, CbGlyphMetrics *out) {
+    CbFontFace *f = self->face_for(id);
+    float k;
+    int32_t box[4];
+    if (!f || !out) return -1;
+    if (f->ensure() != 0) return -1;
+    k = f->scale(size_px);
+    out->glyph_id = glyph_id;
+    out->advance = (float)f->advance_units(glyph_id) * k;
+    out->lsb = (float)f->lsb_units(glyph_id) * k;
+    if (f->glyf_bbox(glyph_id, box)) {
+        out->x0 = (float)box[0] * k;
+        out->y0 = -(float)box[3] * k;
+        out->x1 = (float)box[2] * k;
+        out->y1 = -(float)box[1] * k;
+    } else {
+        out->x0 = 0.0f;
+        out->y0 = 0.0f;
+        out->x1 = 0.0f;
+        out->y1 = 0.0f;
+    }
+    return 0;
+}
+
+    float glyph_advance(CbFontId id, uint32_t glyph_id, float size_px) {
+    CbFontFace *f = self->face_for(id);
+    if (!f) return 0.0f;
+    if (f->ensure() != 0) return 0.0f;
+    return (float)f->advance_units(glyph_id) * f->scale(size_px);
+}
+
+    int shape(CbFontId id, const char *utf8, size_t len, float size_px, CbGlyphRun *run) {
+    CbFontFace *f;
+    float k;
+    size_t at = 0;
+    uint32_t i;
+    float x = 0.0f;
+    if (!run) return -1;
+    run->init();
+    if (!self || id == 0 || id > self->face_count) return -1;
+    f = &self->faces[id - 1];
+    if (f->ensure() != 0) return -1;
+    run->font = id;
+    run->size_px = size_px < 0.0f ? 0.0f : size_px;
+    k = run->size_px / (float)(f->upem ? f->upem : 1000);
+    if (!utf8) len = 0;
+    while (at < len) {
+        uint32_t cp = 0;
+        size_t step = cb_utf8_next(utf8 + at, len - at, &cp);
+        uint32_t gid = f->glyph(cp);
+        CbGlyph g;
+        g.glyph_id = gid;
+        g.x = 0.0f;
+        g.y = 0.0f;
+        g.advance = (float)f->advance_units(gid) * k;
+        g.cluster = (uint32_t)at;
+        if (run->push(&g) != 0) {
+            run->drop();
+            return -1;
+        }
+        at += step;
+    }
+    if (f->has_kern()) {
+        for (i = 1; i < run->count; i++) {
+            int kern = f->kern_units(run->glyphs[i - 1].glyph_id, run->glyphs[i].glyph_id);
+            if (kern != 0) run->glyphs[i - 1].advance += (float)kern * k;
+        }
+    }
+    for (i = 0; i < run->count; i++) {
+        run->glyphs[i].x = x;
+        x += run->glyphs[i].advance;
+    }
+    run->width = x;
+    return 0;
+}
+
+    float text_width(CbFontId id, const char *utf8, size_t len, float size_px) {
+    CbGlyphRun run;
+    float width;
+    if (self->shape(id, utf8, len, size_px, &run) != 0) return 0.0f;
+    width = run.width;
+    run.drop();
+    return width;
+}
+};
+
 
 #endif /* CB_FONTS_HP */

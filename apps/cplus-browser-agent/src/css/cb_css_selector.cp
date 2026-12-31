@@ -60,64 +60,7 @@ enum {
     CB_PS_NEVER
 };
 
-typedef struct CbSelAttrAst {
-    uint32_t name_off;
-    uint32_t name_len;
-    uint32_t val_off;
-    uint32_t val_len;
-    uint8_t op;   /* 0 exists, '=' '~' '|' '^' '$' '*' */
-    uint8_t fold; /* 1 == case-insensitive i flag */
-    uint8_t val_is_string;
-} CbSelAttrAst;
-
-typedef struct CbSelPseudoAst {
-    uint32_t kind;
-    int32_t a;
-    int32_t b;
-    uint32_t arg_off;
-    uint32_t arg_len;
-    struct CbSelComplex **subs;
-    uint32_t sub_count;
-    struct CbSelComplex **of_list;
-    uint32_t of_count;
-} CbSelPseudoAst;
-
-typedef struct CbSelCompound {
-    uint32_t tag_off;
-    uint32_t tag_len;
-    uint8_t has_tag;
-    uint8_t universal;
-    CbCssSlice *ids;
-    uint32_t id_count;
-    uint32_t id_cap;
-    CbCssSlice *classes;
-    uint32_t class_count;
-    uint32_t class_cap;
-    CbSelAttrAst *attrs;
-    uint32_t attr_count;
-    uint32_t attr_cap;
-    CbSelPseudoAst *pseudos;
-    uint32_t pseudo_count;
-    uint32_t pseudo_cap;
-} CbSelCompound;
-
-typedef struct CbSelComplex {
-    CbSelCompound *compounds;
-    uint32_t count;
-    uint32_t cap;
-    uint8_t *combs; /* combs[i] = combinator between compound i-1 and i */
-    uint8_t anchored;
-    uint8_t leading_comb;
-    uint32_t spec;
-    uint32_t flags;
-} CbSelComplex;
-
-struct CbSelAst {
-    CbSelComplex cx;
-    uint32_t spec;
-    uint32_t flags;
-    uint32_t text_id;
-};
+/* Selector AST records and CbSelAst/CbSelList live in cb_css_internal.hp. */
 
 /* ------------------------------------------------------------------ */
 /* Selector text interning (for CbSelector flags -> text)              */
@@ -138,7 +81,7 @@ uint32_t cb_css__sel_intern_text(const char *text, size_t len) {
     CbSelTextEntry *grown;
     size_t off;
     if (!g_sel_text_init) {
-        cb_buf_init(&g_sel_text);
+        g_sel_text.init();
         g_sel_text_init = 1;
     }
     if (g_sel_entry_count == g_sel_entry_cap) {
@@ -149,7 +92,7 @@ uint32_t cb_css__sel_intern_text(const char *text, size_t len) {
         g_sel_entry_cap = cap;
     }
     off = g_sel_text.len;
-    if (cb_buf_append(&g_sel_text, text, len) != 0) return 0;
+    if (g_sel_text.append(text, len) != 0) return 0;
     g_sel_entries[g_sel_entry_count].off = (uint32_t)off;
     g_sel_entries[g_sel_entry_count].len = (uint32_t)len;
     g_sel_entry_count++;
@@ -162,7 +105,7 @@ const char *cb_css__sel_text(uint32_t id, size_t *len) {
         return "";
     }
     if (len) *len = g_sel_entries[id - 1].len;
-    return cb_buf_data(&g_sel_text) + g_sel_entries[id - 1].off;
+    return g_sel_text.data_ptr() + g_sel_entries[id - 1].off;
 }
 
 /* ------------------------------------------------------------------ */
@@ -198,11 +141,7 @@ static int tok_is_delim(CbCssToken *t, char ch) {
     return t->kind == CB_TOK_DELIM && t->ch == (unsigned char)ch;
 }
 
-static void complex_clear(CbSelComplex *cx);
-static void pseudo_clear(CbSelPseudoAst *ps);
 static CbSelComplex *complex_new(void);
-static void complex_free(CbSelComplex *cx);
-static void ast_free(CbSelAst *ast);
 
 static int compound_push_id(CbSelCompound *c, uint32_t off, uint32_t len) {
     if (c->id_count == c->id_cap) {
@@ -257,9 +196,12 @@ static int compound_push_pseudo(CbSelCompound *c, const CbSelPseudoAst *ps) {
     return 0;
 }
 
-static void compound_clear(CbSelCompound *c) {
+void cb_css__sel_compound_clear(CbSelCompound *c) {
     uint32_t i;
-    for (i = 0; i < c->pseudo_count; i++) pseudo_clear(&c->pseudos[i]);
+    for (i = 0; i < c->pseudo_count; i++) {
+        CbSelPseudoAst *ps = &c->pseudos[i];
+        cb_css__sel_pseudo_clear(ps);
+    }
     free(c->ids);
     free(c->classes);
     free(c->attrs);
@@ -267,14 +209,14 @@ static void compound_clear(CbSelCompound *c) {
     memset(c, 0, sizeof(*c));
 }
 
-static void pseudo_clear(CbSelPseudoAst *ps) {
+void cb_css__sel_pseudo_clear(CbSelPseudoAst *ps) {
     uint32_t i;
     if (ps->subs) {
-        for (i = 0; i < ps->sub_count; i++) complex_free(ps->subs[i]);
+        for (i = 0; i < ps->sub_count; i++) cb_css__sel_complex_free(ps->subs[i]);
         free(ps->subs);
     }
     if (ps->of_list) {
-        for (i = 0; i < ps->of_count; i++) complex_free(ps->of_list[i]);
+        for (i = 0; i < ps->of_count; i++) cb_css__sel_complex_free(ps->of_list[i]);
         free(ps->of_list);
     }
     memset(ps, 0, sizeof(*ps));
@@ -285,36 +227,25 @@ static CbSelComplex *complex_new(void) {
     return cx;
 }
 
-static void complex_clear(CbSelComplex *cx) {
+void cb_css__sel_complex_clear(CbSelComplex *cx) {
     uint32_t i;
     if (cx->compounds) {
-        for (i = 0; i < cx->count; i++) compound_clear(&cx->compounds[i]);
+        for (i = 0; i < cx->count; i++) {
+            CbSelCompound *c = &cx->compounds[i];
+            cb_css__sel_compound_clear(c);
+        }
         free(cx->compounds);
     }
     free(cx->combs);
     memset(cx, 0, sizeof(*cx));
 }
 
-static void complex_free(CbSelComplex *cx) {
+void cb_css__sel_complex_free(CbSelComplex *cx) {
     if (!cx) return;
-    complex_clear(cx);
+    cb_css__sel_complex_clear(cx);
     free(cx);
 }
 
-static void ast_free(CbSelAst *ast) {
-    if (!ast) return;
-    complex_clear(&ast->cx);
-    free(ast);
-}
-
-static void list_clear(CbSelList *list) {
-    uint32_t i;
-    if (list->items) {
-        for (i = 0; i < list->count; i++) ast_free(list->items[i]);
-        free(list->items);
-    }
-    memset(list, 0, sizeof(*list));
-}
 
 static int complex_append_compound(CbSelComplex *cx, CbSelCompound *c, uint8_t comb) {
     if (cx->count == cx->cap) {
@@ -420,7 +351,7 @@ static int parse_selector_list_tokens(SelP *p, uint32_t tstart, uint32_t tend, i
                             }
                         }
                     }
-                    if (ast) ast_free(ast);
+                    if (ast) cb_css__sel_free(ast);
                 }
             }
             p->spec_a = saved_a;
@@ -634,22 +565,22 @@ static int parse_nth(SelP *p, uint32_t inner_start, uint32_t inner_end, CbSelPse
         CbSelList subs;
         memset(&subs, 0, sizeof(CbSelList));
         if (!parse_selector_list_tokens(p, of_at + 1, inner_end, 0, 0, &subs)) {
-            list_clear(&subs);
+            cb_css__sel_list_clear(&subs);
             return 0;
         }
         if (subs.count == 0) {
-            list_clear(&subs);
+            cb_css__sel_list_clear(&subs);
             return 0;
         }
         ps->of_list = (CbSelComplex **)malloc((size_t)subs.count * sizeof(CbSelComplex *));
         if (!ps->of_list) {
-            list_clear(&subs);
+            cb_css__sel_list_clear(&subs);
             return 0;
         }
         for (i = 0; i < subs.count; i++) {
             ps->of_list[i] = (CbSelComplex *)calloc(1, sizeof(CbSelComplex));
             if (!ps->of_list[i]) {
-                list_clear(&subs);
+                cb_css__sel_list_clear(&subs);
                 return 0;
             }
             *ps->of_list[i] = subs.items[i]->cx;
@@ -659,7 +590,7 @@ static int parse_nth(SelP *p, uint32_t inner_start, uint32_t inner_end, CbSelPse
         p->spec_a += (subs.spec >> 20) & 1023;
         p->spec_b += (subs.spec >> 10) & 1023;
         p->spec_c += subs.spec & 1023;
-        list_clear(&subs);
+        cb_css__sel_list_clear(&subs);
     }
     return 1;
 }
@@ -724,7 +655,7 @@ static int parse_pseudo(SelP *p, uint32_t end, CbSelCompound *c) {
                 uint32_t k;
                 memset(&subs, 0, sizeof(CbSelList));
                 if (!parse_selector_list_tokens(p, inner_start, close, 1, 0, &subs)) {
-                    list_clear(&subs);
+                    cb_css__sel_list_clear(&subs);
                     return 0;
                 }
                 if (subs.count == 0) {
@@ -734,13 +665,13 @@ static int parse_pseudo(SelP *p, uint32_t end, CbSelCompound *c) {
                     ps.kind = CB_PS_IS;
                     ps.subs = (CbSelComplex **)malloc((size_t)subs.count * sizeof(CbSelComplex *));
                     if (!ps.subs) {
-                        list_clear(&subs);
+                        cb_css__sel_list_clear(&subs);
                         return 0;
                     }
                     for (k = 0; k < subs.count; k++) {
                         ps.subs[k] = (CbSelComplex *)calloc(1, sizeof(CbSelComplex));
                         if (!ps.subs[k]) {
-                            list_clear(&subs);
+                            cb_css__sel_list_clear(&subs);
                             return 0;
                         }
                         *ps.subs[k] = subs.items[k]->cx;
@@ -751,7 +682,7 @@ static int parse_pseudo(SelP *p, uint32_t end, CbSelCompound *c) {
                     p->spec_b += (subs.spec >> 10) & 1023;
                     p->spec_c += subs.spec & 1023;
                 }
-                list_clear(&subs);
+                cb_css__sel_list_clear(&subs);
                 if (compound_push_pseudo(c, &ps) != 0) return 0;
                 return 1;
             }
@@ -760,7 +691,7 @@ static int parse_pseudo(SelP *p, uint32_t end, CbSelCompound *c) {
                 uint32_t k;
                 memset(&subs, 0, sizeof(CbSelList));
                 if (!parse_selector_list_tokens(p, inner_start, close, 1, 0, &subs)) {
-                    list_clear(&subs);
+                    cb_css__sel_list_clear(&subs);
                     return 0;
                 }
                 if (subs.count == 0) {
@@ -769,13 +700,13 @@ static int parse_pseudo(SelP *p, uint32_t end, CbSelCompound *c) {
                     ps.kind = CB_PS_WHERE;
                     ps.subs = (CbSelComplex **)malloc((size_t)subs.count * sizeof(CbSelComplex *));
                     if (!ps.subs) {
-                        list_clear(&subs);
+                        cb_css__sel_list_clear(&subs);
                         return 0;
                     }
                     for (k = 0; k < subs.count; k++) {
                         ps.subs[k] = (CbSelComplex *)calloc(1, sizeof(CbSelComplex));
                         if (!ps.subs[k]) {
-                            list_clear(&subs);
+                            cb_css__sel_list_clear(&subs);
                             return 0;
                         }
                         *ps.subs[k] = subs.items[k]->cx;
@@ -783,7 +714,7 @@ static int parse_pseudo(SelP *p, uint32_t end, CbSelCompound *c) {
                     }
                     ps.sub_count = subs.count;
                 }
-                list_clear(&subs);
+                cb_css__sel_list_clear(&subs);
                 if (compound_push_pseudo(c, &ps) != 0) return 0;
                 return 1;
             }
@@ -792,23 +723,23 @@ static int parse_pseudo(SelP *p, uint32_t end, CbSelCompound *c) {
                 uint32_t k;
                 memset(&subs, 0, sizeof(CbSelList));
                 if (!parse_selector_list_tokens(p, inner_start, close, 0, 0, &subs)) {
-                    list_clear(&subs);
+                    cb_css__sel_list_clear(&subs);
                     return 0;
                 }
                 if (subs.count == 0) {
-                    list_clear(&subs);
+                    cb_css__sel_list_clear(&subs);
                     return 0;
                 }
                 ps.kind = CB_PS_NOT;
                 ps.subs = (CbSelComplex **)malloc((size_t)subs.count * sizeof(CbSelComplex *));
                 if (!ps.subs) {
-                    list_clear(&subs);
+                    cb_css__sel_list_clear(&subs);
                     return 0;
                 }
                 for (k = 0; k < subs.count; k++) {
                     ps.subs[k] = (CbSelComplex *)calloc(1, sizeof(CbSelComplex));
                     if (!ps.subs[k]) {
-                        list_clear(&subs);
+                        cb_css__sel_list_clear(&subs);
                         return 0;
                     }
                     *ps.subs[k] = subs.items[k]->cx;
@@ -818,7 +749,7 @@ static int parse_pseudo(SelP *p, uint32_t end, CbSelCompound *c) {
                 p->spec_a += (subs.spec >> 20) & 1023;
                 p->spec_b += (subs.spec >> 10) & 1023;
                 p->spec_c += subs.spec & 1023;
-                list_clear(&subs);
+                cb_css__sel_list_clear(&subs);
                 if (compound_push_pseudo(c, &ps) != 0) return 0;
                 return 1;
             }
@@ -827,23 +758,23 @@ static int parse_pseudo(SelP *p, uint32_t end, CbSelCompound *c) {
                 uint32_t k;
                 memset(&subs, 0, sizeof(CbSelList));
                 if (!parse_selector_list_tokens(p, inner_start, close, 0, 1, &subs)) {
-                    list_clear(&subs);
+                    cb_css__sel_list_clear(&subs);
                     return 0;
                 }
                 if (subs.count == 0) {
-                    list_clear(&subs);
+                    cb_css__sel_list_clear(&subs);
                     return 0;
                 }
                 ps.kind = CB_PS_HAS;
                 ps.subs = (CbSelComplex **)malloc((size_t)subs.count * sizeof(CbSelComplex *));
                 if (!ps.subs) {
-                    list_clear(&subs);
+                    cb_css__sel_list_clear(&subs);
                     return 0;
                 }
                 for (k = 0; k < subs.count; k++) {
                     ps.subs[k] = (CbSelComplex *)calloc(1, sizeof(CbSelComplex));
                     if (!ps.subs[k]) {
-                        list_clear(&subs);
+                        cb_css__sel_list_clear(&subs);
                         return 0;
                     }
                     *ps.subs[k] = subs.items[k]->cx;
@@ -853,7 +784,7 @@ static int parse_pseudo(SelP *p, uint32_t end, CbSelCompound *c) {
                 p->spec_a += (subs.spec >> 20) & 1023;
                 p->spec_b += (subs.spec >> 10) & 1023;
                 p->spec_c += subs.spec & 1023;
-                list_clear(&subs);
+                cb_css__sel_list_clear(&subs);
                 if (compound_push_pseudo(c, &ps) != 0) return 0;
                 return 1;
             }
@@ -1007,12 +938,12 @@ static int parse_complex(SelP *p, uint32_t end, int relative, CbSelComplex *cx) 
         memset(&ps, 0, sizeof(ps));
         ps.kind = CB_PS_SCOPE;
         if (compound_push_pseudo(&scope, &ps) != 0) {
-            compound_clear(&scope);
+            cb_css__sel_compound_clear(&scope);
             p->depth--;
             return 0;
         }
         if (complex_append_compound(cx, &scope, ' ') != 0) {
-            compound_clear(&scope);
+            cb_css__sel_compound_clear(&scope);
             p->depth--;
             return 0;
         }
@@ -1033,12 +964,12 @@ static int parse_complex(SelP *p, uint32_t end, int relative, CbSelComplex *cx) 
         CbSelCompound c;
         int had_ws;
         if (!parse_compound(p, end, &c)) {
-            compound_clear(&c);
+            cb_css__sel_compound_clear(&c);
             p->depth--;
             return 0;
         }
         if (complex_append_compound(cx, &c, have_compound ? pending_comb : ' ') != 0) {
-            compound_clear(&c);
+            cb_css__sel_compound_clear(&c);
             p->depth--;
             return 0;
         }
@@ -1142,14 +1073,14 @@ CPLUS_NULLABLE CbSelAst *cb_css__sel_compile_one(const char *text, size_t len, u
         return NULL;
     }
     if (!parse_complex(&p, te, 0, &ast->cx)) {
-        ast_free(ast);
+        cb_css__sel_free(ast);
         cb_css__tokvec_drop(&tv);
         free(copy);
         return NULL;
     }
     skip_ws_toks(&p, te);
     if (p.pos != te) {
-        ast_free(ast);
+        cb_css__sel_free(ast);
         cb_css__tokvec_drop(&tv);
         free(copy);
         return NULL;
@@ -1171,7 +1102,7 @@ int cb_css__sel_validate(const char *text, size_t len, uint32_t *out_spec, uint3
     return 0;
 }
 
-int cb_css__sel_compile_list(const char *text, size_t len, CbSelList *out) {
+int cb_css__sel_list_compile_impl(CbSelList *out, const char *text, size_t len) {
     CbCssTokVec tv;
     SelP p;
     CbSelList list;
@@ -1180,7 +1111,11 @@ int cb_css__sel_compile_list(const char *text, size_t len, CbSelList *out) {
     int ok = 0;
     char *copy;
     if (!out) return -1;
-    memset(out, 0, sizeof(*out));
+    out->items = NULL;
+    out->count = 0;
+    out->capacity = 0;
+    out->spec = 0;
+    out->flags = 0;
     if (!text) return -1;
     copy = (char *)malloc(len + 1);
     if (!copy) return -1;
@@ -1209,30 +1144,44 @@ int cb_css__sel_compile_list(const char *text, size_t len, CbSelList *out) {
         list.items = NULL;
         list.count = 0;
     }
-    list_clear(&list);
+    cb_css__sel_list_clear(&list);
     cb_css__tokvec_drop(&tv);
     free(copy);
     return ok ? 0 : -1;
 }
 
 void cb_css__sel_list_clear(CbSelList *list) {
-    uint32_t i;
     if (!list) return;
-    if (list->items) {
-        for (i = 0; i < list->count; i++) ast_free(list->items[i]);
-        free(list->items);
-    }
-    memset(list, 0, sizeof(*list));
+    list->clear();
 }
 
-void cb_css__sel_free(CbSelAst *ast) { ast_free(ast); }
+int cb_css__sel_compile_list(const char *text, size_t len, CbSelList *out) {
+    if (!out) return -1;
+    return out->compile(text, len);
+}
+
+void cb_css__sel_free(CbSelAst *ast) {
+    if (!ast) return;
+    ast->free();
+}
 
 void cb_css__sel_clear(CbSelAst *ast) {
-    if (ast) complex_clear(&ast->cx);
+    if (ast) ast->clear();
 }
 
-uint32_t cb_css__sel_ast_spec(const CbSelAst *ast) { return ast ? ast->spec : 0; }
-uint32_t cb_css__sel_ast_flags(const CbSelAst *ast) { return ast ? ast->flags : 0; }
+uint32_t cb_css__sel_ast_spec(const CbSelAst *ast) {
+    CbSelAst *a;
+    if (!ast) return 0;
+    a = (CbSelAst *)ast;
+    return a->specificity();
+}
+
+uint32_t cb_css__sel_ast_flags(const CbSelAst *ast) {
+    CbSelAst *a;
+    if (!ast) return 0;
+    a = (CbSelAst *)ast;
+    return a->flagbits();
+}
 
 uint32_t cb_css__sel_flags_public(uint32_t flags) { return flags & CB_SEL__FLAGS_MASK; }
 
@@ -1303,8 +1252,8 @@ static uint32_t first_element_child(const CbDom *dom, uint32_t id) {
 }
 
 static const char *node_tag(const CbDom *dom, const CbNode *n, size_t *len) {
-    const char *s = cb_intern_str(&dom->intern, n->tag);
-    if (len) *len = cb_intern_len(&dom->intern, n->tag);
+    const char *s = dom->intern_str(n->tag);
+    if (len) *len = dom->intern_len(n->tag);
     return s ? s : "";
 }
 
@@ -1316,11 +1265,11 @@ static CPLUS_NULLABLE const char *attr_value(const CbDom *dom, uint32_t node, co
     if (!n || n->type != CB_NT_ELEMENT) return NULL;
     for (i = 0; i < n->attr_count; i++) {
         const CbAttr *a = &dom->attrs[n->attr_offset + i];
-        const char *an = cb_intern_str(&dom->intern, a->name);
-        size_t al = cb_intern_len(&dom->intern, a->name);
+        const char *an = dom->intern_str(a->name);
+        size_t al = dom->intern_len(a->name);
         if (an && cb_css__ieqn(an, al, name, strlen(name))) {
-            const char *v = cb_intern_str(&dom->intern, a->value);
-            if (out_len) *out_len = cb_intern_len(&dom->intern, a->value);
+            const char *v = dom->intern_str(a->value);
+            if (out_len) *out_len = dom->intern_len(a->value);
             return v ? v : "";
         }
     }
@@ -1347,8 +1296,8 @@ static int class_list_has(const char *list, size_t llen, const char *cls, size_t
 /* Matcher                                                             */
 /* ------------------------------------------------------------------ */
 
-static int match_complex_at(const CbDom *dom, const char *text, uint32_t node, const CbSelComplex *cx,
-                            uint32_t idx, uint32_t anchor);
+int cb_css__sel_cb_css__sel_match_complex_at(const CbDom *dom, const char *text, uint32_t node,
+                                 const CbSelComplex *cx, uint32_t idx, uint32_t anchor);
 
 static int slice_eq(const char *a, size_t alen, const char *b, size_t blen, int fold) {
     if (fold) return cb_css__ieqn(a, alen, b, blen);
@@ -1439,7 +1388,7 @@ static int match_nth(const CbDom *dom, const char *text, uint32_t node, const Cb
             uint32_t k;
             int matched = 0;
             for (k = 0; k < ps->of_count; k++) {
-                if (match_complex_at(dom, text, cur, ps->of_list[k], ps->of_list[k]->count - 1, 0)) {
+                if (cb_css__sel_match_complex_at(dom, text, cur, ps->of_list[k], ps->of_list[k]->count - 1, 0)) {
                     matched = 1;
                     break;
                 }
@@ -1533,7 +1482,7 @@ static int has_in_subtree(const CbDom *dom, const char *text, uint32_t root, con
                           uint32_t anchor) {
     uint32_t child = first_element_child(dom, root);
     while (child != 0) {
-        if (match_complex_at(dom, text, child, cx, cx->count - 1, anchor)) return 1;
+        if (cb_css__sel_match_complex_at(dom, text, child, cx, cx->count - 1, anchor)) return 1;
         if (has_in_subtree(dom, text, child, cx, anchor)) return 1;
         child = next_element(dom, child);
     }
@@ -1543,7 +1492,7 @@ static int has_in_subtree(const CbDom *dom, const char *text, uint32_t root, con
 static int match_complex(const CbDom *dom, const char *text, uint32_t node, const CbSelComplex *cx,
                          uint32_t anchor) {
     if (!cx || cx->count == 0) return 0;
-    return match_complex_at(dom, text, node, cx, cx->count - 1, anchor);
+    return cb_css__sel_match_complex_at(dom, text, node, cx, cx->count - 1, anchor);
 }
 
 static int match_pseudo(const CbDom *dom, const char *text, uint32_t node, const CbSelPseudoAst *ps,
@@ -1568,7 +1517,7 @@ static int match_pseudo(const CbDom *dom, const char *text, uint32_t node, const
                 if (lead == '+' || lead == '~') {
                     uint32_t sib = next_element(dom, node);
                     while (sib != 0) {
-                        if (match_complex_at(dom, text, sib, sub, sub->count - 1, node)) return 1;
+                        if (cb_css__sel_match_complex_at(dom, text, sib, sub, sub->count - 1, node)) return 1;
                         if (has_in_subtree(dom, text, sib, sub, node)) return 1;
                         if (lead == '+') break;
                         sib = next_element(dom, sib);
@@ -1630,7 +1579,7 @@ static int match_pseudo(const CbDom *dom, const char *text, uint32_t node, const
                 const CbNode *cn = node_at(dom, ch);
                 if (!cn) break;
                 if (cn->type == CB_NT_ELEMENT) return 0;
-                if (cn->type == CB_NT_TEXT && cb_intern_len(&dom->intern, cn->text) > 0) return 0;
+                if (cn->type == CB_NT_TEXT && dom->intern_len(cn->text) > 0) return 0;
                 ch = cn->next;
             }
             return 1;
@@ -1730,25 +1679,25 @@ static int match_compound(const CbDom *dom, const char *text, uint32_t node, con
     return 1;
 }
 
-static int match_complex_at(const CbDom *dom, const char *text, uint32_t node, const CbSelComplex *cx,
-                            uint32_t idx, uint32_t anchor) {
+int cb_css__sel_match_complex_at(const CbDom *dom, const char *text, uint32_t node,
+                                 const CbSelComplex *cx, uint32_t idx, uint32_t anchor) {
     if (!match_compound(dom, text, node, &cx->compounds[idx], anchor)) return 0;
     if (idx == 0) return 1;
     switch (cx->combs[idx]) {
         case '>': {
             uint32_t p = parent_element(dom, node);
             if (p == 0) return 0;
-            return match_complex_at(dom, text, p, cx, idx - 1, anchor);
+            return cb_css__sel_match_complex_at(dom, text, p, cx, idx - 1, anchor);
         }
         case '+': {
             uint32_t s = prev_element(dom, node);
             if (s == 0) return 0;
-            return match_complex_at(dom, text, s, cx, idx - 1, anchor);
+            return cb_css__sel_match_complex_at(dom, text, s, cx, idx - 1, anchor);
         }
         case '~': {
             uint32_t s = prev_element(dom, node);
             while (s != 0) {
-                if (match_complex_at(dom, text, s, cx, idx - 1, anchor)) return 1;
+                if (cb_css__sel_match_complex_at(dom, text, s, cx, idx - 1, anchor)) return 1;
                 s = prev_element(dom, s);
             }
             return 0;
@@ -1756,7 +1705,7 @@ static int match_complex_at(const CbDom *dom, const char *text, uint32_t node, c
         default: {
             uint32_t p = parent_element(dom, node);
             while (p != 0) {
-                if (match_complex_at(dom, text, p, cx, idx - 1, anchor)) return 1;
+                if (cb_css__sel_match_complex_at(dom, text, p, cx, idx - 1, anchor)) return 1;
                 p = parent_element(dom, p);
             }
             return 0;
@@ -1765,12 +1714,10 @@ static int match_complex_at(const CbDom *dom, const char *text, uint32_t node, c
 }
 
 int cb_css__sel_match_ast(const CbDom *dom, uint32_t node, const CbSelAst *ast) {
-    const char *text;
-    size_t tlen = 0;
-    if (!dom || !ast) return 0;
-    text = cb_css__sel_text(ast->text_id, &tlen);
-    (void)tlen;
-    return match_complex_at(dom, text, node, &ast->cx, ast->cx.count - 1, 0);
+    CbSelAst *a;
+    if (!ast) return 0;
+    a = (CbSelAst *)ast;
+    return a->match(dom, node);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1805,7 +1752,7 @@ int cb_css_selector_parse(CbSelector *out, const char *text, size_t len) {
     }
     out->specificity = spec;
     out->flags = (flags & CB_SEL__FLAGS_MASK) | (tid << CB_SEL__ID_SHIFT);
-    ast_free(ast);
+    cb_css__sel_free(ast);
     return 0;
 }
 
@@ -1827,14 +1774,14 @@ int cb_css__sel_match_cb(const CbDom *dom, uint32_t node, const CbSelector *sel)
     ast = cb_css__sel_compile_one(text, tlen, &spec, &flags);
     if (!ast) return 0;
     if (flags & (CB_SEL_PSEUDO_ELEMENT | CB_SEL_INVALID)) {
-        ast_free(ast);
+        cb_css__sel_free(ast);
         return 0;
     }
     /* compile_one interns the selector text, which can reallocate the text
      * store; re-fetch the stable pointer before matching. */
     text = cb_css__sel_text(tid, &tlen);
-    result = match_complex_at(dom, text, node, &ast->cx, ast->cx.count - 1, 0);
-    ast_free(ast);
+    result = cb_css__sel_match_complex_at(dom, text, node, &ast->cx, ast->cx.count - 1, 0);
+    cb_css__sel_free(ast);
     return result;
 }
 

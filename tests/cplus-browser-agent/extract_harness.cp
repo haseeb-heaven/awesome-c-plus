@@ -25,9 +25,10 @@
 /* ------------------------------------------------------------------ */
 
 int cb_dom_init(CbDom *dom) {
+    CbIntern *in = &dom->intern;
     if (!dom) return -1;
     memset(dom, 0, sizeof(*dom));
-    if (cb_intern_init(&dom->intern, 4096) != 0) return -1;
+    if (in->init(4096) != 0) return -1;
     dom->node_capacity = 64;
     dom->nodes = (CbNode *)calloc(dom->node_capacity, sizeof(CbNode));
     dom->attr_capacity = 64;
@@ -35,16 +36,17 @@ int cb_dom_init(CbDom *dom) {
     if (!dom->nodes || !dom->attrs) {
         free(dom->nodes);
         free(dom->attrs);
-        cb_intern_drop(&dom->intern);
+        in->drop();
         memset(dom, 0, sizeof(*dom));
         return -1;
     }
     dom->node_count = 1;
-    dom->root = cb_dom_new_node(dom, CB_NT_DOCUMENT);
+    dom->root = dom->new_node(CB_NT_DOCUMENT);
     return 0;
 }
 
 void cb_dom_clear(CbDom *dom) {
+    CbIntern *in = &dom->intern;
     uint32_t keep;
     if (!dom) return;
     free(dom->nodes);
@@ -55,16 +57,17 @@ void cb_dom_clear(CbDom *dom) {
     dom->node_capacity = 0;
     dom->attr_count = 0;
     dom->attr_capacity = 0;
-    cb_intern_clear(&dom->intern);
-    keep = cb_dom_new_node(dom, CB_NT_DOCUMENT);
+    in->clear();
+    keep = dom->new_node(CB_NT_DOCUMENT);
     dom->root = keep;
 }
 
 void cb_dom_drop(CbDom *dom) {
+    CbIntern *in = &dom->intern;
     if (!dom) return;
     free(dom->nodes);
     free(dom->attrs);
-    cb_intern_drop(&dom->intern);
+    in->drop();
     memset(dom, 0, sizeof(*dom));
 }
 
@@ -116,6 +119,7 @@ static void ascii_lower_copy(char *dst, const char *src) {
 }
 
 uint32_t cb_dom_new_element(CbDom *dom, const char *tag) {
+    CbIntern *in = &dom->intern;
     uint32_t id;
     char low[256];
     size_t n;
@@ -128,37 +132,40 @@ uint32_t cb_dom_new_element(CbDom *dom, const char *tag) {
     for (size_t i = 0; i < n; i++) {
         if (low[i] >= 'A' && low[i] <= 'Z') low[i] = (char)(low[i] + 32);
     }
-    id = cb_dom_new_node(dom, CB_NT_ELEMENT);
+    id = dom->new_node(CB_NT_ELEMENT);
     if (id == CB_NODE_NONE) return id;
-    dom->nodes[id].tag = cb_intern_get(&dom->intern, low);
+    dom->nodes[id].tag = in->get(low);
     dom->nodes[id].flags = CB_NF_IN_HTML;
     return id;
 }
 
 uint32_t cb_dom_new_text(CbDom *dom, const char *utf8, size_t len) {
+    CbIntern *in = &dom->intern;
     uint32_t id;
     if (!dom) return CB_NODE_NONE;
-    id = cb_dom_new_node(dom, CB_NT_TEXT);
+    id = dom->new_node(CB_NT_TEXT);
     if (id == CB_NODE_NONE) return id;
-    dom->nodes[id].text = cb_intern_getn(&dom->intern, utf8 ? utf8 : "", len);
+    dom->nodes[id].text = in->getn(utf8 ? utf8 : "", len);
     return id;
 }
 
 uint32_t cb_dom_new_comment(CbDom *dom, const char *utf8, size_t len) {
+    CbIntern *in = &dom->intern;
     uint32_t id;
     if (!dom) return CB_NODE_NONE;
-    id = cb_dom_new_node(dom, CB_NT_COMMENT);
+    id = dom->new_node(CB_NT_COMMENT);
     if (id == CB_NODE_NONE) return id;
-    dom->nodes[id].text = cb_intern_getn(&dom->intern, utf8 ? utf8 : "", len);
+    dom->nodes[id].text = in->getn(utf8 ? utf8 : "", len);
     return id;
 }
 
 uint32_t cb_dom_new_doctype(CbDom *dom, const char *name) {
+    CbIntern *in = &dom->intern;
     uint32_t id;
     if (!dom) return CB_NODE_NONE;
-    id = cb_dom_new_node(dom, CB_NT_DOCTYPE);
+    id = dom->new_node(CB_NT_DOCTYPE);
     if (id == CB_NODE_NONE) return id;
-    dom->nodes[id].text = cb_intern_get(&dom->intern, name ? name : "html");
+    dom->nodes[id].text = in->get(name ? name : "html");
     return id;
 }
 
@@ -190,7 +197,7 @@ int cb_dom_append_child(CbDom *dom, uint32_t parent, uint32_t child) {
         if (at == child) return -1;
         at = dom->nodes[at].parent;
     }
-    cb_dom_detach(dom, child);
+    dom->detach(child);
     p = &dom->nodes[parent];
     c = &dom->nodes[child];
     c->parent = parent;
@@ -208,14 +215,14 @@ int cb_dom_insert_before(CbDom *dom, uint32_t parent, uint32_t child, uint32_t r
     uint32_t at;
     if (!dom || parent == CB_NODE_NONE || child == CB_NODE_NONE) return -1;
     if (parent >= dom->node_count || child >= dom->node_count) return -1;
-    if (ref == CB_NODE_NONE) return cb_dom_append_child(dom, parent, child);
+    if (ref == CB_NODE_NONE) return dom->append_child(parent, child);
     if (ref >= dom->node_count) return -1;
     at = parent;
     while (at != CB_NODE_NONE) {
         if (at == child) return -1;
         at = dom->nodes[at].parent;
     }
-    cb_dom_detach(dom, child);
+    dom->detach(child);
     p = &dom->nodes[parent];
     c = &dom->nodes[child];
     r = &dom->nodes[ref];
@@ -233,66 +240,66 @@ int cb_dom_remove_child(CbDom *dom, uint32_t parent, uint32_t child) {
     if (!dom || parent == CB_NODE_NONE || child == CB_NODE_NONE) return -1;
     if (parent >= dom->node_count || child >= dom->node_count) return -1;
     if (dom->nodes[child].parent != parent) return -1;
-    return cb_dom_detach(dom, child);
+    return dom->detach(child);
 }
 
 uint32_t cb_dom_parent(const CbDom *dom, uint32_t node) {
-    const CbNode *n = cb_dom_node_const(dom, node);
+    const CbNode *n = dom->node_const(node);
     return n ? n->parent : CB_NODE_NONE;
 }
 
 uint32_t cb_dom_first_child(const CbDom *dom, uint32_t node) {
-    const CbNode *n = cb_dom_node_const(dom, node);
+    const CbNode *n = dom->node_const(node);
     return n ? n->first_child : CB_NODE_NONE;
 }
 
 uint32_t cb_dom_last_child(const CbDom *dom, uint32_t node) {
-    const CbNode *n = cb_dom_node_const(dom, node);
+    const CbNode *n = dom->node_const(node);
     return n ? n->last_child : CB_NODE_NONE;
 }
 
 uint32_t cb_dom_next_sibling(const CbDom *dom, uint32_t node) {
-    const CbNode *n = cb_dom_node_const(dom, node);
+    const CbNode *n = dom->node_const(node);
     return n ? n->next : CB_NODE_NONE;
 }
 
 uint32_t cb_dom_prev_sibling(const CbDom *dom, uint32_t node) {
-    const CbNode *n = cb_dom_node_const(dom, node);
+    const CbNode *n = dom->node_const(node);
     return n ? n->prev : CB_NODE_NONE;
 }
 
 int cb_dom_is_element(const CbDom *dom, uint32_t node) {
-    const CbNode *n = cb_dom_node_const(dom, node);
+    const CbNode *n = dom->node_const(node);
     return n && n->type == CB_NT_ELEMENT;
 }
 
 uint32_t cb_dom_next_element(const CbDom *dom, uint32_t node) {
-    const CbNode *n = cb_dom_node_const(dom, node);
+    const CbNode *n = dom->node_const(node);
     while (n && n->next != CB_NODE_NONE) {
         node = n->next;
-        n = cb_dom_node_const(dom, node);
+        n = dom->node_const(node);
         if (n && n->type == CB_NT_ELEMENT) return node;
     }
     return CB_NODE_NONE;
 }
 
 uint32_t cb_dom_prev_element(const CbDom *dom, uint32_t node) {
-    const CbNode *n = cb_dom_node_const(dom, node);
+    const CbNode *n = dom->node_const(node);
     while (n && n->prev != CB_NODE_NONE) {
         node = n->prev;
-        n = cb_dom_node_const(dom, node);
+        n = dom->node_const(node);
         if (n && n->type == CB_NT_ELEMENT) return node;
     }
     return CB_NODE_NONE;
 }
 
 uint32_t cb_dom_first_element_child(const CbDom *dom, uint32_t node) {
-    const CbNode *n = cb_dom_node_const(dom, node);
+    const CbNode *n = dom->node_const(node);
     uint32_t c;
     if (!n) return CB_NODE_NONE;
     c = n->first_child;
     while (c != CB_NODE_NONE) {
-        const CbNode *cn = cb_dom_node_const(dom, c);
+        const CbNode *cn = dom->node_const(c);
         if (!cn) break;
         if (cn->type == CB_NT_ELEMENT) return c;
         c = cn->next;
@@ -301,12 +308,12 @@ uint32_t cb_dom_first_element_child(const CbDom *dom, uint32_t node) {
 }
 
 uint32_t cb_dom_last_element_child(const CbDom *dom, uint32_t node) {
-    const CbNode *n = cb_dom_node_const(dom, node);
+    const CbNode *n = dom->node_const(node);
     uint32_t c;
     if (!n) return CB_NODE_NONE;
     c = n->last_child;
     while (c != CB_NODE_NONE) {
-        const CbNode *cn = cb_dom_node_const(dom, c);
+        const CbNode *cn = dom->node_const(c);
         if (!cn) break;
         if (cn->type == CB_NT_ELEMENT) return c;
         c = cn->prev;
@@ -315,50 +322,55 @@ uint32_t cb_dom_last_element_child(const CbDom *dom, uint32_t node) {
 }
 
 const char *cb_dom_tag(const CbDom *dom, uint32_t node) {
-    const CbNode *n = cb_dom_node_const(dom, node);
+    CbIntern *in = &dom->intern;
+    const CbNode *n = dom->node_const(node);
     if (!n || n->type != CB_NT_ELEMENT) return "";
     {
-        const char *s = cb_intern_str(&dom->intern, n->tag);
+        const char *s = in->str(n->tag);
         return s ? s : "";
     }
 }
 
 const char *cb_dom_text(const CbDom *dom, uint32_t node) {
-    const CbNode *n = cb_dom_node_const(dom, node);
+    CbIntern *in = &dom->intern;
+    const CbNode *n = dom->node_const(node);
     if (!n) return "";
     {
-        const char *s = cb_intern_str(&dom->intern, n->text);
+        const char *s = in->str(n->text);
         return s ? s : "";
     }
 }
 
 const char *cb_dom_attr_name(const CbDom *dom, uint32_t node, uint32_t index) {
-    const CbNode *n = cb_dom_node_const(dom, node);
+    CbIntern *in = &dom->intern;
+    const CbNode *n = dom->node_const(node);
     if (!n || index >= n->attr_count) return "";
     {
-        const char *s = cb_intern_str(&dom->intern, dom->attrs[n->attr_offset + index].name);
+        const char *s = in->str(dom->attrs[n->attr_offset + index].name);
         return s ? s : "";
     }
 }
 
 const char *cb_dom_attr_value_at(const CbDom *dom, uint32_t node, uint32_t index) {
-    const CbNode *n = cb_dom_node_const(dom, node);
+    CbIntern *in = &dom->intern;
+    const CbNode *n = dom->node_const(node);
     if (!n || index >= n->attr_count) return "";
     {
-        const char *s = cb_intern_str(&dom->intern, dom->attrs[n->attr_offset + index].value);
+        const char *s = in->str(dom->attrs[n->attr_offset + index].value);
         return s ? s : "";
     }
 }
 
 const char *cb_dom_attr(const CbDom *dom, uint32_t node, const char *name) {
-    const CbNode *n = cb_dom_node_const(dom, node);
+    CbIntern *in = &dom->intern;
+    const CbNode *n = dom->node_const(node);
     uint32_t i;
     if (!n || n->type != CB_NT_ELEMENT || !name) return "";
     for (i = 0; i < n->attr_count; i++) {
         const CbAttr *a = &dom->attrs[n->attr_offset + i];
-        const char *an = cb_intern_str(&dom->intern, a->name);
+        const char *an = in->str(a->name);
         if (an && strcasecmp(an, name) == 0) {
-            const char *v = cb_intern_str(&dom->intern, a->value);
+            const char *v = in->str(a->value);
             return v ? v : "";
         }
     }
@@ -366,18 +378,20 @@ const char *cb_dom_attr(const CbDom *dom, uint32_t node, const char *name) {
 }
 
 int cb_dom_has_attr(const CbDom *dom, uint32_t node, const char *name) {
-    const CbNode *n = cb_dom_node_const(dom, node);
+    CbIntern *in = &dom->intern;
+    const CbNode *n = dom->node_const(node);
     uint32_t i;
     if (!n || n->type != CB_NT_ELEMENT || !name) return 0;
     for (i = 0; i < n->attr_count; i++) {
         const CbAttr *a = &dom->attrs[n->attr_offset + i];
-        const char *an = cb_intern_str(&dom->intern, a->name);
+        const char *an = in->str(a->name);
         if (an && strcasecmp(an, name) == 0) return 1;
     }
     return 0;
 }
 
 int cb_dom_set_attr(CbDom *dom, uint32_t node, const char *name, const char *value) {
+    CbIntern *in = &dom->intern;
     CbNode *n;
     uint32_t i;
     char low[256];
@@ -386,14 +400,14 @@ int cb_dom_set_attr(CbDom *dom, uint32_t node, const char *name, const char *val
     ascii_lower_copy(low, name);
     n = &dom->nodes[node];
     for (i = 0; i < n->attr_count; i++) {
-        const char *an = cb_intern_str(&dom->intern, dom->attrs[n->attr_offset + i].name);
+        const char *an = in->str(dom->attrs[n->attr_offset + i].name);
         if (an && strcasecmp(an, low) == 0) {
-            dom->attrs[n->attr_offset + i].value = cb_intern_get(&dom->intern, value ? value : "");
+            dom->attrs[n->attr_offset + i].value = in->get(value ? value : "");
             return 0;
         }
     }
-    name_id = cb_intern_get(&dom->intern, low);
-    val_id = cb_intern_get(&dom->intern, value ? value : "");
+    name_id = in->get(low);
+    val_id = in->get(value ? value : "");
     while (dom->attr_count + n->attr_count + 1 > dom->attr_capacity) {
         uint32_t nc = dom->attr_capacity ? dom->attr_capacity * 2 : 64;
         CbAttr *na = (CbAttr *)realloc(dom->attrs, nc * sizeof(CbAttr));
@@ -422,16 +436,16 @@ int cb_dom_remove_attr(CbDom *dom, uint32_t node, const char *name) {
 void cb_dom_text_content(const CbDom *dom, uint32_t node, CbBuf *out) {
     uint32_t child;
     if (!dom || !out) return;
-    child = cb_dom_first_child(dom, node);
+    child = dom->first_child(node);
     while (child != CB_NODE_NONE) {
-        const CbNode *n = cb_dom_node_const(dom, child);
+        const CbNode *n = dom->node_const(child);
         if (!n) break;
         if (n->type == CB_NT_TEXT || n->type == CB_NT_CDATA) {
-            cb_buf_puts(out, cb_dom_text(dom, child));
+            out->puts(dom->text(child));
         } else if (n->type == CB_NT_ELEMENT) {
-            cb_dom_text_content(dom, child, out);
+            dom->text_content(child, out);
         }
-        child = cb_dom_next_sibling(dom, child);
+        child = dom->next_sibling(child);
     }
 }
 
@@ -439,17 +453,17 @@ uint32_t cb_dom_find_first_tag(const CbDom *dom, uint32_t root, const char *tag)
     uint32_t child;
     if (!dom) return CB_NODE_NONE;
     if (root == CB_NODE_NONE) root = dom->root;
-    if (dom->nodes[root].type == CB_NT_ELEMENT && strcmp(cb_dom_tag(dom, root), tag) == 0) return root;
-    child = cb_dom_first_child(dom, root);
+    if (dom->nodes[root].type == CB_NT_ELEMENT && strcmp(dom->tag(root), tag) == 0) return root;
+    child = dom->first_child(root);
     while (child != CB_NODE_NONE) {
-        const CbNode *n = cb_dom_node_const(dom, child);
+        const CbNode *n = dom->node_const(child);
         uint32_t hit;
         if (!n) break;
         if (n->type == CB_NT_ELEMENT) {
-            hit = cb_dom_find_first_tag(dom, child, tag);
+            hit = dom->find_first_tag(child, tag);
             if (hit != CB_NODE_NONE) return hit;
         }
-        child = cb_dom_next_sibling(dom, child);
+        child = dom->next_sibling(child);
     }
     return CB_NODE_NONE;
 }
@@ -459,19 +473,19 @@ uint32_t cb_dom_find_first_id(const CbDom *dom, uint32_t root, const char *id) {
     if (!dom) return CB_NODE_NONE;
     if (root == CB_NODE_NONE) root = dom->root;
     if (dom->nodes[root].type == CB_NT_ELEMENT) {
-        const char *v = cb_dom_attr(dom, root, "id");
+        const char *v = dom->attr(root, "id");
         if (v && strcmp(v, id) == 0) return root;
     }
-    child = cb_dom_first_child(dom, root);
+    child = dom->first_child(root);
     while (child != CB_NODE_NONE) {
-        const CbNode *n = cb_dom_node_const(dom, child);
+        const CbNode *n = dom->node_const(child);
         uint32_t hit;
         if (!n) break;
         if (n->type == CB_NT_ELEMENT) {
-            hit = cb_dom_find_first_id(dom, child, id);
+            hit = dom->find_first_id(child, id);
             if (hit != CB_NODE_NONE) return hit;
         }
-        child = cb_dom_next_sibling(dom, child);
+        child = dom->next_sibling(child);
     }
     return CB_NODE_NONE;
 }
@@ -520,7 +534,7 @@ static int is_raw_tag(const char *tag) {
 static void append_text(CbDom *dom, uint32_t parent, const char *s, size_t len, int decode) {
     CbBuf buf;
     if (len == 0) return;
-    cb_buf_init(&buf);
+    buf.init();
     if (decode) {
         size_t i = 0;
         while (i < len) {
@@ -531,17 +545,16 @@ static void append_text(CbDom *dom, uint32_t parent, const char *s, size_t len, 
                     continue;
                 }
             }
-            cb_buf_putc(&buf, s[i]);
+            buf.putc(s[i]);
             i++;
         }
     } else {
-        cb_buf_append(&buf, s, len);
+        buf.append(s, len);
     }
     if (buf.len > 0) {
-        uint32_t t = cb_dom_new_text(dom, buf.data ? buf.data : "", buf.len);
-        cb_dom_append_child(dom, parent, t);
+        uint32_t t = dom->new_text(buf.data ? buf.data : "", buf.len);
+        dom->append_child(parent, t);
     }
-    cb_buf_drop(&buf);
 }
 
 int cb_html_parse(CbDom *dom, const char *bytes, size_t len, const CbHtmlOpts *opts) {
@@ -556,8 +569,8 @@ int cb_html_parse(CbDom *dom, const char *bytes, size_t len, const CbHtmlOpts *o
                 size_t j = i + 4;
                 while (j + 3 <= len && strncmp(bytes + j, "-->", 3) != 0) j++;
                 {
-                    uint32_t cm = cb_dom_new_comment(dom, bytes + i + 4, j - (i + 4));
-                    cb_dom_append_child(dom, stack[sp - 1], cm);
+                    uint32_t cm = dom->new_comment(bytes + i + 4, j - (i + 4));
+                    dom->append_child(stack[sp - 1], cm);
                 }
                 i = (j + 3 <= len) ? j + 3 : len;
                 continue;
@@ -566,8 +579,8 @@ int cb_html_parse(CbDom *dom, const char *bytes, size_t len, const CbHtmlOpts *o
                 size_t j = i + 2;
                 while (j < len && bytes[j] != '>') j++;
                 if (i + 9 <= len && strncasecmp(bytes + i, "<!doctype", 9) == 0) {
-                    uint32_t d = cb_dom_new_doctype(dom, "html");
-                    cb_dom_append_child(dom, stack[sp - 1], d);
+                    uint32_t d = dom->new_doctype("html");
+                    dom->append_child(stack[sp - 1], d);
                 }
                 i = (j < len) ? j + 1 : len;
                 continue;
@@ -589,7 +602,7 @@ int cb_html_parse(CbDom *dom, const char *bytes, size_t len, const CbHtmlOpts *o
                 }
                 tag[tl] = 0;
                 for (int k = sp - 1; k > 0; k--) {
-                    if (strcmp(cb_dom_tag(dom, stack[k]), tag) == 0) {
+                    if (strcmp(dom->tag(stack[k]), tag) == 0) {
                         sp = k;
                         break;
                     }
@@ -610,7 +623,7 @@ int cb_html_parse(CbDom *dom, const char *bytes, size_t len, const CbHtmlOpts *o
                     j++;
                 }
                 tag[tl] = 0;
-                el = cb_dom_new_element(dom, tag);
+                el = dom->new_element(tag);
                 /* attributes */
                 for (;;) {
                     while (j < len && (bytes[j] == ' ' || bytes[j] == '\t' || bytes[j] == '\n' || bytes[j] == '\r')) j++;
@@ -660,10 +673,10 @@ int cb_html_parse(CbDom *dom, const char *bytes, size_t len, const CbHtmlOpts *o
                             }
                         }
                         av[vl] = 0;
-                        if (al > 0) cb_dom_set_attr(dom, el, an, av);
+                        if (al > 0) dom->set_attr(el, an, av);
                     }
                 }
-                cb_dom_append_child(dom, stack[sp - 1], el);
+                dom->append_child(stack[sp - 1], el);
                 if (is_raw_tag(tag) && !selfclose) {
                     /* raw text until matching close tag */
                     size_t start = j;
@@ -720,47 +733,47 @@ const char *cb_html_encoding_canonical(const char *label) {
 
 int cb_html_decode(const char *bytes, size_t len, const char *encoding, CbBuf *out) {
     (void)encoding;
-    cb_buf_clear(out);
-    return cb_buf_append(out, bytes, len);
+    out->clear();
+    return out->append(bytes, len);
 }
 
 void cb_html_serialize(const CbDom *dom, uint32_t node, CbBuf *out) {
-    const CbNode *n = cb_dom_node_const(dom, node);
+    const CbNode *n = dom->node_const(node);
     uint32_t child;
     if (!n) return;
     if (n->type == CB_NT_TEXT || n->type == CB_NT_CDATA) {
-        cb_html_escape_text(out, cb_dom_text(dom, node), strlen(cb_dom_text(dom, node)));
+        cb_html_escape_text(out, dom->text(node), strlen(dom->text(node)));
     } else if (n->type == CB_NT_ELEMENT) {
-        cb_buf_putc(out, '<');
-        cb_buf_puts(out, cb_dom_tag(dom, node));
+        out->putc('<');
+        out->puts(dom->tag(node));
         for (uint32_t i = 0; i < n->attr_count; i++) {
-            cb_buf_putc(out, ' ');
-            cb_buf_puts(out, cb_dom_attr_name(dom, node, i));
-            cb_buf_puts(out, "=\"");
-            cb_html_escape_attr(out, cb_dom_attr_value_at(dom, node, i), strlen(cb_dom_attr_value_at(dom, node, i)));
-            cb_buf_putc(out, '"');
+            out->putc(' ');
+            out->puts(dom->attr_name(node, i));
+            out->puts("=\"");
+            cb_html_escape_attr(out, dom->attr_value_at(node, i), strlen(dom->attr_value_at(node, i)));
+            out->putc('"');
         }
-        cb_buf_putc(out, '>');
-        if (!is_void_tag(cb_dom_tag(dom, node))) {
+        out->putc('>');
+        if (!is_void_tag(dom->tag(node))) {
             cb_html_serialize_children(dom, node, out);
-            cb_buf_puts(out, "</");
-            cb_buf_puts(out, cb_dom_tag(dom, node));
-            cb_buf_putc(out, '>');
+            out->puts("</");
+            out->puts(dom->tag(node));
+            out->putc('>');
         }
     } else {
         child = n->first_child;
         while (child != CB_NODE_NONE) {
             cb_html_serialize(dom, child, out);
-            child = cb_dom_next_sibling(dom, child);
+            child = dom->next_sibling(child);
         }
     }
 }
 
 void cb_html_serialize_children(const CbDom *dom, uint32_t node, CbBuf *out) {
-    uint32_t child = cb_dom_first_child(dom, node);
+    uint32_t child = dom->first_child(node);
     while (child != CB_NODE_NONE) {
         cb_html_serialize(dom, child, out);
-        child = cb_dom_next_sibling(dom, child);
+        child = dom->next_sibling(child);
     }
 }
 
@@ -771,20 +784,20 @@ void cb_html_serialize_xml(const CbDom *dom, uint32_t node, CbBuf *out) {
 void cb_html_escape_text(CbBuf *out, const char *s, size_t len) {
     size_t i;
     for (i = 0; i < len; i++) {
-        if (s[i] == '&') cb_buf_puts(out, "&amp;");
-        else if (s[i] == '<') cb_buf_puts(out, "&lt;");
-        else if (s[i] == '>') cb_buf_puts(out, "&gt;");
-        else cb_buf_putc(out, s[i]);
+        if (s[i] == '&') out->puts("&amp;");
+        else if (s[i] == '<') out->puts("&lt;");
+        else if (s[i] == '>') out->puts("&gt;");
+        else out->putc(s[i]);
     }
 }
 
 void cb_html_escape_attr(CbBuf *out, const char *s, size_t len) {
     size_t i;
     for (i = 0; i < len; i++) {
-        if (s[i] == '&') cb_buf_puts(out, "&amp;");
-        else if (s[i] == '"') cb_buf_puts(out, "&quot;");
-        else if (s[i] == '<') cb_buf_puts(out, "&lt;");
-        else cb_buf_putc(out, s[i]);
+        if (s[i] == '&') out->puts("&amp;");
+        else if (s[i] == '"') out->puts("&quot;");
+        else if (s[i] == '<') out->puts("&lt;");
+        else out->putc(s[i]);
     }
 }
 
@@ -843,7 +856,7 @@ size_t cb_html_decode_entity(const char *s, size_t len, CbBuf *out) {
                 utf8[3] = (unsigned char)(0x80 | (c32 & 0x3F));
                 n = 4;
             }
-            cb_buf_append(out, (const char *)utf8, n);
+            out->append((const char *)utf8, n);
         }
         return j + 1;
     }
@@ -856,7 +869,7 @@ size_t cb_html_decode_entity(const char *s, size_t len, CbBuf *out) {
         name[nl] = 0;
         for (int k = 0; named[k].name; k++) {
             if (strcmp(named[k].name, name) == 0) {
-                cb_buf_puts(out, named[k].bytes);
+                out->puts(named[k].bytes);
                 return nl + 2;
             }
         }
@@ -909,7 +922,7 @@ int cb_style_visible(const CbStyleTable *table, uint32_t node) {
 /* parses one compound selector at `sel[0..len)` and tests `node` */
 static int compound_matches(const CbDom *dom, uint32_t node, const char *sel, size_t len) {
     size_t i = 0;
-    if (!cb_dom_is_element(dom, node)) return 0;
+    if (!dom->is_element(node)) return 0;
     while (i < len) {
         char c = sel[i];
         if (c == '*') {
@@ -924,7 +937,7 @@ static int compound_matches(const CbDom *dom, uint32_t node, const char *sel, si
                 i++;
             }
             cls[cl] = 0;
-            cv = cb_dom_attr(dom, node, "class");
+            cv = dom->attr(node, "class");
             if (!cv) return 0;
             {
                 const char *p = cv;
@@ -951,7 +964,7 @@ static int compound_matches(const CbDom *dom, uint32_t node, const char *sel, si
                 i++;
             }
             id[il] = 0;
-            iv = cb_dom_attr(dom, node, "id");
+            iv = dom->attr(node, "id");
             if (!iv || strcmp(iv, id) != 0) return 0;
         } else if (c == '[') {
             char an[128];
@@ -973,11 +986,11 @@ static int compound_matches(const CbDom *dom, uint32_t node, const char *sel, si
                 }
                 av[vl] = 0;
                 if (i < len) i++;
-                got = cb_dom_attr(dom, node, an);
+                got = dom->attr(node, an);
                 if (!got || strcmp(got, av) != 0) return 0;
             } else {
                 if (i < len) i++;
-                if (!cb_dom_has_attr(dom, node, an)) return 0;
+                if (!dom->has_attr(node, an)) return 0;
             }
         } else {
             char tag[128];
@@ -987,8 +1000,8 @@ static int compound_matches(const CbDom *dom, uint32_t node, const char *sel, si
                 i++;
             }
             tag[tl] = 0;
-            if (!cb_dom_is_element(dom, node)) return 0;
-            if (tl > 0 && strcmp(cb_dom_tag(dom, node), tag) != 0) return 0;
+            if (!dom->is_element(node)) return 0;
+            if (tl > 0 && strcmp(dom->tag(node), tag) != 0) return 0;
         }
     }
     return 1;
@@ -1011,11 +1024,11 @@ static int selector_matches(const CbDom *dom, uint32_t node, const char *sel, si
         if (!compound_matches(dom, node, sel + start, end - start)) return 0;
         if (start == 0) return 1;
         {
-            uint32_t p = cb_dom_parent(dom, node);
+            uint32_t p = dom->parent(node);
             while (p != CB_NODE_NONE) {
                 /* try matching the prefix against any ancestor */
                 if (selector_matches(dom, p, sel, start)) return 1;
-                p = cb_dom_parent(dom, p);
+                p = dom->parent(p);
             }
         }
         return 0;
@@ -1024,13 +1037,13 @@ static int selector_matches(const CbDom *dom, uint32_t node, const char *sel, si
 
 static int select_walk(const CbDom *dom, uint32_t node, const char *sel, size_t sel_len, CbNodeList *out) {
     uint32_t child;
-    if (node != dom->root && cb_dom_is_element(dom, node) && selector_matches(dom, node, sel, sel_len)) {
-        if (cb_node_list_push(out, node) != 0) return -1;
+    if (node != dom->root && dom->is_element(node) && selector_matches(dom, node, sel, sel_len)) {
+        if (out->push(node) != 0) return -1;
     }
-    child = cb_dom_first_child(dom, node);
+    child = dom->first_child(node);
     while (child != CB_NODE_NONE) {
         if (select_walk(dom, child, sel, sel_len, out) != 0) return -1;
-        child = cb_dom_next_sibling(dom, child);
+        child = dom->next_sibling(child);
     }
     return 0;
 }
@@ -1061,9 +1074,8 @@ int cb_css_select_all(const CbDom *dom, uint32_t root, const char *selector_text
 uint32_t cb_css_select_first(const CbDom *dom, uint32_t root, const char *selector_text) {
     CbNodeList list;
     uint32_t hit = CB_NODE_NONE;
-    cb_node_list_init(&list);
+    list.init();
     if (cb_css_select_all(dom, root, selector_text, &list) > 0) hit = list.items[0];
-    cb_node_list_drop(&list);
     return hit;
 }
 
@@ -1145,7 +1157,7 @@ static int run_harness(const char *mode, CPLUS_NULLABLE char *html, size_t html_
     CbExtractOpts opts;
     int rc = 0;
     if (!html) return 3;
-    if (cb_dom_init(&dom) != 0) {
+    if (dom.init() != 0) {
         free(html);
         return 4;
     }
@@ -1154,13 +1166,11 @@ static int run_harness(const char *mode, CPLUS_NULLABLE char *html, size_t html_
         CbHtmlOpts hopts;
         memset(&hopts, 0, sizeof(hopts));
         if (cb_html_parse(&dom, html, html_len, &hopts) != 0) {
-            cb_dom_drop(&dom);
             free(html);
             return 4;
         }
     }
     if (0) {
-        cb_dom_drop(&dom);
         free(html);
         return 4;
     }
@@ -1173,7 +1183,7 @@ static int run_harness(const char *mode, CPLUS_NULLABLE char *html, size_t html_
         uint32_t r = cb_css_select_first(&dom, CB_NODE_NONE, selector);
         if (r != CB_NODE_NONE) opts.root = r;
     }
-    cb_buf_init(&out);
+    out.init();
     if (strcmp(mode, "text") == 0) {
         rc = cb_extract_text(&dom, NULL, &opts, &out);
     } else if (strcmp(mode, "links") == 0) {
@@ -1189,8 +1199,6 @@ static int run_harness(const char *mode, CPLUS_NULLABLE char *html, size_t html_
         char *spec = spec_path ? read_file(spec_path, &slen) : NULL;
         if (!spec) {
             fprintf(stderr, "spec mode needs --spec FILE\n");
-            cb_buf_drop(&out);
-            cb_dom_drop(&dom);
             free(html);
             return 2;
         }
@@ -1200,14 +1208,12 @@ static int run_harness(const char *mode, CPLUS_NULLABLE char *html, size_t html_
         uint32_t node = cb_extract_main_node(&dom, NULL);
         char num[32];
         snprintf(num, sizeof(num), "%u\n", node);
-        cb_buf_puts(&out, num);
+        out.puts(num);
     } else {
         fprintf(stderr, "unknown mode %s\n", mode);
         rc = 2;
     }
     if (rc == 0 && out.data && out.len > 0) fwrite(out.data, 1, out.len, stdout);
-    cb_buf_drop(&out);
-    cb_dom_drop(&dom);
     free(html);
     return rc == 0 ? 0 : 4;
 }

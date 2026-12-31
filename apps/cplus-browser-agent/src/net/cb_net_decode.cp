@@ -45,7 +45,7 @@ static CbNetError decode_zlib_stream(const unsigned char *in, size_t in_len, int
         rc = inflate(&zs, Z_NO_FLUSH);
         if (zs.avail_out < sizeof(chunk)) {
             size_t produced = sizeof(chunk) - zs.avail_out;
-            if (cb_buf_append(out, (const char *)chunk, produced) != 0) {
+            if (out->append((const char *)chunk, produced) != 0) {
                 inflateEnd(&zs);
                 return CB_NET_ERR_OOM;
             }
@@ -74,20 +74,20 @@ static CbNetError decode_zlib_stream(const unsigned char *in, size_t in_len, int
 
 static CbNetError decode_gzip(const unsigned char *in, size_t in_len, CbBuf *out) {
     CbNetError rc;
-    cb_buf_clear(out);
+    out->clear();
     rc = decode_zlib_stream(in, in_len, 15 + 16, 1, out);
-    if (rc != CB_NET_OK) cb_buf_clear(out);
+    if (rc != CB_NET_OK) out->clear();
     return rc;
 }
 
 static CbNetError decode_deflate(const unsigned char *in, size_t in_len, CbBuf *out) {
     CbNetError rc;
-    cb_buf_clear(out);
+    out->clear();
     rc = decode_zlib_stream(in, in_len, 15, 0, out);
     if (rc == CB_NET_OK) return rc;
-    cb_buf_clear(out);
+    out->clear();
     rc = decode_zlib_stream(in, in_len, -15, 0, out);
-    if (rc != CB_NET_OK) cb_buf_clear(out);
+    if (rc != CB_NET_OK) out->clear();
     return rc;
 }
 
@@ -99,7 +99,7 @@ static CbNetError decode_brotli(const unsigned char *in, size_t in_len, CbBuf *o
     uint8_t chunk[32768];
     CbNetError rc = CB_NET_OK;
 
-    cb_buf_clear(out);
+    out->clear();
     st = BrotliDecoderCreateInstance(NULL, NULL, NULL);
     if (!st) return CB_NET_ERR_OOM;
     for (;;) {
@@ -109,7 +109,7 @@ static CbNetError decode_brotli(const unsigned char *in, size_t in_len, CbBuf *o
         BrotliDecoderResult res =
             BrotliDecoderDecompressStream(st, &avail_in, &next_in, &avail_out, &next_out, &total_out);
         if (sizeof(chunk) - avail_out > 0) {
-            if (cb_buf_append(out, (const char *)chunk, sizeof(chunk) - avail_out) != 0) {
+            if (out->append((const char *)chunk, sizeof(chunk) - avail_out) != 0) {
                 rc = CB_NET_ERR_OOM;
                 break;
             }
@@ -121,7 +121,7 @@ static CbNetError decode_brotli(const unsigned char *in, size_t in_len, CbBuf *o
         break;
     }
     BrotliDecoderDestroyInstance(st);
-    if (rc != CB_NET_OK) cb_buf_clear(out);
+    if (rc != CB_NET_OK) out->clear();
     return rc;
 }
 #endif
@@ -138,10 +138,10 @@ CbNetError cb_net_decode_body(const char *content_encoding, const unsigned char 
     CbNetError rc = CB_NET_OK;
 
     if (!out) return CB_NET_ERR_OOM;
-    cb_buf_clear(out);
+    out->clear();
     if (!content_encoding || content_encoding[0] == '\0') {
         if (in_len > 0 && in) {
-            if (cb_buf_append(out, (const char *)in, in_len) != 0) return CB_NET_ERR_OOM;
+            if (out->append((const char *)in, in_len) != 0) return CB_NET_ERR_OOM;
         }
         return CB_NET_OK;
     }
@@ -176,11 +176,11 @@ CbNetError cb_net_decode_body(const char *content_encoding, const unsigned char 
             size_t el = lens[i - 1];
             CbBuf step;
             unsigned char *next;
-            cb_buf_init(&step);
+            step.init();
             if ((el == 8 && strncasecmp(e, "identity", 8) == 0) ||
                 (el == 7 && strncasecmp(e, "identity", 7) == 0)) {
                 rc = CB_NET_OK;
-                if (cb_buf_append(&step, (const char *)cur, cur_len) != 0) rc = CB_NET_ERR_OOM;
+                if (step.append((const char *)cur, cur_len) != 0) rc = CB_NET_ERR_OOM;
             } else if ((el == 4 && strncasecmp(e, "gzip", 4) == 0) ||
                        (el == 6 && strncasecmp(e, "x-gzip", 6) == 0)) {
                 rc = decode_gzip(cur, cur_len, &step);
@@ -198,31 +198,28 @@ CbNetError cb_net_decode_body(const char *content_encoding, const unsigned char 
                 rc = CB_NET_ERR_UNSUPPORTED;
             } else if (el == 1 && e[0] == '*') {
                 rc = CB_NET_OK;
-                if (cb_buf_append(&step, (const char *)cur, cur_len) != 0) rc = CB_NET_ERR_OOM;
+                if (step.append((const char *)cur, cur_len) != 0) rc = CB_NET_ERR_OOM;
             } else {
                 rc = CB_NET_ERR_UNSUPPORTED;
             }
             if (rc != CB_NET_OK) {
-                cb_buf_drop(&step);
                 break;
             }
-            next = (unsigned char *)malloc(cb_buf_len(&step) ? cb_buf_len(&step) : 1);
+            next = (unsigned char *)malloc(step.length() ? step.length() : 1);
             if (!next) {
-                cb_buf_drop(&step);
                 rc = CB_NET_ERR_OOM;
                 break;
             }
-            if (cb_buf_len(&step) > 0) memcpy(next, cb_buf_cstr(&step), cb_buf_len(&step));
+            if (step.length() > 0) memcpy(next, step.cstr(), step.length());
             free(cur);
             cur = next;
-            cur_len = cb_buf_len(&step);
-            cb_buf_drop(&step);
+            cur_len = step.length();
         }
         if (rc == CB_NET_OK) {
-            if (cb_buf_append(out, (const char *)cur, cur_len) != 0) rc = CB_NET_ERR_OOM;
+            if (out->append((const char *)cur, cur_len) != 0) rc = CB_NET_ERR_OOM;
         }
         free(cur);
     }
-    if (rc != CB_NET_OK) cb_buf_clear(out);
+    if (rc != CB_NET_OK) out->clear();
     return rc;
 }

@@ -11,96 +11,18 @@
 #include <math.h>
 #include "cb_font_internal.hp"
 
-#define CB_GLYF_MAX_POINTS 10000u
-#define CB_GLYF_MAX_PARTS 64u
-#define CB_GLYF_MAX_DEPTH 8u
 
-typedef struct CbGlyfPoints {
-    float *xs;
-    float *ys;
-    uint8_t *on;
-    uint32_t count;
-    uint32_t cap;
-    uint32_t *ends;
-    uint32_t end_count;
-    uint32_t end_cap;
-} CbGlyfPoints;
 
-static void gp_free(CbGlyfPoints *p) {
-    if (p->xs) free(p->xs);
-    if (p->ys) free(p->ys);
-    if (p->on) free(p->on);
-    if (p->ends) free(p->ends);
-    memset(p, 0, sizeof(*p));
-}
 
-static int gp_reserve(CbGlyfPoints *p, uint32_t extra) {
-    uint32_t need = p->count + extra;
-    uint32_t cap;
-    if (need > CB_GLYF_MAX_POINTS) return -1;
-    if (need <= p->cap) return 0;
-    cap = p->cap ? p->cap : 64;
-    while (cap < need) cap *= 2;
-    if (cap > CB_GLYF_MAX_POINTS) cap = CB_GLYF_MAX_POINTS;
-    {
-        float *nx = (float *)realloc(p->xs, (size_t)cap * sizeof(float));
-        float *ny;
-        uint8_t *no;
-        if (!nx) return -1;
-        p->xs = nx;
-        ny = (float *)realloc(p->ys, (size_t)cap * sizeof(float));
-        if (!ny) return -1;
-        p->ys = ny;
-        no = (uint8_t *)realloc(p->on, (size_t)cap * sizeof(uint8_t));
-        if (!no) return -1;
-        p->on = no;
-        p->cap = cap;
-    }
-    return 0;
-}
 
-static int gp_push_end(CbGlyfPoints *p, uint32_t end) {
-    if (p->end_count == p->end_cap) {
-        uint32_t ncap = p->end_cap ? p->end_cap * 2 : 16;
-        uint32_t *next = (uint32_t *)realloc(p->ends, (size_t)ncap * sizeof(uint32_t));
-        if (!next) return -1;
-        p->ends = next;
-        p->end_cap = ncap;
-    }
-    p->ends[p->end_count++] = end;
-    return 0;
-}
 
-static float cb_f2dot14(const uint8_t *p) {
-    return (float)cb_font_i16(p) / 16384.0f;
-}
 
-static int glyf_slice(const CbFontFace *f, uint32_t gid, size_t *out_off, size_t *out_len) {
-    const uint8_t *d = f->data;
-    size_t size = f->data_size;
-    uint32_t a, b;
-    if (!d || f->loca.length == 0 || f->glyf.length == 0) return 0;
-    if (f->num_glyphs > 0 && gid >= f->num_glyphs) return 0;
-    if (f->loca_long) {
-        size_t at = (size_t)f->loca.offset + (size_t)gid * 4;
-        if (at + 8 > (size_t)f->loca.offset + f->loca.length || at + 8 > size) return 0;
-        a = cb_font_u32(d + at);
-        b = cb_font_u32(d + at + 4);
-    } else {
-        size_t at = (size_t)f->loca.offset + (size_t)gid * 2;
-        if (at + 4 > (size_t)f->loca.offset + f->loca.length || at + 4 > size) return 0;
-        a = (uint32_t)cb_font_u16(d + at) * 2u;
-        b = (uint32_t)cb_font_u16(d + at + 2) * 2u;
-    }
-    if (b <= a || a >= f->glyf.length) return 0;
-    if (b > f->glyf.length) b = f->glyf.length;
-    *out_off = (size_t)f->glyf.offset + a;
-    *out_len = (size_t)(b - a);
-    return 1;
-}
 
-static void glyf_simple(const uint8_t *d, size_t size, size_t off, size_t len, uint32_t n_contours,
-                        CbGlyfPoints *out) {
+
+
+
+
+void glyf_simple(const uint8_t *d, size_t size, size_t off, size_t len, uint32_t n_contours, CbGlyfPoints *out) {
     size_t p = off + 10;
     size_t stop = off + len;
     size_t ends0 = out->end_count;
@@ -122,7 +44,7 @@ static void glyf_simple(const uint8_t *d, size_t size, size_t off, size_t len, u
             return;
         }
         last = e;
-        if (gp_push_end(out, first + e) != 0) {
+        if (out->push_end(first + e) != 0) {
             out->end_count = ends0;
             return;
         }
@@ -133,7 +55,7 @@ static void glyf_simple(const uint8_t *d, size_t size, size_t off, size_t len, u
         return;
     }
     q += 2 + (size_t)cb_font_u16(d + q);
-    flags = (uint8_t *)malloc(points);
+    flags = (uint8_t *)cb_alloc(points);
     if (!flags) {
         out->end_count = ends0;
         return;
@@ -142,7 +64,7 @@ static void glyf_simple(const uint8_t *d, size_t size, size_t off, size_t len, u
     while (flags_cap < points) {
         uint8_t fl;
         if (q >= stop) {
-            free(flags);
+            cb_free_mem(flags);
             out->end_count = ends0;
             return;
         }
@@ -151,7 +73,7 @@ static void glyf_simple(const uint8_t *d, size_t size, size_t off, size_t len, u
         if ((fl & 8u) != 0) {
             uint8_t rep;
             if (q >= stop) {
-                free(flags);
+                cb_free_mem(flags);
                 out->end_count = ends0;
                 return;
             }
@@ -162,8 +84,8 @@ static void glyf_simple(const uint8_t *d, size_t size, size_t off, size_t len, u
             }
         }
     }
-    if (gp_reserve(out, points) != 0) {
-        free(flags);
+    if (out->reserve(points) != 0) {
+        cb_free_mem(flags);
         out->end_count = ends0;
         return;
     }
@@ -186,7 +108,7 @@ static void glyf_simple(const uint8_t *d, size_t size, size_t off, size_t len, u
     if (out->count != first + points) {
         out->count = first;
         out->end_count = ends0;
-        free(flags);
+        cb_free_mem(flags);
         return;
     }
     {
@@ -216,22 +138,11 @@ static void glyf_simple(const uint8_t *d, size_t size, size_t off, size_t len, u
             out->end_count = ends0;
         }
     }
-    free(flags);
+    cb_free_mem(flags);
 }
 
-static void glyf_points(const CbFontFace *f, uint32_t gid, uint32_t depth, uint32_t *budget,
-                        CbGlyfPoints *out);
 
-typedef struct CbGlyfPart {
-    uint32_t glyph;
-    uint32_t flags;
-    int32_t a1;
-    int32_t a2;
-    float xx, xy, yx, yy;
-    size_t next;
-} CbGlyfPart;
-
-static int glyf_read_part(const uint8_t *d, size_t size, size_t stop, size_t at, CbGlyfPart *p) {
+int glyf_read_part(const uint8_t *d, size_t size, size_t stop, size_t at, CbGlyfPart *p) {
     uint16_t flags;
     size_t q = at + 4;
     if (at + 4 > stop) return 0;
@@ -288,7 +199,7 @@ static int glyf_read_part(const uint8_t *d, size_t size, size_t stop, size_t at,
     return 1;
 }
 
-static void glyf_place_part(const CbGlyfPart *p, uint32_t start, uint32_t from, CbGlyfPoints *out) {
+void glyf_place_part(const CbGlyfPart *p, uint32_t start, uint32_t from, CbGlyfPoints *out) {
     uint32_t n = out->count;
     uint32_t i;
     float dx = (float)p->a1;
@@ -320,41 +231,11 @@ static void glyf_place_part(const CbGlyfPart *p, uint32_t start, uint32_t from, 
     }
 }
 
-static void glyf_composite(const CbFontFace *f, const uint8_t *d, size_t size, size_t off, size_t len,
-                           uint32_t depth, uint32_t *budget, CbGlyfPoints *out) {
-    size_t q = off + 10;
-    size_t stop = off + len;
-    uint32_t start = out->count;
-    if (stop > size) stop = size;
-    while (q + 4 <= stop && *budget > 0) {
-        CbGlyfPart part;
-        uint32_t from;
-        if (!glyf_read_part(d, size, stop, q, &part)) break;
-        q = part.next;
-        from = out->count;
-        glyf_points(f, part.glyph, depth + 1, budget, out);
-        glyf_place_part(&part, start, from, out);
-        if ((part.flags & 0x20u) == 0) break;
-    }
-}
 
-static void glyf_points(const CbFontFace *f, uint32_t gid, uint32_t depth, uint32_t *budget,
-                        CbGlyfPoints *out) {
-    size_t off = 0, len = 0;
-    const uint8_t *d;
-    int16_t n;
-    if (!f || !f->data || depth > CB_GLYF_MAX_DEPTH || *budget == 0) return;
-    if (!glyf_slice(f, gid, &off, &len)) return;
-    if (len < 10) return;
-    *budget -= 1;
-    d = f->data;
-    n = cb_font_i16(d + off);
-    if (n > 0) glyf_simple(d, f->data_size, off, len, (uint32_t)n, out);
-    else if (n < 0) glyf_composite(f, d, f->data_size, off, len, depth, budget, out);
-}
 
-static void glyf_contour_to_path(const CbGlyfPoints *c, uint32_t first, uint32_t n, float k,
-                                 CbPath *out) {
+
+
+void glyf_contour_to_path(const CbGlyfPoints *c, uint32_t first, uint32_t n, float k, CbPath *out) {
     uint32_t s = 0;
     float sx = 0.0f, sy = 0.0f;
     uint32_t from = 0;
@@ -392,42 +273,6 @@ static void glyf_contour_to_path(const CbGlyfPoints *c, uint32_t first, uint32_t
     cb_path_close(out);
 }
 
-int cb_font_glyf_path(const CbFontFace *face, uint32_t gid, float scale, CbPath *out) {
-    CbGlyfPoints pts;
-    uint32_t budget = CB_GLYF_MAX_PARTS;
-    uint32_t first = 0;
-    uint32_t e;
-    if (!face || !face->data || !out) return -1;
-    if (face->glyf.length == 0 || face->loca.length == 0) return -1;
-    memset(&pts, 0, sizeof(pts));
-    glyf_points(face, gid, 0, &budget, &pts);
-    if (pts.count == 0) {
-        gp_free(&pts);
-        return -1;
-    }
-    for (e = 0; e < pts.end_count; e++) {
-        uint32_t last = pts.ends[e];
-        if (last >= pts.count) break;
-        if (last >= first) {
-            uint32_t n = last - first + 1;
-            if (n >= 2) glyf_contour_to_path(&pts, first, n, scale, out);
-        }
-        first = last + 1;
-    }
-    gp_free(&pts);
-    return 0;
-}
 
-int cb_font_glyf_bbox(const CbFontFace *face, uint32_t gid, int32_t box[4]) {
-    size_t off = 0, len = 0;
-    const uint8_t *d;
-    if (!face || !face->data || !box) return 0;
-    if (!glyf_slice(face, gid, &off, &len)) return 0;
-    if (len < 10) return 0;
-    d = face->data;
-    box[0] = (int32_t)cb_font_i16(d + off + 2);
-    box[1] = (int32_t)cb_font_i16(d + off + 4);
-    box[2] = (int32_t)cb_font_i16(d + off + 6);
-    box[3] = (int32_t)cb_font_i16(d + off + 8);
-    return 1;
-}
+
+

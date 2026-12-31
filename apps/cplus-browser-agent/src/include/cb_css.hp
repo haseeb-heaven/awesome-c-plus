@@ -67,7 +67,24 @@ typedef struct CbCssRule {
     uint32_t media;    /* interned media query text, 0 == all */
 } CbCssRule;
 
-typedef struct CbStylesheet {
+/* CbSelector.flags packs the selector-text intern id above the public bits. */
+#define CB_SEL__FLAGS_MASK 3u
+#define CB_SEL__ID_SHIFT 2
+
+typedef struct CbStylesheet CbStylesheet;
+
+/* Module-private parse-leg helpers called by the inline stylesheet methods. */
+int cb_css__parse_rules_block(CbStylesheet *sheet, const char *text, size_t start, size_t end,
+                              uint32_t media);
+int cb_css__parse_inline_into(CbStylesheet *sheet, const char *text, size_t len);
+int cb_css__sel_validate(const char *text, size_t len, uint32_t *out_spec, uint32_t *out_flags);
+uint32_t cb_css__sel_intern_text(const char *text, size_t len);
+void cb_css__trim_range(const char *s, size_t len, uint32_t *out_start, uint32_t *out_len);
+int cb_css__ieqn(const char *a, size_t alen, const char *b, size_t blen);
+
+/* A parsed stylesheet: flat rule/declaration/selector tables plus the
+ * selector-text arena. State and lifecycle/parse behaviour live together. */
+class CbStylesheet {
     CbArena arena; /* selector text bytes */
     CbCssRule *rules;
     uint32_t rule_count;
@@ -82,7 +99,138 @@ typedef struct CbStylesheet {
     uint32_t origin;  /* default CbOrigin for parsed rules */
     uint32_t next_order;
     int has_errors;
-} CbStylesheet;
+
+    int init(CbIntern *intern_in, uint32_t origin_in) {
+        CbArena *a;
+        if (!self || !intern_in) return -1;
+        memset(self, 0, sizeof(*self));
+        a = &self->arena;
+        if (a->init(1024) != 0) return -1;
+        self->intern = intern_in;
+        self->origin = origin_in;
+        self->next_order = 0;
+        self->has_errors = 0;
+        return 0;
+    }
+
+    void drop() {
+        CbArena *a;
+        if (!self) return;
+        a = &self->arena;
+        a->drop();
+        cb_free_mem(self->rules);
+        cb_free_mem(self->decls);
+        cb_free_mem(self->selectors);
+        memset(self, 0, sizeof(*self));
+    }
+
+    int ensure_rule_cap() {
+        if (self->rule_count == self->rule_capacity) {
+            uint32_t cap = self->rule_capacity ? self->rule_capacity * 2 : 16;
+            CbCssRule *g =
+                (CbCssRule *)cb_realloc_mem(self->rules, (size_t)cap * sizeof(CbCssRule));
+            if (!g) return -1;
+            self->rules = g;
+            self->rule_capacity = cap;
+        }
+        return 0;
+    }
+
+    int ensure_decl_cap() {
+        if (self->decl_count == self->decl_capacity) {
+            uint32_t cap = self->decl_capacity ? self->decl_capacity * 2 : 32;
+            CbCssDecl *g =
+                (CbCssDecl *)cb_realloc_mem(self->decls, (size_t)cap * sizeof(CbCssDecl));
+            if (!g) return -1;
+            self->decls = g;
+            self->decl_capacity = cap;
+        }
+        return 0;
+    }
+
+    int ensure_sel_cap() {
+        if (self->selector_count == self->selector_capacity) {
+            uint32_t cap = self->selector_capacity ? self->selector_capacity * 2 : 16;
+            CbSelector *g =
+                (CbSelector *)cb_realloc_mem(self->selectors, (size_t)cap * sizeof(CbSelector));
+            if (!g) return -1;
+            self->selectors = g;
+            self->selector_capacity = cap;
+        }
+        return 0;
+    }
+
+    int append_selector(const char *seltext, uint32_t sel_len) {
+        CbArena *a;
+        uint32_t spec = 0;
+        uint32_t flags = 0;
+        uint32_t tid;
+        uint32_t arena_off;
+        unsigned char *p;
+        if (sel_len == 0) return -1;
+        if (cb_css__sel_validate(seltext, sel_len, &spec, &flags) != 0) return -1;
+        if (self->ensure_sel_cap() != 0) return -1;
+        a = &self->arena;
+        p = (unsigned char *)a->alloc((size_t)sel_len + 1, 1);
+        if (!p) return -1;
+        memcpy(p, seltext, sel_len);
+        p[sel_len] = 0;
+        arena_off = (uint32_t)(self->arena.used - (sel_len + 1));
+        tid = cb_css__sel_intern_text(seltext, sel_len);
+        self->selectors[self->selector_count].offset = arena_off;
+        self->selectors[self->selector_count].length = sel_len;
+        self->selectors[self->selector_count].specificity = spec;
+        self->selectors[self->selector_count].flags =
+            (flags & CB_SEL__FLAGS_MASK) | (tid << CB_SEL__ID_SHIFT);
+        self->selector_count++;
+        return 0;
+    }
+
+    uint32_t combine_media(uint32_t outer, const char *q, size_t qlen) {
+        uint32_t a = 0;
+        uint32_t l = 0;
+        uint32_t id;
+        CbIntern *in = self->intern;
+        cb_css__trim_range(q, qlen, &a, &l);
+        if (l == 0) {
+            if (outer != 0) {
+                const char *os = in->str(outer);
+                return in->get(os ? os : "");
+            }
+            return 0;
+        }
+        if (outer == 0) {
+            if (l == 3 && cb_css__ieqn(q + a, l, "all", 3)) return 0;
+            return in->getn(q + a, l);
+        }
+        {
+            const char *os = in->str(outer);
+            size_t ol = in->length_of(outer);
+            char buf[512];
+            if (ol + l + 16 >= sizeof(buf)) return in->getn(q + a, l);
+            memcpy(buf, "(", 1);
+            memcpy(buf + 1, os, ol);
+            memcpy(buf + 1 + ol, ") and (", 7);
+            memcpy(buf + 8 + ol, q + a, l);
+            buf[8 + ol + l] = ')';
+            id = in->getn(buf, 9 + ol + l);
+            return id;
+        }
+    }
+
+    int parse(const char *text, size_t len) {
+        if (!self || !text) return -1;
+        if (!self->intern) {
+            self->has_errors = 1;
+            return -1;
+        }
+        return cb_css__parse_rules_block(self, text, 0, len, 0);
+    }
+
+    int parse_inline(const char *text, size_t len) {
+        return cb_css__parse_inline_into(self, text, len);
+    }
+};
 
 typedef struct CbMediaEnv {
     float width;  /* viewport width in CSS px */

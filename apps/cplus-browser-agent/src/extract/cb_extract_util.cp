@@ -44,12 +44,12 @@ int cbx_prefix_ci(const char *s, const char *prefix) {
 }
 
 const char *cbx_attr(const CbDom *dom, uint32_t node, const char *name) {
-    const char *v = cb_dom_attr(dom, node, name);
+    const char *v = dom->attr(node, name);
     return v ? v : "";
 }
 
 const char *cbx_tag_name(const CbDom *dom, uint32_t node) {
-    const char *t = cb_dom_tag(dom, node);
+    const char *t = dom->tag(node);
     return t ? t : "";
 }
 
@@ -87,7 +87,7 @@ static const char *const CBX_ROWGROUP_NAMES[] = {"tbody", "thead", "tfoot", NULL
 static const char *const CBX_CELL_NAMES[] = {"td", "th", NULL};
 
 CbxTag cbx_tag_of(const CbDom *dom, uint32_t node) {
-    const CbNode *n = cb_dom_node_const(dom, node);
+    const CbNode *n = dom->node_const(node);
     const char *name;
     if (!n || n->type != CB_NT_ELEMENT) return CBX_TAG_INLINE;
     name = cbx_tag_name(dom, node);
@@ -162,18 +162,18 @@ void cbx_collapse(const char *s, size_t len, CbBuf *out) {
     while (i < len) {
         while (i < len && cbx_is_ws((unsigned char)s[i])) i++;
         if (i >= len) break;
-        if (any) cb_buf_putc(out, ' ');
+        if (any) out->putc(' ');
         while (i < len && !cbx_is_ws((unsigned char)s[i])) {
-            cb_buf_putc(out, s[i]);
+            out->putc(s[i]);
             i++;
         }
         any = 1;
     }
 }
 
-void cbx_json_append(CbBuf *b, const char *s) {
+void cbx_json_append(CbBuf *buf_dst, const char *s) {
     if (!s) s = "";
-    cb_buf_append_json_string(b, s, strlen(s));
+    buf_dst->append_json_string(s, strlen(s));
 }
 
 /* ------------------------------------------------------------------ */
@@ -241,10 +241,10 @@ static int cbx_class_token_hit(const CbDom *dom, uint32_t node) {
 }
 
 int cbx_node_shows(const CbDom *dom, const CbStyleTable *styles, uint32_t node, CbxTag tag) {
-    const CbNode *n = cb_dom_node_const(dom, node);
+    const CbNode *n = dom->node_const(node);
     if (!n) return CBX_VIS_NO;
     if (n->flags & CB_NF_HIDDEN) return CBX_VIS_NO;
-    if (cb_dom_has_attr(dom, node, "hidden")) return CBX_VIS_NO;
+    if (dom->has_attr(node, "hidden")) return CBX_VIS_NO;
     if (cbx_class_token_hit(dom, node)) return CBX_VIS_NO;
     if (strcmp(cbx_attr(dom, node, "aria-hidden"), "true") == 0) {
         if (!(tag == CBX_TAG_BLOCK || tag == CBX_TAG_P || tag == CBX_TAG_TABLE || tag == CBX_TAG_UL ||
@@ -264,12 +264,12 @@ int cbx_node_shows(const CbDom *dom, const CbStyleTable *styles, uint32_t node, 
 static int has_text_walk(const CbDom *dom, uint32_t node, int depth) {
     uint32_t c;
     if (depth > 64) return 0;
-    c = cb_dom_first_child(dom, node);
+    c = dom->first_child(node);
     while (c != CB_NODE_NONE) {
-        const CbNode *n = cb_dom_node_const(dom, c);
+        const CbNode *n = dom->node_const(c);
         if (!n) break;
         if (n->type == CB_NT_TEXT || n->type == CB_NT_CDATA) {
-            const char *t = cb_dom_text(dom, c);
+            const char *t = dom->text(c);
             size_t i;
             if (t) {
                 for (i = 0; t[i]; i++) {
@@ -279,7 +279,7 @@ static int has_text_walk(const CbDom *dom, uint32_t node, int depth) {
         } else if (n->type == CB_NT_ELEMENT) {
             if (has_text_walk(dom, c, depth + 1)) return 1;
         }
-        c = cb_dom_next_sibling(dom, c);
+        c = dom->next_sibling(c);
     }
     return 0;
 }
@@ -327,4 +327,162 @@ int cbx_noise(const CbDom *dom, uint32_t node) {
         }
     }
     return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Shared helpers for the extractor classes                            */
+/* ------------------------------------------------------------------ */
+
+CPLUS_NULLABLE char *cbx_dup_str(const char *s) {
+    size_t n;
+    char *copy;
+    if (!s) s = "";
+    n = strlen(s);
+    copy = (char *)malloc(n + 1);
+    if (!copy) return NULL;
+    memcpy(copy, s, n + 1);
+    return copy;
+}
+
+CPLUS_NULLABLE char *cbx_dup_trimmed(const char *s) {
+    size_t a = 0, n;
+    char *copy;
+    if (!s) s = "";
+    n = strlen(s);
+    while (n > a && cbx_is_ws((unsigned char)s[n - 1])) n--;
+    while (a < n && cbx_is_ws((unsigned char)s[a])) a++;
+    copy = (char *)malloc(n - a + 1);
+    if (!copy) return NULL;
+    if (n > a) memcpy(copy, s + a, n - a);
+    copy[n - a] = 0;
+    return copy;
+}
+
+CPLUS_NULLABLE char *cbx_dup_lower(const char *s) {
+    char *copy = cbx_dup_str(s);
+    size_t i;
+    if (!copy) return NULL;
+    for (i = 0; copy[i]; i++) {
+        if (copy[i] >= 'A' && copy[i] <= 'Z') copy[i] = (char)(copy[i] + 32);
+    }
+    return copy;
+}
+
+CPLUS_NULLABLE char *cbx_str_replace(char *slot, const char *val) {
+    char *n = cbx_dup_str(val);
+    if (slot) free(slot);
+    return n;
+}
+
+void cbx_str_append(char **slot, const char *val, const char *sep) {
+    size_t a = *slot ? strlen(*slot) : 0;
+    size_t b = strlen(val);
+    size_t sl = sep ? strlen(sep) : 0;
+    char *n = (char *)malloc(a + sl + b + 1);
+    if (!n) return;
+    if (a) memcpy(n, *slot, a);
+    if (sl && a) memcpy(n + a, sep, sl);
+    memcpy(n + a + (a ? sl : 0), val, b);
+    n[a + (a ? sl : 0) + b] = 0;
+    {
+        char *old = *slot;
+        *slot = n;
+        if (old) free(old);
+    }
+}
+
+int cbx_token_is(const char *s, size_t at, size_t len, const char *lit) {
+    size_t l = strlen(lit);
+    if (l != len) return 0;
+    if (!s) return 0;
+    return strncmp(s + at, lit, len) == 0;
+}
+
+void cbx_append_span(CbBuf *out, const char *data, size_t from, size_t len) {
+    if (!out || !data || len == 0) return;
+    out->append(data + from, len);
+}
+
+void cbx_buf_set_span(CbBuf *buf_slot, const char *s, size_t from, size_t len) {
+    buf_slot->clear();
+    cbx_append_span(buf_slot, s, from, len);
+}
+
+int cbx_node_excluded(const CbDom *dom, const CbStyleTable *styles, uint32_t root, CbxTag tag) {
+    uint32_t p = dom->parent(root);
+    if (tag == CBX_TAG_SKIP || tag == CBX_TAG_SCRIPT) return 1;
+    if (cbx_node_shows(dom, styles, root, tag) == CBX_VIS_NO) return 1;
+    while (p != CB_NODE_NONE) {
+        const CbNode *pn = dom->node_const(p);
+        if (pn && pn->type == CB_NT_ELEMENT) {
+            CbxTag pt = cbx_tag_of(dom, p);
+            int vis = cbx_node_shows(dom, styles, p, pt);
+            if (pt == CBX_TAG_SKIP || pt == CBX_TAG_SCRIPT || vis == CBX_VIS_NO || vis == CBX_VIS_MARK) return 1;
+        }
+        p = dom->parent(p);
+    }
+    return 0;
+}
+
+int cbx_node_excluded_md(const CbDom *dom, const CbStyleTable *styles, uint32_t root, CbxTag tag) {
+    uint32_t p = dom->parent(root);
+    if (tag == CBX_TAG_SKIP || tag == CBX_TAG_SCRIPT) return 1;
+    if (cbx_node_shows(dom, styles, root, tag) == CBX_VIS_NO) return 1;
+    while (p != CB_NODE_NONE) {
+        const CbNode *pn = dom->node_const(p);
+        if (pn && pn->type == CB_NT_ELEMENT) {
+            CbxTag pt = cbx_tag_of(dom, p);
+            int vis = cbx_node_shows(dom, styles, p, pt);
+            if (pt == CBX_TAG_SKIP || pt == CBX_TAG_SCRIPT || vis == CBX_VIS_NO || vis == CBX_VIS_MARK) return 1;
+        }
+        p = dom->parent(p);
+    }
+    return 0;
+}
+
+int cbx_node_flow_block(const CbDom *dom, const CbStyleTable *styles, uint32_t node, CbxTag tag) {
+    if (styles) {
+        CbDom *dom_mut = (CbDom *)dom;
+        CbIntern *in = dom_mut->intern_table();
+        uint32_t prop = in->get("display");
+        if (cb_style_has(styles, node, prop)) {
+            if (cb_style_keyword_is(styles, node, prop, "block") ||
+                cb_style_keyword_is(styles, node, prop, "flex") ||
+                cb_style_keyword_is(styles, node, prop, "grid") ||
+                cb_style_keyword_is(styles, node, prop, "list-item") ||
+                cb_style_keyword_is(styles, node, prop, "flow-root") ||
+                cb_style_keyword_is(styles, node, prop, "table")) {
+                return 1;
+            }
+            if (cb_style_keyword_is(styles, node, prop, "inline") ||
+                cb_style_keyword_is(styles, node, prop, "inline-block") ||
+                cb_style_keyword_is(styles, node, prop, "inline-flex") ||
+                cb_style_keyword_is(styles, node, prop, "inline-grid") ||
+                cb_style_keyword_is(styles, node, prop, "contents")) {
+                return 0;
+            }
+        }
+    }
+    return cbx_breaks_any(tag);
+}
+
+int cbx_json_ld_type(const char *s) {
+    static const char *mime = "application/ld+json";
+    size_t i = 0, m = strlen(mime), k;
+    while (s[i] && cbx_is_ws((unsigned char)s[i])) i++;
+    for (k = 0; k < m; k++) {
+        char c = s[i + k];
+        if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+        if (c != mime[k]) return 0;
+    }
+    i += m;
+    while (s[i] && cbx_is_ws((unsigned char)s[i])) i++;
+    return s[i] == 0 || s[i] == ';';
+}
+
+void cbx_title_collapse(const CbDom *dom, uint32_t node, CbBuf *out) {
+    CbBuf raw;
+    raw.init();
+    dom->text_content(node, &raw);
+    cbx_collapse(raw.data ? raw.data : "", raw.len, out);
 }

@@ -473,7 +473,7 @@ int cb_css__parse_value(CbIntern *intern, const char *text, size_t len, float em
     cb_css__trim_range(text, len, &a, &l);
     if (l == 0) return 0;
     s = text + a;
-    out->raw = cb_intern_getn(intern, s, l);
+    out->raw = intern->getn(s, l);
     {
         int single_ident = 1;
         uint32_t i;
@@ -518,7 +518,7 @@ int cb_css__parse_value(CbIntern *intern, const char *text, size_t len, float em
         }
     }
     if ((out->flags & CB_VAL__HAS_KEYWORD) && out->keyword != 0) {
-        const char *kw = cb_intern_str(intern, out->keyword);
+        const char *kw = intern->str(out->keyword);
         if (kw) {
             if (strcmp(kw, "thin") == 0) {
                 out->px = 1.0f;
@@ -542,48 +542,23 @@ int cb_css__parse_value(CbIntern *intern, const char *text, size_t len, float em
 }
 
 /* ------------------------------------------------------------------ */
-/* Table storage helpers                                               */
+/* Table storage helpers (wrappers over the CbStyleTable methods)      */
 /* ------------------------------------------------------------------ */
 
 const CbCssValue *cb_css__node_value(const CbStyleTable *table, uint32_t node, uint32_t prop) {
-    const CbCssNodeStyle *ns;
-    uint32_t i;
-    if (!table || !table->nodes || node >= table->node_count) return NULL;
-    ns = &table->nodes[node];
-    for (i = 0; i < ns->count; i++) {
-        if (ns->entries[i].prop == prop) return &ns->entries[i];
-    }
-    return NULL;
+    CbStyleTable *t = cb_css__resolve_table(table);
+    if (!t) return NULL;
+    return t->node_value(node, prop);
 }
 
 int cb_css__node_set(CbStyleTable *table, uint32_t node, uint32_t prop, const CbCssValue *value) {
-    CbCssNodeStyle *ns;
-    uint32_t i;
-    if (!table || !table->nodes || node >= table->node_count || !value) return -1;
-    ns = &table->nodes[node];
-    for (i = 0; i < ns->count; i++) {
-        if (ns->entries[i].prop == prop) {
-            ns->entries[i] = *value;
-            ns->entries[i].prop = prop;
-            return 0;
-        }
-    }
-    if (ns->count == ns->capacity) {
-        uint32_t cap = ns->capacity ? ns->capacity * 2 : 16;
-        CbCssValue *g = (CbCssValue *)realloc(ns->entries, (size_t)cap * sizeof(CbCssValue));
-        if (!g) return -1;
-        ns->entries = g;
-        ns->capacity = cap;
-    }
-    ns->entries[ns->count] = *value;
-    ns->entries[ns->count].prop = prop;
-    ns->count++;
-    return 0;
+    if (!table) return -1;
+    return table->node_set(node, prop, value);
 }
 
 uint32_t cb_css__prop_id(CbStyleTable *table, const char *name) {
-    if (!table || !table->intern || !name) return 0;
-    return cb_intern_get(table->intern, name);
+    if (!table) return 0;
+    return table->prop_id(name);
 }
 
 /* ------------------------------------------------------------------ */
@@ -591,113 +566,58 @@ uint32_t cb_css__prop_id(CbStyleTable *table, const char *name) {
 /* ------------------------------------------------------------------ */
 
 int cb_style_has(const CbStyleTable *table, uint32_t node, uint32_t prop) {
-    const CbCssValue *v;
-    table = cb_css__resolve_table(table);
-    v = cb_css__node_value(table, node, prop);
-    if (!v) return 0;
-    return (v->flags != 0 || v->keyword != 0 || v->raw != 0) ? 1 : 0;
+    CbStyleTable *t = cb_css__resolve_table(table);
+    if (!t) return 0;
+    return t->has(node, prop);
 }
 
 uint32_t cb_style_keyword(const CbStyleTable *table, uint32_t node, uint32_t prop) {
-    const CbCssValue *v;
-    table = cb_css__resolve_table(table);
-    v = cb_css__node_value(table, node, prop);
-    if (!v) return 0;
-    if (v->flags & CB_VAL__HAS_KEYWORD) return v->keyword;
-    return 0;
+    CbStyleTable *t = cb_css__resolve_table(table);
+    if (!t) return 0;
+    return t->keyword(node, prop);
 }
 
 int cb_style_keyword_is(const CbStyleTable *table, uint32_t node, uint32_t prop,
                         const char *keyword) {
-    const CbCssValue *v;
-    const char *kw;
-    table = cb_css__resolve_table(table);
-    if (!keyword) return 0;
-    v = cb_css__node_value(table, node, prop);
-    if (!v) return 0;
-    if (!(v->flags & CB_VAL__HAS_KEYWORD) || v->keyword == 0) return 0;
-    kw = cb_intern_str(table->intern, v->keyword);
-    if (!kw) return 0;
-    return cb_css__ieq(kw, strlen(kw), keyword);
+    CbStyleTable *t = cb_css__resolve_table(table);
+    if (!t) return 0;
+    return t->keyword_is(node, prop, keyword);
 }
 
 float cb_style_len(const CbStyleTable *table, uint32_t node, uint32_t prop, float pct_base,
                    float fallback) {
-    const CbCssValue *v;
-    table = cb_css__resolve_table(table);
-    v = cb_css__node_value(table, node, prop);
-    if (!v) return fallback;
-    if (v->flags & CB_VAL__HAS_PCT) {
-        if (pct_base > 0.0f) return v->px + pct_base * v->pct / 100.0f;
-        return fallback;
-    }
-    if (v->flags & CB_VAL__HAS_LEN) return v->px;
-    return fallback;
+    CbStyleTable *t = cb_css__resolve_table(table);
+    if (!t) return fallback;
+    return t->len(node, prop, pct_base, fallback);
 }
 
 int cb_style_number(const CbStyleTable *table, uint32_t node, uint32_t prop, float fallback_num,
                     float *out) {
-    const CbCssValue *v;
-    (void)fallback_num;
-    table = cb_css__resolve_table(table);
-    v = cb_css__node_value(table, node, prop);
-    if (!v) return 0;
-    if (v->flags & CB_VAL__HAS_NUM) {
-        if (out) *out = v->number;
-        return 1;
-    }
-    return 0;
+    CbStyleTable *t = cb_css__resolve_table(table);
+    if (!t) return 0;
+    return t->number(node, prop, fallback_num, out);
 }
 
 int cb_style_color(const CbStyleTable *table, uint32_t node, uint32_t prop, CbColor *out) {
-    const CbCssValue *v;
-    table = cb_css__resolve_table(table);
-    if (!table) return 0;
-    v = cb_css__node_value(table, node, prop);
-    if (!v && prop != 0) {
-        const char *name = cb_intern_str(table->intern, prop);
-        if (name && strcmp(name, "background") == 0) {
-            uint32_t bg = cb_intern_get(table->intern, "background-color");
-            v = cb_css__node_value(table, node, bg);
-        }
-    }
-    if (!v) return 0;
-    if (v->flags & CB_VAL__HAS_COLOR) {
-        if (out) *out = v->color;
-        return 1;
-    }
-    return 0;
+    CbStyleTable *t = cb_css__resolve_table(table);
+    if (!t) return 0;
+    return t->color(node, prop, out);
 }
 
 const char *cb_style_raw(const CbStyleTable *table, uint32_t node, uint32_t prop) {
-    const CbCssValue *v;
-    table = cb_css__resolve_table(table);
-    if (!table) return "";
-    v = cb_css__node_value(table, node, prop);
-    if (!v || v->raw == 0) return "";
-    {
-        const char *s = cb_intern_str(table->intern, v->raw);
-        return s ? s : "";
-    }
+    CbStyleTable *t = cb_css__resolve_table(table);
+    if (!t) return "";
+    return t->raw(node, prop);
 }
 
 int cb_style_display_none(const CbStyleTable *table, uint32_t node) {
-    table = cb_css__resolve_table(table);
-    if (!table || !table->intern) return 0;
-    {
-        uint32_t p = cb_intern_get(table->intern, "display");
-        return cb_style_keyword_is(table, node, p, "none");
-    }
+    CbStyleTable *t = cb_css__resolve_table(table);
+    if (!t) return 0;
+    return t->display_none(node);
 }
 
 int cb_style_visible(const CbStyleTable *table, uint32_t node) {
-    table = cb_css__resolve_table(table);
-    if (!table || !table->intern) return 0;
-    if (cb_style_display_none(table, node)) return 0;
-    {
-        uint32_t p = cb_intern_get(table->intern, "visibility");
-        if (cb_style_keyword_is(table, node, p, "hidden")) return 0;
-        if (cb_style_keyword_is(table, node, p, "collapse")) return 0;
-    }
-    return 1;
+    CbStyleTable *t = cb_css__resolve_table(table);
+    if (!t) return 0;
+    return t->visible(node);
 }

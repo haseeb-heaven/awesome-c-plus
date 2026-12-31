@@ -17,6 +17,22 @@
 #include <stdint.h>
 #include "cb_base.hp"
 
+/* ASCII case-insensitive helpers shared by the CbDom methods. */
+static int cb_ascii_lower(int c) {
+    if (c >= 'A' && c <= 'Z') return c + 32;
+    return c;
+}
+
+static int cb_ieq(const char *a, const char *b) {
+    if (!a || !b) return 0;
+    while (*a && *b) {
+        if (cb_ascii_lower((unsigned char)*a) != cb_ascii_lower((unsigned char)*b)) return 0;
+        a++;
+        b++;
+    }
+    return *a == 0 && *b == 0;
+}
+
 typedef enum CbNodeType {
     CB_NT_NONE = 0,
     CB_NT_DOCUMENT = 1,
@@ -55,7 +71,7 @@ typedef struct CbNode {
     uint32_t child_count;
 } CbNode;
 
-typedef struct CbDom {
+class CbDom {
     CbNode *nodes;
     uint32_t node_count;
     uint32_t node_capacity;
@@ -66,72 +82,670 @@ typedef struct CbDom {
     CbIntern intern;
     const char *source_url; /* optional base URL, not owned (borrowed) */
     int parsing;            /* non-zero while the tree builder is running */
-} CbDom;
+
+    int init() {
+        uint32_t root_id;
+        if (!self) return -1;
+        self->nodes = (CbNode *) cplus_register_allocation(calloc(64, sizeof(CbNode)), (size_t)(64) * (size_t)(sizeof(CbNode)), __FILE__, __LINE__);
+        if (!self->nodes) return -1;
+        self->node_capacity = 64;
+        self->node_count = 1;
+        self->attrs = NULL;
+        self->attr_count = 0;
+        self->attr_capacity = 0;
+        self->root = CB_NODE_NONE;
+        self->source_url = NULL;
+        self->parsing = 0;
+        if (self->intern.init(1024) != 0) {
+            cplus_free_registered(self->nodes, __FILE__, __LINE__);
+            self->nodes = NULL;
+            self->node_capacity = 0;
+            self->node_count = 0;
+            return -1;
+        }
+        root_id = self->new_node(CB_NT_DOCUMENT);
+        if (root_id == CB_NODE_NONE) {
+            self->intern.drop();
+            cplus_free_registered(self->nodes, __FILE__, __LINE__);
+            self->nodes = NULL;
+            self->node_capacity = 0;
+            self->node_count = 0;
+            return -1;
+        }
+        self->root = root_id;
+        return 0;
+    }
+
+    void clear() {
+        uint32_t root_id;
+        if (!self) return;
+        self->intern.clear();
+        self->node_count = 1;
+        self->attr_count = 0;
+        self->root = CB_NODE_NONE;
+        self->parsing = 0;
+        if (self->nodes) memset(self->nodes, 0, sizeof(CbNode));
+        root_id = self->new_node(CB_NT_DOCUMENT);
+        self->root = root_id;
+    }
+
+    void drop() {
+        if (!self) return;
+        if (self->nodes) cplus_free_registered(self->nodes, __FILE__, __LINE__);
+        if (self->attrs) cplus_free_registered(self->attrs, __FILE__, __LINE__);
+        self->intern.drop();
+        self->nodes = NULL;
+        self->attrs = NULL;
+        self->node_count = 0;
+        self->node_capacity = 0;
+        self->attr_count = 0;
+        self->attr_capacity = 0;
+        self->root = CB_NODE_NONE;
+        self->source_url = NULL;
+        self->parsing = 0;
+    }
+
+    CbIntern * intern_table() {
+        if (!self) return NULL;
+        return &self->intern;
+    }
+
+    CPLUS_NULLABLE CbNode * node(uint32_t id) {
+        if (!self || id == CB_NODE_NONE || id >= self->node_count) return NULL;
+        return &self->nodes[id];
+    }
+
+    CPLUS_NULLABLE const CbNode * node_const(uint32_t id) {
+        if (!self || id == CB_NODE_NONE || id >= self->node_count) return NULL;
+        return &self->nodes[id];
+    }
+
+    uint32_t new_node(CbNodeType type) {
+        uint32_t id;
+        CbNode *n;
+        if (!self) return CB_NODE_NONE;
+        if (self->node_count + 1 > self->node_capacity) {
+            if (self->grow_nodes(self->node_count + 1) != 0) return CB_NODE_NONE;
+        }
+        id = self->node_count++;
+        n = &self->nodes[id];
+        memset(n, 0, sizeof(CbNode));
+        n->type = (uint32_t)type;
+        return id;
+    }
+
+    uint32_t new_element(const char *tag) {
+        uint32_t id;
+        uint32_t tag_id;
+        if (!self) return CB_NODE_NONE;
+        tag_id = self->intern.get_lower(tag ? tag : "", tag ? strlen(tag) : 0);
+        id = self->new_node(CB_NT_ELEMENT);
+        if (id == CB_NODE_NONE) return CB_NODE_NONE;
+        self->nodes[id].tag = tag_id;
+        self->nodes[id].ns = CB_INTERN_NONE;
+        return id;
+    }
+
+    uint32_t new_text(const char *utf8, size_t len) {
+        uint32_t id;
+        uint32_t text_id;
+        if (!self) return CB_NODE_NONE;
+        text_id = self->intern.getn(utf8 ? utf8 : "", utf8 ? len : 0);
+        id = self->new_node(CB_NT_TEXT);
+        if (id == CB_NODE_NONE) return CB_NODE_NONE;
+        self->nodes[id].text = text_id;
+        return id;
+    }
+
+    uint32_t new_comment(const char *utf8, size_t len) {
+        uint32_t id;
+        uint32_t text_id;
+        if (!self) return CB_NODE_NONE;
+        text_id = self->intern.getn(utf8 ? utf8 : "", utf8 ? len : 0);
+        id = self->new_node(CB_NT_COMMENT);
+        if (id == CB_NODE_NONE) return CB_NODE_NONE;
+        self->nodes[id].text = text_id;
+        return id;
+    }
+
+    uint32_t new_doctype(const char *name) {
+        uint32_t id;
+        uint32_t name_id;
+        if (!self) return CB_NODE_NONE;
+        name_id = self->intern.get_lower(name ? name : "", name ? strlen(name) : 0);
+        id = self->new_node(CB_NT_DOCTYPE);
+        if (id == CB_NODE_NONE) return CB_NODE_NONE;
+        self->nodes[id].tag = name_id;
+        return id;
+    }
+
+    int append_child(uint32_t parent, uint32_t child) {
+        CbNode *p;
+        CbNode *c;
+        if (!self || parent == CB_NODE_NONE || child == CB_NODE_NONE) return -1;
+        if (parent >= self->node_count || child >= self->node_count) return -1;
+        if (parent == child) return -1;
+        if (self->contains_ancestor(parent, child)) return -1;
+        if (self->detach(child) != 0) return -1;
+        p = &self->nodes[parent];
+        c = &self->nodes[child];
+        c->parent = parent;
+        c->prev = p->last_child;
+        c->next = CB_NODE_NONE;
+        if (p->last_child != CB_NODE_NONE) {
+            self->nodes[p->last_child].next = child;
+        } else {
+            p->first_child = child;
+        }
+        p->last_child = child;
+        p->child_count++;
+        return 0;
+    }
+
+    int insert_before(uint32_t parent, uint32_t child, uint32_t ref) {
+        CbNode *p;
+        CbNode *c;
+        CbNode *r;
+        if (!self || parent == CB_NODE_NONE || child == CB_NODE_NONE) return -1;
+        if (parent >= self->node_count || child >= self->node_count) return -1;
+        if (parent == child) return -1;
+        if (ref == CB_NODE_NONE) return self->append_child(parent, child);
+        if (ref >= self->node_count) return -1;
+        r = &self->nodes[ref];
+        if (r->parent != parent) return self->append_child(parent, child);
+        if (ref == child) return 0;
+        if (self->contains_ancestor(parent, child)) return -1;
+        if (self->detach(child) != 0) return -1;
+        p = &self->nodes[parent];
+        r = &self->nodes[ref];
+        c = &self->nodes[child];
+        c->parent = parent;
+        c->next = ref;
+        c->prev = r->prev;
+        if (r->prev != CB_NODE_NONE) {
+            self->nodes[r->prev].next = child;
+        } else {
+            p->first_child = child;
+        }
+        r->prev = child;
+        p->child_count++;
+        return 0;
+    }
+
+    int remove_child(uint32_t parent, uint32_t child) {
+        if (!self || parent == CB_NODE_NONE || child == CB_NODE_NONE) return -1;
+        if (parent >= self->node_count || child >= self->node_count) return -1;
+        if (self->nodes[child].parent != parent) return -1;
+        return self->detach(child);
+    }
+
+    int detach(uint32_t node) {
+        CbNode *n;
+        if (!self || node == CB_NODE_NONE || node >= self->node_count) return -1;
+        n = &self->nodes[node];
+        if (n->parent != CB_NODE_NONE) {
+            uint32_t parent = n->parent;
+            CbNode *p = &self->nodes[parent];
+            if (n->prev != CB_NODE_NONE) {
+                self->nodes[n->prev].next = n->next;
+            } else {
+                p->first_child = n->next;
+            }
+            if (n->next != CB_NODE_NONE) {
+                self->nodes[n->next].prev = n->prev;
+            } else {
+                p->last_child = n->prev;
+            }
+            if (p->child_count > 0) p->child_count--;
+            n->parent = CB_NODE_NONE;
+        }
+        n->prev = CB_NODE_NONE;
+        n->next = CB_NODE_NONE;
+        return 0;
+    }
+
+    /* Intern-table accessors for callers outside this header (C+ method
+     * sugar only resolves field receivers inside the defining file). */
+    CPLUS_NULLABLE const char *intern_str(uint32_t id) {
+        return self->intern.str(id);
+    }
+
+    uint32_t intern_len(uint32_t id) {
+        return self->intern.length_of(id);
+    }
+
+    uint32_t intern_get(const char *s) {
+        return self->intern.get(s);
+    }
+
+    uint32_t intern_getn(const char *s, size_t len) {
+        return self->intern.getn(s, len);
+    }
+
+    uint32_t parent(uint32_t node) {
+        const CbNode *n = self->node_const(node);
+        return n ? n->parent : CB_NODE_NONE;
+    }
+
+    uint32_t first_child(uint32_t node) {
+        const CbNode *n = self->node_const(node);
+        return n ? n->first_child : CB_NODE_NONE;
+    }
+
+    uint32_t last_child(uint32_t node) {
+        const CbNode *n = self->node_const(node);
+        return n ? n->last_child : CB_NODE_NONE;
+    }
+
+    uint32_t next_sibling(uint32_t node) {
+        const CbNode *n = self->node_const(node);
+        return n ? n->next : CB_NODE_NONE;
+    }
+
+    uint32_t prev_sibling(uint32_t node) {
+        const CbNode *n = self->node_const(node);
+        return n ? n->prev : CB_NODE_NONE;
+    }
+
+    uint32_t next_element(uint32_t node) {
+        uint32_t at = self->next_sibling(node);
+        while (at != CB_NODE_NONE) {
+            if (self->nodes[at].type == CB_NT_ELEMENT) return at;
+            at = self->nodes[at].next;
+        }
+        return CB_NODE_NONE;
+    }
+
+    uint32_t prev_element(uint32_t node) {
+        uint32_t at = self->prev_sibling(node);
+        while (at != CB_NODE_NONE) {
+            if (self->nodes[at].type == CB_NT_ELEMENT) return at;
+            at = self->nodes[at].prev;
+        }
+        return CB_NODE_NONE;
+    }
+
+    uint32_t first_element_child(uint32_t node) {
+        uint32_t at = self->first_child(node);
+        while (at != CB_NODE_NONE) {
+            if (self->nodes[at].type == CB_NT_ELEMENT) return at;
+            at = self->nodes[at].next;
+        }
+        return CB_NODE_NONE;
+    }
+
+    uint32_t last_element_child(uint32_t node) {
+        uint32_t at = self->last_child(node);
+        while (at != CB_NODE_NONE) {
+            if (self->nodes[at].type == CB_NT_ELEMENT) return at;
+            at = self->nodes[at].prev;
+        }
+        return CB_NODE_NONE;
+    }
+
+    int is_element(uint32_t node) {
+        const CbNode *n = self->node_const(node);
+        return n && n->type == CB_NT_ELEMENT;
+    }
+
+    const char * tag(uint32_t node) {
+        const CbNode *n = self->node_const(node);
+        if (!n || n->type != CB_NT_ELEMENT) return "";
+        return self->intern.str(n->tag);
+    }
+
+    const char * text(uint32_t node) {
+        const CbNode *n = self->node_const(node);
+        if (!n) return "";
+        if (n->type != CB_NT_TEXT && n->type != CB_NT_COMMENT && n->type != CB_NT_CDATA &&
+            n->type != CB_NT_PI) {
+            return "";
+        }
+        return self->intern.str(n->text);
+    }
+
+    const char * attr_name(uint32_t node, uint32_t index) {
+        const CbNode *n = self->node_const(node);
+        if (!n || index >= n->attr_count) return "";
+        if ((size_t)n->attr_offset + index >= self->attr_count) return "";
+        return self->intern.str(self->attrs[n->attr_offset + index].name);
+    }
+
+    const char * attr_value_at(uint32_t node, uint32_t index) {
+        const CbNode *n = self->node_const(node);
+        if (!n || index >= n->attr_count) return "";
+        if ((size_t)n->attr_offset + index >= self->attr_count) return "";
+        return self->intern.str(self->attrs[n->attr_offset + index].value);
+    }
+
+    const char * attr(uint32_t node, const char *name) {
+        const CbNode *n = self->node_const(node);
+        int idx;
+        if (!n || !name) return "";
+        idx = self->attr_index(n, name);
+        if (idx < 0) return "";
+        return self->intern.str(self->attrs[n->attr_offset + (uint32_t)idx].value);
+    }
+
+    int has_attr(uint32_t node, const char *name) {
+        const CbNode *n = self->node_const(node);
+        if (!n || !name) return 0;
+        return self->attr_index(n, name) >= 0;
+    }
+
+    int set_attr(uint32_t node, const char *name, const char *value) {
+        CbNode *n;
+        int idx;
+        uint32_t name_id;
+        uint32_t value_id;
+        if (!self || node == CB_NODE_NONE || node >= self->node_count || !name) return -1;
+        n = &self->nodes[node];
+        if (n->type != CB_NT_ELEMENT) return -1;
+        value_id = self->intern.get(value ? value : "");
+        idx = self->attr_index(n, name);
+        if (idx >= 0) {
+            self->attrs[n->attr_offset + (uint32_t)idx].value = value_id;
+            return 0;
+        }
+        name_id = self->intern.get_lower(name, strlen(name));
+        if (self->grow_attrs(self->attr_count + 1) != 0) return -1;
+        {
+            uint32_t pos = n->attr_offset + n->attr_count;
+            uint32_t i;
+            if (pos > self->attr_count) pos = self->attr_count;
+            if (pos < self->attr_count) {
+                memmove(&self->attrs[pos + 1], &self->attrs[pos],
+                        (size_t)(self->attr_count - pos) * sizeof(CbAttr));
+            }
+            for (i = 1; i < self->node_count; i++) {
+                if (i == node) continue;
+                if (self->nodes[i].attr_count > 0 && self->nodes[i].attr_offset >= pos) {
+                    self->nodes[i].attr_offset++;
+                } else if (self->nodes[i].attr_count == 0 && self->nodes[i].attr_offset > pos) {
+                    self->nodes[i].attr_offset++;
+                }
+            }
+            memset(&self->attrs[pos], 0, sizeof(CbAttr));
+            self->attrs[pos].name = name_id;
+            self->attrs[pos].value = value_id;
+            self->attrs[pos].ns = CB_INTERN_NONE;
+            self->attr_count++;
+            if (n->attr_count == 0) n->attr_offset = pos;
+            n->attr_count++;
+        }
+        return 0;
+    }
+
+    int remove_attr(uint32_t node, const char *name) {
+        CbNode *n;
+        int idx;
+        uint32_t pos;
+        uint32_t i;
+        if (!self || node == CB_NODE_NONE || node >= self->node_count || !name) return -1;
+        n = &self->nodes[node];
+        idx = self->attr_index(n, name);
+        if (idx < 0) return -1;
+        pos = n->attr_offset + (uint32_t)idx;
+        if (pos + 1 < self->attr_count) {
+            memmove(&self->attrs[pos], &self->attrs[pos + 1],
+                    (size_t)(self->attr_count - pos - 1) * sizeof(CbAttr));
+        }
+        self->attr_count--;
+        for (i = 1; i < self->node_count; i++) {
+            if (i == node) continue;
+            if (self->nodes[i].attr_count > 0 && self->nodes[i].attr_offset > pos) {
+                self->nodes[i].attr_offset--;
+            }
+        }
+        if (n->attr_count > 0) n->attr_count--;
+        return 0;
+    }
+
+    void text_content(uint32_t node, CbBuf *out) {
+        uint32_t *stack;
+        size_t sp = 0;
+        size_t cap = 64;
+        const CbNode *n;
+        if (!self || !out || node == CB_NODE_NONE || node >= self->node_count) return;
+        stack = (uint32_t *) cplus_register_allocation(malloc(cap * sizeof(uint32_t)), (size_t)(cap * sizeof(uint32_t)), __FILE__, __LINE__);
+        if (!stack) return;
+        stack[sp++] = node;
+        while (sp > 0) {
+            uint32_t id = stack[--sp];
+            n = &self->nodes[id];
+            if (n->type == CB_NT_TEXT || n->type == CB_NT_CDATA) {
+                const char *t = self->intern.str(n->text);
+                out->puts(t);
+                continue;
+            }
+            if (n->type == CB_NT_ELEMENT || n->type == CB_NT_DOCUMENT) {
+                uint32_t child = n->first_child;
+                uint32_t count = 0;
+                uint32_t i;
+                while (child != CB_NODE_NONE) {
+                    count++;
+                    child = self->nodes[child].next;
+                }
+                if (sp + count > cap) {
+                    uint32_t *grown;
+                    size_t ncap = cap;
+                    while (ncap < sp + count) ncap *= 2;
+                    grown = (uint32_t *) cplus_realloc_registered(stack, realloc(stack, ncap * sizeof(uint32_t)), (size_t)(ncap * sizeof(uint32_t)), __FILE__, __LINE__);
+                    if (!grown) break;
+                    stack = grown;
+                    cap = ncap;
+                }
+                /* Push children in reverse so the first child pops first. */
+                child = n->last_child;
+                for (i = 0; i < count; i++) {
+                    stack[sp++] = child;
+                    child = self->nodes[child].prev;
+                }
+            }
+        }
+        cplus_free_registered(stack, __FILE__, __LINE__);
+    }
+
+    uint32_t find_first_tag(uint32_t root, const char *tag) {
+        uint32_t *stack;
+        size_t sp = 0;
+        size_t cap = 64;
+        uint32_t found = CB_NODE_NONE;
+        if (!self || !tag || root == CB_NODE_NONE || root >= self->node_count) return CB_NODE_NONE;
+        stack = (uint32_t *) cplus_register_allocation(malloc(cap * sizeof(uint32_t)), (size_t)(cap * sizeof(uint32_t)), __FILE__, __LINE__);
+        if (!stack) return CB_NODE_NONE;
+        stack[sp++] = root;
+        while (sp > 0) {
+            uint32_t id = stack[--sp];
+            const CbNode *n = &self->nodes[id];
+            if (n->type == CB_NT_ELEMENT && cb_ieq(self->intern.str(n->tag), tag)) {
+                found = id;
+                break;
+            }
+            {
+                uint32_t child = n->last_child;
+                uint32_t count = n->child_count;
+                if (sp + count > cap) {
+                    uint32_t *grown;
+                    size_t ncap = cap;
+                    while (ncap < sp + count) ncap *= 2;
+                    grown = (uint32_t *) cplus_realloc_registered(stack, realloc(stack, ncap * sizeof(uint32_t)), (size_t)(ncap * sizeof(uint32_t)), __FILE__, __LINE__);
+                    if (!grown) break;
+                    stack = grown;
+                    cap = ncap;
+                }
+                while (child != CB_NODE_NONE) {
+                    stack[sp++] = child;
+                    child = self->nodes[child].prev;
+                }
+            }
+        }
+        cplus_free_registered(stack, __FILE__, __LINE__);
+        return found;
+    }
+
+    uint32_t find_first_id(uint32_t root, const char *id) {
+        uint32_t *stack;
+        size_t sp = 0;
+        size_t cap = 64;
+        uint32_t found = CB_NODE_NONE;
+        if (!self || !id || root == CB_NODE_NONE || root >= self->node_count) return CB_NODE_NONE;
+        stack = (uint32_t *) cplus_register_allocation(malloc(cap * sizeof(uint32_t)), (size_t)(cap * sizeof(uint32_t)), __FILE__, __LINE__);
+        if (!stack) return CB_NODE_NONE;
+        stack[sp++] = root;
+        while (sp > 0) {
+            uint32_t cur = stack[--sp];
+            const CbNode *n = &self->nodes[cur];
+            if (n->type == CB_NT_ELEMENT) {
+                int idx = self->attr_index(n, "id");
+                if (idx >= 0) {
+                    const char *v = self->intern.str(self->attrs[n->attr_offset + (uint32_t)idx].value);
+                    if (strcmp(v, id) == 0) {
+                        found = cur;
+                        break;
+                    }
+                }
+            }
+            {
+                uint32_t child = n->last_child;
+                uint32_t count = n->child_count;
+                if (sp + count > cap) {
+                    uint32_t *grown;
+                    size_t ncap = cap;
+                    while (ncap < sp + count) ncap *= 2;
+                    grown = (uint32_t *) cplus_realloc_registered(stack, realloc(stack, ncap * sizeof(uint32_t)), (size_t)(ncap * sizeof(uint32_t)), __FILE__, __LINE__);
+                    if (!grown) break;
+                    stack = grown;
+                    cap = ncap;
+                }
+                while (child != CB_NODE_NONE) {
+                    stack[sp++] = child;
+                    child = self->nodes[child].prev;
+                }
+            }
+        }
+        cplus_free_registered(stack, __FILE__, __LINE__);
+        return found;
+    }
+
+    int grow_nodes(uint32_t wanted) {
+        uint32_t ncap;
+        CbNode *grown;
+        if (wanted <= self->node_capacity) return 0;
+        ncap = self->node_capacity ? self->node_capacity : 64;
+        while (ncap < wanted) {
+            if (ncap > 0x3fffffffu) {
+                ncap = wanted;
+                break;
+            }
+            ncap *= 2;
+        }
+        grown = (CbNode *) cplus_realloc_registered(self->nodes, realloc(self->nodes, (size_t)ncap * sizeof(CbNode)), (size_t)((size_t)ncap * sizeof(CbNode)), __FILE__, __LINE__);
+        if (!grown) return -1;
+        memset(grown + self->node_capacity, 0,
+               (size_t)(ncap - self->node_capacity) * sizeof(CbNode));
+        self->nodes = grown;
+        self->node_capacity = ncap;
+        return 0;
+    }
+
+    int contains_ancestor(uint32_t start, uint32_t needle) {
+        uint32_t at = start;
+        uint32_t guard = 0;
+        while (at != CB_NODE_NONE && at < self->node_count && guard <= self->node_count) {
+            if (at == needle) return 1;
+            at = self->nodes[at].parent;
+            guard++;
+        }
+        return 0;
+    }
+
+    int attr_index(const CbNode *n, const char *name) {
+        uint32_t i;
+        if (!n || !name) return -1;
+        for (i = 0; i < n->attr_count; i++) {
+            if ((size_t)n->attr_offset + i >= self->attr_count) break;
+            if (cb_ieq(self->intern.str(self->attrs[n->attr_offset + i].name), name)) {
+                return (int)i;
+            }
+        }
+        return -1;
+    }
+
+    int grow_attrs(uint32_t wanted) {
+        uint32_t ncap;
+        CbAttr *grown;
+        if (wanted <= self->attr_capacity) return 0;
+        ncap = self->attr_capacity ? self->attr_capacity : 32;
+        while (ncap < wanted) {
+            if (ncap > 0x3fffffffu) {
+                ncap = wanted;
+                break;
+            }
+            ncap *= 2;
+        }
+        grown = (CbAttr *) cplus_realloc_registered(self->attrs, realloc(self->attrs, (size_t)ncap * sizeof(CbAttr)), (size_t)((size_t)ncap * sizeof(CbAttr)), __FILE__, __LINE__);
+        if (!grown) return -1;
+        memset(grown + self->attr_capacity, 0, (size_t)(ncap - self->attr_capacity) * sizeof(CbAttr));
+        self->attrs = grown;
+        self->attr_capacity = ncap;
+        return 0;
+    }
+};
 
 /* Lifecycle.  cb_dom_init returns 0 on success.  cb_dom_drop frees nodes,
  * attributes and the intern table; the struct is then reusable after init. */
-int cb_dom_init(CbDom *dom);
-void cb_dom_clear(CbDom *dom);
-void cb_dom_drop(CbDom *dom);
-CbIntern *cb_dom_intern(CbDom *dom);
 
 /* Node access.  cb_dom_node returns NULL for CB_NODE_NONE/out-of-range. */
-CPLUS_NULLABLE CbNode *cb_dom_node(CbDom *dom, uint32_t id);
-CPLUS_NULLABLE const CbNode *cb_dom_node_const(const CbDom *dom, uint32_t id);
 
 /* Creation.  New nodes are detached; attach them with cb_dom_append_child or
  * cb_dom_insert_before.  cb_dom_new_element interns `tag` (ASCII lowercased).
  * cb_dom_new_text copies `utf8` into the intern table.  All return
  * CB_NODE_NONE when the arena cannot grow. */
-uint32_t cb_dom_new_node(CbDom *dom, CbNodeType type);
-uint32_t cb_dom_new_element(CbDom *dom, const char *tag);
-uint32_t cb_dom_new_text(CbDom *dom, const char *utf8, size_t len);
-uint32_t cb_dom_new_comment(CbDom *dom, const char *utf8, size_t len);
-uint32_t cb_dom_new_doctype(CbDom *dom, const char *name);
 
 /* Tree surgery.  All of these detach `child` from its current parent first
  * and return 0 on success, -1 when an id is invalid or a cycle would form. */
-int cb_dom_append_child(CbDom *dom, uint32_t parent, uint32_t child);
-int cb_dom_insert_before(CbDom *dom, uint32_t parent, uint32_t child, uint32_t ref);
-int cb_dom_remove_child(CbDom *dom, uint32_t parent, uint32_t child);
-int cb_dom_detach(CbDom *dom, uint32_t node);
 
 /* Navigation helpers (all tolerate CB_NODE_NONE and return CB_NODE_NONE). */
-uint32_t cb_dom_parent(const CbDom *dom, uint32_t node);
-uint32_t cb_dom_first_child(const CbDom *dom, uint32_t node);
-uint32_t cb_dom_last_child(const CbDom *dom, uint32_t node);
-uint32_t cb_dom_next_sibling(const CbDom *dom, uint32_t node);
-uint32_t cb_dom_prev_sibling(const CbDom *dom, uint32_t node);
-uint32_t cb_dom_next_element(const CbDom *dom, uint32_t node);
-uint32_t cb_dom_prev_element(const CbDom *dom, uint32_t node);
-uint32_t cb_dom_first_element_child(const CbDom *dom, uint32_t node);
-uint32_t cb_dom_last_element_child(const CbDom *dom, uint32_t node);
-int cb_dom_is_element(const CbDom *dom, uint32_t node);
-const char *cb_dom_tag(const CbDom *dom, uint32_t node); /* "" when not element */
-const char *cb_dom_text(const CbDom *dom, uint32_t node); /* "" when absent */
-const char *cb_dom_attr_name(const CbDom *dom, uint32_t node, uint32_t index);
-const char *cb_dom_attr_value_at(const CbDom *dom, uint32_t node, uint32_t index);
 
 /* Attributes.  Names are matched ASCII case-insensitively for HTML. */
-const char *cb_dom_attr(const CbDom *dom, uint32_t node, const char *name);
-int cb_dom_has_attr(const CbDom *dom, uint32_t node, const char *name);
-int cb_dom_set_attr(CbDom *dom, uint32_t node, const char *name, const char *value);
-int cb_dom_remove_attr(CbDom *dom, uint32_t node, const char *name);
 
 /* Serialization helpers (HTML serializer lives in html; text_content here). */
-void cb_dom_text_content(const CbDom *dom, uint32_t node, CbBuf *out);
-uint32_t cb_dom_find_first_tag(const CbDom *dom, uint32_t root, const char *tag);
-uint32_t cb_dom_find_first_id(const CbDom *dom, uint32_t root, const char *id);
 
 /* Growable list of node ids (query results, document order). */
-typedef struct CbNodeList {
+class CbNodeList {
     uint32_t *items;
     uint32_t count;
     uint32_t capacity;
-} CbNodeList;
 
-void cb_node_list_init(CbNodeList *list);
-void cb_node_list_drop(CbNodeList *list);
-int cb_node_list_push(CbNodeList *list, uint32_t node);
+    void init() {
+        if (!self) return;
+        self->items = NULL;
+        self->count = 0;
+        self->capacity = 0;
+    }
+
+    void drop() {
+        if (!self) return;
+        if (self->items) cplus_free_registered(self->items, __FILE__, __LINE__);
+        self->items = NULL;
+        self->count = 0;
+        self->capacity = 0;
+    }
+
+    int push(uint32_t node) {
+        if (!self) return -1;
+        if (self->count >= self->capacity) {
+            uint32_t ncap = self->capacity ? self->capacity * 2 : 16;
+            uint32_t *grown = (uint32_t *) cplus_realloc_registered(self->items, realloc(self->items, (size_t)ncap * sizeof(uint32_t)), (size_t)((size_t)ncap * sizeof(uint32_t)), __FILE__, __LINE__);
+            if (!grown) return -1;
+            self->items = grown;
+            self->capacity = ncap;
+        }
+        self->items[self->count++] = node;
+        return 0;
+    }
+};
+
 
 #endif /* CB_DOM_HP */

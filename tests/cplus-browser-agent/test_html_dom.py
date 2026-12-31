@@ -90,8 +90,8 @@ static CPLUS_NULLABLE char *w12_read_file(const char *path, size_t *out_len) {
 }
 
 static void w12_write_buf(CbBuf *b) {
-    size_t n = cb_buf_len(b);
-    if (fwrite(cb_buf_data(b), 1, n, stdout) != n) {
+    size_t n = b->length();
+    if (fwrite(b->data_ptr(), 1, n, stdout) != n) {
         fprintf(stderr, "short write\n");
     }
 }
@@ -105,17 +105,15 @@ static int w12_emit_html(const char *path, CPLUS_NULLABLE const char *enc) {
     int rc;
     bytes = w12_read_file(path, &len);
     if (!bytes) return 4;
-    if (cb_dom_init(&dom) != 0) { free(bytes); return 3; }
+    if (dom.init() != 0) { free(bytes); return 3; }
     cb_html_opts_init(&opts);
     if (enc) opts.encoding = enc;
     rc = cb_html_parse(&dom, bytes, len, &opts);
     if (rc == 0) {
-        cb_buf_init(&out);
+        out.init();
         cb_html_serialize(&dom, dom.root, &out);
         w12_write_buf(&out);
-        cb_buf_drop(&out);
     }
-    cb_dom_drop(&dom);
     free(bytes);
     return rc == 0 ? 0 : 5;
 }
@@ -128,14 +126,12 @@ static int w12_emit_xml(const char *path) {
     CbBuf out;
     bytes = w12_read_file(path, &len);
     if (!bytes) return 4;
-    if (cb_dom_init(&dom) != 0) { free(bytes); return 3; }
+    if (dom.init() != 0) { free(bytes); return 3; }
     cb_html_opts_init(&opts);
-    if (cb_html_parse(&dom, bytes, len, &opts) != 0) { cb_dom_drop(&dom); free(bytes); return 5; }
-    cb_buf_init(&out);
+    if (cb_html_parse(&dom, bytes, len, &opts) != 0) { dom.drop(); free(bytes); return 5; }
+    out.init();
     cb_html_serialize_xml(&dom, dom.root, &out);
     w12_write_buf(&out);
-    cb_buf_drop(&out);
-    cb_dom_drop(&dom);
     free(bytes);
     return 0;
 }
@@ -149,19 +145,17 @@ static int w12_emit_text(const char *path, int inner) {
     uint32_t body;
     bytes = w12_read_file(path, &len);
     if (!bytes) return 4;
-    if (cb_dom_init(&dom) != 0) { free(bytes); return 3; }
+    if (dom.init() != 0) { free(bytes); return 3; }
     cb_html_opts_init(&opts);
-    if (cb_html_parse(&dom, bytes, len, &opts) != 0) { cb_dom_drop(&dom); free(bytes); return 5; }
-    body = cb_dom_find_first_tag(&dom, dom.root, "body");
-    cb_buf_init(&out);
+    if (cb_html_parse(&dom, bytes, len, &opts) != 0) { dom.drop(); free(bytes); return 5; }
+    body = dom.find_first_tag(dom.root, "body");
+    out.init();
     if (inner) {
         cb_dom_inner_text(&dom, body != CB_NODE_NONE ? body : dom.root, &out);
     } else {
-        cb_dom_text_content(&dom, body != CB_NODE_NONE ? body : dom.root, &out);
+        dom.text_content(body != CB_NODE_NONE ? body : dom.root, &out);
     }
     w12_write_buf(&out);
-    cb_buf_drop(&out);
-    cb_dom_drop(&dom);
     free(bytes);
     return 0;
 }
@@ -175,22 +169,20 @@ static int w12_query(const char *path, const char *selector) {
     uint32_t i;
     bytes = w12_read_file(path, &len);
     if (!bytes) return 4;
-    if (cb_dom_init(&dom) != 0) { free(bytes); return 3; }
+    if (dom.init() != 0) { free(bytes); return 3; }
     cb_html_opts_init(&opts);
-    if (cb_html_parse(&dom, bytes, len, &opts) != 0) { cb_dom_drop(&dom); free(bytes); return 5; }
-    cb_node_list_init(&list);
+    if (cb_html_parse(&dom, bytes, len, &opts) != 0) { dom.drop(); free(bytes); return 5; }
+    list.init();
     cb_dom_query_selector(&dom, dom.root, selector, &list);
     for (i = 0; i < list.count; i++) {
         uint32_t n = list.items[i];
-        const char *id = cb_dom_attr(&dom, n, "id");
-        const char *cls = cb_dom_attr(&dom, n, "class");
-        printf("%s", cb_dom_tag(&dom, n));
+        const char *id = dom.attr(n, "id");
+        const char *cls = dom.attr(n, "class");
+        printf("%s", dom.tag(n));
         if (id[0]) printf("#%s", id);
         if (cls[0]) printf(".%s", cls);
         printf("\n");
     }
-    cb_node_list_drop(&list);
-    cb_dom_drop(&dom);
     free(bytes);
     return 0;
 }
@@ -205,24 +197,23 @@ static int w12_attrs(const char *path) {
     uint32_t i;
     bytes = w12_read_file(path, &len);
     if (!bytes) return 4;
-    if (cb_dom_init(&dom) != 0) { free(bytes); return 3; }
+    if (dom.init() != 0) { free(bytes); return 3; }
     cb_html_opts_init(&opts);
-    if (cb_html_parse(&dom, bytes, len, &opts) != 0) { cb_dom_drop(&dom); free(bytes); return 5; }
-    n = cb_dom_find_first_id(&dom, dom.root, "target");
-    node = cb_dom_node(&dom, n);
-    if (!node) { cb_dom_drop(&dom); free(bytes); return 7; }
+    if (cb_html_parse(&dom, bytes, len, &opts) != 0) { dom.drop(); free(bytes); return 5; }
+    n = dom.find_first_id(dom.root, "target");
+    node = dom.node(n);
+    if (!node) { dom.drop(); free(bytes); return 7; }
     for (i = 0; i < node->attr_count; i++) {
-        printf("%s=%s\n", cb_dom_attr_name(&dom, n, i), cb_dom_attr_value_at(&dom, n, i));
+        printf("%s=%s\n", dom.attr_name(n, i), dom.attr_value_at(n, i));
     }
-    printf("get-class=%s\n", cb_dom_attr(&dom, n, "CLASS"));
-    printf("has-data-x=%d\n", cb_dom_has_attr(&dom, n, "DATA-X"));
-    printf("set=%d\n", cb_dom_set_attr(&dom, n, "Title", "new title"));
-    printf("get-title=%s\n", cb_dom_attr(&dom, n, "title"));
-    printf("rm=%d\n", cb_dom_remove_attr(&dom, n, "class"));
-    printf("has-class=%d\n", cb_dom_has_attr(&dom, n, "class"));
+    printf("get-class=%s\n", dom.attr(n, "CLASS"));
+    printf("has-data-x=%d\n", dom.has_attr(n, "DATA-X"));
+    printf("set=%d\n", dom.set_attr(n, "Title", "new title"));
+    printf("get-title=%s\n", dom.attr(n, "title"));
+    printf("rm=%d\n", dom.remove_attr(n, "class"));
+    printf("has-class=%d\n", dom.has_attr(n, "class"));
     printf("count=%u\n", node->attr_count);
-    printf("tag=%s\n", cb_dom_tag(&dom, n));
-    cb_dom_drop(&dom);
+    printf("tag=%s\n", dom.tag(n));
     free(bytes);
     return 0;
 }
@@ -239,68 +230,65 @@ static int w12_domapi(void) {
     CbBuf out;
     CbNodeList list;
     int fails = 0;
-    if (cb_dom_init(&dom) != 0) return 3;
-    html = cb_dom_new_element(&dom, "HTML");
-    div = cb_dom_new_element(&dom, "div");
-    span1 = cb_dom_new_element(&dom, "span");
-    span2 = cb_dom_new_element(&dom, "span");
-    text = cb_dom_new_text(&dom, "hello", 5);
-    comment = cb_dom_new_comment(&dom, "note", 4);
-    if (cb_dom_append_child(&dom, dom.root, html) != 0) fails++;
-    if (cb_dom_append_child(&dom, html, div) != 0) fails++;
-    if (cb_dom_append_child(&dom, div, span1) != 0) fails++;
-    if (cb_dom_append_child(&dom, div, span2) != 0) fails++;
-    if (cb_dom_append_child(&dom, span1, text) != 0) fails++;
-    if (cb_dom_append_child(&dom, dom.root, comment) != 0) fails++;
-    printf("tag-lower=%d\n", strcmp(cb_dom_tag(&dom, html), "html") == 0 ? 1 : 0);
-    printf("parent=%d\n", cb_dom_parent(&dom, span1) == div ? 1 : 0);
-    printf("first-child=%d\n", cb_dom_first_child(&dom, div) == span1 ? 1 : 0);
-    printf("last-child=%d\n", cb_dom_last_child(&dom, div) == span2 ? 1 : 0);
-    printf("next-sibling=%d\n", cb_dom_next_sibling(&dom, span1) == span2 ? 1 : 0);
-    printf("prev-sibling=%d\n", cb_dom_prev_sibling(&dom, span2) == span1 ? 1 : 0);
-    printf("next-element-skip-text=%d\n", cb_dom_next_element(&dom, html) == comment ? 0 : 1);
-    printf("count=%u\n", cb_dom_node(&dom, div)->child_count);
-    if (cb_dom_insert_before(&dom, div, comment, span2) != 0) fails++;
-    printf("insert-before=%d\n", cb_dom_next_sibling(&dom, span1) == comment ? 1 : 0);
-    if (cb_dom_remove_child(&dom, div, comment) != 0) fails++;
-    printf("removed=%d\n", cb_dom_parent(&dom, comment) == CB_NODE_NONE ? 1 : 0);
-    if (cb_dom_append_child(&dom, div, comment) != 0) fails++;
-    if (cb_dom_detach(&dom, comment) != 0) fails++;
-    printf("detached=%d\n", cb_dom_parent(&dom, comment) == CB_NODE_NONE ? 1 : 0);
-    if (cb_dom_set_attr(&dom, div, "ID", "box") != 0) fails++;
-    if (cb_dom_set_attr(&dom, div, "Data-K", "v") != 0) fails++;
-    printf("attr-get=%d\n", strcmp(cb_dom_attr(&dom, div, "id"), "box") == 0 ? 1 : 0);
-    printf("attr-name-lower=%d\n", strcmp(cb_dom_attr_name(&dom, div, 1), "data-k") == 0 ? 1 : 0);
-    printf("attr-remove=%d\n", cb_dom_remove_attr(&dom, div, "data-k") == 0 ? 1 : 0);
-    printf("attr-count=%u\n", cb_dom_node(&dom, div)->attr_count);
-    found = cb_dom_find_first_tag(&dom, dom.root, "SPAN");
+    if (dom.init() != 0) return 3;
+    html = dom.new_element("HTML");
+    div = dom.new_element("div");
+    span1 = dom.new_element("span");
+    span2 = dom.new_element("span");
+    text = dom.new_text("hello", 5);
+    comment = dom.new_comment("note", 4);
+    if (dom.append_child(dom.root, html) != 0) fails++;
+    if (dom.append_child(html, div) != 0) fails++;
+    if (dom.append_child(div, span1) != 0) fails++;
+    if (dom.append_child(div, span2) != 0) fails++;
+    if (dom.append_child(span1, text) != 0) fails++;
+    if (dom.append_child(dom.root, comment) != 0) fails++;
+    printf("tag-lower=%d\n", strcmp(dom.tag(html), "html") == 0 ? 1 : 0);
+    printf("parent=%d\n", dom.parent(span1) == div ? 1 : 0);
+    printf("first-child=%d\n", dom.first_child(div) == span1 ? 1 : 0);
+    printf("last-child=%d\n", dom.last_child(div) == span2 ? 1 : 0);
+    printf("next-sibling=%d\n", dom.next_sibling(span1) == span2 ? 1 : 0);
+    printf("prev-sibling=%d\n", dom.prev_sibling(span2) == span1 ? 1 : 0);
+    printf("next-element-skip-text=%d\n", dom.next_element(html) == comment ? 0 : 1);
+    printf("count=%u\n", dom.node(div)->child_count);
+    if (dom.insert_before(div, comment, span2) != 0) fails++;
+    printf("insert-before=%d\n", dom.next_sibling(span1) == comment ? 1 : 0);
+    if (dom.remove_child(div, comment) != 0) fails++;
+    printf("removed=%d\n", dom.parent(comment) == CB_NODE_NONE ? 1 : 0);
+    if (dom.append_child(div, comment) != 0) fails++;
+    if (dom.detach(comment) != 0) fails++;
+    printf("detached=%d\n", dom.parent(comment) == CB_NODE_NONE ? 1 : 0);
+    if (dom.set_attr(div, "ID", "box") != 0) fails++;
+    if (dom.set_attr(div, "Data-K", "v") != 0) fails++;
+    printf("attr-get=%d\n", strcmp(dom.attr(div, "id"), "box") == 0 ? 1 : 0);
+    printf("attr-name-lower=%d\n", strcmp(dom.attr_name(div, 1), "data-k") == 0 ? 1 : 0);
+    printf("attr-remove=%d\n", dom.remove_attr(div, "data-k") == 0 ? 1 : 0);
+    printf("attr-count=%u\n", dom.node(div)->attr_count);
+    found = dom.find_first_tag(dom.root, "SPAN");
     printf("find-tag=%d\n", found == span1 ? 1 : 0);
-    found = cb_dom_find_first_id(&dom, dom.root, "box");
+    found = dom.find_first_id(dom.root, "box");
     printf("find-id=%d\n", found == div ? 1 : 0);
-    cb_buf_init(&out);
-    cb_dom_text_content(&dom, span1, &out);
-    printf("text-content=%s\n", cb_buf_data(&out));
-    cb_buf_clear(&out);
+    out.init();
+    dom.text_content(span1, &out);
+    printf("text-content=%s\n", out.data_ptr());
+    out.clear();
     cb_dom_inner_text(&dom, span1, &out);
-    printf("inner-text=%s\n", cb_buf_data(&out));
-    cb_buf_drop(&out);
-    cb_node_list_init(&list);
-    if (cb_node_list_push(&list, span1) != 0) fails++;
-    if (cb_node_list_push(&list, span2) != 0) fails++;
+    printf("inner-text=%s\n", out.data_ptr());
+    list.init();
+    if (list.push(span1) != 0) fails++;
+    if (list.push(span2) != 0) fails++;
     printf("list-count=%u\n", list.count);
-    cb_node_list_drop(&list);
     /* cycle rejection: div is an ancestor of span1 */
-    printf("cycle-append=%d\n", cb_dom_append_child(&dom, span1, div));
-    printf("cycle-insert=%d\n", cb_dom_insert_before(&dom, span1, div, span1));
-    printf("remove-wrong-parent=%d\n", cb_dom_remove_child(&dom, span1, span2));
-    printf("bad-id-parent=%u\n", cb_dom_parent(&dom, 9999));
-    printf("bad-id-attr=%s\n", cb_dom_attr(&dom, 0, "id"));
-    printf("bad-id-set=%d\n", cb_dom_set_attr(&dom, 0, "id", "x"));
-    printf("bad-id-remove=%d\n", cb_dom_remove_attr(&dom, 9999, "id"));
-    printf("bad-ids-append=%d\n", cb_dom_append_child(&dom, 0, span1));
-    printf("is-element=%d\n", cb_dom_is_element(&dom, text) == 0 && cb_dom_is_element(&dom, div) == 1);
+    printf("cycle-append=%d\n", dom.append_child(span1, div));
+    printf("cycle-insert=%d\n", dom.insert_before(span1, div, span1));
+    printf("remove-wrong-parent=%d\n", dom.remove_child(span1, span2));
+    printf("bad-id-parent=%u\n", dom.parent(9999));
+    printf("bad-id-attr=%s\n", dom.attr(0, "id"));
+    printf("bad-id-set=%d\n", dom.set_attr(0, "id", "x"));
+    printf("bad-id-remove=%d\n", dom.remove_attr(9999, "id"));
+    printf("bad-ids-append=%d\n", dom.append_child(0, span1));
+    printf("is-element=%d\n", dom.is_element(text) == 0 && dom.is_element(div) == 1);
     printf("fails=%d\n", fails);
-    cb_dom_drop(&dom);
     return 0;
 }
 
@@ -309,14 +297,12 @@ static int w12_clear_test(void) {
     CbHtmlOpts opts;
     CbBuf out;
     cb_html_opts_init(&opts);
-    if (cb_dom_init(&dom) != 0) return 3;
+    if (dom.init() != 0) return 3;
     if (cb_html_parse(&dom, "<p>one</p>", 10, &opts) != 0) return 5;
     if (cb_html_parse(&dom, "<span>two</span>", 16, &opts) != 0) return 5;
-    cb_buf_init(&out);
+    out.init();
     cb_html_serialize(&dom, dom.root, &out);
     w12_write_buf(&out);
-    cb_buf_drop(&out);
-    cb_dom_drop(&dom);
     return 0;
 }
 
@@ -332,10 +318,10 @@ static int w12_max_depth(const char *path, int max_depth) {
     int sp = 0;
     bytes = w12_read_file(path, &len);
     if (!bytes) return 4;
-    if (cb_dom_init(&dom) != 0) { free(bytes); return 3; }
+    if (dom.init() != 0) { free(bytes); return 3; }
     cb_html_opts_init(&opts);
     opts.max_depth = max_depth;
-    if (cb_html_parse(&dom, bytes, len, &opts) != 0) { cb_dom_drop(&dom); free(bytes); return 5; }
+    if (cb_html_parse(&dom, bytes, len, &opts) != 0) { dom.drop(); free(bytes); return 5; }
     stack[sp] = dom.root;
     depth[sp] = 0;
     sp++;
@@ -344,22 +330,20 @@ static int w12_max_depth(const char *path, int max_depth) {
         {
             uint32_t n = stack[sp];
             int d = depth[sp];
-            uint32_t c = cb_dom_first_child(&dom, n);
-            if (cb_dom_is_element(&dom, n) && d > deepest) deepest = d;
+            uint32_t c = dom.first_child(n);
+            if (dom.is_element(n) && d > deepest) deepest = d;
             while (c != CB_NODE_NONE && sp < 2048) {
                 stack[sp] = c;
-                depth[sp] = cb_dom_is_element(&dom, n) ? d + 1 : d;
+                depth[sp] = dom.is_element(n) ? d + 1 : d;
                 sp++;
-                c = cb_dom_next_sibling(&dom, c);
+                c = dom.next_sibling(c);
             }
         }
     }
     printf("deepest=%d\n", deepest);
-    cb_buf_init(&out);
+    out.init();
     cb_html_serialize(&dom, dom.root, &out);
-    printf("len=%zu\n", cb_buf_len(&out));
-    cb_buf_drop(&out);
-    cb_dom_drop(&dom);
+    printf("len=%zu\n", out.length());
     free(bytes);
     return 0;
 }
@@ -369,36 +353,32 @@ static int w12_fragment(const char *ctx, const char *markup) {
     CbHtmlOpts opts;
     CbBuf out;
     uint32_t context;
-    if (cb_dom_init(&dom) != 0) return 3;
+    if (dom.init() != 0) return 3;
     cb_html_opts_init(&opts);
     context = CB_NODE_NONE;
     if (strcmp(ctx, "-") != 0) {
-        context = cb_dom_new_element(&dom, ctx);
+        context = dom.new_element(ctx);
     }
     if (cb_html_parse_fragment(&dom, context, markup, strlen(markup), &opts) != 0) {
-        cb_dom_drop(&dom);
         return 5;
     }
-    cb_buf_init(&out);
+    out.init();
     if (context != CB_NODE_NONE) {
         cb_html_serialize_children(&dom, context, &out);
     } else {
         cb_html_serialize_children(&dom, dom.root, &out);
     }
     w12_write_buf(&out);
-    cb_buf_drop(&out);
-    cb_dom_drop(&dom);
     return 0;
 }
 
 static int w12_entity(const char *s) {
     CbBuf out;
     size_t used;
-    cb_buf_init(&out);
+    out.init();
     used = cb_html_decode_entity(s, strlen(s), &out);
     printf("%zu|", used);
     w12_write_buf(&out);
-    cb_buf_drop(&out);
     return 0;
 }
 
@@ -437,32 +417,26 @@ int main(int argc, char **argv) {
         size_t len = 0;
         bytes = w12_read_file(argv[2], &len);
         if (!bytes) return 4;
-        if (cb_dom_init(&dom) != 0) { free(bytes); return 3; }
-        cb_buf_init(&out);
+        if (dom.init() != 0) { free(bytes); return 3; }
+        out.init();
         if (cb_html_decode(bytes, len, argv[3], &out) != 0) {
-            cb_buf_drop(&out);
-            cb_dom_drop(&dom);
             free(bytes);
             return 6;
         }
         w12_write_buf(&out);
-        cb_buf_drop(&out);
-        cb_dom_drop(&dom);
         free(bytes);
         return 0;
     }
     if (strcmp(argv[1], "escape-text") == 0 && argc >= 3) {
-        cb_buf_init(&out);
+        out.init();
         cb_html_escape_text(&out, argv[2], strlen(argv[2]));
         w12_write_buf(&out);
-        cb_buf_drop(&out);
         return 0;
     }
     if (strcmp(argv[1], "escape-attr") == 0 && argc >= 3) {
-        cb_buf_init(&out);
+        out.init();
         cb_html_escape_attr(&out, argv[2], strlen(argv[2]));
         w12_write_buf(&out);
-        cb_buf_drop(&out);
         return 0;
     }
     return 2;

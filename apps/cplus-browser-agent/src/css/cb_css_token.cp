@@ -27,29 +27,14 @@ static int is_ident_char(unsigned char c) {
 
 static int is_digit(unsigned char c) { return c >= '0' && c <= '9'; }
 
-static int tok_push(CbCssTokVec *v, CbCssToken *t) {
-    if (v->count == v->capacity) {
-        uint32_t cap = v->capacity ? v->capacity * 2 : 64;
-        CbCssToken *grown = (CbCssToken *)realloc(v->items, (size_t)cap * sizeof(CbCssToken));
-        if (!grown) return -1;
-        v->items = grown;
-        v->capacity = cap;
-    }
-    v->items[v->count++] = *t;
-    return 0;
-}
-
 void cb_css__tokvec_drop(CbCssTokVec *v) {
     if (!v) return;
-    free(v->items);
-    v->items = NULL;
-    v->count = 0;
-    v->capacity = 0;
+    v->drop();
 }
 
-/* Scans a number at s[0..len). Returns bytes consumed (0 when no number). */
-static size_t scan_number_raw(const char *s, size_t len, float *out, int *is_integer) {
-    size_t i = 0;
+/* Scans a number at s[off..len). Returns bytes consumed (0 when no number). */
+static size_t scan_number_at(const char *s, size_t off, size_t len, float *out, int *is_integer) {
+    size_t i = off;
     size_t start;
     int digits = 0;
     int integer = 1;
@@ -101,18 +86,25 @@ static size_t scan_number_raw(const char *s, size_t len, float *out, int *is_int
     if (negative) value = -value;
     if (out) *out = (float)value;
     if (is_integer) *is_integer = integer;
-    return i;
+    return i - off;
 }
 
-int cb_css__scan_number(const char *s, size_t len, float *out, size_t *used) {
+static int cb_css__scan_number_at(const char *s, size_t off, size_t len, float *out, size_t *used) {
     int integer = 0;
-    size_t n = scan_number_raw(s, len, out, &integer);
+    size_t n = scan_number_at(s, off, len, out, &integer);
     if (used) *used = n;
     return n > 0;
 }
 
-static size_t scan_ident_raw(const char *s, size_t len) {
-    size_t i = 0;
+int cb_css__scan_number(const char *s, size_t len, float *out, size_t *used) {
+    int integer = 0;
+    size_t n = scan_number_at(s, 0, len, out, &integer);
+    if (used) *used = n;
+    return n > 0;
+}
+
+static size_t scan_ident_raw(const char *s, size_t off, size_t len) {
+    size_t i = off;
     if (i < len && s[i] == '-') {
         if (i + 1 < len && (is_ident_start((unsigned char)s[i + 1]) || s[i + 1] == '-' || s[i + 1] == '\\')) {
             i++;
@@ -134,16 +126,14 @@ static size_t scan_ident_raw(const char *s, size_t len) {
         if (!is_ident_char(c)) break;
         i++;
     }
-    return i;
+    return i - off;
 }
 
 int cb_css__tokenize(const char *text, size_t len, CbCssTokVec *out) {
     size_t i = 0;
     CbCssToken t;
     if (!out) return -1;
-    out->items = NULL;
-    out->count = 0;
-    out->capacity = 0;
+    out->reset();
     if (!text) len = 0;
     while (i < len) {
         unsigned char c = (unsigned char)text[i];
@@ -180,7 +170,7 @@ int cb_css__tokenize(const char *text, size_t len, CbCssTokVec *out) {
             i = j;
         } else if (c == '#' && i + 1 < len &&
                    (is_ident_char((unsigned char)text[i + 1]) || text[i + 1] == '\\')) {
-            size_t n = scan_ident_raw(text + i + 1, len - i - 1);
+            size_t n = scan_ident_raw(text, i + 1, len);
             if (n > 0) {
                 t.kind = CB_TOK_HASH;
                 t.start = (uint32_t)(i + 1);
@@ -194,7 +184,7 @@ int cb_css__tokenize(const char *text, size_t len, CbCssTokVec *out) {
                 i++;
             }
         } else if (c == '@' && i + 1 < len) {
-            size_t n = scan_ident_raw(text + i + 1, len - i - 1);
+            size_t n = scan_ident_raw(text, i + 1, len);
             if (n > 0) {
                 t.kind = CB_TOK_AT_KEYWORD;
                 t.start = (uint32_t)(i + 1);
@@ -214,7 +204,7 @@ int cb_css__tokenize(const char *text, size_t len, CbCssTokVec *out) {
                      (text[i + 1] == '.' && i + 2 < len && is_digit((unsigned char)text[i + 2]))))) {
             float num = 0.0f;
             int integer = 0;
-            size_t n = scan_number_raw(text + i, len - i, &num, &integer);
+            size_t n = scan_number_at(text, i, len, &num, &integer);
             t.start = (uint32_t)i;
             t.len = (uint32_t)n;
             t.number = num;
@@ -225,7 +215,7 @@ int cb_css__tokenize(const char *text, size_t len, CbCssTokVec *out) {
                 i++;
                 t.len = (uint32_t)(i - t.start);
             } else if (i < len && (is_ident_start((unsigned char)text[i]) || text[i] == '\\')) {
-                size_t un = scan_ident_raw(text + i, len - i);
+                size_t un = scan_ident_raw(text, i, len);
                 t.kind = CB_TOK_DIMENSION;
                 t.unit_start = (uint32_t)i;
                 t.unit_len = (uint32_t)un;
@@ -237,7 +227,7 @@ int cb_css__tokenize(const char *text, size_t len, CbCssTokVec *out) {
         } else if (is_ident_start(c) || c == '\\' || (c == '-' && i + 1 < len &&
                    (is_ident_start((unsigned char)text[i + 1]) || text[i + 1] == '-' ||
                     text[i + 1] == '\\'))) {
-            size_t n = scan_ident_raw(text + i, len - i);
+            size_t n = scan_ident_raw(text, i, len);
             if (n == 0) {
                 t.kind = CB_TOK_DELIM;
                 t.start = (uint32_t)i;
@@ -306,8 +296,8 @@ int cb_css__tokenize(const char *text, size_t len, CbCssTokVec *out) {
             t.ch = c;
             i++;
         }
-        if (tok_push(out, &t) != 0) {
-            cb_css__tokvec_drop(out);
+        if (out->push(&t) != 0) {
+            out->drop();
             return -1;
         }
     }
@@ -480,6 +470,17 @@ static int unit_to_px(const char *u, size_t ulen, float num, float em, float roo
     return 1;
 }
 
+/* unit_to_px at an offset into s (units are at most 4 bytes). */
+static int unit_to_px_at(const char *s, size_t off, size_t ulen, float num, float em,
+                         float root_em, float vw, float vh, float *out) {
+    char u[16];
+    size_t k;
+    if (ulen >= sizeof(u)) return 0;
+    for (k = 0; k < ulen; k++) u[k] = s[off + k];
+    u[ulen] = 0;
+    return unit_to_px(u, ulen, num, em, root_em, vw, vh, out);
+}
+
 static size_t trim_ws_l(const char *s, size_t len, size_t i) {
     while (i < len && cb_css__is_ws((unsigned char)s[i])) i++;
     return i;
@@ -522,7 +523,7 @@ static int calc_atom(const char *s, size_t len, size_t *pos, float em, float roo
         *pos = i + 1;
         return 1;
     }
-    if (!cb_css__scan_number(s + i, len - i, &num, &used)) return 0;
+    if (!cb_css__scan_number_at(s, i, len, &num, &used)) return 0;
     i += used;
     if (i < len && (is_ident_start((unsigned char)s[i]) || s[i] == '%')) {
         if (s[i] == '%') {
@@ -531,9 +532,9 @@ static int calc_atom(const char *s, size_t len, size_t *pos, float em, float roo
             v.is_pct = 1;
             i++;
         } else {
-            size_t ulen = scan_ident_raw(s + i, len - i);
+            size_t ulen = scan_ident_raw(s, i, len);
             float px = 0.0f;
-            if (ulen == 0 || !unit_to_px(s + i, ulen, num, em, root_em, vw, vh, &px)) return 0;
+            if (ulen == 0 || !unit_to_px_at(s, i, ulen, num, em, root_em, vw, vh, &px)) return 0;
             v.px = px;
             v.has_len = 1;
             i += ulen;
@@ -680,10 +681,10 @@ int cb_css__parse_len(const char *s, size_t len, float em, float root_em, float 
             return 1;
         }
         {
-            size_t ulen = scan_ident_raw(s + i, len - i);
+            size_t ulen = scan_ident_raw(s, i, len);
             float px = 0.0f;
             if (ulen == 0 || i + ulen != len) return 0;
-            if (!unit_to_px(s + i, ulen, num, em, root_em, vw, vh, &px)) return 0;
+            if (!unit_to_px_at(s, i, ulen, num, em, root_em, vw, vh, &px)) return 0;
             if (px_out) *px_out = px;
             if (num_out) *num_out = num;
             return 1;

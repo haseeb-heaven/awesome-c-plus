@@ -1,0 +1,119 @@
+/* cb_net_internal.hp — module-private state for the src/net/ implementation
+ * files: the cookie JSON scanner (CkJson) and the helper prototypes shared
+ * between the net translation units. The public state classes live in
+ * cb_net.hp.
+ */
+#ifndef CB_NET_INTERNAL_HP
+#define CB_NET_INTERNAL_HP
+
+#include <stddef.h>
+#include <stdint.h>
+#include "../include/cb_base.hp"
+#include "../include/cb_net.hp"
+
+int ck_hexval(int c);
+double net_now_ms(void);
+int fd_wait(int fd, int want_write, double deadline);
+int net_is_ip_literal(const char *host);
+
+/* Minimal JSON reader for cookie files. */
+class CkJson {
+    const char *p;
+
+    void ws() {
+        while (*self->p == ' ' || *self->p == '\t' || *self->p == '\r' || *self->p == '\n') self->p++;
+    }
+
+    int string(CbBuf *out) {
+        if (*self->p != '"') return -1;
+        self->p++;
+        out->clear();
+        while (*self->p && *self->p != '"') {
+            unsigned char ch = (unsigned char)*self->p++;
+            if (ch == '\\') {
+                char e = *self->p++;
+                switch (e) {
+                    case '"': out->putc('"'); break;
+                    case '\\': out->putc('\\'); break;
+                    case '/': out->putc('/'); break;
+                    case 'b': out->putc('\b'); break;
+                    case 'f': out->putc('\f'); break;
+                    case 'n': out->putc('\n'); break;
+                    case 'r': out->putc('\r'); break;
+                    case 't': out->putc('\t'); break;
+                    case 'u': {
+                        int h0 = ck_hexval(self->p[0]), h1 = ck_hexval(self->p[1]),
+                            h2 = ck_hexval(self->p[2]), h3 = ck_hexval(self->p[3]);
+                        unsigned cp;
+                        if (h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0) return -1;
+                        cp = (unsigned)((h0 << 12) | (h1 << 8) | (h2 << 4) | h3);
+                        self->p += 4;
+                        if (cp < 0x80) {
+                            out->putc((char)cp);
+                        } else if (cp < 0x800) {
+                            out->putc((char)(0xC0 | (cp >> 6)));
+                            out->putc((char)(0x80 | (cp & 0x3F)));
+                        } else {
+                            out->putc((char)(0xE0 | (cp >> 12)));
+                            out->putc((char)(0x80 | ((cp >> 6) & 0x3F)));
+                            out->putc((char)(0x80 | (cp & 0x3F)));
+                        }
+                        break;
+                    }
+                    default: return -1;
+                }
+            } else {
+                out->putc((char)ch);
+            }
+        }
+        if (*self->p != '"') return -1;
+        self->p++;
+        return 0;
+    }
+
+    void skip_value() {
+        CbBuf tmp;
+        self->ws();
+        if (*self->p == '"') {
+            tmp.init();
+            self->string(&tmp);
+        } else if (*self->p == '{' || *self->p == '[') {
+            char open = *self->p;
+            char close = open == '{' ? '}' : ']';
+            int depth = 0;
+            while (*self->p) {
+                if (*self->p == '"') {
+                    tmp.init();
+                    self->string(&tmp);
+                    continue;
+                }
+                if (*self->p == open) depth++;
+                if (*self->p == close) {
+                    depth--;
+                    self->p++;
+                    if (depth <= 0) break;
+                    continue;
+                }
+                self->p++;
+            }
+        } else {
+            while (*self->p && *self->p != ',' && *self->p != '}' && *self->p != ']' && *self->p != ' ' &&
+                   *self->p != '\n' && *self->p != '\r' && *self->p != '\t')
+                self->p++;
+        }
+    }
+
+    void skip_number_or_bool(double * CPLUS_NULLABLE num_out) {
+        char tmp[64];
+        size_t n = 0;
+        self->ws();
+        while (*self->p && *self->p != ',' && *self->p != '}' && *self->p != ']' && *self->p != ' ' &&
+               *self->p != '\n' && *self->p != '\r' && *self->p != '\t' && n + 1 < sizeof(tmp)) {
+            tmp[n++] = *self->p++;
+        }
+        tmp[n] = '\0';
+        if (num_out) *num_out = strtod(tmp, NULL);
+    }
+};
+
+#endif /* CB_NET_INTERNAL_HP */

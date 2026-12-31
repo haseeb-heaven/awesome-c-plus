@@ -1,0 +1,37 @@
+/* cb_cli_main_internal.hp — module-private selftest counter (CbSelfState)
+ * for the src/cli/ entry point and selftest in cb_cli_main.cp.
+ */
+#ifndef CB_CLI_MAIN_INTERNAL_HP
+#define CB_CLI_MAIN_INTERNAL_HP
+
+#include <stdio.h>
+#include <stdint.h>
+#include "../include/cb_base.hp"
+#include "../include/cb_net.hp"
+
+class CbSelfState {
+    int passed;
+    int failed;
+
+    void check(int cond, const char *name) {
+        if (cond) {
+            self->passed++;
+        } else {
+            self->failed++;
+            fprintf(stderr, "selftest: FAIL %s\n", name);
+        }
+    }
+
+    void check_resolve(const char *base, const char *href, const char *expect, const char *name) {
+        CbUrl b;
+        CbBuf out;
+        CbNetError rc;
+        out.init();
+        rc = cb_url_parse(&b, base);
+        if (rc == CB_NET_OK) rc = cb_url_resolve(&b, href, &out);
+        self->check(rc == CB_NET_OK && strcmp(out.cstr(), expect) == 0, name);
+        if (rc == CB_NET_OK) cb_url_drop(&b);
+    }
+};
+
+#endif /* CB_CLI_MAIN_INTERNAL_HP */

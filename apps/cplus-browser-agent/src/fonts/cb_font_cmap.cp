@@ -7,12 +7,12 @@
 #include <stddef.h>
 #include "cb_font_internal.hp"
 
-static uint32_t cb_cmap_format0(const uint8_t *d, size_t size, size_t at, uint32_t cp) {
+uint32_t cb_cmap_format0(const uint8_t *d, size_t size, size_t at, uint32_t cp) {
     if (cp >= 256) return 0;
     return (uint32_t)cb_font_u8_at(d, size, at + 6 + cp);
 }
 
-static uint32_t cb_cmap_format4(const uint8_t *d, size_t size, size_t at, uint32_t cp) {
+uint32_t cb_cmap_format4(const uint8_t *d, size_t size, size_t at, uint32_t cp) {
     uint32_t seg_x2, seg_count, lo, hi;
     size_t ends, start_codes, deltas, range_offsets;
     size_t sub_len;
@@ -55,7 +55,7 @@ static uint32_t cb_cmap_format4(const uint8_t *d, size_t size, size_t at, uint32
     }
 }
 
-static uint32_t cb_cmap_format6(const uint8_t *d, size_t size, size_t at, uint32_t cp) {
+uint32_t cb_cmap_format6(const uint8_t *d, size_t size, size_t at, uint32_t cp) {
     uint32_t first, count;
     if (at + 10 > size) return 0;
     first = cb_font_u16(d + at + 6);
@@ -64,8 +64,7 @@ static uint32_t cb_cmap_format6(const uint8_t *d, size_t size, size_t at, uint32
     return cb_font_u16_at(d, size, at + 10 + (size_t)(cp - first) * 2);
 }
 
-static uint32_t cb_cmap_format12(const uint8_t *d, size_t size, size_t at, uint32_t cp,
-                                 int constant) {
+uint32_t cb_cmap_format12(const uint8_t *d, size_t size, size_t at, uint32_t cp, int constant) {
     uint32_t groups, lo, hi;
     if (at + 16 > size) return 0;
     groups = cb_font_u32(d + at + 12);
@@ -91,28 +90,6 @@ static uint32_t cb_cmap_format12(const uint8_t *d, size_t size, size_t at, uint3
     return 0;
 }
 
-uint32_t cb_font_cmap_raw(const CbFontFace *face, uint32_t at, uint32_t fmt, uint32_t cp) {
-    const uint8_t *d;
-    size_t size;
-    if (!face || !face->data) return 0;
-    d = face->data;
-    size = face->data_size;
-    if ((size_t)at + 4 > size) return 0;
-    if (fmt == 4) return cb_cmap_format4(d, size, (size_t)at, cp);
-    if (fmt == 12) return cb_cmap_format12(d, size, (size_t)at, cp, 0);
-    if (fmt == 13) return cb_cmap_format12(d, size, (size_t)at, cp, 1);
-    if (fmt == 0) return cb_cmap_format0(d, size, (size_t)at, cp);
-    if (fmt == 6) return cb_cmap_format6(d, size, (size_t)at, cp);
-    return 0;
-}
 
-uint32_t cb_font_face_glyph(const CbFontFace *face, uint32_t cp) {
-    uint32_t g;
-    if (!face || !face->data || face->cmap_at == 0) return 0;
-    g = cb_font_cmap_raw(face, face->cmap_at, face->cmap_fmt, cp);
-    if (g == 0 && face->symbol && cp < 0x100u) {
-        g = cb_font_cmap_raw(face, face->cmap_at, face->cmap_fmt, cp + 0xF000u);
-    }
-    if (face->num_glyphs > 0 && g >= face->num_glyphs) return 0;
-    return g;
-}
+
+
