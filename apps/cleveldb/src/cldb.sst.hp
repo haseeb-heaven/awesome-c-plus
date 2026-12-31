@@ -8,6 +8,9 @@
  *   - a 48-byte footer (magic "CLDBIDX1")
  *
  * Every block carries a CRC32C checksum verified on read.
+ *
+ * BlockBuilder / BlockIter / TableBuilder / SstTable / TableIter are C+
+ * classes; the bloom-filter helpers are small stateless glue over Buf.
  */
 #ifndef CLDB_SST_HP
 #define CLDB_SST_HP
@@ -61,7 +64,7 @@ static int bloom_may_contain(const unsigned char *filter, int filter_len, const 
 }
 
 static int bloom_build(const Buf *keys, int count, int bits_per_key, Buf *out) {
-    buf_clear(out);
+    out->clear();
     if (count <= 0 || bits_per_key <= 0) return 0;
     long long bitsll = (long long)count * (long long)bits_per_key;
     if (bitsll < 64) bitsll = 64;
@@ -75,9 +78,9 @@ static int bloom_build(const Buf *keys, int count, int bits_per_key, Buf *out) {
     if (k > 30) k = 30;
     int bytes = bits / 8;
     unsigned char hdrb = (unsigned char)k;
-    if (buf_append_byte(out, hdrb) != 0) return -1;
+    if (out->append_byte(hdrb) != 0) return -1;
     size_t before = out->len;
-    if (buf_reserve(out, (size_t)bytes) != 0) return -1;
+    if (out->reserve((size_t)bytes) != 0) return -1;
     memset(out->data + before, 0, (size_t)bytes);
     out->len += (size_t)bytes;
     unsigned char *bits_data = out->data + 1;
@@ -97,7 +100,8 @@ static int bloom_build(const Buf *keys, int count, int bits_per_key, Buf *out) {
 /* block builder                                                       */
 /* ------------------------------------------------------------------ */
 
-typedef struct BlockBuilder {
+class BlockBuilder {
+public:
     Buf buf;
     uint32_t *restarts;
     int nrestarts;
@@ -107,98 +111,113 @@ typedef struct BlockBuilder {
     int last_key_len;
     int last_key_cap;
     int entries;
-} BlockBuilder;
 
-static void bb_init(BlockBuilder *b) {
-    buf_init(&b->buf);
-    b->restarts = (uint32_t *)0;
-    b->nrestarts = 0;
-    b->cap_restarts = 0;
-    b->counter = 0;
-    b->last_key = (char *)0;
-    b->last_key_len = 0;
-    b->last_key_cap = 0;
-    b->entries = 0;
-}
-
-static void bb_free(BlockBuilder *b) {
-    buf_free(&b->buf);
-    free(b->restarts);
-    free(b->last_key);
-    b->restarts = (uint32_t *)0;
-    b->last_key = (char *)0;
-    b->nrestarts = 0;
-    b->cap_restarts = 0;
-    b->last_key_len = 0;
-    b->last_key_cap = 0;
-    b->entries = 0;
-}
-
-static void bb_reset(BlockBuilder *b) {
-    buf_clear(&b->buf);
-    b->nrestarts = 0;
-    b->counter = 0;
-    b->last_key_len = 0;
-    b->entries = 0;
-}
-
-static int bb_push_restart(BlockBuilder *b, uint32_t off) {
-    if (b->nrestarts == b->cap_restarts) {
-        int ncap = b->cap_restarts > 0 ? b->cap_restarts * 2 : 32;
-        uint32_t *grown = (uint32_t *)realloc(b->restarts, sizeof(uint32_t) * (size_t)ncap);
-        if (!grown) return -1;
-        b->restarts = grown;
-        b->cap_restarts = ncap;
+    BlockBuilder() {
+        this->buf.init();
+        this->restarts = (uint32_t *)0;
+        this->nrestarts = 0;
+        this->cap_restarts = 0;
+        this->counter = 0;
+        this->last_key = (char *)0;
+        this->last_key_len = 0;
+        this->last_key_cap = 0;
+        this->entries = 0;
     }
-    b->restarts[b->nrestarts++] = off;
-    return 0;
-}
 
-static int bb_add(BlockBuilder *b, const char *key, int klen, const char *val, int vlen) {
-    if (klen < 0 || vlen < 0) return -1;
-    int shared = 0;
-    if (b->counter > 0) {
-        int m = klen < b->last_key_len ? klen : b->last_key_len;
-        while (shared < m &&
-               (char)cldb_byte_at(b->last_key, (size_t)shared) == (char)cldb_byte_at(key, (size_t)shared))
-            shared++;
+    int init(void) {
+        this->buf.init();
+        this->restarts = (uint32_t *)0;
+        this->nrestarts = 0;
+        this->cap_restarts = 0;
+        this->counter = 0;
+        this->last_key = (char *)0;
+        this->last_key_len = 0;
+        this->last_key_cap = 0;
+        this->entries = 0;
+        return 0;
     }
-    int non_shared = klen - shared;
-    if (b->counter == 0) {
-        if (bb_push_restart(b, (uint32_t)b->buf.len) != 0) return -1;
-    }
-    if (buf_append_varint32(&b->buf, (uint32_t)shared) != 0) return -1;
-    if (buf_append_varint32(&b->buf, (uint32_t)non_shared) != 0) return -1;
-    if (buf_append_varint32(&b->buf, (uint32_t)vlen) != 0) return -1;
-    if (non_shared > 0 && buf_append(&b->buf, key + shared, (size_t)non_shared) != 0) return -1;
-    if (vlen > 0 && buf_append(&b->buf, val, (size_t)vlen) != 0) return -1;
-    if (klen > b->last_key_cap) {
-        int ncap = klen + 32;
-        char *grown = (char *)realloc(b->last_key, (size_t)ncap);
-        if (!grown) return -1;
-        b->last_key = grown;
-        b->last_key_cap = ncap;
-    }
-    if (klen > 0) memcpy(b->last_key, key, (size_t)klen);
-    b->last_key_len = klen;
-    b->counter = (b->counter + 1) % CLDB_BLOCK_RESTART_INTERVAL;
-    b->entries++;
-    return 0;
-}
 
-static int bb_finish(BlockBuilder *b) {
-    for (int i = 0; i < b->nrestarts; i++) {
-        if (buf_append_u32(&b->buf, b->restarts[i]) != 0) return -1;
+    void drop(void) {
+        this->buf.drop();
+        free(this->restarts);
+        free(this->last_key);
+        this->restarts = (uint32_t *)0;
+        this->last_key = (char *)0;
+        this->nrestarts = 0;
+        this->cap_restarts = 0;
+        this->last_key_len = 0;
+        this->last_key_cap = 0;
+        this->entries = 0;
     }
-    if (buf_append_u32(&b->buf, (uint32_t)b->nrestarts) != 0) return -1;
-    return 0;
-}
+
+    void reset(void) {
+        this->buf.clear();
+        this->nrestarts = 0;
+        this->counter = 0;
+        this->last_key_len = 0;
+        this->entries = 0;
+    }
+
+    int push_restart(uint32_t off) {
+        if (this->nrestarts == this->cap_restarts) {
+            int ncap = this->cap_restarts > 0 ? this->cap_restarts * 2 : 32;
+            uint32_t *grown = (uint32_t *)realloc(this->restarts, sizeof(uint32_t) * (size_t)ncap);
+            if (!grown) return -1;
+            this->restarts = grown;
+            this->cap_restarts = ncap;
+        }
+        this->restarts[this->nrestarts++] = off;
+        return 0;
+    }
+
+    int add(const char *key, int klen, const char *val, int vlen) {
+        if (klen < 0 || vlen < 0) return -1;
+        int shared = 0;
+        if (this->counter > 0) {
+            int m = klen < this->last_key_len ? klen : this->last_key_len;
+            while (shared < m &&
+                   (char)cldb_byte_at(this->last_key, (size_t)shared) ==
+                       (char)cldb_byte_at(key, (size_t)shared))
+                shared++;
+        }
+        int non_shared = klen - shared;
+        if (this->counter == 0) {
+            if (this->push_restart((uint32_t)this->buf.len) != 0) return -1;
+        }
+        if (this->buf.append_varint32((uint32_t)shared) != 0) return -1;
+        if (this->buf.append_varint32((uint32_t)non_shared) != 0) return -1;
+        if (this->buf.append_varint32((uint32_t)vlen) != 0) return -1;
+        if (non_shared > 0 && this->buf.append(key + shared, (size_t)non_shared) != 0) return -1;
+        if (vlen > 0 && this->buf.append(val, (size_t)vlen) != 0) return -1;
+        if (klen > this->last_key_cap) {
+            int ncap = klen + 32;
+            char *grown = (char *)realloc(this->last_key, (size_t)ncap);
+            if (!grown) return -1;
+            this->last_key = grown;
+            this->last_key_cap = ncap;
+        }
+        if (klen > 0) memcpy(this->last_key, key, (size_t)klen);
+        this->last_key_len = klen;
+        this->counter = (this->counter + 1) % CLDB_BLOCK_RESTART_INTERVAL;
+        this->entries++;
+        return 0;
+    }
+
+    int finish(void) {
+        for (int i = 0; i < this->nrestarts; i++) {
+            if (this->buf.append_u32(this->restarts[i]) != 0) return -1;
+        }
+        if (this->buf.append_u32((uint32_t)this->nrestarts) != 0) return -1;
+        return 0;
+    }
+};
 
 /* ------------------------------------------------------------------ */
 /* block iterator (also used to parse index blocks)                    */
 /* ------------------------------------------------------------------ */
 
-typedef struct BlockIter {
+class BlockIter {
+public:
     const unsigned char *data;
     int size;
     int restart_offset;
@@ -212,183 +231,237 @@ typedef struct BlockIter {
     int key_cap;
     const char *val;
     int val_len;
-} BlockIter;
 
-static void bi_clear(BlockIter *b) {
-    free(b->key);
-    memset(b, 0, sizeof(*b));
-}
-
-static int bi_restart_off(const BlockIter *b, int i) {
-    return (int)cldb_load32(b->restarts + (size_t)i * 4u);
-}
-
-static int bi_init(BlockIter *b, const unsigned char *data, int size) {
-    memset(b, 0, sizeof(*b));
-    b->data = data;
-    b->size = size;
-    b->valid = 0;
-    if (size < 4) return -1;
-    uint32_t nr = cldb_load32(data + size - 4);
-    if (nr == 0 || nr > (uint32_t)(size / 4)) return -1;
-    int rest_sz = (int)nr * 4;
-    if (size - 4 - rest_sz < 0) return -1;
-    b->restarts = data + size - 4 - rest_sz;
-    b->restart_offset = size - 4 - rest_sz;
-    b->nrestarts = (int)nr;
-    if (bi_restart_off(b, 0) != 0) return -1;
-    for (int i = 1; i < b->nrestarts; i++) {
-        int ro = bi_restart_off(b, i);
-        if (ro < 0 || ro >= b->restart_offset) return -1;
-        if (ro <= bi_restart_off(b, i - 1)) return -1;
+    BlockIter() {
+        this->data = (const unsigned char *)0;
+        this->size = 0;
+        this->restart_offset = 0;
+        this->nrestarts = 0;
+        this->restarts = (const unsigned char *)0;
+        this->pos = 0;
+        this->next_off = 0;
+        this->valid = 0;
+        this->key = (char *)0;
+        this->key_len = 0;
+        this->key_cap = 0;
+        this->val = (const char *)0;
+        this->val_len = 0;
     }
-    return 0;
-}
 
-static int bi_decode(BlockIter *b, int off) {
-    if (off < 0 || off >= b->restart_offset) return -1;
-    int p = off;
-    uint32_t shared = 0;
-    uint32_t non_shared = 0;
-    uint32_t vlen = 0;
-    int n = cldb_decode_varint32(b->data + p, b->restart_offset - p, &shared);
-    if (n < 0) return -1;
-    p += n;
-    n = cldb_decode_varint32(b->data + p, b->restart_offset - p, &non_shared);
-    if (n < 0) return -1;
-    p += n;
-    n = cldb_decode_varint32(b->data + p, b->restart_offset - p, &vlen);
-    if (n < 0) return -1;
-    p += n;
-    if (shared > (uint32_t)b->key_len) return -1;
-    if (non_shared > (uint32_t)1 << 30 || vlen > (uint32_t)1 << 30) return -1;
-    long long end = (long long)p + (long long)non_shared + (long long)vlen;
-    if (end > (long long)b->restart_offset) return -1;
-    long long newlen = (long long)shared + (long long)non_shared;
-    if (newlen > (long long)1 << 30) return -1;
-    int nl = (int)newlen;
-    if (nl + 1 > b->key_cap) {
-        int ncap = nl + 64;
-        char *grown = (char *)realloc(b->key, (size_t)ncap);
-        if (!grown) return -1;
-        b->key = grown;
-        b->key_cap = ncap;
+    void clear(void) {
+        free(this->key);
+        this->data = (const unsigned char *)0;
+        this->size = 0;
+        this->restart_offset = 0;
+        this->nrestarts = 0;
+        this->restarts = (const unsigned char *)0;
+        this->pos = 0;
+        this->next_off = 0;
+        this->valid = 0;
+        this->key = (char *)0;
+        this->key_len = 0;
+        this->key_cap = 0;
+        this->val = (const char *)0;
+        this->val_len = 0;
     }
-    if (non_shared > 0) memcpy(b->key + shared, b->data + p, (size_t)non_shared);
-    b->key_len = nl;
-    b->key[nl] = 0;
-    p += (int)non_shared;
-    b->val = (const char *)(b->data + p);
-    b->val_len = (int)vlen;
-    b->pos = off;
-    b->next_off = p + (int)vlen;
-    b->valid = 1;
-    return 0;
-}
 
-static int bi_first(BlockIter *b) {
-    if (bi_decode(b, 0) != 0) {
-        b->valid = 0;
-        return 0;
+    int restart_off(int i) {
+        return (int)cldb_load32(this->restarts + (size_t)i * 4u);
     }
-    return 1;
-}
 
-static int bi_next(BlockIter *b) {
-    if (!b->valid) return 0;
-    if (b->next_off >= b->restart_offset) {
-        b->valid = 0;
-        return 0;
+    void reset_state(void) {
+        this->data = (const unsigned char *)0;
+        this->size = 0;
+        this->restart_offset = 0;
+        this->nrestarts = 0;
+        this->restarts = (const unsigned char *)0;
+        this->pos = 0;
+        this->next_off = 0;
+        this->valid = 0;
+        this->key = (char *)0;
+        this->key_len = 0;
+        this->key_cap = 0;
+        this->val = (const char *)0;
+        this->val_len = 0;
     }
-    if (bi_decode(b, b->next_off) != 0) {
-        b->valid = 0;
-        return 0;
-    }
-    return 1;
-}
 
-static int bi_prev(BlockIter *b) {
-    if (!b->valid) return 0;
-    if (b->pos == 0) {
-        b->valid = 0;
-        return 0;
-    }
-    int target = b->pos;
-    int lo = 0;
-    int hi = b->nrestarts - 1;
-    int r = 0;
-    while (lo <= hi) {
-        int mid = (lo + hi) / 2;
-        int ro = bi_restart_off(b, mid);
-        if (ro < target) {
-            r = mid;
-            lo = mid + 1;
-        } else {
-            hi = mid - 1;
+    int init(const unsigned char *data, int size) {
+        this->data = data;
+        this->size = size;
+        this->restart_offset = 0;
+        this->nrestarts = 0;
+        this->restarts = (const unsigned char *)0;
+        this->pos = 0;
+        this->next_off = 0;
+        this->valid = 0;
+        this->key = (char *)0;
+        this->key_len = 0;
+        this->key_cap = 0;
+        this->val = (const char *)0;
+        this->val_len = 0;
+        if (size < 4) return -1;
+        uint32_t nr = cldb_load32(data + size - 4);
+        if (nr == 0 || nr > (uint32_t)(size / 4)) return -1;
+        int rest_sz = (int)nr * 4;
+        if (size - 4 - rest_sz < 0) return -1;
+        this->restarts = data + size - 4 - rest_sz;
+        this->restart_offset = size - 4 - rest_sz;
+        this->nrestarts = (int)nr;
+        if (this->restart_off(0) != 0) return -1;
+        for (int i = 1; i < this->nrestarts; i++) {
+            int ro = this->restart_off(i);
+            if (ro < 0 || ro >= this->restart_offset) return -1;
+            if (ro <= this->restart_off(i - 1)) return -1;
         }
-    }
-    int off = bi_restart_off(b, r);
-    if (bi_decode(b, off) != 0) {
-        b->valid = 0;
         return 0;
     }
-    while (b->next_off < target) {
-        if (!bi_next(b)) {
-            b->valid = 0;
+
+    int decode(int off) {
+        if (off < 0 || off >= this->restart_offset) return -1;
+        int p = off;
+        uint32_t shared = 0;
+        uint32_t non_shared = 0;
+        uint32_t vlen = 0;
+        int n = cldb_decode_varint32(this->data + p, this->restart_offset - p, &shared);
+        if (n < 0) return -1;
+        p += n;
+        n = cldb_decode_varint32(this->data + p, this->restart_offset - p, &non_shared);
+        if (n < 0) return -1;
+        p += n;
+        n = cldb_decode_varint32(this->data + p, this->restart_offset - p, &vlen);
+        if (n < 0) return -1;
+        p += n;
+        if (shared > (uint32_t)this->key_len) return -1;
+        if (non_shared > (uint32_t)1 << 30 || vlen > (uint32_t)1 << 30) return -1;
+        long long end = (long long)p + (long long)non_shared + (long long)vlen;
+        if (end > (long long)this->restart_offset) return -1;
+        long long newlen = (long long)shared + (long long)non_shared;
+        if (newlen > (long long)1 << 30) return -1;
+        int nl = (int)newlen;
+        if (nl + 1 > this->key_cap) {
+            int ncap = nl + 64;
+            char *grown = (char *)realloc(this->key, (size_t)ncap);
+            if (!grown) return -1;
+            this->key = grown;
+            this->key_cap = ncap;
+        }
+        if (non_shared > 0) memcpy(this->key + shared, this->data + p, (size_t)non_shared);
+        this->key_len = nl;
+        this->key[nl] = 0;
+        p += (int)non_shared;
+        this->val = (const char *)(this->data + p);
+        this->val_len = (int)vlen;
+        this->pos = off;
+        this->next_off = p + (int)vlen;
+        this->valid = 1;
+        return 0;
+    }
+
+    int first(void) {
+        if (this->decode(0) != 0) {
+            this->valid = 0;
             return 0;
         }
+        return 1;
     }
-    return 1;
-}
 
-static int bi_last(BlockIter *b) {
-    int off = bi_restart_off(b, b->nrestarts - 1);
-    if (bi_decode(b, off) != 0) {
-        b->valid = 0;
-        return 0;
-    }
-    while (b->next_off < b->restart_offset) {
-        if (!bi_next(b)) {
-            b->valid = 0;
+    int next(void) {
+        if (!this->valid) return 0;
+        if (this->next_off >= this->restart_offset) {
+            this->valid = 0;
             return 0;
         }
+        if (this->decode(this->next_off) != 0) {
+            this->valid = 0;
+            return 0;
+        }
+        return 1;
     }
-    return 1;
-}
 
-static int bi_seek(BlockIter *b, const char *target, int tlen) {
-    int lo = 0;
-    int hi = b->nrestarts - 1;
-    int found = 0;
-    while (lo <= hi) {
-        int mid = (lo + hi) / 2;
-        int ro = bi_restart_off(b, mid);
-        if (bi_decode(b, ro) != 0) {
-            b->valid = 0;
+    int prev(void) {
+        if (!this->valid) return 0;
+        if (this->pos == 0) {
+            this->valid = 0;
+            return 0;
+        }
+        int target = this->pos;
+        int lo = 0;
+        int hi = this->nrestarts - 1;
+        int r = 0;
+        while (lo <= hi) {
+            int mid = (lo + hi) / 2;
+            int ro = this->restart_off(mid);
+            if (ro < target) {
+                r = mid;
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        int off = this->restart_off(r);
+        if (this->decode(off) != 0) {
+            this->valid = 0;
+            return 0;
+        }
+        while (this->next_off < target) {
+            if (!this->next()) {
+                this->valid = 0;
+                return 0;
+            }
+        }
+        return 1;
+    }
+
+    int last(void) {
+        int off = this->restart_off(this->nrestarts - 1);
+        if (this->decode(off) != 0) {
+            this->valid = 0;
+            return 0;
+        }
+        while (this->next_off < this->restart_offset) {
+            if (!this->next()) {
+                this->valid = 0;
+                return 0;
+            }
+        }
+        return 1;
+    }
+
+    int seek(const char *target, int tlen) {
+        int lo = 0;
+        int hi = this->nrestarts - 1;
+        int found = 0;
+        while (lo <= hi) {
+            int mid = (lo + hi) / 2;
+            int ro = this->restart_off(mid);
+            if (this->decode(ro) != 0) {
+                this->valid = 0;
+                return -1;
+            }
+            if (cldb_ikey_cmp(this->key, this->key_len, target, tlen) <= 0) {
+                found = mid;
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        if (this->decode(this->restart_off(found)) != 0) {
+            this->valid = 0;
             return -1;
         }
-        if (cldb_ikey_cmp(b->key, b->key_len, target, tlen) <= 0) {
-            found = mid;
-            lo = mid + 1;
-        } else {
-            hi = mid - 1;
+        while (cldb_ikey_cmp(this->key, this->key_len, target, tlen) < 0) {
+            if (!this->next()) return 1; /* past the end of this block */
         }
+        return 0;
     }
-    if (bi_decode(b, bi_restart_off(b, found)) != 0) {
-        b->valid = 0;
-        return -1;
-    }
-    while (cldb_ikey_cmp(b->key, b->key_len, target, tlen) < 0) {
-        if (!bi_next(b)) return 1; /* past the end of this block */
-    }
-    return 0;
-}
+};
 
 /* ------------------------------------------------------------------ */
 /* table builder                                                       */
 /* ------------------------------------------------------------------ */
 
-typedef struct TableBuilder {
+class TableBuilder {
+public:
     int fd;
     BlockBuilder data;
     BlockBuilder index;
@@ -404,157 +477,192 @@ typedef struct TableBuilder {
     char *largest;
     int largest_len;
     int failed;
-} TableBuilder;
 
-static int tb_init(TableBuilder *tb, const char *path, int block_size, int bloom_bits) {
-    memset(tb, 0, sizeof(*tb));
-    tb->fd = -1;
-    bb_init(&tb->data);
-    bb_init(&tb->index);
-    buf_init(&tb->filter_keys);
-    tb->block_size = block_size > 0 ? block_size : 4096;
-    tb->bloom_bits = bloom_bits;
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0) return CLDB_IO;
-    tb->fd = fd;
-    return CLDB_OK;
-}
-
-static void tb_release(TableBuilder *tb) {
-    bb_free(&tb->data);
-    bb_free(&tb->index);
-    buf_free(&tb->filter_keys);
-    free(tb->smallest);
-    free(tb->largest);
-    tb->smallest = (char *)0;
-    tb->largest = (char *)0;
-    tb->smallest_len = 0;
-    tb->largest_len = 0;
-}
-
-static void tb_abort(TableBuilder *tb, const char *path) {
-    if (tb->fd >= 0) close(tb->fd);
-    tb->fd = -1;
-    if (path && path[0]) unlink(path);
-    tb_release(tb);
-}
-
-static int tb_set_key_copy(char **dst, int *dstlen, const char *key, int klen) {
-    char *copy = (char *)malloc((size_t)klen + 1);
-    if (!copy) return -1;
-    if (klen > 0) memcpy(copy, key, (size_t)klen);
-    copy[klen] = 0;
-    char *old = *dst;
-    *dst = copy;
-    *dstlen = klen;
-    free(old);
-    return 0;
-}
-
-static int tb_flush_data(TableBuilder *tb) {
-    if (tb->data.buf.len == 0) return CLDB_OK;
-    if (bb_finish(&tb->data) != 0) return CLDB_OOM;
-    uint32_t crc = cldb_crc32c(tb->data.buf.data, tb->data.buf.len, 0);
-    uint64_t off = tb->offset;
-    int blen = (int)tb->data.buf.len;
-    if (cldb_write_full(tb->fd, tb->data.buf.data, tb->data.buf.len) != 0) return CLDB_IO;
-    tb->offset += (uint64_t)blen;
-    unsigned char hval[16];
-    cldb_store64(hval, off);
-    cldb_store32(hval + 8, (uint32_t)blen);
-    cldb_store32(hval + 12, crc);
-    if (bb_add(&tb->index, tb->data.last_key, tb->data.last_key_len, (const char *)hval, 16) !=
-        0)
-        return CLDB_OOM;
-    tb->blocks++;
-    bb_reset(&tb->data);
-    return CLDB_OK;
-}
-
-static int tb_add(TableBuilder *tb, const char *ikey, int ilen, const char *val, int vlen) {
-    if (tb->fd < 0) return CLDB_IO;
-    if (tb->entries > 0 && tb->data.buf.len >= (size_t)tb->block_size) {
-        int rc = tb_flush_data(tb);
-        if (rc != CLDB_OK) return rc;
+    TableBuilder() {
+        this->data.init();
+        this->index.init();
+        this->filter_keys.init();
+        this->fd = -1;
+        this->filter_key_count = 0;
+        this->offset = 0;
+        this->block_size = 0;
+        this->bloom_bits = 0;
+        this->entries = 0;
+        this->blocks = 0;
+        this->smallest = (char *)0;
+        this->smallest_len = 0;
+        this->largest = (char *)0;
+        this->largest_len = 0;
+        this->failed = 0;
     }
-    if (tb->entries == 0) {
-        if (tb_set_key_copy(&tb->smallest, &tb->smallest_len, ikey, ilen) != 0) return CLDB_OOM;
-    }
-    if (tb_set_key_copy(&tb->largest, &tb->largest_len, ikey, ilen) != 0) return CLDB_OOM;
-    if (bb_add(&tb->data, ikey, ilen, val, vlen) != 0) return CLDB_OOM;
-    if (tb->bloom_bits > 0) {
-        int ulen = ilen - CLDB_TAG_SIZE;
-        if (buf_append_u32(&tb->filter_keys, (uint32_t)ulen) != 0) return CLDB_OOM;
-        if (ulen > 0 && buf_append(&tb->filter_keys, ikey, (size_t)ulen) != 0) return CLDB_OOM;
-        tb->filter_key_count++;
-    }
-    tb->entries++;
-    return CLDB_OK;
-}
 
-static int tb_finish(TableBuilder *tb, uint64_t *out_size) {
-    if (tb->fd < 0) return CLDB_IO;
-    int rc = tb_flush_data(tb);
-    if (rc != CLDB_OK) return rc;
-    uint64_t filter_offset = 0;
-    uint64_t filter_size = 0;
-    if (tb->bloom_bits > 0 && tb->filter_key_count > 0) {
-        Buf fb;
-        buf_init(&fb);
-        if (bloom_build(&tb->filter_keys, tb->filter_key_count, tb->bloom_bits, &fb) != 0) {
-            buf_free(&fb);
+    int init(const char *path, int block_size, int bloom_bits) {
+        this->fd = -1;
+        this->data.init();
+        this->index.init();
+        this->filter_keys.init();
+        this->filter_key_count = 0;
+        this->offset = 0;
+        this->blocks = 0;
+        this->entries = 0;
+        this->smallest = (char *)0;
+        this->smallest_len = 0;
+        this->largest = (char *)0;
+        this->largest_len = 0;
+        this->failed = 0;
+        this->block_size = block_size > 0 ? block_size : 4096;
+        this->bloom_bits = bloom_bits;
+        int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0) return CLDB_IO;
+        this->fd = fd;
+        return CLDB_OK;
+    }
+
+    void release(void) {
+        this->data.drop();
+        this->index.drop();
+        this->filter_keys.drop();
+        free(this->smallest);
+        free(this->largest);
+        this->smallest = (char *)0;
+        this->largest = (char *)0;
+        this->smallest_len = 0;
+        this->largest_len = 0;
+    }
+
+    void drop(void) {
+        this->release();
+    }
+
+    void abort(const char *path) {
+        if (this->fd >= 0) close(this->fd);
+        this->fd = -1;
+        if (path && path[0]) unlink(path);
+        this->release();
+    }
+
+    int set_key_copy(char **dst, int *dstlen, const char *key, int klen) {
+        char *copy = (char *)malloc((size_t)klen + 1);
+        if (!copy) return -1;
+        if (klen > 0) memcpy(copy, key, (size_t)klen);
+        copy[klen] = 0;
+        char *old = *dst;
+        *dst = copy;
+        *dstlen = klen;
+        free(old);
+        return 0;
+    }
+
+    int flush_data(void) {
+        if (this->data.buf.len == 0) return CLDB_OK;
+        if (this->data.finish() != 0) return CLDB_OOM;
+        uint32_t crc = cldb_crc32c(this->data.buf.data, this->data.buf.len, 0);
+        uint64_t off = this->offset;
+        int blen = (int)this->data.buf.len;
+        if (cldb_write_full(this->fd, this->data.buf.data, this->data.buf.len) != 0) return CLDB_IO;
+        this->offset += (uint64_t)blen;
+        unsigned char hval[16];
+        cldb_store64(hval, off);
+        cldb_store32(hval + 8, (uint32_t)blen);
+        cldb_store32(hval + 12, crc);
+        if (this->index.add(this->data.last_key, this->data.last_key_len,
+                            (const char *)hval, 16) != 0)
             return CLDB_OOM;
+        this->blocks++;
+        this->data.reset();
+        return CLDB_OK;
+    }
+
+    int add(const char *ikey, int ilen, const char *val, int vlen) {
+        if (this->fd < 0) return CLDB_IO;
+        if (this->entries > 0 && this->data.buf.len >= (size_t)this->block_size) {
+            int rc = this->flush_data();
+            if (rc != CLDB_OK) return rc;
         }
-        filter_offset = tb->offset;
-        filter_size = (uint64_t)fb.len;
-        if (fb.len > 0) {
-            if (cldb_write_full(tb->fd, fb.data, fb.len) != 0) {
-                buf_free(&fb);
-                return CLDB_IO;
+        if (this->entries == 0) {
+            if (this->set_key_copy(&this->smallest, &this->smallest_len, ikey, ilen) != 0)
+                return CLDB_OOM;
+        }
+        if (this->set_key_copy(&this->largest, &this->largest_len, ikey, ilen) != 0)
+            return CLDB_OOM;
+        if (this->data.add(ikey, ilen, val, vlen) != 0) return CLDB_OOM;
+        if (this->bloom_bits > 0) {
+            int ulen = ilen - CLDB_TAG_SIZE;
+            if (this->filter_keys.append_u32((uint32_t)ulen) != 0) return CLDB_OOM;
+            if (ulen > 0 && this->filter_keys.append(ikey, (size_t)ulen) != 0) return CLDB_OOM;
+            this->filter_key_count++;
+        }
+        this->entries++;
+        return CLDB_OK;
+    }
+
+    int finish(uint64_t *out_size) {
+        if (this->fd < 0) return CLDB_IO;
+        int rc = this->flush_data();
+        if (rc != CLDB_OK) return rc;
+        uint64_t filter_offset = 0;
+        uint64_t filter_size = 0;
+        if (this->bloom_bits > 0 && this->filter_key_count > 0) {
+            Buf fb;
+            if (bloom_build(&this->filter_keys, this->filter_key_count, this->bloom_bits, &fb) !=
+                0) {
+                fb.drop();
+                return CLDB_OOM;
             }
-            tb->offset += filter_size;
+            filter_offset = this->offset;
+            filter_size = (uint64_t)fb.len;
+            if (fb.len > 0) {
+                if (cldb_write_full(this->fd, fb.data, fb.len) != 0) {
+                    fb.drop();
+                    return CLDB_IO;
+                }
+                this->offset += filter_size;
+            }
+            fb.drop();
         }
-        buf_free(&fb);
+        if (this->index.finish() != 0) return CLDB_OOM;
+        uint64_t index_offset = this->offset;
+        uint64_t index_size = (uint64_t)this->index.buf.len;
+        uint32_t index_crc = cldb_crc32c(this->index.buf.data, this->index.buf.len, 0);
+        if (cldb_write_full(this->fd, this->index.buf.data, this->index.buf.len) != 0)
+            return CLDB_IO;
+        this->offset += index_size;
+        unsigned char footer[CLDB_FOOTER_SIZE];
+        memset(footer, 0, sizeof(footer));
+        cldb_store64(footer, filter_offset);
+        cldb_store64(footer + 8, filter_size);
+        cldb_store64(footer + 16, index_offset);
+        cldb_store64(footer + 24, index_size);
+        cldb_store32(footer + 32, index_crc);
+        memcpy(footer + 40, CLDB_TABLE_MAGIC, 8);
+        if (cldb_write_full(this->fd, footer, CLDB_FOOTER_SIZE) != 0) return CLDB_IO;
+        this->offset += CLDB_FOOTER_SIZE;
+        if (fsync(this->fd) != 0) return CLDB_IO;
+        if (close(this->fd) != 0) {
+            this->fd = -1;
+            return CLDB_IO;
+        }
+        this->fd = -1;
+        *out_size = this->offset;
+        return CLDB_OK;
     }
-    if (bb_finish(&tb->index) != 0) return CLDB_OOM;
-    uint64_t index_offset = tb->offset;
-    uint64_t index_size = (uint64_t)tb->index.buf.len;
-    uint32_t index_crc = cldb_crc32c(tb->index.buf.data, tb->index.buf.len, 0);
-    if (cldb_write_full(tb->fd, tb->index.buf.data, tb->index.buf.len) != 0) return CLDB_IO;
-    tb->offset += index_size;
-    unsigned char footer[CLDB_FOOTER_SIZE];
-    memset(footer, 0, sizeof(footer));
-    cldb_store64(footer, filter_offset);
-    cldb_store64(footer + 8, filter_size);
-    cldb_store64(footer + 16, index_offset);
-    cldb_store64(footer + 24, index_size);
-    cldb_store32(footer + 32, index_crc);
-    memcpy(footer + 40, CLDB_TABLE_MAGIC, 8);
-    if (cldb_write_full(tb->fd, footer, CLDB_FOOTER_SIZE) != 0) return CLDB_IO;
-    tb->offset += CLDB_FOOTER_SIZE;
-    if (fsync(tb->fd) != 0) return CLDB_IO;
-    if (close(tb->fd) != 0) {
-        tb->fd = -1;
-        return CLDB_IO;
-    }
-    tb->fd = -1;
-    *out_size = tb->offset;
-    return CLDB_OK;
-}
+};
 
 /* ------------------------------------------------------------------ */
 /* table reader                                                        */
 /* ------------------------------------------------------------------ */
 
-typedef struct IdxEntry {
+class IdxEntry {
+public:
     char *last_key;
     int last_key_len;
     uint64_t offset;
     uint32_t size;
     uint32_t crc;
-} IdxEntry;
+};
 
-typedef struct SstTable {
+class SstTable {
+public:
     int fd;
     uint64_t number;
     uint64_t file_size;
@@ -572,271 +680,305 @@ typedef struct SstTable {
     int largest_len;
     uint64_t entry_count;
     int corrupt;
-} SstTable;
 
-static void table_close(SstTable *t) {
-    if (t->fd >= 0) close(t->fd);
-    t->fd = -1;
-    free(t->filter);
-    t->filter = (unsigned char *)0;
-    t->filter_len = 0;
-    free(t->largest);
-    t->largest = (char *)0;
-    t->largest_len = 0;
-    for (int i = 0; i < t->nidx; i++) free(t->idx[i].last_key);
-    free(t->idx);
-    t->idx = (IdxEntry *)0;
-    t->nidx = 0;
-    t->cap_idx = 0;
-}
+    SstTable() {
+        this->fd = -1;
+        this->number = 0;
+        this->file_size = 0;
+        this->filter_offset = 0;
+        this->filter_size = 0;
+        this->index_offset = 0;
+        this->index_size = 0;
+        this->index_crc = 0;
+        this->idx = (IdxEntry *)0;
+        this->nidx = 0;
+        this->cap_idx = 0;
+        this->filter = (unsigned char *)0;
+        this->filter_len = 0;
+        this->largest = (char *)0;
+        this->largest_len = 0;
+        this->entry_count = 0;
+        this->corrupt = 0;
+    }
 
-static int table_add_idx(SstTable *t, const char *key, int klen, uint64_t off, uint32_t size,
-                         uint32_t crc) {
-    if (t->nidx == t->cap_idx) {
-        int ncap = t->cap_idx > 0 ? t->cap_idx * 2 : 32;
-        IdxEntry *grown = (IdxEntry *)realloc(t->idx, sizeof(IdxEntry) * (size_t)ncap);
-        if (!grown) return -1;
-        t->idx = grown;
-        t->cap_idx = ncap;
+    void close_table(void) {
+        if (this->fd >= 0) close(this->fd);
+        this->fd = -1;
+        free(this->filter);
+        this->filter = (unsigned char *)0;
+        this->filter_len = 0;
+        free(this->largest);
+        this->largest = (char *)0;
+        this->largest_len = 0;
+        for (int i = 0; i < this->nidx; i++) free(this->idx[i].last_key);
+        free(this->idx);
+        this->idx = (IdxEntry *)0;
+        this->nidx = 0;
+        this->cap_idx = 0;
     }
-    char *copy = (char *)malloc((size_t)klen + 1);
-    if (!copy) return -1;
-    if (klen > 0) memcpy(copy, key, (size_t)klen);
-    copy[klen] = 0;
-    IdxEntry *e = &t->idx[t->nidx];
-    e->last_key = copy;
-    e->last_key_len = klen;
-    e->offset = off;
-    e->size = size;
-    e->crc = crc;
-    t->nidx++;
-    return 0;
-}
 
-static int table_open(SstTable *t, const char *path, uint64_t number) {
-    memset(t, 0, sizeof(*t));
-    t->fd = -1;
-    t->number = number;
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return CLDB_IO;
-    t->fd = fd;
-    struct stat st;
-    if (fstat(fd, &st) != 0) {
-        table_close(t);
-        return CLDB_IO;
+    void drop(void) {
+        this->close_table();
     }
-    t->file_size = (uint64_t)st.st_size;
-    if (t->file_size < CLDB_FOOTER_SIZE) {
-        table_close(t);
-        return CLDB_CORRUPT;
-    }
-    unsigned char footer[CLDB_FOOTER_SIZE];
-    if (cldb_pread_full(fd, footer, CLDB_FOOTER_SIZE, t->file_size - CLDB_FOOTER_SIZE) != 0) {
-        table_close(t);
-        return CLDB_IO;
-    }
-    if (memcmp(footer + 40, CLDB_TABLE_MAGIC, 8) != 0) {
-        table_close(t);
-        return CLDB_CORRUPT;
-    }
-    t->filter_offset = cldb_load64(footer);
-    t->filter_size = cldb_load64(footer + 8);
-    t->index_offset = cldb_load64(footer + 16);
-    t->index_size = cldb_load64(footer + 24);
-    t->index_crc = cldb_load32(footer + 32);
-    uint64_t data_end = t->file_size - CLDB_FOOTER_SIZE;
-    int bad = 0;
-    if (t->index_size == 0 || t->index_size > (uint64_t)(256u << 20)) bad = 1;
-    if (!bad && (t->index_offset > data_end || t->index_size > data_end - t->index_offset))
-        bad = 1;
-    if (!bad && t->filter_size > 0 &&
-        (t->filter_offset > data_end || t->filter_size > data_end - t->filter_offset))
-        bad = 1;
-    if (!bad && t->filter_size > (uint64_t)(64u << 20)) bad = 1;
-    if (bad) {
-        table_close(t);
-        return CLDB_CORRUPT;
-    }
-    unsigned char *idxbuf = (unsigned char *)malloc((size_t)t->index_size);
-    if (!idxbuf) {
-        table_close(t);
-        return CLDB_OOM;
-    }
-    if (cldb_pread_full(fd, idxbuf, (size_t)t->index_size, t->index_offset) != 0) {
-        free(idxbuf);
-        table_close(t);
-        return CLDB_IO;
-    }
-    if (cldb_crc32c(idxbuf, (size_t)t->index_size, 0) != t->index_crc) {
-        free(idxbuf);
-        table_close(t);
-        return CLDB_CORRUPT;
-    }
-    BlockIter bi;
-    if (bi_init(&bi, idxbuf, (int)t->index_size) != 0) {
-        free(idxbuf);
-        table_close(t);
-        return CLDB_CORRUPT;
-    }
-    int ok = 1;
-    for (int valid = bi_first(&bi); valid; valid = bi_next(&bi)) {
-        if (bi.val_len != 16) {
-            ok = 0;
-            break;
+
+    int add_idx(const char *key, int klen, uint64_t off, uint32_t size, uint32_t crc) {
+        if (this->nidx == this->cap_idx) {
+            int ncap = this->cap_idx > 0 ? this->cap_idx * 2 : 32;
+            IdxEntry *grown = (IdxEntry *)realloc(this->idx, sizeof(IdxEntry) * (size_t)ncap);
+            if (!grown) return -1;
+            this->idx = grown;
+            this->cap_idx = ncap;
         }
-        const unsigned char *v = (const unsigned char *)bi.val;
-        uint64_t off = cldb_load64(v);
-        uint32_t sz = cldb_load32(v + 8);
-        uint32_t crc = cldb_load32(v + 12);
-        if (off > data_end || sz == 0 || sz > data_end - off) {
-            ok = 0;
-            break;
-        }
-        if (table_add_idx(t, bi.key, bi.key_len, off, sz, crc) != 0) {
-            ok = 0;
-            break;
-        }
+        char *copy = (char *)malloc((size_t)klen + 1);
+        if (!copy) return -1;
+        if (klen > 0) memcpy(copy, key, (size_t)klen);
+        copy[klen] = 0;
+        IdxEntry *e = &this->idx[this->nidx];
+        e->last_key = copy;
+        e->last_key_len = klen;
+        e->offset = off;
+        e->size = size;
+        e->crc = crc;
+        this->nidx++;
+        return 0;
     }
-    int nidx = t->nidx;
-    bi_clear(&bi);
-    free(idxbuf);
-    if (!ok || nidx == 0) {
-        table_close(t);
-        return CLDB_CORRUPT;
-    }
-    if (t->nidx > 0) {
-        const IdxEntry *last = &t->idx[t->nidx - 1];
-        t->largest = (char *)malloc((size_t)last->last_key_len + 1);
-        if (!t->largest) {
-            table_close(t);
-            return CLDB_OOM;
-        }
-        memcpy(t->largest, last->last_key, (size_t)last->last_key_len);
-        t->largest[last->last_key_len] = 0;
-        t->largest_len = last->last_key_len;
-    }
-    if (t->filter_size > 0) {
-        unsigned char *fb = (unsigned char *)malloc((size_t)t->filter_size);
-        if (!fb) {
-            table_close(t);
-            return CLDB_OOM;
-        }
-        if (cldb_pread_full(fd, fb, (size_t)t->filter_size, t->filter_offset) != 0) {
-            free(fb);
-            table_close(t);
+
+    int open_table(const char *path, uint64_t number) {
+        this->fd = -1;
+        this->number = number;
+        this->file_size = 0;
+        this->filter_offset = 0;
+        this->filter_size = 0;
+        this->index_offset = 0;
+        this->index_size = 0;
+        this->index_crc = 0;
+        this->idx = (IdxEntry *)0;
+        this->nidx = 0;
+        this->cap_idx = 0;
+        this->filter = (unsigned char *)0;
+        this->filter_len = 0;
+        this->largest = (char *)0;
+        this->largest_len = 0;
+        int fd = open(path, O_RDONLY);
+        if (fd < 0) return CLDB_IO;
+        this->fd = fd;
+        struct stat st;
+        if (fstat(fd, &st) != 0) {
+            this->close_table();
             return CLDB_IO;
         }
-        t->filter = fb;
-        t->filter_len = (int)t->filter_size;
-    }
-    return CLDB_OK;
-}
-
-static int table_may_contain(const SstTable *t, const char *ukey, int uklen) {
-    if (!t->filter || t->filter_len < 1) return 1;
-    return bloom_may_contain(t->filter, t->filter_len, ukey, uklen);
-}
-
-static int table_read_block(const SstTable *t, uint64_t off, uint32_t size, uint32_t crc,
-                            unsigned char **out) {
-    *out = (unsigned char *)0;
-    if (size == 0 || size > (uint32_t)(64u << 20)) return CLDB_CORRUPT;
-    unsigned char *buf = (unsigned char *)malloc((size_t)size);
-    if (!buf) return CLDB_OOM;
-    if (cldb_pread_full(t->fd, buf, (size_t)size, off) != 0) {
-        free(buf);
-        return CLDB_IO;
-    }
-    if (cldb_crc32c(buf, (size_t)size, 0) != crc) {
-        free(buf);
-        return CLDB_CORRUPT;
-    }
-    *out = buf;
-    return CLDB_OK;
-}
-
-/*
- * Point lookup: finds the newest version of ukey with seq <= snapshot.
- * Returns CLDB_OK and a malloc'd value in *val_out when the key is live,
- * CLDB_NOT_FOUND when absent or deleted, or an error code.
- */
-static int table_get(SstTable *t, const char *ukey, int uklen, uint64_t snapshot, char **val_out,
-                     int *vlen_out) {
-    *val_out = (char *)0;
-    *vlen_out = 0;
-    unsigned char *target = (unsigned char *)malloc((size_t)uklen + CLDB_TAG_SIZE);
-    if (!target) return CLDB_OOM;
-    int tlen = cldb_ikey_put(target, ukey, uklen, UINT64_MAX >> 8, 0xFF);
-    int lo = 0;
-    int hi = t->nidx - 1;
-    int found = -1;
-    while (lo <= hi) {
-        int mid = (lo + hi) / 2;
-        const IdxEntry *e = &t->idx[mid];
-        if (cldb_ikey_cmp(e->last_key, e->last_key_len, (const char *)target, tlen) >= 0) {
-            found = mid;
-            hi = mid - 1;
-        } else {
-            lo = mid + 1;
+        this->file_size = (uint64_t)st.st_size;
+        if (this->file_size < CLDB_FOOTER_SIZE) {
+            this->close_table();
+            return CLDB_CORRUPT;
         }
-    }
-    free(target);
-    if (found < 0) return CLDB_NOT_FOUND;
-    const IdxEntry *e = &t->idx[found];
-    unsigned char *block = (unsigned char *)0;
-    int rc = table_read_block(t, e->offset, e->size, e->crc, &block);
-    if (rc != CLDB_OK) return rc;
-    BlockIter bi;
-    if (bi_init(&bi, block, (int)e->size) != 0) {
-        free(block);
-        return CLDB_CORRUPT;
-    }
-    unsigned char *target2 = (unsigned char *)malloc((size_t)uklen + CLDB_TAG_SIZE);
-    if (!target2) {
-        bi_clear(&bi);
-        free(block);
-        return CLDB_OOM;
-    }
-    int tlen2 = cldb_ikey_put(target2, ukey, uklen, UINT64_MAX >> 8, 0xFF);
-    int sr = bi_seek(&bi, (const char *)target2, tlen2);
-    free(target2);
-    int result = CLDB_NOT_FOUND;
-    if (sr < 0) {
-        result = CLDB_CORRUPT;
-    } else if (bi.valid) {
-        for (;;) {
-            if (cldb_cmp_bytes(bi.key, bi.key_len - CLDB_TAG_SIZE, ukey, uklen) != 0) break;
-            IEntry ent;
-            cldb_ientry_fill(&ent, bi.key, bi.key_len, bi.val, bi.val_len);
-            if (ent.seq <= snapshot) {
-                if (ent.kind == CLDB_KIND_PUT) {
-                    char *copy = (char *)malloc(ent.vlen > 0 ? (size_t)ent.vlen : 1);
-                    if (!copy) {
-                        result = CLDB_OOM;
-                        break;
-                    }
-                    if (ent.vlen > 0) memcpy(copy, ent.val, (size_t)ent.vlen);
-                    *val_out = copy;
-                    *vlen_out = ent.vlen;
-                    result = CLDB_OK;
-                } else {
-                    result = CLDB_DELETED;
-                }
+        unsigned char footer[CLDB_FOOTER_SIZE];
+        if (cldb_pread_full(fd, footer, CLDB_FOOTER_SIZE, this->file_size - CLDB_FOOTER_SIZE) != 0) {
+            this->close_table();
+            return CLDB_IO;
+        }
+        if (memcmp(footer + 40, CLDB_TABLE_MAGIC, 8) != 0) {
+            this->close_table();
+            return CLDB_CORRUPT;
+        }
+        this->filter_offset = cldb_load64(footer);
+        this->filter_size = cldb_load64(footer + 8);
+        this->index_offset = cldb_load64(footer + 16);
+        this->index_size = cldb_load64(footer + 24);
+        this->index_crc = cldb_load32(footer + 32);
+        uint64_t data_end = this->file_size - CLDB_FOOTER_SIZE;
+        int bad = 0;
+        if (this->index_size == 0 || this->index_size > (uint64_t)(256u << 20)) bad = 1;
+        if (!bad && (this->index_offset > data_end || this->index_size > data_end - this->index_offset))
+            bad = 1;
+        if (!bad && this->filter_size > 0 &&
+            (this->filter_offset > data_end || this->filter_size > data_end - this->filter_offset))
+            bad = 1;
+        if (!bad && this->filter_size > (uint64_t)(64u << 20)) bad = 1;
+        if (bad) {
+            this->close_table();
+            return CLDB_CORRUPT;
+        }
+        unsigned char *idxbuf = (unsigned char *)malloc((size_t)this->index_size);
+        if (!idxbuf) {
+            this->close_table();
+            return CLDB_OOM;
+        }
+        if (cldb_pread_full(fd, idxbuf, (size_t)this->index_size, this->index_offset) != 0) {
+            free(idxbuf);
+            this->close_table();
+            return CLDB_IO;
+        }
+        if (cldb_crc32c(idxbuf, (size_t)this->index_size, 0) != this->index_crc) {
+            free(idxbuf);
+            this->close_table();
+            return CLDB_CORRUPT;
+        }
+        BlockIter bi;
+        if (bi.init(idxbuf, (int)this->index_size) != 0) {
+            free(idxbuf);
+            this->close_table();
+            return CLDB_CORRUPT;
+        }
+        int ok = 1;
+        for (int valid = bi.first(); valid; valid = bi.next()) {
+            if (bi.val_len != 16) {
+                ok = 0;
                 break;
             }
-            if (!bi_next(&bi)) break;
+            const unsigned char *v = (const unsigned char *)bi.val;
+            uint64_t off = cldb_load64(v);
+            uint32_t sz = cldb_load32(v + 8);
+            uint32_t crc = cldb_load32(v + 12);
+            if (off > data_end || sz == 0 || sz > data_end - off) {
+                ok = 0;
+                break;
+            }
+            if (this->add_idx(bi.key, bi.key_len, off, sz, crc) != 0) {
+                ok = 0;
+                break;
+            }
         }
+        int nidx = this->nidx;
+        bi.clear();
+        free(idxbuf);
+        if (!ok || nidx == 0) {
+            this->close_table();
+            return CLDB_CORRUPT;
+        }
+        if (this->nidx > 0) {
+            const IdxEntry *last = &this->idx[this->nidx - 1];
+            this->largest = (char *)malloc((size_t)last->last_key_len + 1);
+            if (!this->largest) {
+                this->close_table();
+                return CLDB_OOM;
+            }
+            memcpy(this->largest, last->last_key, (size_t)last->last_key_len);
+            this->largest[last->last_key_len] = 0;
+            this->largest_len = last->last_key_len;
+        }
+        if (this->filter_size > 0) {
+            unsigned char *fb = (unsigned char *)malloc((size_t)this->filter_size);
+            if (!fb) {
+                this->close_table();
+                return CLDB_OOM;
+            }
+            if (cldb_pread_full(fd, fb, (size_t)this->filter_size, this->filter_offset) != 0) {
+                free(fb);
+                this->close_table();
+                return CLDB_IO;
+            }
+            this->filter = fb;
+            this->filter_len = (int)this->filter_size;
+        }
+        return CLDB_OK;
     }
-    bi_clear(&bi);
-    free(block);
-    return result;
-}
+
+    int may_contain(const char *ukey, int uklen) {
+        if (!this->filter || this->filter_len < 1) return 1;
+        return bloom_may_contain(this->filter, this->filter_len, ukey, uklen);
+    }
+
+    int read_block(uint64_t off, uint32_t size, uint32_t crc, unsigned char **out) {
+        *out = (unsigned char *)0;
+        if (size == 0 || size > (uint32_t)(64u << 20)) return CLDB_CORRUPT;
+        unsigned char *buf = (unsigned char *)malloc((size_t)size);
+        if (!buf) return CLDB_OOM;
+        if (cldb_pread_full(this->fd, buf, (size_t)size, off) != 0) {
+            free(buf);
+            return CLDB_IO;
+        }
+        if (cldb_crc32c(buf, (size_t)size, 0) != crc) {
+            free(buf);
+            return CLDB_CORRUPT;
+        }
+        *out = buf;
+        return CLDB_OK;
+    }
+
+    /*
+     * Point lookup: finds the newest version of ukey with seq <= snapshot.
+     * Returns CLDB_OK and a malloc'd value in *val_out when the key is live,
+     * CLDB_NOT_FOUND when absent or deleted, or an error code.
+     */
+    int get(const char *ukey, int uklen, uint64_t snapshot, char **val_out, int *vlen_out) {
+        *val_out = (char *)0;
+        *vlen_out = 0;
+        unsigned char *target = (unsigned char *)malloc((size_t)uklen + CLDB_TAG_SIZE);
+        if (!target) return CLDB_OOM;
+        int tlen = cldb_ikey_put(target, ukey, uklen, UINT64_MAX >> 8, 0xFF);
+        int lo = 0;
+        int hi = this->nidx - 1;
+        int found = -1;
+        while (lo <= hi) {
+            int mid = (lo + hi) / 2;
+            const IdxEntry *e = &this->idx[mid];
+            if (cldb_ikey_cmp(e->last_key, e->last_key_len, (const char *)target, tlen) >= 0) {
+                found = mid;
+                hi = mid - 1;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        free(target);
+        if (found < 0) return CLDB_NOT_FOUND;
+        const IdxEntry *e = &this->idx[found];
+        unsigned char *block = (unsigned char *)0;
+        int rc = this->read_block(e->offset, e->size, e->crc, &block);
+        if (rc != CLDB_OK) return rc;
+        BlockIter bi;
+        if (bi.init(block, (int)e->size) != 0) {
+            free(block);
+            return CLDB_CORRUPT;
+        }
+        unsigned char *target2 = (unsigned char *)malloc((size_t)uklen + CLDB_TAG_SIZE);
+        if (!target2) {
+            bi.clear();
+            free(block);
+            return CLDB_OOM;
+        }
+        int tlen2 = cldb_ikey_put(target2, ukey, uklen, UINT64_MAX >> 8, 0xFF);
+        int sr = bi.seek((const char *)target2, tlen2);
+        free(target2);
+        int result = CLDB_NOT_FOUND;
+        if (sr < 0) {
+            result = CLDB_CORRUPT;
+        } else if (bi.valid) {
+            for (;;) {
+                if (cldb_cmp_bytes(bi.key, bi.key_len - CLDB_TAG_SIZE, ukey, uklen) != 0) break;
+                IEntry ent;
+                ent.fill(bi.key, bi.key_len, bi.val, bi.val_len);
+                if (ent.seq <= snapshot) {
+                    if (ent.kind == CLDB_KIND_PUT) {
+                        char *copy = (char *)malloc(ent.vlen > 0 ? (size_t)ent.vlen : 1);
+                        if (!copy) {
+                            result = CLDB_OOM;
+                            break;
+                        }
+                        if (ent.vlen > 0) memcpy(copy, ent.val, (size_t)ent.vlen);
+                        *val_out = copy;
+                        *vlen_out = ent.vlen;
+                        result = CLDB_OK;
+                    } else {
+                        result = CLDB_DELETED;
+                    }
+                    break;
+                }
+                if (!bi.next()) break;
+            }
+        }
+        bi.clear();
+        free(block);
+        return result;
+    }
+};
 
 /* ------------------------------------------------------------------ */
 /* table iterator                                                      */
 /* ------------------------------------------------------------------ */
 
-typedef struct TableIter {
+class TableIter {
+public:
     CPLUS_NULLABLE SstTable *table;
     int block_idx;
     unsigned char *block;
@@ -844,147 +986,159 @@ typedef struct TableIter {
     int valid;
     int err;
     IEntry ent;
-} TableIter;
 
-static void ti_init(TableIter *it, SstTable *table) {
-    memset(it, 0, sizeof(*it));
-    it->table = table;
-    it->block_idx = -1;
-}
-
-static void ti_clear(TableIter *it) {
-    free(it->block);
-    it->block = (unsigned char *)0;
-    bi_clear(&it->bi);
-    it->valid = 0;
-    it->block_idx = -1;
-}
-
-static int ti_load(TableIter *it, int idx) {
-    free(it->block);
-    it->block = (unsigned char *)0;
-    it->valid = 0;
-    it->block_idx = -1;
-    if (!it->table) return CLDB_IO;
-    if (idx < 0 || idx >= it->table->nidx) return CLDB_OK;
-    const IdxEntry *e = &it->table->idx[idx];
-    unsigned char *buf = (unsigned char *)0;
-    int rc = table_read_block(it->table, e->offset, e->size, e->crc, &buf);
-    if (rc != CLDB_OK) {
-        it->err = rc;
-        return rc;
+    TableIter() {
+        this->table = (SstTable *)0;
+        this->block_idx = -1;
+        this->block = (unsigned char *)0;
+        this->valid = 0;
+        this->err = 0;
     }
-    bi_clear(&it->bi);
-    if (bi_init(&it->bi, buf, (int)e->size) != 0) {
-        free(buf);
-        it->err = CLDB_CORRUPT;
-        return CLDB_CORRUPT;
+
+    void init(SstTable *table) {
+        this->table = table;
+        this->block_idx = -1;
+        this->block = (unsigned char *)0;
+        this->valid = 0;
+        this->err = 0;
+        this->bi.reset_state();
+        this->ent = IEntry();
     }
-    it->block = buf;
-    it->block_idx = idx;
-    return CLDB_OK;
-}
 
-static void ti_populate(TableIter *it) {
-    it->valid = 1;
-    cldb_ientry_fill(&it->ent, it->bi.key, it->bi.key_len, it->bi.val, it->bi.val_len);
-}
+    void clear(void) {
+        free(this->block);
+        this->block = (unsigned char *)0;
+        this->bi.clear();
+        this->valid = 0;
+        this->block_idx = -1;
+    }
 
-static int ti_seek_to_first(TableIter *it) {
-    it->valid = 0;
-    if (!it->table) return 0;
-    for (int i = 0; i < it->table->nidx; i++) {
-        int rc = ti_load(it, i);
-        if (rc != CLDB_OK) return 0;
-        if (bi_first(&it->bi)) {
-            ti_populate(it);
+    int load(int idx) {
+        free(this->block);
+        this->block = (unsigned char *)0;
+        this->valid = 0;
+        this->block_idx = -1;
+        if (!this->table) return CLDB_IO;
+        if (idx < 0 || idx >= this->table->nidx) return CLDB_OK;
+        const IdxEntry *e = &this->table->idx[idx];
+        unsigned char *buf = (unsigned char *)0;
+        int rc = this->table->read_block(e->offset, e->size, e->crc, &buf);
+        if (rc != CLDB_OK) {
+            this->err = rc;
+            return rc;
+        }
+        this->bi.clear();
+        if (this->bi.init(buf, (int)e->size) != 0) {
+            free(buf);
+            this->err = CLDB_CORRUPT;
+            return CLDB_CORRUPT;
+        }
+        this->block = buf;
+        this->block_idx = idx;
+        return CLDB_OK;
+    }
+
+    void populate(void) {
+        this->valid = 1;
+        this->ent.fill(this->bi.key, this->bi.key_len, this->bi.val, this->bi.val_len);
+    }
+
+    int seek_to_first(void) {
+        this->valid = 0;
+        if (!this->table) return 0;
+        for (int i = 0; i < this->table->nidx; i++) {
+            int rc = this->load(i);
+            if (rc != CLDB_OK) return 0;
+            if (this->bi.first()) {
+                this->populate();
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    int seek_to_last(void) {
+        this->valid = 0;
+        if (!this->table) return 0;
+        for (int i = this->table->nidx - 1; i >= 0; i--) {
+            int rc = this->load(i);
+            if (rc != CLDB_OK) return 0;
+            if (this->bi.last()) {
+                this->populate();
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    int seek(const char *target, int tlen) {
+        this->valid = 0;
+        if (!this->table) return 0;
+        int lo = 0;
+        int hi = this->table->nidx - 1;
+        int found = -1;
+        while (lo <= hi) {
+            int mid = (lo + hi) / 2;
+            const IdxEntry *e = &this->table->idx[mid];
+            if (cldb_ikey_cmp(e->last_key, e->last_key_len, target, tlen) >= 0) {
+                found = mid;
+                hi = mid - 1;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        if (found < 0) return 0;
+        for (int i = found; i < this->table->nidx; i++) {
+            int rc = this->load(i);
+            if (rc != CLDB_OK) return 0;
+            int sr = this->bi.seek(target, tlen);
+            if (sr < 0) {
+                this->err = CLDB_CORRUPT;
+                return 0;
+            }
+            if (this->bi.valid) {
+                this->populate();
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    int next(void) {
+        if (!this->valid || !this->table) return 0;
+        if (this->bi.next()) {
+            this->populate();
             return 1;
         }
+        for (int i = this->block_idx + 1; i < this->table->nidx; i++) {
+            int rc = this->load(i);
+            if (rc != CLDB_OK) return 0;
+            if (this->bi.first()) {
+                this->populate();
+                return 1;
+            }
+        }
+        this->valid = 0;
+        return 0;
     }
-    return 0;
-}
 
-static int ti_seek_to_last(TableIter *it) {
-    it->valid = 0;
-    if (!it->table) return 0;
-    for (int i = it->table->nidx - 1; i >= 0; i--) {
-        int rc = ti_load(it, i);
-        if (rc != CLDB_OK) return 0;
-        if (bi_last(&it->bi)) {
-            ti_populate(it);
+    int prev(void) {
+        if (!this->valid || !this->table) return 0;
+        if (this->bi.prev()) {
+            this->populate();
             return 1;
         }
-    }
-    return 0;
-}
-
-static int ti_seek(TableIter *it, const char *target, int tlen) {
-    it->valid = 0;
-    if (!it->table) return 0;
-    int lo = 0;
-    int hi = it->table->nidx - 1;
-    int found = -1;
-    while (lo <= hi) {
-        int mid = (lo + hi) / 2;
-        const IdxEntry *e = &it->table->idx[mid];
-        if (cldb_ikey_cmp(e->last_key, e->last_key_len, target, tlen) >= 0) {
-            found = mid;
-            hi = mid - 1;
-        } else {
-            lo = mid + 1;
+        for (int i = this->block_idx - 1; i >= 0; i--) {
+            int rc = this->load(i);
+            if (rc != CLDB_OK) return 0;
+            if (this->bi.last()) {
+                this->populate();
+                return 1;
+            }
         }
+        this->valid = 0;
+        return 0;
     }
-    if (found < 0) return 0;
-    for (int i = found; i < it->table->nidx; i++) {
-        int rc = ti_load(it, i);
-        if (rc != CLDB_OK) return 0;
-        int sr = bi_seek(&it->bi, target, tlen);
-        if (sr < 0) {
-            it->err = CLDB_CORRUPT;
-            return 0;
-        }
-        if (it->bi.valid) {
-            ti_populate(it);
-            return 1;
-        }
-    }
-    return 0;
-}
-
-static int ti_next(TableIter *it) {
-    if (!it->valid || !it->table) return 0;
-    if (bi_next(&it->bi)) {
-        ti_populate(it);
-        return 1;
-    }
-    for (int i = it->block_idx + 1; i < it->table->nidx; i++) {
-        int rc = ti_load(it, i);
-        if (rc != CLDB_OK) return 0;
-        if (bi_first(&it->bi)) {
-            ti_populate(it);
-            return 1;
-        }
-    }
-    it->valid = 0;
-    return 0;
-}
-
-static int ti_prev(TableIter *it) {
-    if (!it->valid || !it->table) return 0;
-    if (bi_prev(&it->bi)) {
-        ti_populate(it);
-        return 1;
-    }
-    for (int i = it->block_idx - 1; i >= 0; i--) {
-        int rc = ti_load(it, i);
-        if (rc != CLDB_OK) return 0;
-        if (bi_last(&it->bi)) {
-            ti_populate(it);
-            return 1;
-        }
-    }
-    it->valid = 0;
-    return 0;
-}
+};
 
 #endif
