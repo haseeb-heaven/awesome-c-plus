@@ -1103,8 +1103,8 @@ static int cc_tr(int argc, char **argv) {
     int i;
     int rc = 0;
     int end_opts = 0;
-    unsigned char *s1 = (unsigned char *)0;
-    unsigned char *s2 = (unsigned char *)0;
+    unsigned char *s1 = (unsigned char *)stdlib_alloc(512);
+    unsigned char *s2 = (unsigned char *)stdlib_alloc(512);
     int n1 = 0, n2 = 0;
     int saw_range = 0;
     int del_set[256];
@@ -1138,12 +1138,6 @@ static int cc_tr(int argc, char **argv) {
         fprintf(stderr, "usage: tr [-cds] set1 [set2]\n");
         sets.drop();
         return 2;
-    }
-    s1 = (unsigned char *)stdlib_alloc(512);
-    s2 = (unsigned char *)stdlib_alloc(512);
-    if (s1 == (unsigned char *)0 || s2 == (unsigned char *)0) {
-        sets.drop();
-        return 1;
     }
     if (tr_expand(sets.at(0), s1, &n1, 256, &saw_range) != 0) {
         cc_error1("invalid set: %s", sets.at(0));
@@ -1232,10 +1226,10 @@ static int cc_tee(int argc, char **argv) {
     int i;
     int rc = 0;
     int end_opts = 0;
-    FILE *outs[64];
-    int nouts = 0;
+    FileVec outs = FileVec();
     int nout_files = 0;
     files.init();
+    outs.init();
     for (i = 1; i < argc; i++) {
         const char *arg = cc_argv_get(argv, i);
         if (!end_opts && strcmp(arg, "--") == 0) { end_opts = 1; continue; }
@@ -1267,10 +1261,9 @@ static int cc_tee(int argc, char **argv) {
             rc = 1;
             continue;
         }
-        outs[nout_files] = fp;
+        outs.push(fp);
         nout_files += 1;
     }
-    (void)nouts;
     {
         int c;
         while ((c = fgetc(stdin)) != EOF) {
@@ -1278,7 +1271,7 @@ static int cc_tee(int argc, char **argv) {
             if (putchar(c) == EOF)
                 rc = 1;
             for (k = 0; k < nout_files; k++) {
-                if (fputc(c, outs[k]) == EOF)
+                if (fputc(c, outs.at((size_t)k)) == EOF)
                     rc = 1;
             }
         }
@@ -1286,9 +1279,10 @@ static int cc_tee(int argc, char **argv) {
             rc = 1;
     }
     for (i = 0; i < nout_files; i++) {
-        if (fclose(outs[i]) != 0)
+        if (fclose(outs.at((size_t)i)) != 0)
             rc = 1;
     }
+    outs.drop();
     files.drop();
     return rc;
 }

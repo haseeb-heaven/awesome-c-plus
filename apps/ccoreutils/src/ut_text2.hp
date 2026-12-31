@@ -1530,26 +1530,19 @@ static int cc_env(int argc, char **argv) {
         return 0;
     }
     {
-        size_t n = list.size();
-        char **envp = (char **)stdlib_alloc((n + 1u) * sizeof(char *));
+        char **envp = cc_argv_from(&list);
         if (envp == (char **)0) {
             list.drop(); cmd.drop(); unsets.drop();
             return 1;
         }
-        for (i = 0; i < (int)n; i++)
-            envp[i] = (char *)list.at((size_t)i);
-        envp[n] = (char *)0;
         {
             const char *prog = cmd.at(0);
-            char **cargv = (char **)stdlib_alloc((cmd.size() + 1u) * sizeof(char *));
+            char **cargv = cc_argv_from(&cmd);
             if (cargv == (char **)0) {
-                stdlib_release(envp);
+                cc_argv_free(envp);
                 list.drop(); cmd.drop(); unsets.drop();
                 return 1;
             }
-            for (i = 0; i < (int)cmd.size(); i++)
-                cargv[i] = (char *)cmd.at((size_t)i);
-            cargv[cmd.size()] = (char *)0;
             if (strchr(prog, '/') != (char *)0) {
                 execve(prog, cargv, envp);
                 if (errno == EACCES) {
