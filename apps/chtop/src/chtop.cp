@@ -8,6 +8,15 @@
  * Runs interactively on a terminal, or non-interactively with --snapshot,
  * --json, --threads and --send-signal.  --selftest covers the parsers,
  * formatters, sorting, filtering and tree building.
+ *
+ * Modern C+ structure:
+ *   - Proc / ThreadInfo / PrevThreadCpu / SysStats carry state + behaviour.
+ *   - Screen owns a `vector<Cell, arena>` grid and emits ANSI/text frames.
+ *   - UserCache resolves uids through a `vector<UserEntry, arena>`.
+ *   - Chtop owns the whole monitor state: `vector<Proc, arena>`,
+ *     `vector<int, arena>`, `vector<ThreadInfo, arena>` and `string<arena>`
+ *     for the filter, user filter and status message.
+ *   - TermGuard is the RAII terminal guard with drop().
  */
 #include <ctype.h>
 #include <errno.h>
@@ -64,34 +73,36 @@ static void chtop_sleep_ms(int ms) {
 }
 
 static uint32_t utf8_decode_at(const char *str, int *pi) {
-    const unsigned char *s = (const unsigned char *)str;
     int i = *pi;
-    unsigned char b = s[i];
-    if (b < 0x80) {
-        *pi = i + 1;
-        return b;
+    unsigned int b = (unsigned int)(unsigned char)str[i];
+    uint32_t cp = (uint32_t)'?';
+    int adv = 1;
+    if (b < 0x80u) {
+        cp = b;
+    } else if ((b & 0xE0u) == 0xC0u && (unsigned char)str[i + 1] != 0) {
+        cp = ((uint32_t)(b & 0x1Fu) << 6) | (uint32_t)((unsigned char)str[i + 1] & 0x3Fu);
+        adv = 2;
+    } else if ((b & 0xF0u) == 0xE0u && (unsigned char)str[i + 1] != 0 &&
+               (unsigned char)str[i + 2] != 0) {
+        cp = ((uint32_t)(b & 0x0Fu) << 12) |
+             ((uint32_t)((unsigned char)str[i + 1] & 0x3Fu) << 6) |
+             (uint32_t)((unsigned char)str[i + 2] & 0x3Fu);
+        adv = 3;
+    } else if ((b & 0xF8u) == 0xF0u && (unsigned char)str[i + 1] != 0 &&
+               (unsigned char)str[i + 2] != 0 && (unsigned char)str[i + 3] != 0) {
+        cp = ((uint32_t)(b & 0x07u) << 18) |
+             ((uint32_t)((unsigned char)str[i + 1] & 0x3Fu) << 12) |
+             ((uint32_t)((unsigned char)str[i + 2] & 0x3Fu) << 6) |
+             (uint32_t)((unsigned char)str[i + 3] & 0x3Fu);
+        adv = 4;
     }
-    if ((b & 0xE0) == 0xC0 && s[i + 1]) {
-        *pi = i + 2;
-        return ((uint32_t)(b & 0x1F) << 6) | (uint32_t)(s[i + 1] & 0x3F);
-    }
-    if ((b & 0xF0) == 0xE0 && s[i + 1] && s[i + 2]) {
-        *pi = i + 3;
-        return ((uint32_t)(b & 0x0F) << 12) | ((uint32_t)(s[i + 1] & 0x3F) << 6) |
-               (uint32_t)(s[i + 2] & 0x3F);
-    }
-    if ((b & 0xF8) == 0xF0 && s[i + 1] && s[i + 2] && s[i + 3]) {
-        *pi = i + 4;
-        return ((uint32_t)(b & 0x07) << 18) | ((uint32_t)(s[i + 1] & 0x3F) << 12) |
-               ((uint32_t)(s[i + 2] & 0x3F) << 6) | (uint32_t)(s[i + 3] & 0x3F);
-    }
-    *pi = i + 1;
-    return (uint32_t)'?';
+    *pi = i + adv;
+    return cp;
 }
 
 static void utf8_put(char *out, unsigned int v) {
     unsigned char b = (unsigned char)(v & 0xFFu);
-    memcpy(out, &b, 1u);
+    out[0] = (char)b;
 }
 
 static int utf8_encode(uint32_t cp, char *out) {
@@ -118,112 +129,7 @@ static int utf8_encode(uint32_t cp, char *out) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Data model                                                          */
-/* ------------------------------------------------------------------ */
-
-typedef struct Proc {
-    int pid;
-    int ppid;
-    int uid;
-    char user[24];
-    char comm[64];
-    char state;
-    int threads;
-    double cpu_pct;
-    double mem_pct;
-    uint64_t rss_kb;
-    uint64_t vsz_kb;
-    uint64_t cpu_ns;
-    uint64_t start_time;
-} Proc;
-
-typedef struct ThreadInfo {
-    uint64_t tid;
-    int pid;
-    char name[32];
-    char state;
-    double cpu_pct;
-    uint64_t cpu_ns;
-} ThreadInfo;
-
-typedef struct SysStats {
-    double load[3];
-    double cpu_pct;
-    uint64_t mem_total_kb;
-    uint64_t mem_used_kb;
-    uint64_t mem_avail_kb;
-    int ncores;
-    uint64_t uptime_s;
-    int nproc;
-    int nrunning;
-    int nzombie;
-    int nthreads;
-} SysStats;
-
-typedef struct PrevCpu {
-    int pid;
-    uint64_t cpu_ns;
-} PrevCpu;
-
-typedef struct PrevThreadCpu {
-    uint64_t tid;
-    uint64_t cpu_ns;
-} PrevThreadCpu;
-
-#define SORT_CPU 0
-#define SORT_MEM 1
-#define SORT_PID 2
-#define SORT_THREADS 3
-#define SORT_NAME 4
-#define SORT_USER 5
-#define SORT_STATE 6
-#define SORT_TIME 7
-
-typedef struct ChtopState {
-    int delay_ms;
-    int sort_key;
-    int sort_desc;
-    int tree;
-    int filter_on;
-    char filter[64];
-    char user_filter[32];
-    int limit;
-    int selected;
-    int scroll;
-    int pause;
-    int view; /* 0 = processes, 1 = threads */
-    int thread_pid;
-    int overlay; /* 0 none, 1 help, 2 sort, 3 signal, 4 confirm */
-    int signal_choice;
-    int kill_pid;
-    int prompt_mode; /* 0 none, 1 filter */
-    char prompt[64];
-    int prompt_len;
-    char msg[160];
-    uint32_t msg_until;
-    int nprocs;
-    Proc procs[MAX_PROCS];
-    Proc prev_procs[MAX_PROCS];
-    int nprev;
-    SysStats sys;
-    SysStats prev_sys;
-    int have_prev_sys;
-    int vis[MAX_PROCS];
-    int vdepth[MAX_PROCS];
-    int nvis;
-    ThreadInfo threads[MAX_THREADS];
-    PrevThreadCpu prev_threads[MAX_THREADS];
-    int nprev_threads;
-    int nthr;
-    int thr_sel;
-    uint64_t last_scan_ns;
-    uint64_t prev_scan_ns;
-    int interactive;
-    int quit;
-} ChtopState;
-
-/* ------------------------------------------------------------------ */
-/* Formatters and shared pure helpers (unit-tested by --selftest)      */
+/* Pure formatters and parsers (unit-tested by --selftest)             */
 /* ------------------------------------------------------------------ */
 
 static void fmt_bytes(uint64_t kb, char *out, size_t n) {
@@ -285,6 +191,15 @@ static const char *state_label(char s) {
         return "other";
     }
 }
+
+#define SORT_CPU 0
+#define SORT_MEM 1
+#define SORT_PID 2
+#define SORT_THREADS 3
+#define SORT_NAME 4
+#define SORT_USER 5
+#define SORT_STATE 6
+#define SORT_TIME 7
 
 static const char *sort_key_name(int key) {
     switch (key) {
@@ -352,1393 +267,6 @@ static int contains_ci(const char *hay, const char *needle) {
     return 0;
 }
 
-static int proc_matches(const Proc *p, const char *filter, const char *user_filter) {
-    if (user_filter != (const char *)0 && user_filter[0] != '\0') {
-        if (strcmp(p->user, user_filter) != 0)
-            return 0;
-    }
-    if (filter != (const char *)0 && filter[0] != '\0') {
-        if (!contains_ci(p->comm, filter) && !contains_ci(p->user, filter)) {
-            char pids[24];
-            snprintf(pids, sizeof pids, "%d", p->pid);
-            if (strcmp(pids, filter) != 0)
-                return 0;
-        }
-    }
-    return 1;
-}
-
-static int proc_cmp(const Proc *a, const Proc *b, int key) {
-    switch (key) {
-    case SORT_CPU: {
-        if (a->cpu_pct < b->cpu_pct)
-            return -1;
-        if (a->cpu_pct > b->cpu_pct)
-            return 1;
-        return a->pid - b->pid;
-    }
-    case SORT_MEM:
-        if (a->rss_kb < b->rss_kb)
-            return -1;
-        if (a->rss_kb > b->rss_kb)
-            return 1;
-        return a->pid - b->pid;
-    case SORT_PID:
-        return a->pid - b->pid;
-    case SORT_THREADS:
-        if (a->threads != b->threads)
-            return a->threads - b->threads;
-        return a->pid - b->pid;
-    case SORT_NAME: {
-        int c = strcasecmp(a->comm, b->comm);
-        if (c != 0)
-            return c;
-        return a->pid - b->pid;
-    }
-    case SORT_USER: {
-        int c = strcasecmp(a->user, b->user);
-        if (c != 0)
-            return c;
-        return a->pid - b->pid;
-    }
-    case SORT_STATE: {
-        int c = (int)a->state - (int)b->state;
-        if (c != 0)
-            return c;
-        return a->pid - b->pid;
-    }
-    case SORT_TIME:
-        if (a->cpu_ns < b->cpu_ns)
-            return -1;
-        if (a->cpu_ns > b->cpu_ns)
-            return 1;
-        return a->pid - b->pid;
-    }
-    return 0;
-}
-
-/* Build the visible list: filter, sort, then (optionally) tree order. */
-static void build_visible(ChtopState *st) {
-    int i;
-    int n = 0;
-    static int idx[MAX_PROCS];
-    for (i = 0; i < st->nprocs; i++) {
-        if (proc_matches(&st->procs[i], st->filter_on ? st->filter : "", st->user_filter)) {
-            idx[n] = i;
-            n++;
-        }
-    }
-    if (!st->tree) {
-        int k;
-        for (k = 1; k < n; k++) {
-            int cur = idx[k];
-            int j = k - 1;
-            while (j >= 0) {
-                int c = proc_cmp(&st->procs[idx[j]], &st->procs[cur], st->sort_key);
-                if (st->sort_desc)
-                    c = -c;
-                if (c > 0) {
-                    idx[j + 1] = idx[j];
-                    j--;
-                } else {
-                    break;
-                }
-            }
-            idx[j + 1] = cur;
-        }
-        st->nvis = n;
-        for (i = 0; i < n; i++) {
-            st->vis[i] = idx[i];
-            st->vdepth[i] = 0;
-        }
-        return;
-    }
-    /* tree order: sort by pid, then DFS from roots with children in pid order */
-    {
-        int k;
-        for (k = 1; k < n; k++) {
-            int cur = idx[k];
-            int j = k - 1;
-            while (j >= 0 && st->procs[idx[j]].pid > st->procs[cur].pid) {
-                idx[j + 1] = idx[j];
-                j--;
-            }
-            idx[j + 1] = cur;
-        }
-        static int emitted[MAX_PROCS];
-        static int stack_pos[STACK_MAX];
-        static int stack_depth[STACK_MAX];
-        static int order[MAX_PROCS];
-        static int depth[MAX_PROCS];
-        int sp = 0;
-        int out = 0;
-        for (i = 0; i < n; i++)
-            emitted[i] = 0;
-        for (k = n - 1; k >= 0; k--) {
-            int pidx = idx[k];
-            int ppid = st->procs[pidx].ppid;
-            int has_parent = 0;
-            if (ppid != st->procs[pidx].pid) {
-                for (int q = 0; q < n; q++) {
-                    if (idx[q] != pidx && st->procs[idx[q]].pid == ppid) {
-                        has_parent = 1;
-                        break;
-                    }
-                }
-            }
-            if (!has_parent && sp < STACK_MAX) {
-                stack_pos[sp] = k;
-                stack_depth[sp] = 0;
-                sp++;
-            }
-        }
-        while (sp > 0 && out < MAX_PROCS) {
-            sp--;
-            int pos = stack_pos[sp];
-            int d = stack_depth[sp];
-            if (emitted[pos])
-                continue;
-            emitted[pos] = 1;
-            order[out] = idx[pos];
-            depth[out] = d;
-            out++;
-            int mypid = st->procs[idx[pos]].pid;
-            for (k = n - 1; k >= 0; k--) {
-                if (!emitted[k] && k != pos && st->procs[idx[k]].ppid == mypid && sp < STACK_MAX) {
-                    stack_pos[sp] = k;
-                    stack_depth[sp] = d + 1;
-                    sp++;
-                }
-            }
-        }
-        for (k = 0; k < n && out < MAX_PROCS; k++) {
-            if (!emitted[k]) {
-                order[out] = idx[k];
-                depth[out] = 0;
-                out++;
-            }
-        }
-        st->nvis = out;
-        for (i = 0; i < out; i++) {
-            st->vis[i] = order[i];
-            st->vdepth[i] = depth[i];
-        }
-    }
-}
-
-/* ------------------------------------------------------------------ */
-/* Platform backends                                                   */
-/* ------------------------------------------------------------------ */
-
-typedef struct UserEnt {
-    int uid;
-    char name[24];
-} UserEnt;
-
-static UserEnt g_users[64];
-static int g_nusers = 0;
-
-static const char *user_name_for(int uid) {
-    int i;
-    for (i = 0; i < g_nusers; i++) {
-        if (g_users[i].uid == uid)
-            return g_users[i].name;
-    }
-    const char *name = "?";
-    char buf[64];
-    struct passwd *pw = getpwuid((uid_t)uid);
-    if (pw != (struct passwd *)0)
-        name = pw->pw_name;
-#ifdef __APPLE__
-    else {
-        struct passwd pwd;
-        if (getpwuid_r((uid_t)uid, &pwd, buf, sizeof buf, &pw) == 0 && pw != (struct passwd *)0)
-            name = pw->pw_name;
-    }
-#else
-    (void)buf;
-#endif
-    if (g_nusers < 64) {
-        g_users[g_nusers].uid = uid;
-        strncpy(g_users[g_nusers].name, name, sizeof(g_users[g_nusers].name) - 1);
-        g_users[g_nusers].name[sizeof(g_users[g_nusers].name) - 1] = '\0';
-        g_nusers++;
-        return g_users[g_nusers - 1].name;
-    }
-    return name;
-}
-
-static void lookup_prev_cpu(ChtopState *st, int pid, uint64_t *prev_ns, int *found) {
-    int i;
-    *found = 0;
-    *prev_ns = 0;
-    for (i = 0; i < st->nprev; i++) {
-        if (st->prev_procs[i].pid == pid) {
-            *prev_ns = st->prev_procs[i].cpu_ns;
-            *found = 1;
-            return;
-        }
-    }
-}
-
-/* Linux-style parsers are shared by the Linux backend and --selftest. */
-static int parse_proc_stat_line(const char *line, int *ppid, char *state, uint64_t *utime,
-                                uint64_t *stime, int *nthreads, uint64_t *rss_pages) {
-    const char *rp = strrchr(line, ')');
-    if (rp == (const char *)0)
-        return -1;
-    rp++;
-    while (*rp == ' ')
-        rp++;
-    char st = *rp;
-    if (st == '\0')
-        return -1;
-    const char *p = rp + 1;
-    int field;
-    long vals[32];
-    for (field = 0; field < 32; field++)
-        vals[field] = 0;
-    field = 0;
-    while (*p && field < 32) {
-        while (*p == ' ')
-            p++;
-        if (*p == '\0')
-            break;
-        vals[field++] = strtol(p, (char **)&p, 10);
-    }
-    /* fields after state: 1=ppid, 11=utime, 12=stime, 17=num_threads, 21=rss */
-    if (ppid != (int *)0)
-        *ppid = (int)vals[0];
-    if (state != (char *)0)
-        *state = st;
-    if (utime != (uint64_t *)0)
-        *utime = (uint64_t)vals[10];
-    if (stime != (uint64_t *)0)
-        *stime = (uint64_t)vals[11];
-    if (nthreads != (int *)0)
-        *nthreads = (int)vals[16];
-    if (rss_pages != (uint64_t *)0)
-        *rss_pages = (uint64_t)vals[20];
-    return 0;
-}
-
-static int parse_meminfo_line(const char *line, uint64_t *value_kb) {
-    if (strncmp(line, "MemTotal:", 9) == 0 || strncmp(line, "MemAvailable:", 13) == 0) {
-        const char *p = strchr(line, ':');
-        if (p == (const char *)0)
-            return -1;
-        *value_kb = (uint64_t)strtoull(p + 1, (char **)0, 10);
-        return 0;
-    }
-    return -1;
-}
-
-
-#ifdef __APPLE__
-static char mac_state_char(uint32_t status) {
-    switch (status) {
-    case 1:
-        return 'I'; /* SIDL */
-    case 2:
-        return 'R'; /* SRUN */
-    case 3:
-        return 'S'; /* SSLEEP */
-    case 4:
-        return 'T'; /* SSTOP */
-    case 5:
-        return 'Z'; /* SZOMB */
-    default:
-        return '?';
-    }
-}
-
-static void scan_procs(ChtopState *st, SysStats *scan) {
-    int pids[MAX_PROCS];
-    int bytes = proc_listallpids(pids, (int)sizeof(pids));
-    int n = bytes > 0 ? bytes / (int)sizeof(int) : 0;
-    int i;
-    int out = 0;
-    uint64_t now = chtop_now_ns();
-    uint64_t elapsed = st->prev_scan_ns > 0 && now > st->prev_scan_ns ? now - st->prev_scan_ns : 0;
-    for (i = 0; i < n && out < MAX_PROCS; i++) {
-        int pid = pids[i];
-        struct proc_taskinfo ti;
-        struct proc_bsdinfo bi;
-        if (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &ti, sizeof ti) <= 0)
-            continue;
-        memset(&bi, 0, sizeof bi);
-        proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bi, sizeof bi);
-        Proc *p = &st->procs[out];
-        memset(p, 0, sizeof(*p));
-        p->pid = pid;
-        p->ppid = (int)bi.pbi_ppid;
-        p->uid = (int)bi.pbi_uid;
-        strncpy(p->user, user_name_for(p->uid), sizeof(p->user) - 1);
-        p->state = mac_state_char(bi.pbi_status);
-        p->threads = ti.pti_threadnum;
-        p->rss_kb = (uint64_t)(ti.pti_resident_size / 1024ull);
-        p->vsz_kb = (uint64_t)(ti.pti_virtual_size / 1024ull);
-        p->cpu_ns = ti.pti_total_user + ti.pti_total_system;
-        p->start_time = (uint64_t)bi.pbi_start_tvsec;
-        p->cpu_pct = 0.0;
-        if (pid == 0) {
-            strncpy(p->comm, "kernel_task", sizeof(p->comm) - 1);
-        } else {
-            char path[PROC_PIDPATHINFO_MAXSIZE];
-            int r = proc_pidpath(pid, path, sizeof(path));
-            if (r > 0) {
-                const char *slash = strrchr(path, '/');
-                snprintf(p->comm, sizeof(p->comm), "%s", slash != (const char *)0 ? slash + 1 : path);
-            } else if (bi.pbi_name[0] != '\0') {
-                snprintf(p->comm, sizeof(p->comm), "%s", bi.pbi_name);
-            } else {
-                snprintf(p->comm, sizeof(p->comm), "%s", bi.pbi_comm);
-            }
-        }
-        uint64_t prev_ns = 0;
-        int found = 0;
-        lookup_prev_cpu(st, pid, &prev_ns, &found);
-        if (found && elapsed > 0 && p->cpu_ns > prev_ns) {
-            p->cpu_pct = (double)(p->cpu_ns - prev_ns) * 100.0 / (double)elapsed;
-        }
-        out++;
-    }
-    st->nprocs = out;
-    if (scan != (SysStats *)0) {
-        scan->nproc = out;
-        for (i = 0; i < out; i++) {
-            if (st->procs[i].state == 'R')
-                scan->nrunning++;
-            if (st->procs[i].state == 'Z')
-                scan->nzombie++;
-            scan->nthreads += st->procs[i].threads;
-        }
-    }
-}
-
-static void scan_system(ChtopState *st, SysStats *scan) {
-    int mib[2];
-    size_t len;
-    uint64_t memsize = 0;
-    double load[3] = {0.0, 0.0, 0.0};
-    getloadavg(load, 3);
-    scan->load[0] = load[0];
-    scan->load[1] = load[1];
-    scan->load[2] = load[2];
-    scan->ncores = (int)sysconf(_SC_NPROCESSORS_ONLN);
-
-    mib[0] = CTL_HW;
-    mib[1] = HW_MEMSIZE;
-    len = sizeof memsize;
-    if (sysctl(mib, 2, &memsize, &len, (void *)0, 0) == 0)
-        scan->mem_total_kb = memsize / 1024ull;
-
-    {
-        vm_statistics64_data_t vm;
-        mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-        if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &count) == KERN_SUCCESS) {
-            int64_t page = (int64_t)sysconf(_SC_PAGESIZE);
-            uint64_t free_kb = (uint64_t)vm.free_count * (uint64_t)page / 1024ull;
-            uint64_t inactive_kb = (uint64_t)vm.inactive_count * (uint64_t)page / 1024ull;
-            uint64_t spec_kb = (uint64_t)vm.speculative_count * (uint64_t)page / 1024ull;
-            scan->mem_avail_kb = free_kb + inactive_kb + spec_kb;
-            if (scan->mem_avail_kb > scan->mem_total_kb)
-                scan->mem_avail_kb = scan->mem_total_kb;
-            scan->mem_used_kb = scan->mem_total_kb - scan->mem_avail_kb;
-        }
-    }
-    {
-        host_cpu_load_info_data_t ci;
-        mach_msg_type_number_t count = HOST_CPU_LOAD_INFO_COUNT;
-        static host_cpu_load_info_data_t prev_ci;
-        static int have_prev = 0;
-        if (host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, (host_info_t)&ci, &count) == KERN_SUCCESS) {
-            if (have_prev) {
-                uint64_t u = (uint64_t)(ci.cpu_ticks[CPU_STATE_USER] - prev_ci.cpu_ticks[CPU_STATE_USER]);
-                uint64_t s = (uint64_t)(ci.cpu_ticks[CPU_STATE_SYSTEM] - prev_ci.cpu_ticks[CPU_STATE_SYSTEM]);
-                uint64_t n = (uint64_t)(ci.cpu_ticks[CPU_STATE_NICE] - prev_ci.cpu_ticks[CPU_STATE_NICE]);
-                uint64_t id = (uint64_t)(ci.cpu_ticks[CPU_STATE_IDLE] - prev_ci.cpu_ticks[CPU_STATE_IDLE]);
-                uint64_t tot = u + s + n + id;
-                scan->cpu_pct = tot > 0 ? (double)(u + s + n) * 100.0 / (double)tot : 0.0;
-            }
-            prev_ci = ci;
-            have_prev = 1;
-        }
-    }
-    {
-        struct timeval boot;
-        len = sizeof boot;
-        mib[0] = CTL_KERN;
-        mib[1] = KERN_BOOTTIME;
-        if (sysctl(mib, 2, &boot, &len, (void *)0, 0) == 0) {
-            time_t now = time((time_t *)0);
-            if (now > boot.tv_sec)
-                scan->uptime_s = (uint64_t)(now - boot.tv_sec);
-        }
-    }
-}
-#else
-/* Linux: read /proc. The pure parsers are exposed for --selftest. */
-
-static uint64_t read_uptime_s(void) {
-    FILE *f = fopen("/proc/uptime", "r");
-    if (f == (FILE *)0)
-        return 0;
-    double up = 0.0;
-    if (fscanf(f, "%lf", &up) != 1)
-        up = 0.0;
-    fclose(f);
-    return (uint64_t)up;
-}
-
-static int read_first_line(const char *path, char *out, int outsz) {
-    FILE *f = fopen(path, "r");
-    if (f == (FILE *)0)
-        return -1;
-    int ok = fgets(out, outsz, f) != (char *)0 ? 0 : -1;
-    fclose(f);
-    return ok;
-}
-
-static int read_uid_from_status(const char *path, int *uid) {
-    FILE *f = fopen(path, "r");
-    if (f == (FILE *)0)
-        return -1;
-    char line[512];
-    int rc = -1;
-    while (fgets(line, 512, f) != (char *)0) {
-        if (strncmp(line, "Uid:", 4) == 0) {
-            *uid = atoi(line + 4);
-            rc = 0;
-            break;
-        }
-    }
-    fclose(f);
-    return rc;
-}
-
-static void scan_procs(ChtopState *st, SysStats *scan) {
-    uint64_t now = chtop_now_ns();
-    uint64_t elapsed = st->prev_scan_ns > 0 && now > st->prev_scan_ns ? now - st->prev_scan_ns : 0;
-    long hz = sysconf(_SC_CLK_TCK);
-    if (hz <= 0)
-        hz = 100;
-    if (scan != (SysStats *)0) {
-        scan->nproc = 0;
-        scan->nrunning = 0;
-        scan->nzombie = 0;
-        scan->nthreads = 0;
-    }
-    DIR *d = opendir("/proc");
-    int out = 0;
-    if (d != (DIR *)0) {
-        struct dirent *de;
-        while ((de = readdir(d)) != (struct dirent *)0 && out < MAX_PROCS) {
-            if (!isdigit((unsigned char)de->d_name[0]))
-                continue;
-            int pid = atoi(de->d_name);
-            char path[128];
-            char line[1024];
-            snprintf(path, sizeof path, "/proc/%d/stat", pid);
-            if (read_first_line(path, line, 1024) != 0)
-                continue;
-            int ppid = 0;
-            char state = '?';
-            uint64_t utime = 0;
-            uint64_t stime = 0;
-            int nthreads = 0;
-            uint64_t rss_pages = 0;
-            if (parse_proc_stat_line(line, &ppid, &state, &utime, &stime, &nthreads, &rss_pages) != 0)
-                continue;
-            Proc *p = &st->procs[out];
-            memset(p, 0, sizeof(*p));
-            p->pid = pid;
-            p->ppid = ppid;
-            p->state = state;
-            p->threads = nthreads;
-            p->cpu_ns = (utime + stime) * (1000000000ull / (uint64_t)hz);
-            p->rss_kb = rss_pages * 4ull;
-            snprintf(path, sizeof path, "/proc/%d/comm", pid);
-            if (read_first_line(path, line, 1024) == 0) {
-                size_t l = strlen(line);
-                while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r'))
-                    line[--l] = '\0';
-                strncpy(p->comm, line, sizeof(p->comm) - 1);
-            }
-            snprintf(path, sizeof path, "/proc/%d/status", pid);
-            p->uid = 0;
-            int uid = 0;
-            if (read_uid_from_status(path, &uid) == 0)
-                p->uid = uid;
-            strncpy(p->user, user_name_for(p->uid), sizeof(p->user) - 1);
-            uint64_t prev_ns = 0;
-            int found = 0;
-            lookup_prev_cpu(st, pid, &prev_ns, &found);
-            if (found && elapsed > 0 && p->cpu_ns > prev_ns)
-                p->cpu_pct = (double)(p->cpu_ns - prev_ns) * 100.0 / (double)elapsed;
-            out++;
-        }
-        closedir(d);
-    }
-    st->nprocs = out;
-    if (scan != (SysStats *)0) {
-        int i;
-        scan->nproc = out;
-        for (i = 0; i < out; i++) {
-            if (st->procs[i].state == 'R')
-                scan->nrunning++;
-            if (st->procs[i].state == 'Z')
-                scan->nzombie++;
-            scan->nthreads += st->procs[i].threads;
-        }
-    }
-}
-
-static void scan_system(ChtopState *st, SysStats *scan) {
-    double load[3] = {0.0, 0.0, 0.0};
-    getloadavg(load, 3);
-    scan->load[0] = load[0];
-    scan->load[1] = load[1];
-    scan->load[2] = load[2];
-    scan->ncores = (int)sysconf(_SC_NPROCESSORS_ONLN);
-    scan->uptime_s = read_uptime_s();
-    FILE *fm = fopen("/proc/meminfo", "r");
-    if (fm != (FILE *)0) {
-        char mline[256];
-        while (fgets(mline, 256, fm) != (char *)0) {
-            uint64_t v = 0;
-            if (parse_meminfo_line(mline, &v) == 0) {
-                if (strncmp(mline, "MemTotal:", 9) == 0)
-                    scan->mem_total_kb = v;
-                else
-                    scan->mem_avail_kb = v;
-            }
-        }
-        fclose(fm);
-        scan->mem_used_kb = scan->mem_total_kb > scan->mem_avail_kb
-                                ? scan->mem_total_kb - scan->mem_avail_kb
-                                : 0;
-    }
-    char statline[512];
-    if (read_first_line("/proc/stat", statline, 512) == 0) {
-        unsigned long long u = 0, n = 0, s = 0, id = 0, iow = 0, irq = 0, sirq = 0;
-        sscanf(statline, "cpu %llu %llu %llu %llu %llu %llu %llu", &u, &n, &s, &id, &iow, &irq,
-               &sirq);
-        static unsigned long long pu, pn, ps, pidv, piow, pirq, psirq;
-        static int have = 0;
-        if (have) {
-            unsigned long long du = u - pu, dn = n - pn, ds = s - ps, did = id - pidv;
-            unsigned long long dio = iow - piow, dirq = irq - pirq, dsirq = sirq - psirq;
-            unsigned long long tot = du + dn + ds + did + dio + dirq + dsirq;
-            scan->cpu_pct = tot > 0 ? (double)(tot - did) * 100.0 / (double)tot : 0.0;
-        }
-        pu = u;
-        pn = n;
-        ps = s;
-        pidv = id;
-        piow = iow;
-        pirq = irq;
-        psirq = sirq;
-        have = 1;
-    }
-}
-#endif
-
-static void scan_threads(ChtopState *st, int pid);
-
-static void scan_threads(ChtopState *st, int pid) {
-    int i;
-    uint64_t now = chtop_now_ns();
-    uint64_t elapsed = st->prev_scan_ns > 0 && now > st->prev_scan_ns ? now - st->prev_scan_ns : 0;
-    st->nthr = 0;
-#ifdef __APPLE__
-    uint64_t tids[MAX_THREADS];
-    int bytes = proc_pidinfo(pid, PROC_PIDLISTTHREADS, 0, tids, sizeof(tids));
-    int n = bytes > 0 ? bytes / (int)sizeof(uint64_t) : 0;
-    if (n > MAX_THREADS)
-        n = MAX_THREADS;
-    for (i = 0; i < n; i++) {
-        struct proc_threadinfo ti;
-        memset(&ti, 0, sizeof ti);
-        if (proc_pidinfo(pid, PROC_PIDTHREADINFO, tids[i], &ti, sizeof ti) <= 0)
-            continue;
-        ThreadInfo *t = &st->threads[st->nthr];
-        memset(t, 0, sizeof(*t));
-        t->tid = tids[i];
-        t->pid = pid;
-        t->cpu_ns = ti.pth_user_time + ti.pth_system_time;
-        switch (ti.pth_run_state) {
-        case 1:
-            t->state = 'R';
-            break;
-        case 2:
-            t->state = 'T';
-            break;
-        case 3:
-            t->state = 'S';
-            break;
-        case 4:
-            t->state = 'U';
-            break;
-        default:
-            t->state = '?';
-            break;
-        }
-        if (ti.pth_name[0] != '\0') {
-            strncpy(t->name, ti.pth_name, sizeof(t->name) - 1);
-        } else {
-            snprintf(t->name, sizeof t->name, "thread-%llu", (unsigned long long)t->tid);
-        }
-        uint64_t prev_ns = 0;
-        int found = 0;
-        for (int k = 0; k < st->nprev_threads; k++) {
-            if (st->prev_threads[k].tid == t->tid) {
-                prev_ns = st->prev_threads[k].cpu_ns;
-                found = 1;
-                break;
-            }
-        }
-        if (found && elapsed > 0 && t->cpu_ns > prev_ns)
-            t->cpu_pct = (double)(t->cpu_ns - prev_ns) * 100.0 / (double)elapsed;
-        st->nthr++;
-    }
-#else
-    char dirpath[128];
-    snprintf(dirpath, sizeof dirpath, "/proc/%d/task", pid);
-    DIR *d = opendir(dirpath);
-    long hz = sysconf(_SC_CLK_TCK);
-    if (hz <= 0)
-        hz = 100;
-    if (d != (DIR *)0) {
-        struct dirent *de;
-        while ((de = readdir(d)) != (struct dirent *)0 && st->nthr < MAX_THREADS) {
-            if (!isdigit((unsigned char)de->d_name[0]))
-                continue;
-            int tid = atoi(de->d_name);
-            char path[160];
-            char line[1024];
-            snprintf(path, sizeof path, "%s/%d/stat", dirpath, tid);
-            if (read_first_line(path, line, 1024) != 0)
-                continue;
-            int ppid = 0;
-            char state = '?';
-            uint64_t ut = 0;
-            uint64_t stt = 0;
-            int nth = 0;
-            uint64_t rss = 0;
-            if (parse_proc_stat_line(line, &ppid, &state, &ut, &stt, &nth, &rss) != 0)
-                continue;
-            ThreadInfo *t = &st->threads[st->nthr];
-            memset(t, 0, sizeof(*t));
-            t->tid = (uint64_t)tid;
-            t->pid = pid;
-            t->state = state;
-            t->cpu_ns = (ut + stt) * (1000000000ull / (uint64_t)hz);
-            snprintf(path, sizeof path, "%s/%d/comm", dirpath, tid);
-            if (read_first_line(path, line, 1024) == 0) {
-                size_t l = strlen(line);
-                while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r'))
-                    line[--l] = '\0';
-                strncpy(t->name, line, sizeof(t->name) - 1);
-            }
-            uint64_t prev_ns = 0;
-            int found = 0;
-            for (int k = 0; k < st->nprev_threads; k++) {
-                if (st->prev_threads[k].tid == (uint64_t)tid) {
-                    prev_ns = st->prev_threads[k].cpu_ns;
-                    found = 1;
-                    break;
-                }
-            }
-            if (found && elapsed > 0 && t->cpu_ns > prev_ns)
-                t->cpu_pct = (double)(t->cpu_ns - prev_ns) * 100.0 / (double)elapsed;
-            st->nthr++;
-        }
-        closedir(d);
-    }
-#endif
-    st->nprev_threads = st->nthr;
-    for (i = 0; i < st->nthr && i < MAX_THREADS; i++) {
-        st->prev_threads[i].tid = st->threads[i].tid;
-        st->prev_threads[i].cpu_ns = st->threads[i].cpu_ns;
-    }
-}
-
-static void scan_full(ChtopState *st) {
-    SysStats scan;
-    memset(&scan, 0, sizeof scan);
-    scan_system(st, &scan);
-    scan_procs(st, &scan);
-    st->sys = scan;
-    int i;
-    for (i = 0; i < st->nprocs; i++) {
-        st->procs[i].mem_pct = st->sys.mem_total_kb > 0
-                                   ? (double)st->procs[i].rss_kb * 100.0 / (double)st->sys.mem_total_kb
-                                   : 0.0;
-    }
-    int sel_pid = -1;
-    if (st->selected >= 0 && st->selected < st->nvis)
-        sel_pid = st->procs[st->vis[st->selected]].pid;
-    for (i = 0; i < st->nprocs && i < MAX_PROCS; i++)
-        st->prev_procs[i] = st->procs[i];
-    st->nprev = st->nprocs;
-    st->prev_scan_ns = chtop_now_ns();
-    build_visible(st);
-    int found = -1;
-    if (sel_pid >= 0) {
-        for (i = 0; i < st->nvis; i++) {
-            if (st->procs[st->vis[i]].pid == sel_pid) {
-                found = i;
-                break;
-            }
-        }
-    }
-    if (found >= 0) {
-        st->selected = found;
-    } else if (st->selected >= st->nvis) {
-        st->selected = st->nvis > 0 ? st->nvis - 1 : 0;
-    }
-    if (st->selected < 0)
-        st->selected = 0;
-    if (st->view == 1) {
-        if (st->selected < st->nvis)
-            st->thread_pid = st->procs[st->vis[st->selected]].pid;
-        scan_threads(st, st->thread_pid);
-        if (st->thr_sel >= st->nthr)
-            st->thr_sel = st->nthr > 0 ? st->nthr - 1 : 0;
-    }
-    st->last_scan_ns = chtop_now_ns();
-}
-
-/* ------------------------------------------------------------------ */
-/* Screen buffer and rendering                                         */
-/* ------------------------------------------------------------------ */
-
-#define ATTR_BOLD 1u
-#define ATTR_DIM 2u
-#define ATTR_UNDERLINE 4u
-#define ATTR_REVERSE 8u
-
-typedef struct CCell {
-    uint32_t ch;
-    int16_t fg;
-    int16_t bg;
-    uint8_t attrs;
-} CCell;
-
-static CCell g_scr[MAX_ROWS * MAX_COLS];
-static int g_sw = 100;
-static int g_sh = 30;
-
-static void scr_begin(int w, int h) {
-    int i;
-    if (w > MAX_COLS)
-        w = MAX_COLS;
-    if (h > MAX_ROWS)
-        h = MAX_ROWS;
-    if (w < 20)
-        w = 20;
-    if (h < 8)
-        h = 8;
-    g_sw = w;
-    g_sh = h;
-    for (i = 0; i < w * h; i++) {
-        g_scr[i].ch = (uint32_t)' ';
-        g_scr[i].fg = -1;
-        g_scr[i].bg = -1;
-        g_scr[i].attrs = 0;
-    }
-}
-
-static void scr_put(int x, int y, uint32_t ch, int fg, int bg, uint8_t attrs) {
-    if (x < 0 || y < 0 || x >= g_sw || y >= g_sh)
-        return;
-    CCell *c = &g_scr[y * g_sw + x];
-    c->ch = ch;
-    c->fg = (int16_t)fg;
-    c->bg = (int16_t)bg;
-    c->attrs = attrs;
-}
-
-static void scr_fill(int x, int y, int w, int h, uint32_t ch, int fg, int bg, uint8_t attrs) {
-    int i, j;
-    for (j = 0; j < h; j++)
-        for (i = 0; i < w; i++)
-            scr_put(x + i, y + j, ch, fg, bg, attrs);
-}
-
-static int scr_text(int x, int y, int maxw, const char *text, int fg, int bg, uint8_t attrs) {
-    int i = 0;
-    int col = 0;
-    int len = (int)strlen(text);
-    while (i < len && col < maxw) {
-        uint32_t cp = utf8_decode_at(text, &i);
-        scr_put(x + col, y, cp, fg, bg, attrs);
-        col++;
-    }
-    return col;
-}
-
-/* Write text clipped/padded to a fixed column width; right_align pads left. */
-static void scr_col(int x, int y, int width, const char *text, int right_align, int fg, int bg,
-                    uint8_t attrs) {
-    int tlen = (int)strlen(text);
-    if (right_align) {
-        int pad = width - tlen;
-        if (pad > 0) {
-            scr_fill(x, y, pad, 1, (uint32_t)' ', fg, bg, attrs);
-            scr_text(x + pad, y, width - pad, text, fg, bg, attrs);
-        } else {
-            scr_text(x, y, width, text, fg, bg, attrs);
-        }
-    } else {
-        int wrote = scr_text(x, y, width, text, fg, bg, attrs);
-        if (wrote < width)
-            scr_fill(x + wrote, y, width - wrote, 1, (uint32_t)' ', fg, bg, attrs);
-    }
-}
-
-static void scr_box(int x, int y, int w, int h, int fg, int bg) {
-    int i;
-    if (w < 2 || h < 2)
-        return;
-    scr_fill(x, y, w, h, (uint32_t)' ', fg, bg, 0);
-    for (i = x + 1; i < x + w - 1; i++) {
-        scr_put(i, y, 0x2500u, fg, bg, 0);
-        scr_put(i, y + h - 1, 0x2500u, fg, bg, 0);
-    }
-    for (i = y + 1; i < y + h - 1; i++) {
-        scr_put(x, i, 0x2502u, fg, bg, 0);
-        scr_put(x + w - 1, i, 0x2502u, fg, bg, 0);
-    }
-    scr_put(x, y, 0x250Cu, fg, bg, 0);
-    scr_put(x + w - 1, y, 0x2510u, fg, bg, 0);
-    scr_put(x, y + h - 1, 0x2514u, fg, bg, 0);
-    scr_put(x + w - 1, y + h - 1, 0x2518u, fg, bg, 0);
-}
-
-static int cpu_color(double pct) {
-    if (pct >= 50.0)
-        return 9;
-    if (pct >= 10.0)
-        return 3;
-    return 6;
-}
-
-#define COL_PID 8
-#define COL_USER 12
-#define COL_STATE 8
-#define COL_CPU 6
-#define COL_MEM 6
-#define COL_RSS 7
-#define COL_THR 5
-#define COL_TIME 10
-
-static void render_header_bars(ChtopState *st) {
-    int w = g_sw;
-    char line[512];
-    char up[32];
-    fmt_uptime(st->sys.uptime_s, up, sizeof up);
-    snprintf(line, sizeof line, " chtop %s  load %.2f %.2f %.2f  cpu %.1f%% (%d cores)  mem %.1fG/%.1fG  up %s ",
-             CHTOP_VERSION, st->sys.load[0], st->sys.load[1], st->sys.load[2], st->sys.cpu_pct,
-             st->sys.ncores, (double)st->sys.mem_used_kb / (1024.0 * 1024.0),
-             (double)st->sys.mem_total_kb / (1024.0 * 1024.0), up);
-    scr_fill(0, 0, w, 1, (uint32_t)' ', 0, 4, ATTR_BOLD);
-    scr_text(0, 0, w, line, 0, 4, ATTR_BOLD);
-
-    const char *sort_arrow = st->sort_desc ? "\xE2\x96\xBC" : "\xE2\x96\xB2";
-    if (st->tree)
-        sort_arrow = "tree";
-    snprintf(line, sizeof line,
-             " tasks: %d, %d threads, %d running, %d zombie  |  sort: %s %s  |  delay: %.1fs%s%s%s",
-             st->sys.nproc, st->sys.nthreads, st->sys.nrunning, st->sys.nzombie,
-             st->tree ? "pid" : sort_key_name(st->sort_key), sort_arrow,
-             (double)st->delay_ms / 1000.0, st->pause ? "  [PAUSED]" : "",
-             st->filter_on ? "  filter: " : "", st->filter_on ? st->filter : "");
-    scr_fill(0, 1, w, 1, (uint32_t)' ', 15, 2, 0);
-    scr_text(0, 1, w, line, 15, 2, 0);
-}
-
-static void render_proc_header(ChtopState *st) {
-    int w = g_sw;
-    int x = 1;
-    int fg = 7;
-    uint8_t at = ATTR_BOLD;
-    const char *arrow = st->sort_desc ? "\xE2\x96\xBC" : "\xE2\x96\xB2";
-    scr_fill(0, 2, w, 1, (uint32_t)' ', fg, 8, ATTR_BOLD);
-    if (st->tree) {
-        scr_col(x, 2, COL_PID, "PID", 1, fg, 8, at);
-        x += COL_PID;
-        scr_col(x, 2, COL_USER, " USER", 0, fg, 8, at);
-        x += COL_USER;
-        scr_col(x, 2, COL_STATE, "STATE", 0, fg, 8, at);
-        x += COL_STATE;
-        scr_col(x, 2, COL_CPU, "CPU%", 1, fg, 8, at);
-        x += COL_CPU;
-        scr_col(x, 2, COL_MEM, "MEM%", 1, fg, 8, at);
-        x += COL_MEM;
-        scr_col(x, 2, COL_RSS, "RSS", 1, fg, 8, at);
-        x += COL_RSS;
-        scr_col(x, 2, COL_THR, "THR", 1, fg, 8, at);
-        x += COL_THR;
-        scr_col(x, 2, COL_TIME, "TIME+", 1, fg, 8, at);
-        x += COL_TIME;
-        scr_col(x, 2, w - x, "COMMAND (tree, by pid)", 0, fg, 8, at);
-        return;
-    }
-    if (st->sort_key == SORT_PID)
-        scr_col(x, 2, COL_PID, st->sort_desc ? "PID\xE2\x96\xBC" : "PID\xE2\x96\xB2", 1, fg, 8, at);
-    else
-        scr_col(x, 2, COL_PID, "PID", 1, fg, 8, at);
-    x += COL_PID;
-    if (st->sort_key == SORT_USER)
-        scr_col(x, 2, COL_USER, st->sort_desc ? " USER\xE2\x96\xBC" : " USER\xE2\x96\xB2", 0, fg, 8, at);
-    else
-        scr_col(x, 2, COL_USER, " USER", 0, fg, 8, at);
-    x += COL_USER;
-    if (st->sort_key == SORT_STATE)
-        scr_col(x, 2, COL_STATE, st->sort_desc ? "STATE\xE2\x96\xBC" : "STATE\xE2\x96\xB2", 0, fg, 8, at);
-    else
-        scr_col(x, 2, COL_STATE, "STATE", 0, fg, 8, at);
-    x += COL_STATE;
-    if (st->sort_key == SORT_CPU)
-        scr_col(x, 2, COL_CPU, st->sort_desc ? "CPU%\xE2\x96\xBC" : "CPU%\xE2\x96\xB2", 1, fg, 8, at);
-    else
-        scr_col(x, 2, COL_CPU, "CPU%", 1, fg, 8, at);
-    x += COL_CPU;
-    if (st->sort_key == SORT_MEM)
-        scr_col(x, 2, COL_MEM, st->sort_desc ? "MEM%\xE2\x96\xBC" : "MEM%\xE2\x96\xB2", 1, fg, 8, at);
-    else
-        scr_col(x, 2, COL_MEM, "MEM%", 1, fg, 8, at);
-    x += COL_MEM;
-    scr_col(x, 2, COL_RSS, "RSS", 1, fg, 8, at);
-    x += COL_RSS;
-    if (st->sort_key == SORT_THREADS)
-        scr_col(x, 2, COL_THR, st->sort_desc ? "THR\xE2\x96\xBC" : "THR\xE2\x96\xB2", 1, fg, 8, at);
-    else
-        scr_col(x, 2, COL_THR, "THR", 1, fg, 8, at);
-    x += COL_THR;
-    if (st->sort_key == SORT_TIME)
-        scr_col(x, 2, COL_TIME, st->sort_desc ? "TIME+\xE2\x96\xBC" : "TIME+\xE2\x96\xB2", 1, fg, 8, at);
-    else
-        scr_col(x, 2, COL_TIME, "TIME+", 1, fg, 8, at);
-    x += COL_TIME;
-    if (st->sort_key == SORT_NAME)
-        scr_col(x, 2, w - x, st->sort_desc ? "COMMAND\xE2\x96\xBC" : "COMMAND\xE2\x96\xB2", 0, fg, 8, at);
-    else
-        scr_col(x, 2, w - x, "COMMAND", 0, fg, 8, at);
-    (void)arrow;
-}
-
-static void render_proc_rows(ChtopState *st, int top, int bottom) {
-    int rows = bottom - top + 1;
-    int i;
-    if (st->selected < st->scroll)
-        st->scroll = st->selected;
-    if (st->selected >= st->scroll + rows)
-        st->scroll = st->selected - rows + 1;
-    if (st->scroll < 0)
-        st->scroll = 0;
-    for (i = 0; i < rows; i++) {
-        int v = st->scroll + i;
-        int y = top + i;
-        if (v >= st->nvis)
-            break;
-        if (st->limit > 0 && v >= st->limit)
-            break;
-        Proc *p = &st->procs[st->vis[v]];
-        int sel = v == st->selected;
-        int bg = sel ? 4 : -1;
-        int fg = sel ? 15 : -1;
-        uint8_t at = sel ? ATTR_BOLD : 0;
-        char num[32];
-        int x = 1;
-        scr_fill(0, y, g_sw, 1, (uint32_t)' ', fg, bg, at);
-        snprintf(num, sizeof num, "%d", p->pid);
-        scr_col(x, y, COL_PID, num, 1, fg, bg, at);
-        x += COL_PID;
-        {
-            char ubuf[40];
-            snprintf(ubuf, sizeof ubuf, " %s", p->user);
-            scr_col(x, y, COL_USER, ubuf, 0, fg, bg, at);
-        }
-        x += COL_USER;
-        scr_col(x, y, COL_STATE, state_label(p->state), 0, fg, bg, at);
-        x += COL_STATE;
-        snprintf(num, sizeof num, "%.1f", p->cpu_pct);
-        scr_col(x, y, COL_CPU, num, 1, sel ? fg : cpu_color(p->cpu_pct), bg, at);
-        x += COL_CPU;
-        snprintf(num, sizeof num, "%.1f", p->mem_pct);
-        scr_col(x, y, COL_MEM, num, 1, fg, bg, at);
-        x += COL_MEM;
-        fmt_bytes(p->rss_kb, num, sizeof num);
-        scr_col(x, y, COL_RSS, num, 1, fg, bg, at);
-        x += COL_RSS;
-        snprintf(num, sizeof num, "%d", p->threads);
-        scr_col(x, y, COL_THR, num, 1, fg, bg, at);
-        x += COL_THR;
-        fmt_cpu(p->cpu_ns, num, sizeof num);
-        scr_col(x, y, COL_TIME, num, 1, fg, bg, at);
-        x += COL_TIME;
-        char cmd[160];
-        if (st->tree) {
-            int d = st->vdepth[v];
-            int k;
-            int pos = 0;
-            if (d > 16)
-                d = 16;
-            for (k = 0; k < d && pos < 60; k++) {
-                cmd[pos++] = ' ';
-                cmd[pos++] = ' ';
-            }
-            if (d > 0 && pos < 60) {
-                cmd[pos++] = '|';
-                cmd[pos++] = '-';
-                cmd[pos++] = ' ';
-            }
-            cmd[pos] = '\0';
-            snprintf(cmd + pos, sizeof cmd - (size_t)pos, "%s", p->comm);
-        } else {
-            snprintf(cmd, sizeof cmd, "%s", p->comm);
-        }
-        scr_col(x, y, g_sw - x, cmd, 0, fg, bg, at);
-    }
-    if (st->nvis == 0)
-        scr_text(2, top, g_sw - 4, "(no processes match the filter)", 3, -1, 0);
-}
-
-static void render_thread_rows(ChtopState *st, int top, int bottom) {
-    int rows = bottom - top + 1;
-    int i;
-    char num[32];
-    for (i = 0; i < st->nthr && i < rows; i++) {
-        ThreadInfo *t = &st->threads[i];
-        int sel = i == st->thr_sel;
-        int bg = sel ? 4 : -1;
-        int fg = sel ? 15 : -1;
-        uint8_t at = sel ? ATTR_BOLD : 0;
-        scr_fill(0, top + i, g_sw, 1, (uint32_t)' ', fg, bg, at);
-        snprintf(num, sizeof num, "%llu", (unsigned long long)t->tid);
-        scr_col(0, top + i, 10, num, 1, fg, bg, at);
-        scr_col(10, top + i, 10, state_label(t->state), 0, fg, bg, at);
-        snprintf(num, sizeof num, "%.1f", t->cpu_pct);
-        scr_col(20, top + i, 8, num, 1, sel ? fg : cpu_color(t->cpu_pct), bg, at);
-        fmt_cpu(t->cpu_ns, num, sizeof num);
-        scr_col(28, top + i, 12, num, 1, fg, bg, at);
-        scr_col(40, top + i, g_sw - 40, t->name, 0, fg, bg, at);
-    }
-    if (st->nthr == 0)
-        scr_text(2, top, g_sw - 4, "(no threads reported for this process)", 3, -1, 0);
-    if (st->nthr > rows) {
-        snprintf(num, sizeof num, "%d threads (showing %d)", st->nthr, rows);
-        scr_text(2, bottom, g_sw - 4, num, 3, -1, 0);
-    }
-}
-
-static void render_help_box(ChtopState *st) {
-    (void)st;
-    static const char *lines[] = {
-        "  Arrow keys / j    move selection            PgUp/PgDn  page",
-        "  Home/End, g/G     jump to top / bottom      Space      pause updates",
-        "  s                 sort menu (1-8, r reverses)",
-        "  t                 toggle process tree view",
-        "  f                 filter by command / user (Esc cancels)",
-        "  c                 clear the filter",
-        "  k                 signal menu (SIGTERM, SIGKILL, SIGHUP, ...)",
-        "  T                 thread view of the selected process (T again to return)",
-        "  + / -             faster / slower refresh delay",
-        "  h                 this help                        q  quit",
-        "",
-        "  Non-interactive:  chtop --snapshot [--json] [--sort cpu|mem|pid|threads|name|user|state|time]",
-        "                    [--tree] [--filter TEXT] [--user USER] [--limit N] [--width W --height H]",
-        "                    chtop --threads PID     chtop --send-signal SIG PID",
-        (const char *)0};
-    int bw = 92;
-    int bh = 19;
-    if (bw > g_sw - 4)
-        bw = g_sw - 4;
-    if (bh > g_sh - 4)
-        bh = g_sh - 4;
-    int bx = (g_sw - bw) / 2;
-    int by = (g_sh - bh) / 2;
-    scr_box(bx, by, bw, bh, 6, 0);
-    scr_text(bx + 2, by, bw - 4, " chtop help — interactive process monitor ", 6, 0, ATTR_BOLD);
-    int i;
-    for (i = 0; lines[i] != (const char *)0 && by + 2 + i < by + bh - 1; i++)
-        scr_text(bx + 2, by + 2 + i, bw - 4, lines[i], 15, 0, 0);
-}
-
-static void render_sort_box(ChtopState *st) {
-    static const char *items[] = {"cpu", "mem", "pid", "threads", "name", "user", "state", "time"};
-    int bw = 36;
-    int bh = 13;
-    int bx = (g_sw - bw) / 2;
-    int by = (g_sh - bh) / 2;
-    scr_box(bx, by, bw, bh, 6, 0);
-    scr_text(bx + 2, by, bw - 4, " sort by (1-8, r reverse) ", 6, 0, ATTR_BOLD);
-    int i;
-    for (i = 0; i < 8; i++) {
-        char line[64];
-        snprintf(line, sizeof line, " %d  %-8s %s", i + 1, items[i], st->sort_key == i ? "<- current" : "");
-        scr_text(bx + 2, by + 2 + i, bw - 4, line, st->sort_key == i ? 11 : 15, 0,
-                 st->sort_key == i ? ATTR_BOLD : 0);
-    }
-    scr_text(bx + 2, by + bh - 2, bw - 4, " Esc closes", 8, 0, 0);
-}
-
-static void render_signal_box(ChtopState *st) {
-    static const char *sigs[] = {"SIGTERM", "SIGKILL", "SIGHUP", "SIGINT", "SIGSTOP", "SIGCONT"};
-    int bw = 44;
-    int bh = 13;
-    int bx = (g_sw - bw) / 2;
-    int by = (g_sh - bh) / 2;
-    scr_box(bx, by, bw, bh, 6, 0);
-    if (st->overlay == 4) {
-        char line[128];
-        int idx = st->signal_choice - 1;
-        scr_text(bx + 2, by, bw - 4, " confirm signal ", 6, 0, ATTR_BOLD);
-        if (idx < 0)
-            idx = 0;
-        if (idx > 5)
-            idx = 5;
-        snprintf(line, sizeof line, " Send %s to PID %d ?", sigs[idx], st->kill_pid);
-        scr_text(bx + 2, by + 3, bw - 4, line, 15, 0, ATTR_BOLD);
-        scr_text(bx + 2, by + 5, bw - 4, " y = send     n / Esc = cancel", 15, 0, 0);
-        return;
-    }
-    scr_text(bx + 2, by, bw - 4, " send signal ", 6, 0, ATTR_BOLD);
-    int i;
-    for (i = 0; i < 6; i++) {
-        char line[64];
-        snprintf(line, sizeof line, " %d  %s", i + 1, sigs[i]);
-        scr_text(bx + 2, by + 2 + i, bw - 4, line, 15, 0, 0);
-    }
-    scr_text(bx + 2, by + bh - 2, bw - 4, " Esc cancels", 8, 0, 0);
-}
-
-static void render_screen(ChtopState *st) {
-    int w = g_sw;
-    int h = g_sh;
-    render_header_bars(st);
-    if (st->view == 1) {
-        char line[160];
-        scr_fill(0, 2, w, 1, (uint32_t)' ', 7, 8, ATTR_BOLD);
-        scr_col(0, 2, 10, "TID", 1, 7, 8, ATTR_BOLD);
-        scr_col(10, 2, 10, "STATE", 0, 7, 8, ATTR_BOLD);
-        scr_col(20, 2, 8, "CPU%", 1, 7, 8, ATTR_BOLD);
-        scr_col(28, 2, 12, "TIME+", 1, 7, 8, ATTR_BOLD);
-        snprintf(line, sizeof line, "THREADS of PID %d", st->thread_pid);
-        scr_col(40, 2, w - 40, line, 0, 7, 8, ATTR_BOLD);
-        render_thread_rows(st, 3, h - 2);
-    } else {
-        render_proc_header(st);
-        render_proc_rows(st, 3, h - 2);
-    }
-    char foot[256];
-    if (st->prompt_mode == 1) {
-        snprintf(foot, sizeof foot, " filter: %s_", st->prompt);
-        scr_fill(0, h - 1, w, 1, (uint32_t)' ', 15, 4, 0);
-        scr_text(0, h - 1, w, foot, 15, 4, 0);
-    } else if (st->msg[0] != '\0' && (int32_t)(st->msg_until - chtop_now_ms()) > 0) {
-        scr_fill(0, h - 1, w, 1, (uint32_t)' ', 15, 1, ATTR_BOLD);
-        scr_text(1, h - 1, w - 2, st->msg, 15, 1, ATTR_BOLD);
-    } else {
-        const char *hint = st->view == 1
-                               ? " T/Back  return to processes | Up/Down move | q quit"
-                               : " h Help  s Sort  t Tree  f Filter  c Clear  k Kill  T Threads  +/- Delay  q Quit";
-        scr_fill(0, h - 1, w, 1, (uint32_t)' ', 0, 7, 0);
-        scr_text(0, h - 1, w, hint, 0, 7, 0);
-    }
-    if (st->overlay == 1)
-        render_help_box(st);
-    else if (st->overlay == 2)
-        render_sort_box(st);
-    else if (st->overlay == 3 || st->overlay == 4)
-        render_signal_box(st);
-}
-
-static void emit_style(FILE *out, int fg, int bg, uint8_t attrs) {
-    fputs("\x1b[0", out);
-    if (attrs & ATTR_BOLD)
-        fputs(";1", out);
-    if (attrs & ATTR_DIM)
-        fputs(";2", out);
-    if (attrs & ATTR_UNDERLINE)
-        fputs(";4", out);
-    if (attrs & ATTR_REVERSE)
-        fputs(";7", out);
-    if (fg >= 0) {
-        if (fg < 8)
-            fprintf(out, ";%d", 30 + fg);
-        else if (fg < 16)
-            fprintf(out, ";%d", 90 + fg - 8);
-        else
-            fprintf(out, ";38;5;%d", fg);
-    }
-    if (bg >= 0) {
-        if (bg < 8)
-            fprintf(out, ";%d", 40 + bg);
-        else if (bg < 16)
-            fprintf(out, ";%d", 100 + bg - 8);
-        else
-            fprintf(out, ";48;5;%d", bg);
-    }
-    fputc('m', out);
-}
-
-/* Emit the screen as one ANSI frame to stdout (interactive). */
-static void emit_screen_ansi(void) {
-    int x, y;
-    fputs("\x1b[?25l", stdout);
-    for (y = 0; y < g_sh; y++) {
-        fprintf(stdout, "\x1b[%d;1H", y + 1);
-        int lfg = -2;
-        int lbg = -2;
-        int lat = 0xFF;
-        for (x = 0; x < g_sw; x++) {
-            CCell *c = &g_scr[y * g_sw + x];
-            if (c->fg != lfg || c->bg != lbg || (int)c->attrs != lat) {
-                emit_style(stdout, c->fg, c->bg, c->attrs);
-                lfg = c->fg;
-                lbg = c->bg;
-                lat = c->attrs;
-            }
-            char enc[8];
-            int n = utf8_encode(c->ch != 0u ? c->ch : (uint32_t)' ', enc);
-            size_t wrote = fwrite(enc, 1, (size_t)n, stdout);
-            (void)wrote;
-        }
-        fputs("\x1b[0m\x1b[K", stdout);
-    }
-    fputs("\x1b[0m", stdout);
-    fflush(stdout);
-}
-
-static void emit_screen_text(FILE *out) {
-    int x, y;
-    for (y = 0; y < g_sh; y++) {
-        char line[MAX_COLS * 4];
-        int n = 0;
-        for (x = 0; x < g_sw && n < (int)sizeof(line) - 8; x++) {
-            CCell *c = &g_scr[y * g_sw + x];
-            n += utf8_encode(c->ch != 0u ? c->ch : (uint32_t)' ', line + n);
-        }
-        while (n > 0 && line[n - 1] == ' ')
-            n--;
-        line[n] = '\0';
-        fprintf(out, "%s\n", line);
-    }
-}
-
-/* ------------------------------------------------------------------ */
-/* JSON output                                                         */
-/* ------------------------------------------------------------------ */
-
-static void json_escape_to(const char *in, char *out, size_t n) {
-    size_t o = 0;
-    size_t i;
-    for (i = 0; in[i] != '\0' && o + 8 < n; i++) {
-        unsigned char c = (unsigned char)in[i];
-        if (c == '"') {
-            out[o++] = '\\';
-            out[o++] = '"';
-        } else if (c == '\\') {
-            out[o++] = '\\';
-            out[o++] = '\\';
-        } else if (c == '\n') {
-            out[o++] = '\\';
-            out[o++] = 'n';
-        } else if (c == '\t') {
-            out[o++] = '\\';
-            out[o++] = 't';
-        } else if (c < 0x20) {
-            o += (size_t)snprintf(out + o, n - o, "\\u%04x", (int)c);
-        } else {
-            out[o++] = (char)c;
-        }
-    }
-    out[o] = '\0';
-}
-
-static void json_str(FILE *f, const char *s) {
-    char buf[512];
-    json_escape_to(s, buf, sizeof buf);
-    fputc('"', f);
-    fputs(buf, f);
-    fputc('"', f);
-}
-
-static void print_json(ChtopState *st) {
-    int i;
-    printf("{\n");
-    printf("  \"tool\": \"chtop\",\n");
-    printf("  \"version\": \"%s\",\n", CHTOP_VERSION);
-    printf("  \"system\": {\n");
-    printf("    \"load\": [%.2f, %.2f, %.2f],\n", st->sys.load[0], st->sys.load[1], st->sys.load[2]);
-    printf("    \"cpu_pct\": %.2f,\n", st->sys.cpu_pct);
-    printf("    \"ncores\": %d,\n", st->sys.ncores);
-    printf("    \"mem_total_kb\": %llu,\n", (unsigned long long)st->sys.mem_total_kb);
-    printf("    \"mem_used_kb\": %llu,\n", (unsigned long long)st->sys.mem_used_kb);
-    printf("    \"mem_avail_kb\": %llu,\n", (unsigned long long)st->sys.mem_avail_kb);
-    printf("    \"uptime_s\": %llu,\n", (unsigned long long)st->sys.uptime_s);
-    printf("    \"nproc\": %d,\n", st->sys.nproc);
-    printf("    \"nthreads\": %d,\n", st->sys.nthreads);
-    printf("    \"nrunning\": %d,\n", st->sys.nrunning);
-    printf("    \"nzombie\": %d\n", st->sys.nzombie);
-    printf("  },\n");
-    printf("  \"processes\": [\n");
-    int printed = 0;
-    for (i = 0; i < st->nvis; i++) {
-        if (st->limit > 0 && i >= st->limit)
-            break;
-        Proc *p = &st->procs[st->vis[i]];
-        printf("    {\"pid\": %d, \"ppid\": %d, \"user\": ", p->pid, p->ppid);
-        json_str(stdout, p->user);
-        printf(", \"comm\": ");
-        json_str(stdout, p->comm);
-        printf(", \"state\": \"%c\", \"state_label\": ", p->state);
-        json_str(stdout, state_label(p->state));
-        printf(", \"cpu_pct\": %.2f, \"mem_pct\": %.3f, \"rss_kb\": %llu, \"vsz_kb\": %llu, "
-               "\"threads\": %d, \"cpu_ns\": %llu, \"depth\": %d}%s\n",
-               p->cpu_pct, p->mem_pct, (unsigned long long)p->rss_kb, (unsigned long long)p->vsz_kb,
-               p->threads, (unsigned long long)p->cpu_ns, st->tree ? st->vdepth[i] : 0,
-               i + 1 < st->nvis && (st->limit <= 0 || i + 1 < st->limit) ? "," : "");
-        printed++;
-    }
-    (void)printed;
-    printf("  ]\n}\n");
-}
-
-static void print_json_threads(ChtopState *st, int pid) {
-    int i;
-    printf("{\n  \"tool\": \"chtop\",\n  \"version\": \"%s\",\n  \"pid\": %d,\n  \"threads\": [\n",
-           CHTOP_VERSION, pid);
-    for (i = 0; i < st->nthr; i++) {
-        ThreadInfo *t = &st->threads[i];
-        printf("    {\"tid\": %llu, \"name\": ", (unsigned long long)t->tid);
-        json_str(stdout, t->name);
-        printf(", \"state\": \"%c\", \"cpu_pct\": %.2f, \"cpu_ns\": %llu}%s\n", t->state, t->cpu_pct,
-               (unsigned long long)t->cpu_ns, i + 1 < st->nthr ? "," : "");
-    }
-    printf("  ]\n}\n");
-}
-
-static void print_threads_plain(ChtopState *st, int pid, const char *comm) {
-    int i;
-    printf("Threads of PID %d (%s) — %d threads\n", pid, comm, st->nthr);
-    printf("%10s  %-8s %6s  %12s  %s\n", "TID", "STATE", "CPU%", "TIME+", "NAME");
-    for (i = 0; i < st->nthr; i++) {
-        ThreadInfo *t = &st->threads[i];
-        char cpu[32];
-        fmt_cpu(t->cpu_ns, cpu, sizeof cpu);
-        printf("%10llu  %-8s %6.1f  %12s  %s\n", (unsigned long long)t->tid, state_label(t->state), t->cpu_pct, cpu, t->name);
-    }
-}
-
-/* ------------------------------------------------------------------ */
-/* Signals                                                             */
-/* ------------------------------------------------------------------ */
-
 static int signal_number_from_name(const char *name) {
     char buf[32];
     size_t i;
@@ -1804,8 +332,1070 @@ static void signal_name_from_number(int sig, char *out, size_t n) {
     }
 }
 
+static void json_escape_to(const char *in, char *out, size_t n) {
+    size_t o = 0;
+    size_t i;
+    for (i = 0; in[i] != '\0' && o + 8 < n; i++) {
+        unsigned char c = (unsigned char)in[i];
+        if (c == '"') {
+            out[o++] = '\\';
+            out[o++] = '"';
+        } else if (c == '\\') {
+            out[o++] = '\\';
+            out[o++] = '\\';
+        } else if (c == '\n') {
+            out[o++] = '\\';
+            out[o++] = 'n';
+        } else if (c == '\t') {
+            out[o++] = '\\';
+            out[o++] = 't';
+        } else if (c < 0x20) {
+            o += (size_t)snprintf(out + o, n - o, "\\u%04x", (int)c);
+        } else {
+            out[o++] = (char)c;
+        }
+    }
+    out[o] = '\0';
+}
+
+static void json_str(FILE *f, const char *s) {
+    char buf[512];
+    json_escape_to(s, buf, sizeof buf);
+    fputc('"', f);
+    fputs(buf, f);
+    fputc('"', f);
+}
+
+/* Linux-style parsers are shared by the Linux backend and --selftest. */
+static int parse_proc_stat_line(const char *line, int *ppid, char *state, uint64_t *utime,
+                                uint64_t *stime, int *nthreads, uint64_t *rss_pages) {
+    const char *rp = strrchr(line, ')');
+    if (rp == (const char *)0)
+        return -1;
+    rp++;
+    while (*rp == ' ')
+        rp++;
+    char st = *rp;
+    if (st == '\0')
+        return -1;
+    const char *p = rp + 1;
+    int field;
+    long vals[32];
+    for (field = 0; field < 32; field++)
+        vals[field] = 0;
+    field = 0;
+    while (*p && field < 32) {
+        while (*p == ' ')
+            p++;
+        if (*p == '\0')
+            break;
+        vals[field++] = strtol(p, (char **)&p, 10);
+    }
+    /* fields after state: 1=ppid, 11=utime, 12=stime, 17=num_threads, 21=rss */
+    if (ppid != (int *)0)
+        *ppid = (int)vals[0];
+    if (state != (char *)0)
+        *state = st;
+    if (utime != (uint64_t *)0)
+        *utime = (uint64_t)vals[10];
+    if (stime != (uint64_t *)0)
+        *stime = (uint64_t)vals[11];
+    if (nthreads != (int *)0)
+        *nthreads = (int)vals[16];
+    if (rss_pages != (uint64_t *)0)
+        *rss_pages = (uint64_t)vals[20];
+    return 0;
+}
+
+static int parse_meminfo_line(const char *line, uint64_t *value_kb) {
+    if (strncmp(line, "MemTotal:", 9) == 0 || strncmp(line, "MemAvailable:", 13) == 0) {
+        const char *p = strchr(line, ':');
+        if (p == (const char *)0)
+            return -1;
+        *value_kb = (uint64_t)strtoull(p + 1, (char **)0, 10);
+        return 0;
+    }
+    return -1;
+}
+
 /* ------------------------------------------------------------------ */
-/* Interactive terminal loop                                           */
+/* Data model classes                                                  */
+/* ------------------------------------------------------------------ */
+
+class Proc {
+    int pid;
+    int ppid;
+    int uid;
+    char user[24];
+    char comm[64];
+    char state;
+    int threads;
+    double cpu_pct;
+    double mem_pct;
+    uint64_t rss_kb;
+    uint64_t vsz_kb;
+    uint64_t cpu_ns;
+    uint64_t start_time;
+
+    Proc() { this->clear(); }
+
+    void clear(void) {
+        this->pid = 0;
+        this->ppid = 0;
+        this->uid = 0;
+        this->user[0] = '\0';
+        this->comm[0] = '\0';
+        this->state = '\0';
+        this->threads = 0;
+        this->cpu_pct = 0.0;
+        this->mem_pct = 0.0;
+        this->rss_kb = 0;
+        this->vsz_kb = 0;
+        this->cpu_ns = 0;
+        this->start_time = 0;
+    }
+
+    int matches(const char *filter, const char *user_filter) {
+        if (user_filter != (const char *)0 && user_filter[0] != '\0') {
+            if (strcmp(this->user, user_filter) != 0)
+                return 0;
+        }
+        if (filter != (const char *)0 && filter[0] != '\0') {
+            if (!contains_ci(this->comm, filter) && !contains_ci(this->user, filter)) {
+                char pids[24];
+                snprintf(pids, sizeof pids, "%d", this->pid);
+                if (strcmp(pids, filter) != 0)
+                    return 0;
+            }
+        }
+        return 1;
+    }
+
+    int compare(Proc b, int key) {
+        switch (key) {
+        case SORT_CPU: {
+            if (this->cpu_pct < b.cpu_pct)
+                return -1;
+            if (this->cpu_pct > b.cpu_pct)
+                return 1;
+            return this->pid - b.pid;
+        }
+        case SORT_MEM:
+            if (this->rss_kb < b.rss_kb)
+                return -1;
+            if (this->rss_kb > b.rss_kb)
+                return 1;
+            return this->pid - b.pid;
+        case SORT_PID:
+            return this->pid - b.pid;
+        case SORT_THREADS:
+            if (this->threads != b.threads)
+                return this->threads - b.threads;
+            return this->pid - b.pid;
+        case SORT_NAME: {
+            int c = strcasecmp(this->comm, b.comm);
+            if (c != 0)
+                return c;
+            return this->pid - b.pid;
+        }
+        case SORT_USER: {
+            int c = strcasecmp(this->user, b.user);
+            if (c != 0)
+                return c;
+            return this->pid - b.pid;
+        }
+        case SORT_STATE: {
+            int c = (int)this->state - (int)b.state;
+            if (c != 0)
+                return c;
+            return this->pid - b.pid;
+        }
+        case SORT_TIME:
+            if (this->cpu_ns < b.cpu_ns)
+                return -1;
+            if (this->cpu_ns > b.cpu_ns)
+                return 1;
+            return this->pid - b.pid;
+        }
+        return 0;
+    }
+};
+
+class ThreadInfo {
+    uint64_t tid;
+    int pid;
+    char name[32];
+    char state;
+    double cpu_pct;
+    uint64_t cpu_ns;
+
+    ThreadInfo() { this->clear(); }
+
+    void clear(void) {
+        this->tid = 0;
+        this->pid = 0;
+        this->name[0] = '\0';
+        this->state = '\0';
+        this->cpu_pct = 0.0;
+        this->cpu_ns = 0;
+    }
+};
+
+class PrevThreadCpu {
+    uint64_t tid;
+    uint64_t cpu_ns;
+
+    PrevThreadCpu() {
+        this->tid = 0;
+        this->cpu_ns = 0;
+    }
+};
+
+class SysStats {
+    double load[3];
+    double cpu_pct;
+    uint64_t mem_total_kb;
+    uint64_t mem_used_kb;
+    uint64_t mem_avail_kb;
+    int ncores;
+    uint64_t uptime_s;
+    int nproc;
+    int nrunning;
+    int nzombie;
+    int nthreads;
+
+    SysStats() { this->reset(); }
+
+    void reset(void) {
+        this->load[0] = 0.0;
+        this->load[1] = 0.0;
+        this->load[2] = 0.0;
+        this->cpu_pct = 0.0;
+        this->mem_total_kb = 0;
+        this->mem_used_kb = 0;
+        this->mem_avail_kb = 0;
+        this->ncores = 0;
+        this->uptime_s = 0;
+        this->nproc = 0;
+        this->nrunning = 0;
+        this->nzombie = 0;
+        this->nthreads = 0;
+    }
+
+    void add_proc(Proc p) {
+        if (p.state == 'R')
+            this->nrunning++;
+        if (p.state == 'Z')
+            this->nzombie++;
+        this->nthreads += p.threads;
+    }
+};
+
+/* ------------------------------------------------------------------ */
+/* Screen buffer and rendering primitives                              */
+/* ------------------------------------------------------------------ */
+
+#define ATTR_BOLD 1u
+#define ATTR_DIM 2u
+#define ATTR_UNDERLINE 4u
+#define ATTR_REVERSE 8u
+
+class Cell {
+    uint32_t ch;
+    int16_t fg;
+    int16_t bg;
+    uint8_t attrs;
+
+    Cell() {
+        this->ch = (uint32_t)' ';
+        this->fg = -1;
+        this->bg = -1;
+        this->attrs = 0;
+    }
+
+    void set(uint32_t c, int f, int b, uint8_t a) {
+        this->ch = c;
+        this->fg = (int16_t)f;
+        this->bg = (int16_t)b;
+        this->attrs = a;
+    }
+};
+
+static int cpu_color(double pct) {
+    if (pct >= 50.0)
+        return 9;
+    if (pct >= 10.0)
+        return 3;
+    return 6;
+}
+
+/* Vector element types are declared before the CTL include: the compiler
+ * emits the vector<...> specialisations right after it. */
+class UserEntry {
+    int uid;
+    char name[24];
+
+    UserEntry() {
+        this->uid = 0;
+        this->name[0] = '\0';
+    }
+
+    void set(int u, const char *n) {
+        this->uid = u;
+        snprintf(this->name, sizeof(this->name), "%s", n);
+    }
+};
+
+#include "stdlib/arena.hp"
+#include "stdlib/string.hp"
+#include "stdlib/ctl/vector.hp"
+#include "stdlib/ctl/string.hp"
+
+class Screen {
+    vector<Cell, arena> cells;
+    int w;
+    int h;
+
+    Screen() {
+        this->w = 100;
+        this->h = 30;
+    }
+
+    void drop(void) {
+        this->cells.drop();
+    }
+
+    void begin(int ww, int hh) {
+        int i;
+        if (ww > MAX_COLS)
+            ww = MAX_COLS;
+        if (hh > MAX_ROWS)
+            hh = MAX_ROWS;
+        if (ww < 20)
+            ww = 20;
+        if (hh < 8)
+            hh = 8;
+        this->w = ww;
+        this->h = hh;
+        this->cells.clear();
+        for (i = 0; i < ww * hh; i++) {
+            Cell c;
+            this->cells.push(c);
+        }
+    }
+
+    void put(int x, int y, uint32_t ch, int fg, int bg, uint8_t attrs) {
+        if (x < 0 || y < 0 || x >= this->w || y >= this->h)
+            return;
+        Cell c = this->cells.at((size_t)(y * this->w + x));
+        c.set(ch, fg, bg, attrs);
+        this->cells.set((size_t)(y * this->w + x), c);
+    }
+
+    void fill(int x, int y, int fw, int fh, uint32_t ch, int fg, int bg, uint8_t attrs) {
+        int i, j;
+        for (j = 0; j < fh; j++)
+            for (i = 0; i < fw; i++)
+                this->put(x + i, y + j, ch, fg, bg, attrs);
+    }
+
+    int text(int x, int y, int maxw, const char *text, int fg, int bg, uint8_t attrs) {
+        int i = 0;
+        int col = 0;
+        int len = (int)strlen(text);
+        while (i < len && col < maxw) {
+            uint32_t cp = utf8_decode_at(text, &i);
+            this->put(x + col, y, cp, fg, bg, attrs);
+            col++;
+        }
+        return col;
+    }
+
+    /* Write text clipped/padded to a fixed column width; right_align pads left. */
+    void col(int x, int y, int width, const char *text, int right_align, int fg, int bg,
+             uint8_t attrs) {
+        int tlen = (int)strlen(text);
+        if (right_align) {
+            int pad = width - tlen;
+            if (pad > 0) {
+                this->fill(x, y, pad, 1, (uint32_t)' ', fg, bg, attrs);
+                this->text(x + pad, y, width - pad, text, fg, bg, attrs);
+            } else {
+                this->text(x, y, width, text, fg, bg, attrs);
+            }
+        } else {
+            int wrote = this->text(x, y, width, text, fg, bg, attrs);
+            if (wrote < width)
+                this->fill(x + wrote, y, width - wrote, 1, (uint32_t)' ', fg, bg, attrs);
+        }
+    }
+
+    void box(int x, int y, int bw, int bh, int fg, int bg) {
+        int i;
+        if (bw < 2 || bh < 2)
+            return;
+        this->fill(x, y, bw, bh, (uint32_t)' ', fg, bg, 0);
+        for (i = x + 1; i < x + bw - 1; i++) {
+            this->put(i, y, 0x2500u, fg, bg, 0);
+            this->put(i, y + bh - 1, 0x2500u, fg, bg, 0);
+        }
+        for (i = y + 1; i < y + bh - 1; i++) {
+            this->put(x, i, 0x2502u, fg, bg, 0);
+            this->put(x + bw - 1, i, 0x2502u, fg, bg, 0);
+        }
+        this->put(x, y, 0x250Cu, fg, bg, 0);
+        this->put(x + bw - 1, y, 0x2510u, fg, bg, 0);
+        this->put(x, y + bh - 1, 0x2514u, fg, bg, 0);
+        this->put(x + bw - 1, y + bh - 1, 0x2518u, fg, bg, 0);
+    }
+
+    void emit_style(FILE *out, int fg, int bg, uint8_t attrs) {
+        fputs("\x1b[0", out);
+        if (attrs & ATTR_BOLD)
+            fputs(";1", out);
+        if (attrs & ATTR_DIM)
+            fputs(";2", out);
+        if (attrs & ATTR_UNDERLINE)
+            fputs(";4", out);
+        if (attrs & ATTR_REVERSE)
+            fputs(";7", out);
+        if (fg >= 0) {
+            if (fg < 8)
+                fprintf(out, ";%d", 30 + fg);
+            else if (fg < 16)
+                fprintf(out, ";%d", 90 + fg - 8);
+            else
+                fprintf(out, ";38;5;%d", fg);
+        }
+        if (bg >= 0) {
+            if (bg < 8)
+                fprintf(out, ";%d", 40 + bg);
+            else if (bg < 16)
+                fprintf(out, ";%d", 100 + bg - 8);
+            else
+                fprintf(out, ";48;5;%d", bg);
+        }
+        fputc('m', out);
+    }
+
+    /* Emit the screen as one ANSI frame to stdout (interactive). */
+    void emit_ansi(void) {
+        int x, y;
+        fputs("\x1b[?25l", stdout);
+        for (y = 0; y < this->h; y++) {
+            fprintf(stdout, "\x1b[%d;1H", y + 1);
+            int lfg = -2;
+            int lbg = -2;
+            int lat = 0xFF;
+            for (x = 0; x < this->w; x++) {
+                Cell c = this->cells.at((size_t)(y * this->w + x));
+                if (c.fg != lfg || c.bg != lbg || (int)c.attrs != lat) {
+                    this->emit_style(stdout, c.fg, c.bg, c.attrs);
+                    lfg = c.fg;
+                    lbg = c.bg;
+                    lat = c.attrs;
+                }
+                char enc[8];
+                int n = utf8_encode(c.ch != 0u ? c.ch : (uint32_t)' ', enc);
+                size_t wrote = fwrite(enc, 1, (size_t)n, stdout);
+                (void)wrote;
+            }
+            fputs("\x1b[0m\x1b[K", stdout);
+        }
+        fputs("\x1b[0m", stdout);
+        fflush(stdout);
+    }
+
+    void emit_text(FILE *out) {
+        int x, y;
+        for (y = 0; y < this->h; y++) {
+            string<arena> line;
+            for (x = 0; x < this->w; x++) {
+                Cell c = this->cells.at((size_t)(y * this->w + x));
+                char enc[8];
+                int n = utf8_encode(c.ch != 0u ? c.ch : (uint32_t)' ', enc);
+                for (int k = 0; k < n; k++)
+                    line.push(enc[k]);
+            }
+            size_t len = line.length();
+            while (len > 0 && line.get(len - 1) == ' ')
+                len--;
+            if (len < line.length())
+                line.set(len, '\0');
+            fprintf(out, "%s\n", line.c_str());
+            line.drop();
+        }
+    }
+};
+
+/* ------------------------------------------------------------------ */
+/* User-name cache                                                     */
+/* ------------------------------------------------------------------ */
+
+
+class UserCache {
+    vector<UserEntry, arena> entries;
+
+    UserCache() {}
+
+    void drop(void) {
+        this->entries.drop();
+    }
+
+    void name_for(int uid, char *out, size_t n) {
+        const char *name = "?";
+        char buf[64];
+        struct passwd *pw;
+        size_t i;
+        for (i = 0; i < this->entries.length(); i++) {
+            UserEntry e = this->entries.at(i);
+            if (e.uid == uid) {
+                snprintf(out, n, "%s", e.name);
+                return;
+            }
+        }
+        pw = getpwuid((uid_t)uid);
+        if (pw != (struct passwd *)0) {
+            name = pw->pw_name;
+        } else {
+            struct passwd pwd;
+            if (getpwuid_r((uid_t)uid, &pwd, buf, sizeof buf, &pw) == 0 && pw != (struct passwd *)0)
+                name = pw->pw_name;
+        }
+        snprintf(out, n, "%s", name);
+        if (this->entries.length() < 64) {
+            UserEntry e;
+            e.set(uid, name);
+            this->entries.push(e);
+        }
+    }
+};
+
+/* ------------------------------------------------------------------ */
+/* Platform backend (macOS libproc/Mach or Linux /proc)                */
+/* ------------------------------------------------------------------ */
+
+class Platform {
+    unsigned int prev_ticks[4];
+    int have_prev_ci;
+    unsigned long long prev_cpu_u;
+    unsigned long long prev_cpu_n;
+    unsigned long long prev_cpu_s;
+    unsigned long long prev_cpu_id;
+    unsigned long long prev_cpu_iow;
+    unsigned long long prev_cpu_irq;
+    unsigned long long prev_cpu_sirq;
+    int have_prev_cpu;
+
+    Platform() {
+        this->prev_ticks[0] = 0;
+        this->prev_ticks[1] = 0;
+        this->prev_ticks[2] = 0;
+        this->prev_ticks[3] = 0;
+        this->have_prev_ci = 0;
+        this->prev_cpu_u = 0;
+        this->prev_cpu_n = 0;
+        this->prev_cpu_s = 0;
+        this->prev_cpu_id = 0;
+        this->prev_cpu_iow = 0;
+        this->prev_cpu_irq = 0;
+        this->prev_cpu_sirq = 0;
+        this->have_prev_cpu = 0;
+    }
+
+    void drop(void) {}
+};
+
+static void platform_scan_system(Platform *pf, SysStats *scan);
+static void platform_scan_procs(Platform *pf, vector<Proc, arena> *procs, int *nprocs,
+                                vector<Proc, arena> *prev_procs, UserCache *users,
+                                uint64_t prev_scan_ns, SysStats *scan);
+static void platform_scan_threads(Platform *pf, vector<ThreadInfo, arena> *threads, int *nthr,
+                                  vector<PrevThreadCpu, arena> *prev_threads,
+                                  int *nprev_threads, uint64_t prev_scan_ns, int pid);
+
+#ifdef __APPLE__
+static char mac_state_char(uint32_t status) {
+    switch (status) {
+    case 1:
+        return 'I'; /* SIDL */
+    case 2:
+        return 'R'; /* SRUN */
+    case 3:
+        return 'S'; /* SSLEEP */
+    case 4:
+        return 'T'; /* SSTOP */
+    case 5:
+        return 'Z'; /* SZOMB */
+    default:
+        return '?';
+    }
+}
+
+static void platform_scan_procs(Platform *pf, vector<Proc, arena> *procs, int *nprocs,
+                                vector<Proc, arena> *prev_procs, UserCache *users,
+                                uint64_t prev_scan_ns, SysStats *scan) {
+    (void)pf;
+    int pids[MAX_PROCS];
+    int bytes = proc_listallpids(pids, (int)sizeof(pids));
+    int n = bytes > 0 ? bytes / (int)sizeof(int) : 0;
+    int i;
+    uint64_t now = chtop_now_ns();
+    uint64_t elapsed = prev_scan_ns > 0 && now > prev_scan_ns ? now - prev_scan_ns : 0;
+    procs->clear();
+    *nprocs = 0;
+    for (i = 0; i < n && procs->length() < MAX_PROCS; i++) {
+        int pid = pids[i];
+        struct proc_taskinfo ti;
+        struct proc_bsdinfo bi;
+        if (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &ti, sizeof ti) <= 0)
+            continue;
+        memset(&bi, 0, sizeof bi);
+        proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bi, sizeof bi);
+        Proc p;
+        p.pid = pid;
+        p.ppid = (int)bi.pbi_ppid;
+        p.uid = (int)bi.pbi_uid;
+        users->name_for(p.uid, p.user, sizeof(p.user));
+        p.state = mac_state_char(bi.pbi_status);
+        p.threads = ti.pti_threadnum;
+        p.rss_kb = (uint64_t)(ti.pti_resident_size / 1024ull);
+        p.vsz_kb = (uint64_t)(ti.pti_virtual_size / 1024ull);
+        p.cpu_ns = ti.pti_total_user + ti.pti_total_system;
+        p.start_time = (uint64_t)bi.pbi_start_tvsec;
+        p.cpu_pct = 0.0;
+        if (pid == 0) {
+            snprintf(p.comm, sizeof(p.comm), "%s", "kernel_task");
+        } else {
+            char path[PROC_PIDPATHINFO_MAXSIZE];
+            int r = proc_pidpath(pid, path, sizeof(path));
+            if (r > 0) {
+                const char *slash = strrchr(path, '/');
+                snprintf(p.comm, sizeof(p.comm), "%s", slash != (const char *)0 ? slash + 1 : path);
+            } else if (bi.pbi_name[0] != '\0') {
+                snprintf(p.comm, sizeof(p.comm), "%s", bi.pbi_name);
+            } else {
+                snprintf(p.comm, sizeof(p.comm), "%s", bi.pbi_comm);
+            }
+        }
+        uint64_t prev_ns = 0;
+        int found = 0;
+        for (size_t k = 0; k < prev_procs->length(); k++) {
+            Proc q = prev_procs->at(k);
+            if (q.pid == pid) {
+                prev_ns = q.cpu_ns;
+                found = 1;
+                break;
+            }
+        }
+        if (found && elapsed > 0 && p.cpu_ns > prev_ns) {
+            p.cpu_pct = (double)(p.cpu_ns - prev_ns) * 100.0 / (double)elapsed;
+        }
+        procs->push(p);
+    }
+    *nprocs = (int)procs->length();
+    if (scan != (SysStats *)0) {
+        scan->nproc = *nprocs;
+        for (i = 0; i < *nprocs; i++) {
+            Proc p = procs->at((size_t)i);
+            scan->add_proc(p);
+        }
+    }
+}
+
+static void platform_scan_system(Platform *pf, SysStats *scan) {
+    int mib[2];
+    size_t len;
+    uint64_t memsize = 0;
+    double load[3] = {0.0, 0.0, 0.0};
+    getloadavg(load, 3);
+    scan->load[0] = load[0];
+    scan->load[1] = load[1];
+    scan->load[2] = load[2];
+    scan->ncores = (int)sysconf(_SC_NPROCESSORS_ONLN);
+
+    mib[0] = CTL_HW;
+    mib[1] = HW_MEMSIZE;
+    len = sizeof memsize;
+    if (sysctl(mib, 2, &memsize, &len, (void *)0, 0) == 0)
+        scan->mem_total_kb = memsize / 1024ull;
+
+    {
+        vm_statistics64_data_t vm;
+        mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+        if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &count) ==
+            KERN_SUCCESS) {
+            int64_t page = (int64_t)sysconf(_SC_PAGESIZE);
+            uint64_t free_kb = (uint64_t)vm.free_count * (uint64_t)page / 1024ull;
+            uint64_t inactive_kb = (uint64_t)vm.inactive_count * (uint64_t)page / 1024ull;
+            uint64_t spec_kb = (uint64_t)vm.speculative_count * (uint64_t)page / 1024ull;
+            scan->mem_avail_kb = free_kb + inactive_kb + spec_kb;
+            if (scan->mem_avail_kb > scan->mem_total_kb)
+                scan->mem_avail_kb = scan->mem_total_kb;
+            scan->mem_used_kb = scan->mem_total_kb - scan->mem_avail_kb;
+        }
+    }
+    {
+        host_cpu_load_info_data_t ci;
+        mach_msg_type_number_t count = HOST_CPU_LOAD_INFO_COUNT;
+        if (host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, (host_info_t)&ci, &count) ==
+            KERN_SUCCESS) {
+            if (pf->have_prev_ci) {
+                uint64_t u = (uint64_t)(ci.cpu_ticks[CPU_STATE_USER] - pf->prev_ticks[0]);
+                uint64_t s = (uint64_t)(ci.cpu_ticks[CPU_STATE_SYSTEM] - pf->prev_ticks[1]);
+                uint64_t nn = (uint64_t)(ci.cpu_ticks[CPU_STATE_NICE] - pf->prev_ticks[2]);
+                uint64_t id = (uint64_t)(ci.cpu_ticks[CPU_STATE_IDLE] - pf->prev_ticks[3]);
+                uint64_t tot = u + s + nn + id;
+                scan->cpu_pct = tot > 0 ? (double)(u + s + nn) * 100.0 / (double)tot : 0.0;
+            }
+            pf->prev_ticks[0] = ci.cpu_ticks[CPU_STATE_USER];
+            pf->prev_ticks[1] = ci.cpu_ticks[CPU_STATE_SYSTEM];
+            pf->prev_ticks[2] = ci.cpu_ticks[CPU_STATE_NICE];
+            pf->prev_ticks[3] = ci.cpu_ticks[CPU_STATE_IDLE];
+            pf->have_prev_ci = 1;
+        }
+    }
+    {
+        struct timeval boot;
+        len = sizeof boot;
+        mib[0] = CTL_KERN;
+        mib[1] = KERN_BOOTTIME;
+        if (sysctl(mib, 2, &boot, &len, (void *)0, 0) == 0) {
+            time_t now = time((time_t *)0);
+            if (now > boot.tv_sec)
+                scan->uptime_s = (uint64_t)(now - boot.tv_sec);
+        }
+    }
+}
+
+static void platform_scan_threads(Platform *pf, vector<ThreadInfo, arena> *threads, int *nthr,
+                                  vector<PrevThreadCpu, arena> *prev_threads,
+                                  int *nprev_threads, uint64_t prev_scan_ns, int pid) {
+    (void)pf;
+    int i;
+    uint64_t now = chtop_now_ns();
+    uint64_t elapsed = prev_scan_ns > 0 && now > prev_scan_ns ? now - prev_scan_ns : 0;
+    *nthr = 0;
+    threads->clear();
+    uint64_t tids[MAX_THREADS];
+    int bytes = proc_pidinfo(pid, PROC_PIDLISTTHREADS, 0, tids, sizeof(tids));
+    int n = bytes > 0 ? bytes / (int)sizeof(uint64_t) : 0;
+    if (n > MAX_THREADS)
+        n = MAX_THREADS;
+    for (i = 0; i < n; i++) {
+        struct proc_threadinfo ti;
+        memset(&ti, 0, sizeof ti);
+        if (proc_pidinfo(pid, PROC_PIDTHREADINFO, tids[i], &ti, sizeof ti) <= 0)
+            continue;
+        ThreadInfo t;
+        t.tid = tids[i];
+        t.pid = pid;
+        t.cpu_ns = ti.pth_user_time + ti.pth_system_time;
+        switch (ti.pth_run_state) {
+        case 1:
+            t.state = 'R';
+            break;
+        case 2:
+            t.state = 'T';
+            break;
+        case 3:
+            t.state = 'S';
+            break;
+        case 4:
+            t.state = 'U';
+            break;
+        default:
+            t.state = '?';
+            break;
+        }
+        if (ti.pth_name[0] != '\0') {
+            snprintf(t.name, sizeof(t.name), "%s", ti.pth_name);
+        } else {
+            snprintf(t.name, sizeof t.name, "thread-%llu", (unsigned long long)t.tid);
+        }
+        uint64_t prev_ns = 0;
+        int found = 0;
+        for (int k = 0; k < (int)prev_threads->length(); k++) {
+            PrevThreadCpu pc = prev_threads->at((size_t)k);
+            if (pc.tid == t.tid) {
+                prev_ns = pc.cpu_ns;
+                found = 1;
+                break;
+            }
+        }
+        if (found && elapsed > 0 && t.cpu_ns > prev_ns)
+            t.cpu_pct = (double)(t.cpu_ns - prev_ns) * 100.0 / (double)elapsed;
+        threads->push(t);
+    }
+    *nthr = (int)threads->length();
+    prev_threads->clear();
+    for (i = 0; i < *nthr && i < MAX_THREADS; i++) {
+        ThreadInfo t = threads->at((size_t)i);
+        PrevThreadCpu pc;
+        pc.tid = t.tid;
+        pc.cpu_ns = t.cpu_ns;
+        prev_threads->push(pc);
+    }
+    *nprev_threads = (int)prev_threads->length();
+}
+#else
+static uint64_t platform_read_uptime_s(void) {
+    FILE *f = fopen("/proc/uptime", "r");
+    if (f == (FILE *)0)
+        return 0;
+    double up = 0.0;
+    if (fscanf(f, "%lf", &up) != 1)
+        up = 0.0;
+    fclose(f);
+    return (uint64_t)up;
+}
+
+static int platform_read_first_line(const char *path, char *out, int outsz) {
+    FILE *f = fopen(path, "r");
+    if (f == (FILE *)0)
+        return -1;
+    int ok = fgets(out, outsz, f) != (char *)0 ? 0 : -1;
+    fclose(f);
+    return ok;
+}
+
+static int platform_read_uid_from_status(const char *path, int *uid) {
+    FILE *f = fopen(path, "r");
+    if (f == (FILE *)0)
+        return -1;
+    char line[512];
+    int rc = -1;
+    while (fgets(line, 512, f) != (char *)0) {
+        if (strncmp(line, "Uid:", 4) == 0) {
+            *uid = atoi(line + 4);
+            rc = 0;
+            break;
+        }
+    }
+    fclose(f);
+    return rc;
+}
+
+static void platform_scan_procs(Platform *pf, vector<Proc, arena> *procs, int *nprocs,
+                                vector<Proc, arena> *prev_procs, UserCache *users,
+                                uint64_t prev_scan_ns, SysStats *scan) {
+    (void)pf;
+    uint64_t now = chtop_now_ns();
+    uint64_t elapsed = prev_scan_ns > 0 && now > prev_scan_ns ? now - prev_scan_ns : 0;
+    long hz = sysconf(_SC_CLK_TCK);
+    if (hz <= 0)
+        hz = 100;
+    procs->clear();
+    *nprocs = 0;
+    DIR *d = opendir("/proc");
+    if (d != (DIR *)0) {
+        struct dirent *de;
+        while ((de = readdir(d)) != (struct dirent *)0 && procs->length() < MAX_PROCS) {
+            if (!isdigit((unsigned char)de->d_name[0]))
+                continue;
+            int pid = atoi(de->d_name);
+            char path[128];
+            char line[1024];
+            snprintf(path, sizeof path, "/proc/%d/stat", pid);
+            if (platform_read_first_line(path, line, 1024) != 0)
+                continue;
+            int ppid = 0;
+            char state = '?';
+            uint64_t utime = 0;
+            uint64_t stime = 0;
+            int nthreads = 0;
+            uint64_t rss_pages = 0;
+            if (parse_proc_stat_line(line, &ppid, &state, &utime, &stime, &nthreads,
+                                     &rss_pages) != 0)
+                continue;
+            Proc p;
+            p.pid = pid;
+            p.ppid = ppid;
+            p.state = state;
+            p.threads = nthreads;
+            p.cpu_ns = (utime + stime) * (1000000000ull / (uint64_t)hz);
+            p.rss_kb = rss_pages * 4ull;
+            snprintf(path, sizeof path, "/proc/%d/comm", pid);
+            if (platform_read_first_line(path, line, 1024) == 0) {
+                size_t l = strlen(line);
+                while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r'))
+                    line[--l] = '\0';
+                snprintf(p.comm, sizeof(p.comm), "%s", line);
+            }
+            snprintf(path, sizeof path, "/proc/%d/status", pid);
+            p.uid = 0;
+            int uid = 0;
+            if (platform_read_uid_from_status(path, &uid) == 0)
+                p.uid = uid;
+            users->name_for(p.uid, p.user, sizeof(p.user));
+            uint64_t prev_ns = 0;
+            int found = 0;
+            for (size_t k = 0; k < prev_procs->length(); k++) {
+                Proc q = prev_procs->at(k);
+                if (q.pid == pid) {
+                    prev_ns = q.cpu_ns;
+                    found = 1;
+                    break;
+                }
+            }
+            if (found && elapsed > 0 && p.cpu_ns > prev_ns)
+                p.cpu_pct = (double)(p.cpu_ns - prev_ns) * 100.0 / (double)elapsed;
+            procs->push(p);
+        }
+        closedir(d);
+    }
+    *nprocs = (int)procs->length();
+    if (scan != (SysStats *)0) {
+        int i;
+        scan->nproc = *nprocs;
+        for (i = 0; i < *nprocs; i++) {
+            Proc p = procs->at((size_t)i);
+            scan->add_proc(p);
+        }
+    }
+}
+
+static void platform_scan_system(Platform *pf, SysStats *scan) {
+    double load[3] = {0.0, 0.0, 0.0};
+    getloadavg(load, 3);
+    scan->load[0] = load[0];
+    scan->load[1] = load[1];
+    scan->load[2] = load[2];
+    scan->ncores = (int)sysconf(_SC_NPROCESSORS_ONLN);
+    scan->uptime_s = platform_read_uptime_s();
+    FILE *fm = fopen("/proc/meminfo", "r");
+    if (fm != (FILE *)0) {
+        char mline[256];
+        while (fgets(mline, 256, fm) != (char *)0) {
+            uint64_t v = 0;
+            if (parse_meminfo_line(mline, &v) == 0) {
+                if (strncmp(mline, "MemTotal:", 9) == 0)
+                    scan->mem_total_kb = v;
+                else
+                    scan->mem_avail_kb = v;
+            }
+        }
+        fclose(fm);
+        scan->mem_used_kb =
+            scan->mem_total_kb > scan->mem_avail_kb ? scan->mem_total_kb - scan->mem_avail_kb : 0;
+    }
+    char statline[512];
+    if (platform_read_first_line("/proc/stat", statline, 512) == 0) {
+        unsigned long long u = 0, n = 0, s = 0, id = 0, iow = 0, irq = 0, sirq = 0;
+        sscanf(statline, "cpu %llu %llu %llu %llu %llu %llu %llu", &u, &n, &s, &id, &iow, &irq,
+               &sirq);
+        if (pf->have_prev_cpu) {
+            unsigned long long du = u - pf->prev_cpu_u;
+            unsigned long long dn = n - pf->prev_cpu_n;
+            unsigned long long ds = s - pf->prev_cpu_s;
+            unsigned long long did = id - pf->prev_cpu_id;
+            unsigned long long dio = iow - pf->prev_cpu_iow;
+            unsigned long long dirq = irq - pf->prev_cpu_irq;
+            unsigned long long dsirq = sirq - pf->prev_cpu_sirq;
+            unsigned long long tot = du + dn + ds + did + dio + dirq + dsirq;
+            scan->cpu_pct = tot > 0 ? (double)(tot - did) * 100.0 / (double)tot : 0.0;
+        }
+        pf->prev_cpu_u = u;
+        pf->prev_cpu_n = n;
+        pf->prev_cpu_s = s;
+        pf->prev_cpu_id = id;
+        pf->prev_cpu_iow = iow;
+        pf->prev_cpu_irq = irq;
+        pf->prev_cpu_sirq = sirq;
+        pf->have_prev_cpu = 1;
+    }
+}
+
+static void platform_scan_threads(Platform *pf, vector<ThreadInfo, arena> *threads, int *nthr,
+                                  vector<PrevThreadCpu, arena> *prev_threads,
+                                  int *nprev_threads, uint64_t prev_scan_ns, int pid) {
+    (void)pf;
+    int i;
+    uint64_t now = chtop_now_ns();
+    uint64_t elapsed = prev_scan_ns > 0 && now > prev_scan_ns ? now - prev_scan_ns : 0;
+    *nthr = 0;
+    threads->clear();
+    char dirpath[128];
+    snprintf(dirpath, sizeof dirpath, "/proc/%d/task", pid);
+    DIR *d = opendir(dirpath);
+    long hz = sysconf(_SC_CLK_TCK);
+    if (hz <= 0)
+        hz = 100;
+    if (d != (DIR *)0) {
+        struct dirent *de;
+        while ((de = readdir(d)) != (struct dirent *)0 && threads->length() < MAX_THREADS) {
+            if (!isdigit((unsigned char)de->d_name[0]))
+                continue;
+            int tid = atoi(de->d_name);
+            char path[160];
+            char line[1024];
+            snprintf(path, sizeof path, "%s/%d/stat", dirpath, tid);
+            if (platform_read_first_line(path, line, 1024) != 0)
+                continue;
+            int ppid = 0;
+            char state = '?';
+            uint64_t ut = 0;
+            uint64_t stt = 0;
+            int nth = 0;
+            uint64_t rss = 0;
+            if (parse_proc_stat_line(line, &ppid, &state, &ut, &stt, &nth, &rss) != 0)
+                continue;
+            ThreadInfo t;
+            t.tid = (uint64_t)tid;
+            t.pid = pid;
+            t.state = state;
+            t.cpu_ns = (ut + stt) * (1000000000ull / (uint64_t)hz);
+            snprintf(path, sizeof path, "%s/%d/comm", dirpath, tid);
+            if (platform_read_first_line(path, line, 1024) == 0) {
+                size_t l = strlen(line);
+                while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r'))
+                    line[--l] = '\0';
+                snprintf(t.name, sizeof(t.name), "%s", line);
+            }
+            uint64_t prev_ns = 0;
+            int found = 0;
+            for (int k = 0; k < (int)prev_threads->length(); k++) {
+                PrevThreadCpu pc = prev_threads->at((size_t)k);
+                if (pc.tid == (uint64_t)tid) {
+                    prev_ns = pc.cpu_ns;
+                    found = 1;
+                    break;
+                }
+            }
+            if (found && elapsed > 0 && t.cpu_ns > prev_ns)
+                t.cpu_pct = (double)(t.cpu_ns - prev_ns) * 100.0 / (double)elapsed;
+            threads->push(t);
+        }
+        closedir(d);
+    }
+    *nthr = (int)threads->length();
+    prev_threads->clear();
+    for (i = 0; i < *nthr && i < MAX_THREADS; i++) {
+        ThreadInfo t = threads->at((size_t)i);
+        PrevThreadCpu pc;
+        pc.tid = t.tid;
+        pc.cpu_ns = t.cpu_ns;
+        prev_threads->push(pc);
+    }
+    *nprev_threads = (int)prev_threads->length();
+}
+#endif
+
+/* ------------------------------------------------------------------ */
+/* Main monitor state and behaviour                                    */
+/* ------------------------------------------------------------------ */
+
+#define COL_PID 8
+#define COL_USER 12
+#define COL_STATE 8
+#define COL_CPU 6
+#define COL_MEM 6
+#define COL_RSS 7
+#define COL_THR 5
+#define COL_TIME 10
+
+/* ------------------------------------------------------------------ */
+/* Interactive terminal platform glue                                  */
 /* ------------------------------------------------------------------ */
 
 static volatile sig_atomic_t g_winch = 0;
@@ -1866,326 +1456,1100 @@ static void term_size(int *w, int *h) {
     }
 }
 
-static void chtop_message(ChtopState *st, const char *fmt, ...) {
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(st->msg, sizeof st->msg, fmt, ap);
-    va_end(ap);
-    st->msg_until = chtop_now_ms() + 2500;
-}
+class Chtop {
+    int delay_ms;
+    int sort_key;
+    int sort_desc;
+    int tree;
+    int filter_on;
+    string<arena> filter;
+    string<arena> user_filter;
+    int limit;
+    int selected;
+    int scroll;
+    int pause;
+    int view; /* 0 = processes, 1 = threads */
+    int thread_pid;
+    int overlay; /* 0 none, 1 help, 2 sort, 3 signal, 4 confirm */
+    int signal_choice;
+    int kill_pid;
+    int prompt_mode; /* 0 none, 1 filter */
+    char prompt[64];
+    int prompt_len;
+    string<arena> msg;
+    uint32_t msg_until;
+    int nprocs;
+    vector<Proc, arena> procs;
+    vector<Proc, arena> prev_procs;
+    int nprev;
+    SysStats sys;
+    SysStats prev_sys;
+    int have_prev_sys;
+    vector<int, arena> vis;
+    vector<int, arena> vdepth;
+    int nvis;
+    vector<ThreadInfo, arena> threads;
+    vector<PrevThreadCpu, arena> prev_threads;
+    int nprev_threads;
+    int nthr;
+    int thr_sel;
+    uint64_t last_scan_ns;
+    uint64_t prev_scan_ns;
+    int interactive;
+    int quit;
+    Screen screen;
+    UserCache users;
+    int key_state;
+    int key_param;
+    Platform platform;
 
-static void sel_move(ChtopState *st, int delta) {
-    if (st->view == 1) {
-        st->thr_sel += delta;
-        if (st->thr_sel < 0)
-            st->thr_sel = 0;
-        if (st->thr_sel > st->nthr - 1)
-            st->thr_sel = st->nthr > 0 ? st->nthr - 1 : 0;
-        return;
+    Chtop() {
+        this->delay_ms = 0;
+        this->sort_key = 0;
+        this->sort_desc = 0;
+        this->tree = 0;
+        this->filter_on = 0;
+        this->limit = 0;
+        this->selected = 0;
+        this->scroll = 0;
+        this->pause = 0;
+        this->view = 0;
+        this->thread_pid = 0;
+        this->overlay = 0;
+        this->signal_choice = 0;
+        this->kill_pid = 0;
+        this->prompt_mode = 0;
+        this->prompt[0] = '\0';
+        this->prompt_len = 0;
+        this->msg_until = 0;
+        this->nprocs = 0;
+        this->nprev = 0;
+        this->have_prev_sys = 0;
+        this->nvis = 0;
+        this->nprev_threads = 0;
+        this->nthr = 0;
+        this->thr_sel = 0;
+        this->last_scan_ns = 0;
+        this->prev_scan_ns = 0;
+        this->interactive = 0;
+        this->quit = 0;
+        this->key_state = 0;
+        this->key_param = 0;
+        this->sys = SysStats();
+        this->prev_sys = SysStats();
+        this->screen = Screen();
+        this->users = UserCache();
+        this->platform = Platform();
     }
-    st->selected += delta;
-    if (st->selected < 0)
-        st->selected = 0;
-    if (st->selected > st->nvis - 1)
-        st->selected = st->nvis > 0 ? st->nvis - 1 : 0;
-}
 
-static int g_key_state = 0;
-static int g_key_param = 0;
-
-static void send_signal_to_pid(ChtopState *st, int pid, int sig) {
-    char sname[16];
-    signal_name_from_number(sig, sname, sizeof sname);
-    if (kill(pid, sig) == 0) {
-        chtop_message(st, "sent %s to PID %d", sname, pid);
-    } else {
-        chtop_message(st, "kill(%d, %s) failed: %s", pid, sname, strerror(errno));
+    void drop(void) {
+        this->procs.drop();
+        this->prev_procs.drop();
+        this->vis.drop();
+        this->vdepth.drop();
+        this->threads.drop();
+        this->prev_threads.drop();
+        this->filter.drop();
+        this->user_filter.drop();
+        this->msg.drop();
+        this->screen.drop();
+        this->users.drop();
+        this->platform.drop();
     }
-}
 
-static void handle_key(ChtopState *st, const unsigned char *buf, int n) {
-    static const int sig_choices[6] = {SIGTERM, SIGKILL, SIGHUP, SIGINT, SIGSTOP, SIGCONT};
-    int i;
-    for (i = 0; i < n; i++) {
-        unsigned char b = buf[i];
+    void set_filter_text(const char *text) {
+        size_t n = strlen(text);
+        if (n > 63)
+            n = 63;
+        this->filter.clear();
+        for (size_t i = 0; i < n; i++)
+            this->filter.push(text[i]);
+    }
 
-        if (st->prompt_mode == 1) {
-            if (b == '\r' || b == '\n') {
-                strncpy(st->filter, st->prompt, sizeof(st->filter) - 1);
-                st->filter[sizeof(st->filter) - 1] = '\0';
-                st->filter_on = st->filter[0] != '\0';
-                st->prompt_mode = 0;
-                st->selected = 0;
-                st->scroll = 0;
-                build_visible(st);
-            } else if (b == 0x1b) {
-                st->prompt_mode = 0;
-            } else if (b == 0x7f || b == 0x08) {
-                if (st->prompt_len > 0) {
-                    st->prompt_len--;
-                    st->prompt[st->prompt_len] = '\0';
-                }
-            } else if (b >= 0x20 && b < 0x7f && st->prompt_len < (int)sizeof(st->prompt) - 1) {
-                st->prompt[st->prompt_len++] = (char)b;
-                st->prompt[st->prompt_len] = '\0';
+    void set_user_filter_text(const char *text) {
+        size_t n = strlen(text);
+        if (n > 31)
+            n = 31;
+        this->user_filter.clear();
+        for (size_t i = 0; i < n; i++)
+            this->user_filter.push(text[i]);
+    }
+
+    void message(const char *fmt, ...) {
+        char tmp[160];
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(tmp, sizeof tmp, fmt, ap);
+        va_end(ap);
+        this->msg.clear();
+        size_t n = strlen(tmp);
+        if (n > 159)
+            n = 159;
+        for (size_t i = 0; i < n; i++)
+            this->msg.push(tmp[i]);
+        this->msg_until = chtop_now_ms() + 2500;
+    }
+
+    int prev_cpu_ns(int pid, uint64_t *prev_ns) {
+        for (size_t i = 0; i < this->prev_procs.length(); i++) {
+            Proc q = this->prev_procs.at(i);
+            if (q.pid == pid) {
+                *prev_ns = q.cpu_ns;
+                return 1;
             }
-            continue;
         }
+        return 0;
+    }
 
-        if (st->overlay != 0) {
-            if (st->overlay == 1) {
-                st->overlay = 0;
-            } else if (st->overlay == 2) {
-                if (b == 0x1b) {
-                    st->overlay = 0;
-                } else if (b >= '1' && b <= '8') {
-                    st->sort_key = (int)(b - '1');
-                    st->sort_desc = 0;
-                    st->tree = 0;
-                    st->overlay = 0;
-                    st->selected = 0;
-                    build_visible(st);
-                } else if (b == 'r' || b == 'R') {
-                    st->sort_desc = !st->sort_desc;
-                    st->tree = 0;
-                    st->overlay = 0;
-                    st->selected = 0;
-                    build_visible(st);
+    int vis_pid(int index) {
+        Proc p = this->procs.at((size_t)this->vis.at((size_t)index));
+        return p.pid;
+    }
+
+    int vis_depth_at(int index) {
+        return this->vdepth.at((size_t)index);
+    }
+
+    /* Build the visible list: filter, sort, then (optionally) tree order. */
+    void build_visible(void) {
+        int i;
+        int n = 0;
+        vector<int, arena> idx;
+        vector<int, arena> emitted;
+        vector<int, arena> stack_pos;
+        vector<int, arena> stack_depth;
+        vector<int, arena> order;
+        vector<int, arena> depth;
+        for (i = 0; i < this->nprocs; i++) {
+            Proc p = this->procs.at((size_t)i);
+            if (p.matches(this->filter_on ? this->filter.c_str() : "", this->user_filter.c_str())) {
+                idx.push(i);
+                n++;
+            }
+        }
+        if (!this->tree) {
+            int k;
+            for (k = 1; k < n; k++) {
+                int cur = idx.at((size_t)k);
+                int j = k - 1;
+                while (j >= 0) {
+                    Proc a = this->procs.at((size_t)idx.at((size_t)j));
+                    Proc b = this->procs.at((size_t)cur);
+                    int c = a.compare(b, this->sort_key);
+                    if (this->sort_desc)
+                        c = -c;
+                    if (c > 0) {
+                        idx.set((size_t)(j + 1), idx.at((size_t)j));
+                        j--;
+                    } else {
+                        break;
+                    }
                 }
-            } else if (st->overlay == 3) {
-                if (b == 0x1b) {
-                    st->overlay = 0;
-                } else if (b >= '1' && b <= '6') {
-                    st->signal_choice = (int)(b - '0');
-                    st->overlay = 4;
+                idx.set((size_t)(j + 1), cur);
+            }
+            this->nvis = n;
+            this->vis.clear();
+            this->vdepth.clear();
+            for (i = 0; i < n; i++) {
+                this->vis.push(idx.at((size_t)i));
+                this->vdepth.push(0);
+            }
+        } else {
+        /* tree order: sort by pid, then DFS from roots with children in pid order */
+        {
+            int k;
+            for (k = 1; k < n; k++) {
+                int cur = idx.at((size_t)k);
+                int j = k - 1;
+                Proc cp = this->procs.at((size_t)cur);
+                while (j >= 0) {
+                    Proc jp = this->procs.at((size_t)idx.at((size_t)j));
+                    if (jp.pid > cp.pid) {
+                        idx.set((size_t)(j + 1), idx.at((size_t)j));
+                        j--;
+                    } else {
+                        break;
+                    }
                 }
-            } else if (st->overlay == 4) {
-                if (b == 'y' || b == 'Y') {
-                    int idx = st->signal_choice - 1;
-                    if (idx >= 0 && idx < 6)
-                        send_signal_to_pid(st, st->kill_pid, sig_choices[idx]);
-                    st->overlay = 0;
+                idx.set((size_t)(j + 1), cur);
+            }
+            int sp = 0;
+            int out = 0;
+            int base_depth = 0;
+            for (i = 0; i < n; i++)
+                emitted.push(0);
+            for (k = n - 1; k >= 0; k--) {
+                int pidx = idx.at((size_t)k);
+                Proc pp = this->procs.at((size_t)pidx);
+                int ppid = pp.ppid;
+                int has_parent = 0;
+                if (ppid != pp.pid) {
+                    for (int q = 0; q < n; q++) {
+                        int qi = idx.at((size_t)q);
+                        Proc qp = this->procs.at((size_t)qi);
+                        if (qi != pidx && qp.pid == ppid) {
+                            has_parent = 1;
+                            break;
+                        }
+                    }
+                }
+                if (!has_parent && sp < STACK_MAX) {
+                    if (sp < (int)stack_pos.length()) {
+                        stack_pos.set((size_t)sp, k);
+                        stack_depth.set((size_t)sp, base_depth);
+                    } else {
+                        stack_pos.push(k);
+                        stack_depth.push(base_depth);
+                    }
+                    sp++;
+                }
+            }
+            while (sp > 0 && out < MAX_PROCS) {
+                sp--;
+                int pos = stack_pos.at((size_t)sp);
+                int d = stack_depth.at((size_t)sp);
+                if (emitted.at((size_t)pos) != 0)
+                    continue;
+                emitted.set((size_t)pos, 1);
+                order.push(idx.at((size_t)pos));
+                depth.push(d);
+                out++;
+                Proc my = this->procs.at((size_t)idx.at((size_t)pos));
+                int mypid = my.pid;
+                for (k = n - 1; k >= 0; k--) {
+                    int kpidx = idx.at((size_t)k);
+                    Proc kp = this->procs.at((size_t)kpidx);
+                    if (emitted.at((size_t)k) == 0 && k != pos && kp.ppid == mypid &&
+                        sp < STACK_MAX) {
+                        if (sp < (int)stack_pos.length()) {
+                            stack_pos.set((size_t)sp, k);
+                            stack_depth.set((size_t)sp, d + 1);
+                        } else {
+                            stack_pos.push(k);
+                            stack_depth.push(d + 1);
+                        }
+                        sp++;
+                    }
+                }
+            }
+            for (k = 0; k < n && out < MAX_PROCS; k++) {
+                if (emitted.at((size_t)k) == 0) {
+                    order.push(idx.at((size_t)k));
+                    depth.push(0);
+                    out++;
+                }
+            }
+            this->nvis = out;
+            this->vis.clear();
+            this->vdepth.clear();
+            for (i = 0; i < out; i++) {
+                this->vis.push(order.at((size_t)i));
+                this->vdepth.push(depth.at((size_t)i));
+            }
+        }
+        }
+        idx.drop();
+        emitted.drop();
+        stack_pos.drop();
+        stack_depth.drop();
+        order.drop();
+        depth.drop();
+    }
+
+    void scan_threads(int pid) {
+        platform_scan_threads(&this->platform, &this->threads, &this->nthr, &this->prev_threads,
+                              &this->nprev_threads, this->prev_scan_ns, pid);
+    }
+
+    void scan_full(void) {
+        SysStats scan;
+        platform_scan_system(&this->platform, &scan);
+        platform_scan_procs(&this->platform, &this->procs, &this->nprocs, &this->prev_procs,
+                            &this->users, this->prev_scan_ns, &scan);
+        this->sys = scan;
+        int i;
+        for (i = 0; i < this->nprocs; i++) {
+            Proc p = this->procs.at((size_t)i);
+            p.mem_pct = this->sys.mem_total_kb > 0
+                            ? (double)p.rss_kb * 100.0 / (double)this->sys.mem_total_kb
+                            : 0.0;
+            this->procs.set((size_t)i, p);
+        }
+        int sel_pid = -1;
+        if (this->selected >= 0 && this->selected < this->nvis)
+            sel_pid = this->vis_pid(this->selected);
+        this->prev_procs.clear();
+        for (i = 0; i < this->nprocs && i < MAX_PROCS; i++)
+            this->prev_procs.push(this->procs.at((size_t)i));
+        this->nprev = this->nprocs;
+        this->prev_scan_ns = chtop_now_ns();
+        this->build_visible();
+        int found = -1;
+        if (sel_pid >= 0) {
+            for (i = 0; i < this->nvis; i++) {
+                if (this->vis_pid(i) == sel_pid) {
+                    found = i;
+                    break;
+                }
+            }
+        }
+        if (found >= 0) {
+            this->selected = found;
+        } else if (this->selected >= this->nvis) {
+            this->selected = this->nvis > 0 ? this->nvis - 1 : 0;
+        }
+        if (this->selected < 0)
+            this->selected = 0;
+        if (this->view == 1) {
+            if (this->selected < this->nvis)
+                this->thread_pid = this->vis_pid(this->selected);
+            this->scan_threads(this->thread_pid);
+            if (this->thr_sel >= this->nthr)
+                this->thr_sel = this->nthr > 0 ? this->nthr - 1 : 0;
+        }
+        this->last_scan_ns = chtop_now_ns();
+    }
+
+/* ------------------------------------------------------------------ */
+/* Rendering                                                           */
+/* ------------------------------------------------------------------ */
+
+    void render_header_bars(void) {
+        int w = this->screen.w;
+        char line[512];
+        char up[32];
+        fmt_uptime(this->sys.uptime_s, up, sizeof up);
+        snprintf(line, sizeof line,
+                 " chtop %s  load %.2f %.2f %.2f  cpu %.1f%% (%d cores)  mem %.1fG/%.1fG  up %s ",
+                 CHTOP_VERSION, this->sys.load[0], this->sys.load[1], this->sys.load[2],
+                 this->sys.cpu_pct, this->sys.ncores,
+                 (double)this->sys.mem_used_kb / (1024.0 * 1024.0),
+                 (double)this->sys.mem_total_kb / (1024.0 * 1024.0), up);
+        this->screen.fill(0, 0, w, 1, (uint32_t)' ', 0, 4, ATTR_BOLD);
+        this->screen.text(0, 0, w, line, 0, 4, ATTR_BOLD);
+
+        const char *sort_arrow = this->sort_desc ? "\xE2\x96\xBC" : "\xE2\x96\xB2";
+        if (this->tree)
+            sort_arrow = "tree";
+        snprintf(line, sizeof line,
+                 " tasks: %d, %d threads, %d running, %d zombie  |  sort: %s %s  |  delay: "
+                 "%.1fs%s%s%s",
+                 this->sys.nproc, this->sys.nthreads, this->sys.nrunning, this->sys.nzombie,
+                 this->tree ? "pid" : sort_key_name(this->sort_key), sort_arrow,
+                 (double)this->delay_ms / 1000.0, this->pause ? "  [PAUSED]" : "",
+                 this->filter_on ? "  filter: " : "",
+                 this->filter_on ? this->filter.c_str() : "");
+        this->screen.fill(0, 1, w, 1, (uint32_t)' ', 15, 2, 0);
+        this->screen.text(0, 1, w, line, 15, 2, 0);
+    }
+
+    void render_proc_header(void) {
+        int w = this->screen.w;
+        int x = 1;
+        int fg = 7;
+        uint8_t at = ATTR_BOLD;
+        const char *arrow = this->sort_desc ? "\xE2\x96\xBC" : "\xE2\x96\xB2";
+        this->screen.fill(0, 2, w, 1, (uint32_t)' ', fg, 8, ATTR_BOLD);
+        if (this->tree) {
+            this->screen.col(x, 2, COL_PID, "PID", 1, fg, 8, at);
+            x += COL_PID;
+            this->screen.col(x, 2, COL_USER, " USER", 0, fg, 8, at);
+            x += COL_USER;
+            this->screen.col(x, 2, COL_STATE, "STATE", 0, fg, 8, at);
+            x += COL_STATE;
+            this->screen.col(x, 2, COL_CPU, "CPU%", 1, fg, 8, at);
+            x += COL_CPU;
+            this->screen.col(x, 2, COL_MEM, "MEM%", 1, fg, 8, at);
+            x += COL_MEM;
+            this->screen.col(x, 2, COL_RSS, "RSS", 1, fg, 8, at);
+            x += COL_RSS;
+            this->screen.col(x, 2, COL_THR, "THR", 1, fg, 8, at);
+            x += COL_THR;
+            this->screen.col(x, 2, COL_TIME, "TIME+", 1, fg, 8, at);
+            x += COL_TIME;
+            this->screen.col(x, 2, w - x, "COMMAND (tree, by pid)", 0, fg, 8, at);
+            return;
+        }
+        if (this->sort_key == SORT_PID)
+            this->screen.col(x, 2, COL_PID, this->sort_desc ? "PID\xE2\x96\xBC" : "PID\xE2\x96\xB2",
+                             1, fg, 8, at);
+        else
+            this->screen.col(x, 2, COL_PID, "PID", 1, fg, 8, at);
+        x += COL_PID;
+        if (this->sort_key == SORT_USER)
+            this->screen.col(x, 2, COL_USER,
+                             this->sort_desc ? " USER\xE2\x96\xBC" : " USER\xE2\x96\xB2", 0, fg, 8,
+                             at);
+        else
+            this->screen.col(x, 2, COL_USER, " USER", 0, fg, 8, at);
+        x += COL_USER;
+        if (this->sort_key == SORT_STATE)
+            this->screen.col(x, 2, COL_STATE,
+                             this->sort_desc ? "STATE\xE2\x96\xBC" : "STATE\xE2\x96\xB2", 0, fg, 8,
+                             at);
+        else
+            this->screen.col(x, 2, COL_STATE, "STATE", 0, fg, 8, at);
+        x += COL_STATE;
+        if (this->sort_key == SORT_CPU)
+            this->screen.col(x, 2, COL_CPU, this->sort_desc ? "CPU%\xE2\x96\xBC" : "CPU%\xE2\x96\xB2",
+                             1, fg, 8, at);
+        else
+            this->screen.col(x, 2, COL_CPU, "CPU%", 1, fg, 8, at);
+        x += COL_CPU;
+        if (this->sort_key == SORT_MEM)
+            this->screen.col(x, 2, COL_MEM, this->sort_desc ? "MEM%\xE2\x96\xBC" : "MEM%\xE2\x96\xB2",
+                             1, fg, 8, at);
+        else
+            this->screen.col(x, 2, COL_MEM, "MEM%", 1, fg, 8, at);
+        x += COL_MEM;
+        this->screen.col(x, 2, COL_RSS, "RSS", 1, fg, 8, at);
+        x += COL_RSS;
+        if (this->sort_key == SORT_THREADS)
+            this->screen.col(x, 2, COL_THR, this->sort_desc ? "THR\xE2\x96\xBC" : "THR\xE2\x96\xB2", 1,
+                             fg, 8, at);
+        else
+            this->screen.col(x, 2, COL_THR, "THR", 1, fg, 8, at);
+        x += COL_THR;
+        if (this->sort_key == SORT_TIME)
+            this->screen.col(x, 2, COL_TIME,
+                             this->sort_desc ? "TIME+\xE2\x96\xBC" : "TIME+\xE2\x96\xB2", 1, fg, 8,
+                             at);
+        else
+            this->screen.col(x, 2, COL_TIME, "TIME+", 1, fg, 8, at);
+        x += COL_TIME;
+        if (this->sort_key == SORT_NAME)
+            this->screen.col(x, 2, w - x,
+                             this->sort_desc ? "COMMAND\xE2\x96\xBC" : "COMMAND\xE2\x96\xB2", 0, fg,
+                             8, at);
+        else
+            this->screen.col(x, 2, w - x, "COMMAND", 0, fg, 8, at);
+        (void)arrow;
+    }
+
+    void render_proc_rows(int top, int bottom) {
+        int rows = bottom - top + 1;
+        int i;
+        if (this->selected < this->scroll)
+            this->scroll = this->selected;
+        if (this->selected >= this->scroll + rows)
+            this->scroll = this->selected - rows + 1;
+        if (this->scroll < 0)
+            this->scroll = 0;
+        for (i = 0; i < rows; i++) {
+            int v = this->scroll + i;
+            int y = top + i;
+            if (v >= this->nvis)
+                break;
+            if (this->limit > 0 && v >= this->limit)
+                break;
+            Proc p = this->procs.at((size_t)this->vis.at((size_t)v));
+            int sel = v == this->selected;
+            int bg = sel ? 4 : -1;
+            int fg = sel ? 15 : -1;
+            uint8_t at = sel ? ATTR_BOLD : 0;
+            char num[32];
+            int x = 1;
+            this->screen.fill(0, y, this->screen.w, 1, (uint32_t)' ', fg, bg, at);
+            snprintf(num, sizeof num, "%d", p.pid);
+            this->screen.col(x, y, COL_PID, num, 1, fg, bg, at);
+            x += COL_PID;
+            {
+                char ubuf[40];
+                snprintf(ubuf, sizeof ubuf, " %s", p.user);
+                this->screen.col(x, y, COL_USER, ubuf, 0, fg, bg, at);
+            }
+            x += COL_USER;
+            this->screen.col(x, y, COL_STATE, state_label(p.state), 0, fg, bg, at);
+            x += COL_STATE;
+            snprintf(num, sizeof num, "%.1f", p.cpu_pct);
+            this->screen.col(x, y, COL_CPU, num, 1, sel ? fg : cpu_color(p.cpu_pct), bg, at);
+            x += COL_CPU;
+            snprintf(num, sizeof num, "%.1f", p.mem_pct);
+            this->screen.col(x, y, COL_MEM, num, 1, fg, bg, at);
+            x += COL_MEM;
+            fmt_bytes(p.rss_kb, num, sizeof num);
+            this->screen.col(x, y, COL_RSS, num, 1, fg, bg, at);
+            x += COL_RSS;
+            snprintf(num, sizeof num, "%d", p.threads);
+            this->screen.col(x, y, COL_THR, num, 1, fg, bg, at);
+            x += COL_THR;
+            fmt_cpu(p.cpu_ns, num, sizeof num);
+            this->screen.col(x, y, COL_TIME, num, 1, fg, bg, at);
+            x += COL_TIME;
+            char cmd[160];
+            if (this->tree) {
+                int d = this->vdepth.at((size_t)v);
+                int k;
+                int pos = 0;
+                if (d > 16)
+                    d = 16;
+                for (k = 0; k < d && pos < 60; k++) {
+                    cmd[pos++] = ' ';
+                    cmd[pos++] = ' ';
+                }
+                if (d > 0 && pos < 60) {
+                    cmd[pos++] = '|';
+                    cmd[pos++] = '-';
+                    cmd[pos++] = ' ';
+                }
+                cmd[pos] = '\0';
+                snprintf(cmd + pos, sizeof cmd - (size_t)pos, "%s", p.comm);
+            } else {
+                snprintf(cmd, sizeof cmd, "%s", p.comm);
+            }
+            this->screen.col(x, y, this->screen.w - x, cmd, 0, fg, bg, at);
+        }
+        if (this->nvis == 0)
+            this->screen.text(2, top, this->screen.w - 4, "(no processes match the filter)", 3, -1,
+                              0);
+    }
+
+    void render_thread_rows(int top, int bottom) {
+        int rows = bottom - top + 1;
+        int i;
+        char num[32];
+        for (i = 0; i < this->nthr && i < rows; i++) {
+            ThreadInfo t = this->threads.at((size_t)i);
+            int sel = i == this->thr_sel;
+            int bg = sel ? 4 : -1;
+            int fg = sel ? 15 : -1;
+            uint8_t at = sel ? ATTR_BOLD : 0;
+            this->screen.fill(0, top + i, this->screen.w, 1, (uint32_t)' ', fg, bg, at);
+            snprintf(num, sizeof num, "%llu", (unsigned long long)t.tid);
+            this->screen.col(0, top + i, 10, num, 1, fg, bg, at);
+            this->screen.col(10, top + i, 10, state_label(t.state), 0, fg, bg, at);
+            snprintf(num, sizeof num, "%.1f", t.cpu_pct);
+            this->screen.col(20, top + i, 8, num, 1, sel ? fg : cpu_color(t.cpu_pct), bg, at);
+            fmt_cpu(t.cpu_ns, num, sizeof num);
+            this->screen.col(28, top + i, 12, num, 1, fg, bg, at);
+            this->screen.col(40, top + i, this->screen.w - 40, t.name, 0, fg, bg, at);
+        }
+        if (this->nthr == 0)
+            this->screen.text(2, top, this->screen.w - 4, "(no threads reported for this process)",
+                              3, -1, 0);
+        if (this->nthr > rows) {
+            snprintf(num, sizeof num, "%d threads (showing %d)", this->nthr, rows);
+            this->screen.text(2, bottom, this->screen.w - 4, num, 3, -1, 0);
+        }
+    }
+
+    void render_help_box(void) {
+        static const char *lines[] = {
+            "  Arrow keys / j    move selection            PgUp/PgDn  page",
+            "  Home/End, g/G     jump to top / bottom      Space      pause updates",
+            "  s                 sort menu (1-8, r reverses)",
+            "  t                 toggle process tree view",
+            "  f                 filter by command / user (Esc cancels)",
+            "  c                 clear the filter",
+            "  k                 signal menu (SIGTERM, SIGKILL, SIGHUP, ...)",
+            "  T                 thread view of the selected process (T again to return)",
+            "  + / -             faster / slower refresh delay",
+            "  h                 this help                        q  quit",
+            "",
+            "  Non-interactive:  chtop --snapshot [--json] [--sort "
+            "cpu|mem|pid|threads|name|user|state|time]",
+            "                    [--tree] [--filter TEXT] [--user USER] [--limit N] [--width W "
+            "--height H]",
+            "                    chtop --threads PID     chtop --send-signal SIG PID",
+            (const char *)0};
+        int bw = 92;
+        int bh = 19;
+        if (bw > this->screen.w - 4)
+            bw = this->screen.w - 4;
+        if (bh > this->screen.h - 4)
+            bh = this->screen.h - 4;
+        int bx = (this->screen.w - bw) / 2;
+        int by = (this->screen.h - bh) / 2;
+        this->screen.box(bx, by, bw, bh, 6, 0);
+        this->screen.text(bx + 2, by, bw - 4, " chtop help — interactive process monitor ", 6, 0,
+                          ATTR_BOLD);
+        int i;
+        for (i = 0; lines[i] != (const char *)0 && by + 2 + i < by + bh - 1; i++)
+            this->screen.text(bx + 2, by + 2 + i, bw - 4, lines[i], 15, 0, 0);
+    }
+
+    void render_sort_box(void) {
+        static const char *items[] = {"cpu", "mem",      "pid",  "threads",
+                                      "name", "user", "state", "time"};
+        int bw = 36;
+        int bh = 13;
+        int bx = (this->screen.w - bw) / 2;
+        int by = (this->screen.h - bh) / 2;
+        this->screen.box(bx, by, bw, bh, 6, 0);
+        this->screen.text(bx + 2, by, bw - 4, " sort by (1-8, r reverse) ", 6, 0, ATTR_BOLD);
+        int i;
+        for (i = 0; i < 8; i++) {
+            char line[64];
+            snprintf(line, sizeof line, " %d  %-8s %s", i + 1, items[i],
+                     this->sort_key == i ? "<- current" : "");
+            this->screen.text(bx + 2, by + 2 + i, bw - 4, line, this->sort_key == i ? 11 : 15, 0,
+                              this->sort_key == i ? ATTR_BOLD : 0);
+        }
+        this->screen.text(bx + 2, by + bh - 2, bw - 4, " Esc closes", 8, 0, 0);
+    }
+
+    void render_signal_box(void) {
+        static const char *sigs[] = {"SIGTERM", "SIGKILL", "SIGHUP",
+                                     "SIGINT",  "SIGSTOP", "SIGCONT"};
+        int bw = 44;
+        int bh = 13;
+        int bx = (this->screen.w - bw) / 2;
+        int by = (this->screen.h - bh) / 2;
+        this->screen.box(bx, by, bw, bh, 6, 0);
+        if (this->overlay == 4) {
+            char line[128];
+            int idx = this->signal_choice - 1;
+            this->screen.text(bx + 2, by, bw - 4, " confirm signal ", 6, 0, ATTR_BOLD);
+            if (idx < 0)
+                idx = 0;
+            if (idx > 5)
+                idx = 5;
+            snprintf(line, sizeof line, " Send %s to PID %d ?", sigs[idx], this->kill_pid);
+            this->screen.text(bx + 2, by + 3, bw - 4, line, 15, 0, ATTR_BOLD);
+            this->screen.text(bx + 2, by + 5, bw - 4, " y = send     n / Esc = cancel", 15, 0, 0);
+            return;
+        }
+        this->screen.text(bx + 2, by, bw - 4, " send signal ", 6, 0, ATTR_BOLD);
+        int i;
+        for (i = 0; i < 6; i++) {
+            char line[64];
+            snprintf(line, sizeof line, " %d  %s", i + 1, sigs[i]);
+            this->screen.text(bx + 2, by + 2 + i, bw - 4, line, 15, 0, 0);
+        }
+        this->screen.text(bx + 2, by + bh - 2, bw - 4, " Esc cancels", 8, 0, 0);
+    }
+
+    void render_screen(void) {
+        int w = this->screen.w;
+        int h = this->screen.h;
+        this->render_header_bars();
+        if (this->view == 1) {
+            char line[160];
+            this->screen.fill(0, 2, w, 1, (uint32_t)' ', 7, 8, ATTR_BOLD);
+            this->screen.col(0, 2, 10, "TID", 1, 7, 8, ATTR_BOLD);
+            this->screen.col(10, 2, 10, "STATE", 0, 7, 8, ATTR_BOLD);
+            this->screen.col(20, 2, 8, "CPU%", 1, 7, 8, ATTR_BOLD);
+            this->screen.col(28, 2, 12, "TIME+", 1, 7, 8, ATTR_BOLD);
+            snprintf(line, sizeof line, "THREADS of PID %d", this->thread_pid);
+            this->screen.col(40, 2, w - 40, line, 0, 7, 8, ATTR_BOLD);
+            this->render_thread_rows(3, h - 2);
+        } else {
+            this->render_proc_header();
+            this->render_proc_rows(3, h - 2);
+        }
+        char foot[256];
+        if (this->prompt_mode == 1) {
+            snprintf(foot, sizeof foot, " filter: %s_", this->prompt);
+            this->screen.fill(0, h - 1, w, 1, (uint32_t)' ', 15, 4, 0);
+            this->screen.text(0, h - 1, w, foot, 15, 4, 0);
+        } else if (this->msg.length() > 0 && (int32_t)(this->msg_until - chtop_now_ms()) > 0) {
+            this->screen.fill(0, h - 1, w, 1, (uint32_t)' ', 15, 1, ATTR_BOLD);
+            this->screen.text(1, h - 1, w - 2, this->msg.c_str(), 15, 1, ATTR_BOLD);
+        } else {
+            const char *hint =
+                this->view == 1
+                    ? " T/Back  return to processes | Up/Down move | q quit"
+                    : " h Help  s Sort  t Tree  f Filter  c Clear  k Kill  T Threads  +/- "
+                      "Delay  q Quit";
+            this->screen.fill(0, h - 1, w, 1, (uint32_t)' ', 0, 7, 0);
+            this->screen.text(0, h - 1, w, hint, 0, 7, 0);
+        }
+        if (this->overlay == 1)
+            this->render_help_box();
+        else if (this->overlay == 2)
+            this->render_sort_box();
+        else if (this->overlay == 3 || this->overlay == 4)
+            this->render_signal_box();
+    }
+
+/* ------------------------------------------------------------------ */
+/* JSON and plain-text reports                                         */
+/* ------------------------------------------------------------------ */
+
+    void print_json(void) {
+        int i;
+        printf("{\n");
+        printf("  \"tool\": \"chtop\",\n");
+        printf("  \"version\": \"%s\",\n", CHTOP_VERSION);
+        printf("  \"system\": {\n");
+        printf("    \"load\": [%.2f, %.2f, %.2f],\n", this->sys.load[0], this->sys.load[1],
+               this->sys.load[2]);
+        printf("    \"cpu_pct\": %.2f,\n", this->sys.cpu_pct);
+        printf("    \"ncores\": %d,\n", this->sys.ncores);
+        printf("    \"mem_total_kb\": %llu,\n", (unsigned long long)this->sys.mem_total_kb);
+        printf("    \"mem_used_kb\": %llu,\n", (unsigned long long)this->sys.mem_used_kb);
+        printf("    \"mem_avail_kb\": %llu,\n", (unsigned long long)this->sys.mem_avail_kb);
+        printf("    \"uptime_s\": %llu,\n", (unsigned long long)this->sys.uptime_s);
+        printf("    \"nproc\": %d,\n", this->sys.nproc);
+        printf("    \"nthreads\": %d,\n", this->sys.nthreads);
+        printf("    \"nrunning\": %d,\n", this->sys.nrunning);
+        printf("    \"nzombie\": %d\n", this->sys.nzombie);
+        printf("  },\n");
+        printf("  \"processes\": [\n");
+        int printed = 0;
+        for (i = 0; i < this->nvis; i++) {
+            if (this->limit > 0 && i >= this->limit)
+                break;
+            Proc p = this->procs.at((size_t)this->vis.at((size_t)i));
+            printf("    {\"pid\": %d, \"ppid\": %d, \"user\": ", p.pid, p.ppid);
+            json_str(stdout, p.user);
+            printf(", \"comm\": ");
+            json_str(stdout, p.comm);
+            printf(", \"state\": \"%c\", \"state_label\": ", p.state);
+            json_str(stdout, state_label(p.state));
+            printf(", \"cpu_pct\": %.2f, \"mem_pct\": %.3f, \"rss_kb\": %llu, \"vsz_kb\": %llu, "
+                   "\"threads\": %d, \"cpu_ns\": %llu, \"depth\": %d}%s\n",
+                   p.cpu_pct, p.mem_pct, (unsigned long long)p.rss_kb,
+                   (unsigned long long)p.vsz_kb, p.threads, (unsigned long long)p.cpu_ns,
+                   this->tree ? this->vdepth.at((size_t)i) : 0,
+                   i + 1 < this->nvis && (this->limit <= 0 || i + 1 < this->limit) ? "," : "");
+            printed++;
+        }
+        (void)printed;
+        printf("  ]\n}\n");
+    }
+
+    void print_json_threads(int pid) {
+        int i;
+        printf("{\n  \"tool\": \"chtop\",\n  \"version\": \"%s\",\n  \"pid\": %d,\n  \"threads\": "
+               "[\n",
+               CHTOP_VERSION, pid);
+        for (i = 0; i < this->nthr; i++) {
+            ThreadInfo t = this->threads.at((size_t)i);
+            printf("    {\"tid\": %llu, \"name\": ", (unsigned long long)t.tid);
+            json_str(stdout, t.name);
+            printf(", \"state\": \"%c\", \"cpu_pct\": %.2f, \"cpu_ns\": %llu}%s\n", t.state,
+                   t.cpu_pct, (unsigned long long)t.cpu_ns, i + 1 < this->nthr ? "," : "");
+        }
+        printf("  ]\n}\n");
+    }
+
+    void print_threads_plain(int pid, const char *comm) {
+        int i;
+        printf("Threads of PID %d (%s) — %d threads\n", pid, comm, this->nthr);
+        printf("%10s  %-8s %6s  %12s  %s\n", "TID", "STATE", "CPU%", "TIME+", "NAME");
+        for (i = 0; i < this->nthr; i++) {
+            ThreadInfo t = this->threads.at((size_t)i);
+            char cpu[32];
+            fmt_cpu(t.cpu_ns, cpu, sizeof cpu);
+            printf("%10llu  %-8s %6.1f  %12s  %s\n", (unsigned long long)t.tid,
+                   state_label(t.state), t.cpu_pct, cpu, t.name);
+        }
+    }
+
+/* ------------------------------------------------------------------ */
+/* Interactive terminal loop                                           */
+/* ------------------------------------------------------------------ */
+
+    void send_signal_to_pid(int pid, int sig) {
+        char sname[16];
+        signal_name_from_number(sig, sname, sizeof sname);
+        if (kill(pid, sig) == 0) {
+            this->message("sent %s to PID %d", sname, pid);
+        } else {
+            this->message("kill(%d, %s) failed: %s", pid, sname, strerror(errno));
+        }
+    }
+
+    void sel_move(int delta) {
+        if (this->view == 1) {
+            this->thr_sel += delta;
+            if (this->thr_sel < 0)
+                this->thr_sel = 0;
+            if (this->thr_sel > this->nthr - 1)
+                this->thr_sel = this->nthr > 0 ? this->nthr - 1 : 0;
+            return;
+        }
+        this->selected += delta;
+        if (this->selected < 0)
+            this->selected = 0;
+        if (this->selected > this->nvis - 1)
+            this->selected = this->nvis > 0 ? this->nvis - 1 : 0;
+    }
+
+    void handle_key(const unsigned char *buf, int n) {
+        static const int sig_choices[6] = {SIGTERM, SIGKILL, SIGHUP, SIGINT, SIGSTOP, SIGCONT};
+        int i;
+        for (i = 0; i < n; i++) {
+            unsigned char b = buf[i];
+
+            if (this->prompt_mode == 1) {
+                if (b == '\r' || b == '\n') {
+                    this->set_filter_text(this->prompt);
+                    this->filter_on = this->filter.length() > 0;
+                    this->prompt_mode = 0;
+                    this->selected = 0;
+                    this->scroll = 0;
+                    this->build_visible();
+                } else if (b == 0x1b) {
+                    this->prompt_mode = 0;
+                } else if (b == 0x7f || b == 0x08) {
+                    if (this->prompt_len > 0) {
+                        this->prompt_len--;
+                        this->prompt[this->prompt_len] = '\0';
+                    }
+                } else if (b >= 0x20 && b < 0x7f &&
+                           this->prompt_len < (int)sizeof(this->prompt) - 1) {
+                    this->prompt[this->prompt_len++] = (char)b;
+                    this->prompt[this->prompt_len] = '\0';
+                }
+                continue;
+            }
+
+            if (this->overlay != 0) {
+                if (this->overlay == 1) {
+                    this->overlay = 0;
+                } else if (this->overlay == 2) {
+                    if (b == 0x1b) {
+                        this->overlay = 0;
+                    } else if (b >= '1' && b <= '8') {
+                        this->sort_key = (int)(b - '1');
+                        this->sort_desc = 0;
+                        this->tree = 0;
+                        this->overlay = 0;
+                        this->selected = 0;
+                        this->build_visible();
+                    } else if (b == 'r' || b == 'R') {
+                        this->sort_desc = !this->sort_desc;
+                        this->tree = 0;
+                        this->overlay = 0;
+                        this->selected = 0;
+                        this->build_visible();
+                    }
+                } else if (this->overlay == 3) {
+                    if (b == 0x1b) {
+                        this->overlay = 0;
+                    } else if (b >= '1' && b <= '6') {
+                        this->signal_choice = (int)(b - '0');
+                        this->overlay = 4;
+                    }
+                } else if (this->overlay == 4) {
+                    if (b == 'y' || b == 'Y') {
+                        int idx = this->signal_choice - 1;
+                        if (idx >= 0 && idx < 6)
+                            this->send_signal_to_pid(this->kill_pid, sig_choices[idx]);
+                        this->overlay = 0;
+                    } else {
+                        this->overlay = 0;
+                    }
+                }
+                continue;
+            }
+
+            /* decode common escape sequences */
+            if (this->key_state == 1) {
+                if (b == '[') {
+                    this->key_state = 2;
+                    this->key_param = 0;
+                    continue;
+                }
+                if (b == 'O') {
+                    this->key_state = 3;
+                    continue;
+                }
+                this->key_state = 0;
+                continue;
+            }
+            if (this->key_state == 2) {
+                if (b >= '0' && b <= '9') {
+                    this->key_param = this->key_param * 10 + (int)(b - '0');
+                    this->key_state = 4;
+                    continue;
+                }
+                this->key_state = 0;
+                int page = this->screen.h - 6 > 1 ? this->screen.h - 6 : 1;
+                if (b == 'A')
+                    this->sel_move(-1);
+                else if (b == 'B')
+                    this->sel_move(1);
+                else if (b == 'H')
+                    this->sel_move(-100000);
+                else if (b == 'F')
+                    this->sel_move(100000);
+                else if (b == '5')
+                    this->sel_move(-page);
+                else if (b == '6')
+                    this->sel_move(page);
+                continue;
+            }
+            if (this->key_state == 4) {
+                if (b == '~') {
+                    int page = this->screen.h - 6 > 1 ? this->screen.h - 6 : 1;
+                    if (this->key_param == 5)
+                        this->sel_move(-page);
+                    else if (this->key_param == 6)
+                        this->sel_move(page);
+                    else if (this->key_param == 1 || this->key_param == 7)
+                        this->sel_move(-100000);
+                    else if (this->key_param == 4 || this->key_param == 8)
+                        this->sel_move(100000);
+                    else if (this->key_param == 11)
+                        this->overlay = 1;
+                } else if (b >= '0' && b <= '9') {
+                    this->key_param = this->key_param * 10 + (int)(b - '0');
+                    continue;
+                }
+                this->key_state = 0;
+                continue;
+            }
+            if (this->key_state == 3) {
+                if (b == 'P')
+                    this->overlay = 1;
+                else if (b == 'Q')
+                    this->overlay = 2;
+                this->key_state = 0;
+                continue;
+            }
+            if (b == 0x1b) {
+                this->key_state = 1;
+                continue;
+            }
+            if (b == 0x03 || b == 'q') {
+                this->quit = 1;
+                continue;
+            }
+            int page = this->screen.h - 6 > 1 ? this->screen.h - 6 : 1;
+            if (b == 'j')
+                this->sel_move(1);
+            else if (b == 'g')
+                this->sel_move(-100000);
+            else if (b == 'G')
+                this->sel_move(100000);
+            else if (b == 's') {
+                this->overlay = 2;
+            } else if (b == 't') {
+                this->tree = !this->tree;
+                this->selected = 0;
+                this->build_visible();
+                this->message("tree view %s", this->tree ? "on" : "off");
+            } else if (b == 'f') {
+                this->prompt_mode = 1;
+                this->prompt_len = 0;
+                this->prompt[0] = '\0';
+            } else if (b == 'c') {
+                this->filter_on = 0;
+                this->filter.clear();
+                this->selected = 0;
+                this->build_visible();
+                this->message("filter cleared");
+            } else if (b == 'K' || b == 'k') {
+                if (this->view == 1) {
+                    if (this->selected < this->nvis) {
+                        this->kill_pid = this->thread_pid;
+                        this->signal_choice = 0;
+                        this->overlay = 3;
+                    }
+                } else if (this->view == 0) {
+                    if (this->selected < this->nvis) {
+                        this->kill_pid = this->vis_pid(this->selected);
+                        this->signal_choice = 0;
+                        this->overlay = 3;
+                    }
+                }
+            } else if (b == 'T') {
+                if (this->view == 0) {
+                    if (this->selected < this->nvis) {
+                        this->thread_pid = this->vis_pid(this->selected);
+                        this->view = 1;
+                        this->thr_sel = 0;
+                        this->scan_threads(this->thread_pid);
+                        if (this->nthr > 1)
+                            this->scan_threads(this->thread_pid);
+                    }
                 } else {
-                    st->overlay = 0;
+                    this->view = 0;
                 }
+            } else if (b == '+' || b == '=') {
+                this->delay_ms -= 100;
+                if (this->delay_ms < 100)
+                    this->delay_ms = 100;
+                this->message("update delay %.1fs", (double)this->delay_ms / 1000.0);
+            } else if (b == '-' || b == '_') {
+                this->delay_ms += 100;
+                if (this->delay_ms > 10000)
+                    this->delay_ms = 10000;
+                this->message("update delay %.1fs", (double)this->delay_ms / 1000.0);
+            } else if (b == ' ') {
+                this->pause = !this->pause;
+                this->message(this->pause ? "paused" : "resumed");
+            } else if (b == 'h' || b == '?') {
+                this->overlay = 1;
+            } else if (b == 'r') {
+                this->scan_full();
+            } else if (b == 0x04) {
+                this->sel_move(page);
+            } else if (b == 0x15) {
+                this->sel_move(-page);
             }
-            continue;
         }
+    }
 
-        /* decode common escape sequences */
-        if (g_key_state == 1) {
-            if (b == '[') {
-                g_key_state = 2;
-                g_key_param = 0;
-                continue;
+    int run_interactive(void) {
+        TermGuard tg;
+        if (tg.enter() != 0) {
+            fprintf(stderr, "chtop: interactive mode needs a terminal (stdin/stdout); use "
+                            "--snapshot for non-interactive output\n");
+            return 1;
+        }
+        struct sigaction sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sa_handler = on_winch;
+        sigaction(SIGWINCH, &sa, (struct sigaction *)0);
+        this->interactive = 1;
+        this->scan_full();
+        chtop_sleep_ms(40);
+        this->scan_full();
+        uint64_t next_scan = chtop_now_ns() + (uint64_t)this->delay_ms * 1000000ull;
+        while (!this->quit) {
+            if (g_winch) {
+                g_winch = 0;
             }
-            if (b == 'O') {
-                g_key_state = 3;
-                continue;
-            }
-            g_key_state = 0;
-            continue;
-        }
-        if (g_key_state == 2) {
-            if (b >= '0' && b <= '9') {
-                g_key_param = g_key_param * 10 + (int)(b - '0');
-                g_key_state = 4;
-                continue;
-            }
-            g_key_state = 0;
-            int page = g_sh - 6 > 1 ? g_sh - 6 : 1;
-            if (b == 'A')
-                sel_move(st, -1);
-            else if (b == 'B')
-                sel_move(st, 1);
-            else if (b == 'H')
-                sel_move(st, -100000);
-            else if (b == 'F')
-                sel_move(st, 100000);
-            else if (b == '5')
-                sel_move(st, -page);
-            else if (b == '6')
-                sel_move(st, page);
-            continue;
-        }
-        if (g_key_state == 4) {
-            if (b == '~') {
-                int page = g_sh - 6 > 1 ? g_sh - 6 : 1;
-                if (g_key_param == 5)
-                    sel_move(st, -page);
-                else if (g_key_param == 6)
-                    sel_move(st, page);
-                else if (g_key_param == 1 || g_key_param == 7)
-                    sel_move(st, -100000);
-                else if (g_key_param == 4 || g_key_param == 8)
-                    sel_move(st, 100000);
-                else if (g_key_param == 11)
-                    st->overlay = 1;
-            } else if (b >= '0' && b <= '9') {
-                g_key_param = g_key_param * 10 + (int)(b - '0');
-                continue;
-            }
-            g_key_state = 0;
-            continue;
-        }
-        if (g_key_state == 3) {
-            if (b == 'P')
-                st->overlay = 1;
-            else if (b == 'Q')
-                st->overlay = 2;
-            g_key_state = 0;
-            continue;
-        }
-        if (b == 0x1b) {
-            g_key_state = 1;
-            continue;
-        }
-        if (b == 0x03 || b == 'q') {
-            st->quit = 1;
-            continue;
-        }
-        int page = g_sh - 6 > 1 ? g_sh - 6 : 1;
-        if (b == 'j')
-            sel_move(st, 1);
-        else if (b == 'g')
-            sel_move(st, -100000);
-        else if (b == 'G')
-            sel_move(st, 100000);
-        else if (b == 's') {
-            st->overlay = 2;
-        } else if (b == 't') {
-            st->tree = !st->tree;
-            st->selected = 0;
-            build_visible(st);
-            chtop_message(st, "tree view %s", st->tree ? "on" : "off");
-        } else if (b == 'f') {
-            st->prompt_mode = 1;
-            st->prompt_len = 0;
-            st->prompt[0] = '\0';
-        } else if (b == 'c') {
-            st->filter_on = 0;
-            st->filter[0] = '\0';
-            st->selected = 0;
-            build_visible(st);
-            chtop_message(st, "filter cleared");
-        } else if (b == 'K' || b == 'k') {
-            if (st->view == 1) {
-                if (st->selected < st->nvis) {
-                    st->kill_pid = st->thread_pid;
-                    st->signal_choice = 0;
-                    st->overlay = 3;
-                }
-            } else if (st->view == 0) {
-                if (st->selected < st->nvis) {
-                    st->kill_pid = st->procs[st->vis[st->selected]].pid;
-                    st->signal_choice = 0;
-                    st->overlay = 3;
+            int w = 100;
+            int h = 30;
+            term_size(&w, &h);
+            this->screen.begin(w, h);
+            this->render_screen();
+            this->screen.emit_ansi();
+            uint64_t now = chtop_now_ns();
+            int timeout_ms = 200;
+            if (!this->pause) {
+                if (next_scan <= now) {
+                    timeout_ms = 0;
+                } else {
+                    uint64_t rem = (next_scan - now) / 1000000ull;
+                    if (rem < (uint64_t)timeout_ms)
+                        timeout_ms = (int)rem;
                 }
             }
-        } else if (b == 'T') {
-            if (st->view == 0) {
-                if (st->selected < st->nvis) {
-                    st->thread_pid = st->procs[st->vis[st->selected]].pid;
-                    st->view = 1;
-                    st->thr_sel = 0;
-                    scan_threads(st, st->thread_pid);
-                    if (st->nthr > 1)
-                        scan_threads(st, st->thread_pid);
-                }
-            } else {
-                st->view = 0;
+            struct pollfd pfd;
+            pfd.fd = STDIN_FILENO;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            int r = poll(&pfd, 1, timeout_ms);
+            if (r > 0 && (pfd.revents & POLLIN)) {
+                unsigned char buf[512];
+                ssize_t n = read(STDIN_FILENO, buf, sizeof buf);
+                if (n > 0)
+                    this->handle_key(buf, (int)n);
+                else if (n == 0)
+                    this->quit = 1;
             }
-        } else if (b == '+' || b == '=') {
-            st->delay_ms -= 100;
-            if (st->delay_ms < 100)
-                st->delay_ms = 100;
-            chtop_message(st, "update delay %.1fs", (double)st->delay_ms / 1000.0);
-        } else if (b == '-' || b == '_') {
-            st->delay_ms += 100;
-            if (st->delay_ms > 10000)
-                st->delay_ms = 10000;
-            chtop_message(st, "update delay %.1fs", (double)st->delay_ms / 1000.0);
-        } else if (b == ' ') {
-            st->pause = !st->pause;
-            chtop_message(st, st->pause ? "paused" : "resumed");
-        } else if (b == 'h' || b == '?') {
-            st->overlay = 1;
-        } else if (b == 'r') {
-            scan_full(st);
-        } else if (b == 0x04) {
-            sel_move(st, page);
-        } else if (b == 0x15) {
-            sel_move(st, -page);
-        }
-    }
-}
-
-static int run_interactive(ChtopState *st) {
-    TermGuard tg;
-    if (tg.enter() != 0) {
-        fprintf(stderr,
-                "chtop: interactive mode needs a terminal (stdin/stdout); use --snapshot for non-interactive output\n");
-        return 1;
-    }
-    struct sigaction sa;
-    memset(&sa, 0, sizeof sa);
-    sa.sa_handler = on_winch;
-    sigaction(SIGWINCH, &sa, (struct sigaction *)0);
-    st->interactive = 1;
-    scan_full(st);
-    chtop_sleep_ms(40);
-    scan_full(st);
-    uint64_t next_scan = chtop_now_ns() + (uint64_t)st->delay_ms * 1000000ull;
-    while (!st->quit) {
-        if (g_winch) {
-            g_winch = 0;
-        }
-        int w = 100;
-        int h = 30;
-        term_size(&w, &h);
-        scr_begin(w, h);
-        render_screen(st);
-        emit_screen_ansi();
-        uint64_t now = chtop_now_ns();
-        int timeout_ms = 200;
-        if (!st->pause) {
-            if (next_scan <= now) {
-                timeout_ms = 0;
-            } else {
-                uint64_t rem = (next_scan - now) / 1000000ull;
-                if (rem < (uint64_t)timeout_ms)
-                    timeout_ms = (int)rem;
+            if (!this->pause && chtop_now_ns() >= next_scan) {
+                this->scan_full();
+                next_scan = chtop_now_ns() + (uint64_t)this->delay_ms * 1000000ull;
             }
         }
-        struct pollfd pfd;
-        pfd.fd = STDIN_FILENO;
-        pfd.events = POLLIN;
-        pfd.revents = 0;
-        int r = poll(&pfd, 1, timeout_ms);
-        if (r > 0 && (pfd.revents & POLLIN)) {
-            unsigned char buf[512];
-            ssize_t n = read(STDIN_FILENO, buf, sizeof buf);
-            if (n > 0)
-                handle_key(st, buf, (int)n);
-            else if (n == 0)
-                st->quit = 1;
-        }
-        if (!st->pause && chtop_now_ns() >= next_scan) {
-            scan_full(st);
-            next_scan = chtop_now_ns() + (uint64_t)st->delay_ms * 1000000ull;
-        }
+        tg.drop();
+        return 0;
     }
-    tg.drop();
-    return 0;
-}
 
 /* ------------------------------------------------------------------ */
 /* Self-test and benchmark                                             */
 /* ------------------------------------------------------------------ */
 
-static int run_selftest(void) {
-    int total = 0;
-    int fails = 0;
+    int run_selftest(void) {
+        int total = 0;
+        int fails = 0;
 #define CT_CHECK(cond, label)                                                                     \
     do {                                                                                          \
         total++;                                                                                  \
@@ -2197,219 +2561,220 @@ static int run_selftest(void) {
         }                                                                                         \
     } while (0)
 
-    char buf[64];
-    fmt_bytes(512, buf, sizeof buf);
-    CT_CHECK(strcmp(buf, "512K") == 0, "format: 512 KiB -> 512K");
-    fmt_bytes(2048, buf, sizeof buf);
-    CT_CHECK(strcmp(buf, "2.0M") == 0, "format: 2048 KiB -> 2.0M");
-    fmt_bytes(3ull * 1024ull * 1024ull, buf, sizeof buf);
-    CT_CHECK(strcmp(buf, "3.0G") == 0, "format: 3 GiB -> 3.0G");
+        char buf[64];
+        fmt_bytes(512, buf, sizeof buf);
+        CT_CHECK(strcmp(buf, "512K") == 0, "format: 512 KiB -> 512K");
+        fmt_bytes(2048, buf, sizeof buf);
+        CT_CHECK(strcmp(buf, "2.0M") == 0, "format: 2048 KiB -> 2.0M");
+        fmt_bytes(3ull * 1024ull * 1024ull, buf, sizeof buf);
+        CT_CHECK(strcmp(buf, "3.0G") == 0, "format: 3 GiB -> 3.0G");
 
-    fmt_uptime(90, buf, sizeof buf);
-    CT_CHECK(strcmp(buf, "1m") == 0, "format: uptime 90s -> 1m");
-    fmt_uptime(3660, buf, sizeof buf);
-    CT_CHECK(strcmp(buf, "1h01m") == 0, "format: uptime 3660s -> 1h01m");
-    fmt_uptime(90000, buf, sizeof buf);
-    CT_CHECK(strcmp(buf, "1d 1h00m") == 0, "format: uptime 90000s -> 1d 1h00m");
+        fmt_uptime(90, buf, sizeof buf);
+        CT_CHECK(strcmp(buf, "1m") == 0, "format: uptime 90s -> 1m");
+        fmt_uptime(3660, buf, sizeof buf);
+        CT_CHECK(strcmp(buf, "1h01m") == 0, "format: uptime 3660s -> 1h01m");
+        fmt_uptime(90000, buf, sizeof buf);
+        CT_CHECK(strcmp(buf, "1d 1h00m") == 0, "format: uptime 90000s -> 1d 1h00m");
 
-    fmt_cpu(0, buf, sizeof buf);
-    CT_CHECK(strcmp(buf, "0:00.00") == 0, "format: cpu time 0 -> 0:00.00");
-    fmt_cpu(61500000000ull, buf, sizeof buf);
-    CT_CHECK(strcmp(buf, "1:01.50") == 0, "format: cpu time 61.5s -> 1:01.50");
-    fmt_cpu(3661000000000ull, buf, sizeof buf);
-    CT_CHECK(strcmp(buf, "1h01:01") == 0, "format: cpu time 3661s -> 1h01:01");
+        fmt_cpu(0, buf, sizeof buf);
+        CT_CHECK(strcmp(buf, "0:00.00") == 0, "format: cpu time 0 -> 0:00.00");
+        fmt_cpu(61500000000ull, buf, sizeof buf);
+        CT_CHECK(strcmp(buf, "1:01.50") == 0, "format: cpu time 61.5s -> 1:01.50");
+        fmt_cpu(3661000000000ull, buf, sizeof buf);
+        CT_CHECK(strcmp(buf, "1h01:01") == 0, "format: cpu time 3661s -> 1h01:01");
 
-    CT_CHECK(strcmp(state_label('R'), "running") == 0, "state: R -> running");
-    CT_CHECK(strcmp(state_label('Z'), "zombie") == 0, "state: Z -> zombie");
-    CT_CHECK(strcmp(state_label('T'), "stopped") == 0, "state: T -> stopped");
-    CT_CHECK(strcmp(state_label('X'), "other") == 0, "state: unknown -> other");
+        CT_CHECK(strcmp(state_label('R'), "running") == 0, "state: R -> running");
+        CT_CHECK(strcmp(state_label('Z'), "zombie") == 0, "state: Z -> zombie");
+        CT_CHECK(strcmp(state_label('T'), "stopped") == 0, "state: T -> stopped");
+        CT_CHECK(strcmp(state_label('X'), "other") == 0, "state: unknown -> other");
 
-    CT_CHECK(sort_key_from_name("cpu") == SORT_CPU, "sort: name cpu");
-    CT_CHECK(sort_key_from_name("mem") == SORT_MEM, "sort: name mem");
-    CT_CHECK(sort_key_from_name("rss") == SORT_MEM, "sort: rss is an alias of mem");
-    CT_CHECK(sort_key_from_name("nonsense") == -1, "sort: unknown key rejected");
+        CT_CHECK(sort_key_from_name("cpu") == SORT_CPU, "sort: name cpu");
+        CT_CHECK(sort_key_from_name("mem") == SORT_MEM, "sort: name mem");
+        CT_CHECK(sort_key_from_name("rss") == SORT_MEM, "sort: rss is an alias of mem");
+        CT_CHECK(sort_key_from_name("nonsense") == -1, "sort: unknown key rejected");
 
-    CT_CHECK(contains_ci("Sleep", "EEP") == 1, "filter: case-insensitive substring");
-    CT_CHECK(contains_ci("sleep", "xyz") == 0, "filter: non-matching substring");
-    CT_CHECK(contains_ci("sleep", "") == 1, "filter: empty pattern matches");
+        CT_CHECK(contains_ci("Sleep", "EEP") == 1, "filter: case-insensitive substring");
+        CT_CHECK(contains_ci("sleep", "xyz") == 0, "filter: non-matching substring");
+        CT_CHECK(contains_ci("sleep", "") == 1, "filter: empty pattern matches");
 
-    CT_CHECK(signal_number_from_name("TERM") == SIGTERM, "signal: TERM");
-    CT_CHECK(signal_number_from_name("SIGKILL") == SIGKILL, "signal: SIGKILL");
-    CT_CHECK(signal_number_from_name("9") == 9, "signal: numeric");
-    CT_CHECK(signal_number_from_name("BOGUS") == -1, "signal: unknown name rejected");
+        CT_CHECK(signal_number_from_name("TERM") == SIGTERM, "signal: TERM");
+        CT_CHECK(signal_number_from_name("SIGKILL") == SIGKILL, "signal: SIGKILL");
+        CT_CHECK(signal_number_from_name("9") == 9, "signal: numeric");
+        CT_CHECK(signal_number_from_name("BOGUS") == -1, "signal: unknown name rejected");
 
-    json_escape_to("a\"b\\c\nd", buf, sizeof buf);
-    CT_CHECK(strcmp(buf, "a\\\"b\\\\c\\nd") == 0, "json: escaping");
+        json_escape_to("a\"b\\c\nd", buf, sizeof buf);
+        CT_CHECK(strcmp(buf, "a\\\"b\\\\c\\nd") == 0, "json: escaping");
 
-    /* linux /proc parsers */
-    {
-        const char *stat =
-            "1234 (my proc) S 100 1234 1234 0 -1 4194304 0 0 0 0 11 12 0 0 20 0 7 0 999 123456 256";
-        int ppid = 0;
-        char state = '?';
-        uint64_t ut = 0;
-        uint64_t stt = 0;
-        int nth = 0;
-        uint64_t rss = 0;
-        int rc = parse_proc_stat_line(stat, &ppid, &state, &ut, &stt, &nth, &rss);
-        CT_CHECK(rc == 0 && ppid == 100, "linux: /proc stat ppid");
-        CT_CHECK(state == 'S', "linux: /proc stat state");
-        CT_CHECK(ut == 11 && stt == 12, "linux: /proc stat utime/stime");
-        CT_CHECK(nth == 7 && rss == 256, "linux: /proc stat threads and rss");
-        uint64_t mem = 0;
-        CT_CHECK(parse_meminfo_line("MemTotal:       16384000 kB", &mem) == 0 && mem == 16384000ull,
-                 "linux: /proc meminfo MemTotal");
-        CT_CHECK(parse_meminfo_line("MemAvailable:    8192000 kB", &mem) == 0 && mem == 8192000ull,
-                 "linux: /proc meminfo MemAvailable");
-        CT_CHECK(parse_meminfo_line("Buffers: 1234 kB", &mem) == -1, "linux: unrelated meminfo ignored");
-    }
-
-    /* sorting, filtering and tree ordering on synthetic processes */
-    {
-        ChtopState *st = (ChtopState *)stdlib_alloc(sizeof(ChtopState));
-        memset(st, 0, sizeof(ChtopState));
-        st->nprocs = 4;
-        struct {
-            int pid;
-            int ppid;
-            const char *comm;
-            double cpu;
-            uint64_t rss;
-            int thr;
-        } sample[4] = {{1, 0, "init", 1.0, 100, 1},
-                       {2, 1, "sleep", 50.0, 300, 2},
-                       {3, 1, "sleep", 10.0, 500, 3},
-                       {4, 2, "worker", 0.0, 50, 1}};
-        for (int k = 0; k < 4; k++) {
-            st->procs[k].pid = sample[k].pid;
-            st->procs[k].ppid = sample[k].ppid;
-            strcpy(st->procs[k].comm, sample[k].comm);
-            strcpy(st->procs[k].user, "tester");
-            st->procs[k].cpu_pct = sample[k].cpu;
-            st->procs[k].rss_kb = sample[k].rss;
-            st->procs[k].threads = sample[k].thr;
+        /* linux /proc parsers */
+        {
+            const char *stat =
+                "1234 (my proc) S 100 1234 1234 0 -1 4194304 0 0 0 0 11 12 0 0 20 0 7 0 999 123456 "
+                "256";
+            int ppid = 0;
+            char state = '?';
+            uint64_t ut = 0;
+            uint64_t stt = 0;
+            int nth = 0;
+            uint64_t rss = 0;
+            int rc = parse_proc_stat_line(stat, &ppid, &state, &ut, &stt, &nth, &rss);
+            CT_CHECK(rc == 0 && ppid == 100, "linux: /proc stat ppid");
+            CT_CHECK(state == 'S', "linux: /proc stat state");
+            CT_CHECK(ut == 11 && stt == 12, "linux: /proc stat utime/stime");
+            CT_CHECK(nth == 7 && rss == 256, "linux: /proc stat threads and rss");
+            uint64_t mem = 0;
+            CT_CHECK(parse_meminfo_line("MemTotal:       16384000 kB", &mem) == 0 &&
+                         mem == 16384000ull,
+                     "linux: /proc meminfo MemTotal");
+            CT_CHECK(parse_meminfo_line("MemAvailable:    8192000 kB", &mem) == 0 &&
+                         mem == 8192000ull,
+                     "linux: /proc meminfo MemAvailable");
+            CT_CHECK(parse_meminfo_line("Buffers: 1234 kB", &mem) == -1,
+                     "linux: unrelated meminfo ignored");
         }
-        st->sort_key = SORT_CPU;
-        st->sort_desc = 1;
-        build_visible(st);
-        CT_CHECK(st->nvis == 4 && st->procs[st->vis[0]].pid == 2 && st->procs[st->vis[1]].pid == 3 &&
-                     st->procs[st->vis[3]].pid == 4,
-                 "sort: cpu descending puts the busiest process first");
-        st->sort_key = SORT_PID;
-        st->sort_desc = 0;
-        build_visible(st);
-        CT_CHECK(st->procs[st->vis[0]].pid == 1 && st->procs[st->vis[3]].pid == 4,
-                 "sort: pid ascending");
-        st->sort_key = SORT_MEM;
-        st->sort_desc = 1;
-        build_visible(st);
-        CT_CHECK(st->procs[st->vis[0]].pid == 3, "sort: rss descending");
-        st->sort_key = SORT_THREADS;
-        st->sort_desc = 1;
-        build_visible(st);
-        CT_CHECK(st->procs[st->vis[0]].pid == 3, "sort: threads descending");
-        st->sort_key = SORT_NAME;
-        st->sort_desc = 0;
-        build_visible(st);
-        CT_CHECK(st->procs[st->vis[0]].pid == 1 && st->procs[st->vis[1]].pid == 2 &&
-                     st->procs[st->vis[2]].pid == 3 && st->procs[st->vis[3]].pid == 4,
-                 "sort: name ascending with pid tie-break");
 
-        st->filter_on = 1;
-        strcpy(st->filter, "worker");
-        build_visible(st);
-        CT_CHECK(st->nvis == 1 && st->procs[st->vis[0]].pid == 4, "filter: matches command text");
-        strcpy(st->filter, "tester");
-        build_visible(st);
-        CT_CHECK(st->nvis == 4, "filter: matches user name");
-        strcpy(st->filter, "3");
-        build_visible(st);
-        CT_CHECK(st->nvis == 1 && st->procs[st->vis[0]].pid == 3, "filter: matches pid");
-        st->filter_on = 0;
+        /* sorting, filtering and tree ordering on synthetic processes */
+        {
+            this->nprocs = 4;
+            this->sort_key = SORT_CPU;
+            this->sort_desc = 1;
+            struct {
+                int pid;
+                int ppid;
+                const char *comm;
+                double cpu;
+                uint64_t rss;
+                int thr;
+            } sample[4] = {{1, 0, "init", 1.0, 100, 1},
+                           {2, 1, "sleep", 50.0, 300, 2},
+                           {3, 1, "sleep", 10.0, 500, 3},
+                           {4, 2, "worker", 0.0, 50, 1}};
+            for (int k = 0; k < 4; k++) {
+                Proc p;
+                p.pid = sample[k].pid;
+                p.ppid = sample[k].ppid;
+                snprintf(p.comm, sizeof p.comm, "%s", sample[k].comm);
+                snprintf(p.user, sizeof p.user, "%s", "tester");
+                p.cpu_pct = sample[k].cpu;
+                p.rss_kb = sample[k].rss;
+                p.threads = sample[k].thr;
+                this->procs.push(p);
+            }
+            this->build_visible();
+            CT_CHECK(this->nvis == 4 && this->vis_pid(0) == 2 && this->vis_pid(1) == 3 &&
+                         this->vis_pid(3) == 4,
+                     "sort: cpu descending puts the busiest process first");
+            this->sort_key = SORT_PID;
+            this->sort_desc = 0;
+            this->build_visible();
+            CT_CHECK(this->vis_pid(0) == 1 && this->vis_pid(3) == 4, "sort: pid ascending");
+            this->sort_key = SORT_MEM;
+            this->sort_desc = 1;
+            this->build_visible();
+            CT_CHECK(this->vis_pid(0) == 3, "sort: rss descending");
+            this->sort_key = SORT_THREADS;
+            this->sort_desc = 1;
+            this->build_visible();
+            CT_CHECK(this->vis_pid(0) == 3, "sort: threads descending");
+            this->sort_key = SORT_NAME;
+            this->sort_desc = 0;
+            this->build_visible();
+            CT_CHECK(this->vis_pid(0) == 1 && this->vis_pid(1) == 2 && this->vis_pid(2) == 3 &&
+                         this->vis_pid(3) == 4,
+                     "sort: name ascending with pid tie-break");
 
-        st->tree = 1;
-        build_visible(st);
-        int order_ok = st->nvis == 4 && st->procs[st->vis[0]].pid == 1 &&
-                       st->procs[st->vis[1]].pid == 2 && st->procs[st->vis[2]].pid == 4 &&
-                       st->procs[st->vis[3]].pid == 3;
-        CT_CHECK(order_ok, "tree: children follow their parent in pid order");
-        CT_CHECK(st->vdepth[0] == 0 && st->vdepth[1] == 1 && st->vdepth[2] == 2 && st->vdepth[3] == 1,
-                 "tree: depths reflect the parent chain");
-        stdlib_release(st);
-    }
+            this->filter_on = 1;
+            this->set_filter_text("worker");
+            this->build_visible();
+            CT_CHECK(this->nvis == 1 && this->vis_pid(0) == 4, "filter: matches command text");
+            this->set_filter_text("tester");
+            this->build_visible();
+            CT_CHECK(this->nvis == 4, "filter: matches user name");
+            this->set_filter_text("3");
+            this->build_visible();
+            CT_CHECK(this->nvis == 1 && this->vis_pid(0) == 3, "filter: matches pid");
+            this->filter_on = 0;
+
+            this->tree = 1;
+            this->build_visible();
+            int order_ok = this->nvis == 4 && this->vis_pid(0) == 1 && this->vis_pid(1) == 2 &&
+                           this->vis_pid(2) == 4 && this->vis_pid(3) == 3;
+            CT_CHECK(order_ok, "tree: children follow their parent in pid order");
+            CT_CHECK(this->vis_depth_at(0) == 0 && this->vis_depth_at(1) == 1 &&
+                         this->vis_depth_at(2) == 2 && this->vis_depth_at(3) == 1,
+                     "tree: depths reflect the parent chain");
+        }
 
 #undef CT_CHECK
-    printf("selftest: %d/%d passed\n", total - fails, total);
-    return fails == 0 ? 0 : 1;
-}
+        printf("selftest: %d/%d passed\n", total - fails, total);
+        return fails == 0 ? 0 : 1;
+    }
 
-static int run_bench(void) {
-    ChtopState *st = (ChtopState *)stdlib_alloc(sizeof(ChtopState));
-    memset(st, 0, sizeof(ChtopState));
-    st->delay_ms = 1500;
-    st->sort_key = SORT_CPU;
-    st->sort_desc = 1;
-    scan_full(st);
-    chtop_sleep_ms(50);
-    int n = 40;
-    uint64_t t0 = chtop_now_ns();
-    for (int i = 0; i < n; i++)
-        scan_full(st);
-    uint64_t dt = chtop_now_ns() - t0;
-    printf("bench procs %d\n", st->nprocs);
-    printf("bench scan_ms %.3f\n", (double)dt / 1000000.0 / (double)n);
-    printf("bench threads %d\n", st->sys.nthreads);
+    int run_bench(void) {
+        this->delay_ms = 1500;
+        this->sort_key = SORT_CPU;
+        this->sort_desc = 1;
+        this->scan_full();
+        chtop_sleep_ms(50);
+        int n = 40;
+        uint64_t t0 = chtop_now_ns();
+        for (int i = 0; i < n; i++)
+            this->scan_full();
+        uint64_t dt = chtop_now_ns() - t0;
+        printf("bench procs %d\n", this->nprocs);
+        printf("bench scan_ms %.3f\n", (double)dt / 1000000.0 / (double)n);
+        printf("bench threads %d\n", this->sys.nthreads);
 
-    t0 = chtop_now_ns();
-    int m = 200;
-    for (int i = 0; i < m; i++)
-        build_visible(st);
-    dt = chtop_now_ns() - t0;
-    printf("bench build_visible_ms %.3f\n", (double)dt / 1000000.0 / (double)m);
+        t0 = chtop_now_ns();
+        int m = 200;
+        for (int i = 0; i < m; i++)
+            this->build_visible();
+        dt = chtop_now_ns() - t0;
+        printf("bench build_visible_ms %.3f\n", (double)dt / 1000000.0 / (double)m);
 
-    st->view = 0;
-    scr_begin(120, 40);
-    render_screen(st);
-    int frames = 200;
-    size_t bytes = 0;
-    t0 = chtop_now_ns();
-    for (int i = 0; i < frames; i++)
-        bytes += (size_t)g_sh * (size_t)g_sw * 6u; /* rough row payload */
-    dt = chtop_now_ns() - t0;
-    (void)bytes;
-    /* measure actual ANSI serialisation to /dev/null */
-    int devnull = open("/dev/null", O_WRONLY);
-    if (devnull >= 0) {
-        FILE *saved = stdout;
-        stdout = fdopen(devnull, "w");
+        this->view = 0;
+        this->screen.begin(120, 40);
+        this->render_screen();
+        int frames = 200;
+        size_t bytes = 0;
         t0 = chtop_now_ns();
         for (int i = 0; i < frames; i++)
-            emit_screen_ansi();
-        fflush(stdout);
+            bytes += (size_t)this->screen.h * (size_t)this->screen.w * 6u;
         dt = chtop_now_ns() - t0;
-        fclose(stdout);
-        stdout = saved;
-    }
-    printf("bench render_120x40_fps %.1f\n", (double)frames * 1000000000.0 / (double)dt);
-
-    int tpid = (int)getpid();
-    int best_threads = 0;
-    for (int i = 0; i < st->nprocs; i++) {
-        if (st->procs[i].threads > best_threads) {
-            best_threads = st->procs[i].threads;
-            tpid = st->procs[i].pid;
+        (void)bytes;
+        /* measure actual ANSI serialisation to /dev/null */
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            FILE *saved = stdout;
+            stdout = fdopen(devnull, "w");
+            t0 = chtop_now_ns();
+            for (int i = 0; i < frames; i++)
+                this->screen.emit_ansi();
+            fflush(stdout);
+            dt = chtop_now_ns() - t0;
+            fclose(stdout);
+            stdout = saved;
         }
+        printf("bench render_120x40_fps %.1f\n", (double)frames * 1000000000.0 / (double)dt);
+
+        int tpid = (int)getpid();
+        int best_threads = 0;
+        for (int i = 0; i < this->nprocs; i++) {
+            Proc p = this->procs.at((size_t)i);
+            if (p.threads > best_threads) {
+                best_threads = p.threads;
+                tpid = p.pid;
+            }
+        }
+        this->scan_threads(tpid);
+        t0 = chtop_now_ns();
+        for (int i = 0; i < 100; i++)
+            this->scan_threads(tpid);
+        dt = chtop_now_ns() - t0;
+        printf("bench threads_scan_ms %.3f\n", (double)dt / 1000000.0 / 100.0);
+        printf("bench scanned_threads %d\n", this->nthr);
+        return 0;
     }
-    scan_threads(st, tpid);
-    t0 = chtop_now_ns();
-    for (int i = 0; i < 100; i++)
-        scan_threads(st, tpid);
-    dt = chtop_now_ns() - t0;
-    printf("bench threads_scan_ms %.3f\n", (double)dt / 1000000.0 / 100.0);
-    printf("bench scanned_threads %d\n", st->nthr);
-    stdlib_release(st);
-    return 0;
-}
+};
 
 /* ------------------------------------------------------------------ */
 /* CLI                                                                 */
@@ -2420,13 +2785,16 @@ static void print_help(void) {
     printf("usage: chtop [options]\n\n");
     printf("interactive:\n");
     printf("  chtop                        live monitor (arrow keys, s sort, t tree, f filter,\n");
-    printf("                               k kill/signal, T threads, +/- delay, space pause, h help, q quit)\n\n");
+    printf("                               k kill/signal, T threads, +/- delay, space pause, h "
+           "help, q quit)\n\n");
     printf("options:\n");
     printf("  -d, --delay SEC              refresh delay (default 1.5)\n");
-    printf("  -s, --sort KEY               cpu | mem | pid | threads | name | user | state | time\n");
+    printf("  -s, --sort KEY               cpu | mem | pid | threads | name | user | state | "
+           "time\n");
     printf("  -r, --reverse                reverse sort order\n");
     printf("  -t, --tree                   process tree view\n");
-    printf("  -f, --filter TEXT            only show processes whose command/user/pid matches TEXT\n");
+    printf("  -f, --filter TEXT            only show processes whose command/user/pid matches "
+           "TEXT\n");
     printf("  -u, --user USER              only show processes owned by USER\n");
     printf("  -n, --limit N                limit the number of process rows\n");
     printf("      --snapshot               print one plain-text frame and exit\n");
@@ -2434,7 +2802,8 @@ static void print_help(void) {
     printf("      --json                   machine-readable JSON (with --snapshot / --threads)\n");
     printf("      --width W --height H     snapshot frame size (default 100x30)\n");
     printf("      --threads PID            list the threads of PID\n");
-    printf("      --send-signal SIG PID    send a signal (TERM, KILL, HUP, INT, STOP, CONT, USR1, USR2)\n");
+    printf("      --send-signal SIG PID    send a signal (TERM, KILL, HUP, INT, STOP, CONT, "
+           "USR1, USR2)\n");
     printf("      --selftest               run the built-in unit tests\n");
     printf("      --bench                  run the micro-benchmarks\n");
     printf("      --version                print the version\n");
@@ -2472,27 +2841,33 @@ int main(int argc, char **argv) {
             printf("chtop %s (Modern C+, C+ 0.4.0-alpha)\n", CHTOP_VERSION);
             return 0;
         } else if (strcmp(a, "--selftest") == 0) {
-            return run_selftest();
+            Chtop selftest_app;
+            int rc = selftest_app.run_selftest();
+            selftest_app.drop();
+            return rc;
         } else if (strcmp(a, "--bench") == 0) {
-            return run_bench();
+            Chtop bench_app;
+            int rc = bench_app.run_bench();
+            bench_app.drop();
+            return rc;
         } else if (strcmp(a, "--sysinfo") == 0) {
-            int w = 0;
-            (void)w;
-            ChtopState *dbg = (ChtopState *)stdlib_alloc(sizeof(ChtopState));
-            memset(dbg, 0, sizeof(ChtopState));
-            scan_full(dbg);
-            printf("load=%.2f %.2f %.2f cpu=%.1f cores=%d mem_total=%llu used=%llu avail=%llu up=%llu procs=%d\n",
-                   dbg->sys.load[0], dbg->sys.load[1], dbg->sys.load[2], dbg->sys.cpu_pct,
-                   dbg->sys.ncores, (unsigned long long)dbg->sys.mem_total_kb,
-                   (unsigned long long)dbg->sys.mem_used_kb, (unsigned long long)dbg->sys.mem_avail_kb,
-                   (unsigned long long)dbg->sys.uptime_s, dbg->sys.nproc);
-            for (int k = 0; k < 5 && k < dbg->nprocs; k++)
-                printf("proc pid=%d ppid=%d state=%c(%s) user=%s comm=%s thr=%d rss=%llu cpu=%.1f\n",
-                       dbg->procs[k].pid, dbg->procs[k].ppid, dbg->procs[k].state,
-                       state_label(dbg->procs[k].state), dbg->procs[k].user, dbg->procs[k].comm,
-                       dbg->procs[k].threads, (unsigned long long)dbg->procs[k].rss_kb,
-                       dbg->procs[k].cpu_pct);
-            stdlib_release(dbg);
+            Chtop dbg;
+            dbg.scan_full();
+            printf("load=%.2f %.2f %.2f cpu=%.1f cores=%d mem_total=%llu used=%llu avail=%llu "
+                   "up=%llu procs=%d\n",
+                   dbg.sys.load[0], dbg.sys.load[1], dbg.sys.load[2], dbg.sys.cpu_pct,
+                   dbg.sys.ncores, (unsigned long long)dbg.sys.mem_total_kb,
+                   (unsigned long long)dbg.sys.mem_used_kb,
+                   (unsigned long long)dbg.sys.mem_avail_kb,
+                   (unsigned long long)dbg.sys.uptime_s, dbg.sys.nproc);
+            for (int k = 0; k < 5 && k < dbg.nprocs; k++) {
+                Proc p = dbg.procs.at((size_t)k);
+                printf("proc pid=%d ppid=%d state=%c(%s) user=%s comm=%s thr=%d rss=%llu "
+                       "cpu=%.1f\n",
+                       p.pid, p.ppid, p.state, state_label(p.state), p.user, p.comm, p.threads,
+                       (unsigned long long)p.rss_kb, p.cpu_pct);
+            }
+            dbg.drop();
             return 0;
         } else if (strcmp(a, "--snapshot") == 0) {
             snapshot = 1;
@@ -2519,12 +2894,13 @@ int main(int argc, char **argv) {
         } else if ((strcmp(a, "-s") == 0 || strcmp(a, "--sort") == 0) && i + 1 < argc) {
             sort_key = sort_key_from_name(argv[++i]);
             if (sort_key < 0) {
-                fprintf(stderr, "chtop: invalid sort key '%s' (cpu, mem, pid, threads, name, user, state, time)\n",
+                fprintf(stderr, "chtop: invalid sort key '%s' (cpu, mem, pid, threads, name, "
+                                "user, state, time)\n",
                         argv[i]);
                 return 2;
             }
-            sort_desc = (sort_key == SORT_CPU || sort_key == SORT_MEM || sort_key == SORT_THREADS ||
-                         sort_key == SORT_TIME)
+            sort_desc = (sort_key == SORT_CPU || sort_key == SORT_MEM ||
+                         sort_key == SORT_THREADS || sort_key == SORT_TIME)
                             ? 1
                             : 0;
         } else if (strcmp(a, "-r") == 0 || strcmp(a, "--reverse") == 0) {
@@ -2562,69 +2938,70 @@ int main(int argc, char **argv) {
         char sname[16];
         signal_name_from_number(sig, sname, sizeof sname);
         if (json)
-            printf("{\"tool\": \"chtop\", \"sent\": \"%s\", \"pid\": %d, \"ok\": true}\n", sname, send_pid);
+            printf("{\"tool\": \"chtop\", \"sent\": \"%s\", \"pid\": %d, \"ok\": true}\n", sname,
+                   send_pid);
         else
             printf("sent %s to PID %d\n", sname, send_pid);
         return 0;
     }
 
-    ChtopState *st = (ChtopState *)stdlib_alloc(sizeof(ChtopState));
-    memset(st, 0, sizeof(ChtopState));
-    st->delay_ms = delay_ms;
-    st->sort_key = sort_key;
-    st->sort_desc = sort_desc;
-    st->tree = tree;
-    st->limit = limit;
-    strncpy(st->user_filter, user_filter, sizeof(st->user_filter) - 1);
-    strncpy(st->filter, filter, sizeof(st->filter) - 1);
-    st->filter_on = st->filter[0] != '\0';
+    Chtop app;
+    app.delay_ms = delay_ms;
+    app.sort_key = sort_key;
+    app.sort_desc = sort_desc;
+    app.tree = tree;
+    app.limit = limit;
+    app.set_user_filter_text(user_filter);
+    app.set_filter_text(filter);
+    app.filter_on = app.filter.length() > 0;
 
     if (threads_pid >= 0) {
         if (threads_pid <= 0) {
             fprintf(stderr, "chtop: invalid pid %d\n", threads_pid);
-            stdlib_release(st);
+            app.drop();
             return 2;
         }
-        scan_full(st);
+        app.scan_full();
         chtop_sleep_ms(60);
-        scan_threads(st, threads_pid);
-        scan_threads(st, threads_pid);
-        if (st->nthr == 0 && kill(threads_pid, 0) != 0) {
+        app.scan_threads(threads_pid);
+        app.scan_threads(threads_pid);
+        if (app.nthr == 0 && kill(threads_pid, 0) != 0) {
             fprintf(stderr, "chtop: no such process %d or no threads visible: %s\n", threads_pid,
                     strerror(errno));
-            stdlib_release(st);
+            app.drop();
             return 1;
         }
         if (json) {
-            print_json_threads(st, threads_pid);
+            app.print_json_threads(threads_pid);
         } else {
             char comm[64];
             comm[0] = '\0';
-            for (int i = 0; i < st->nprocs; i++) {
-                if (st->procs[i].pid == threads_pid) {
-                    strncpy(comm, st->procs[i].comm, sizeof comm - 1);
+            for (int i = 0; i < app.nprocs; i++) {
+                Proc p = app.procs.at((size_t)i);
+                if (p.pid == threads_pid) {
+                    snprintf(comm, sizeof comm, "%s", p.comm);
                     break;
                 }
             }
-            print_threads_plain(st, threads_pid, comm[0] ? comm : "?");
+            app.print_threads_plain(threads_pid, comm[0] ? comm : "?");
         }
-        stdlib_release(st);
+        app.drop();
         return 0;
     }
 
     if (json && !snapshot) {
-        scan_full(st);
+        app.scan_full();
         chtop_sleep_ms(40);
-        scan_full(st);
-        print_json(st);
-        stdlib_release(st);
+        app.scan_full();
+        app.print_json();
+        app.drop();
         return 0;
     }
     if (snapshot || json) {
-        scan_full(st);
+        app.scan_full();
         if (frames > 1) {
             chtop_sleep_ms(delay_ms > 2000 ? 2000 : delay_ms);
-            scan_full(st);
+            app.scan_full();
         }
         for (int f = 0; f < frames; f++) {
             if (frames > 1)
@@ -2635,19 +3012,19 @@ int main(int argc, char **argv) {
                 w = 20;
             if (h < 8)
                 h = 8;
-            scr_begin(w, h);
-            render_screen(st);
-            emit_screen_text(stdout);
+            app.screen.begin(w, h);
+            app.render_screen();
+            app.screen.emit_text(stdout);
             if (f + 1 < frames) {
                 chtop_sleep_ms(delay_ms);
-                scan_full(st);
+                app.scan_full();
             }
         }
-        stdlib_release(st);
+        app.drop();
         return 0;
     }
 
-    int rc = run_interactive(st);
-    stdlib_release(st);
+    int rc = app.run_interactive();
+    app.drop();
     return rc;
 }
