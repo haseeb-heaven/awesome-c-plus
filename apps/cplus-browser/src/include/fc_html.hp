@@ -33,7 +33,7 @@ int fc_html_parse_fragment(fc_document *doc, const char *context_tag,
                            const unsigned char *bytes, uint32_t len,
                            fc_node_id *out_fragment);
 /* innerHTML/outerHTML serialization into an arena buffer. */
-uint32_t fc_html_serialize(const fc_document *doc, fc_node_id node, fc_arena *out);
+uint32_t fc_html_serialize(const fc_document *doc, fc_node_id node, FCArena *out);
 /* Decode named/numeric character references ("&amp;" -> "&"). */
 uint32_t fc_html_decode_entities(const char *src, uint32_t len, char *out, uint32_t cap);
 /* Extract <style> element text (used by the CLI --css merge). */

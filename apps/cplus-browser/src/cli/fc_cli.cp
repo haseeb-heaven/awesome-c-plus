@@ -950,7 +950,7 @@ static void fc_cli_prefetch_css(const char *css, uint32_t css_len, const char *i
 
 static int fc_cli_render_html(const unsigned char *bytes, uint32_t bytes_len,
                               const fc_cli_opts *opts, const char *doc_url) {
-    fc_intern intern;
+    FCIntern intern;
     fc_document doc;
     fc_html_error herr;
     char * CPLUS_NULLABLE utf8 = (char * CPLUS_NULLABLE)0;
@@ -978,13 +978,13 @@ static int fc_cli_render_html(const unsigned char *bytes, uint32_t bytes_len,
     memset(&styles, 0, sizeof(styles));
     memset(&layout, 0, sizeof(layout));
     memset(&fonts, 0, sizeof(fonts));
-    if (fc_intern_init(&intern) != 0) {
+    if (intern.init() != 0) {
         fprintf(stderr, "error: failed to initialise string intern table\n");
         return FC_EXIT_RENDER;
     }
     if (fc_dom_init(&doc, &intern) != 0) {
         fprintf(stderr, "error: failed to initialise DOM\n");
-        fc_intern_drop(&intern);
+        intern.drop();
         return FC_EXIT_RENDER;
     }
     dom_ready = 1;
@@ -1134,7 +1134,7 @@ done:
         fc_css_drop(&sheet);
         fc_dom_drop(&doc);
     }
-    fc_intern_drop(&intern);
+    intern.drop();
     if (utf8 != (char *)0)
         free(utf8);
     if (css != (char *)0)

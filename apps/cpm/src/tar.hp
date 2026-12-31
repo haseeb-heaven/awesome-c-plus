@@ -10,12 +10,20 @@
 #include <zlib.h>
 #include "util.hp"
 
-typedef struct TarEnt {
+/* One in-memory tar member: relative path, bytes and mode. */
+class TarEnt {
     const char *rel;
     const char *data;
     size_t len;
     int mode;
-} TarEnt;
+
+    TarEnt() {
+        this->rel = nullptr;
+        this->data = nullptr;
+        this->len = 0;
+        this->mode = 0;
+    }
+};
 
 static void tar_octal(char *dst, size_t width, unsigned long long value) {
     char tmp[32];

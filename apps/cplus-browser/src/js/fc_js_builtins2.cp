@@ -362,79 +362,93 @@ static fc_js_value fn_tostring(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint
 
 /* ---- JSON -------------------------------------------------------------- */
 
-typedef struct jbuf {
+class JBuf {
     char *data;
     uint32_t len;
     uint32_t cap;
     int oom;
-} jbuf;
 
-static void jb_put(jbuf *b, const char *s, uint32_t n) {
-    if (b->oom) return;
-    if (b->len + n + 1u > b->cap) {
-        uint32_t ncap = b->cap == 0u ? 64u : b->cap * 2u;
-        char *nd;
-        while (ncap < b->len + n + 1u) ncap *= 2u;
-        nd = (char *)fcjs_zone_grow(b->data, ncap);
-        if (nd == (char *)0) { b->oom = 1; return; }
-        b->data = nd;
-        b->cap = ncap;
+    JBuf(void) {
+        this->data = (char *)0;
+        this->len = 0u;
+        this->cap = 0u;
+        this->oom = 0;
     }
-    memcpy(b->data + b->len, s, n);
-    b->len += n;
-    b->data[b->len] = '\0';
-}
 
-static void jb_puts(jbuf *b, const char *s) { jb_put(b, s, (uint32_t)strlen(s)); }
-static void jb_putc(jbuf *b, char c) { jb_put(b, &c, 1u); }
+    void drop(void) {
+        this->data = (char *)0;
+        this->len = 0u;
+        this->cap = 0u;
+        this->oom = 0;
+    }
 
-static void json_escape(jbuf *b, const char *s, uint32_t len) {
+    void put(const char *s, uint32_t n) {
+        if (this->oom) return;
+        if (this->len + n + 1u > this->cap) {
+            uint32_t ncap = this->cap == 0u ? 64u : this->cap * 2u;
+            char *nd;
+            while (ncap < this->len + n + 1u) ncap *= 2u;
+            nd = (char *)fcjs_zone_grow(this->data, ncap);
+            if (nd == (char *)0) { this->oom = 1; return; }
+            this->data = nd;
+            this->cap = ncap;
+        }
+        memcpy(this->data + this->len, s, n);
+        this->len += n;
+        this->data[this->len] = '\0';
+    }
+
+    void puts(const char *s) { this->put(s, (uint32_t)strlen(s)); }
+    void putc(char c) { this->put(&c, 1u); }
+};
+
+static void json_escape(JBuf *b, const char *s, uint32_t len) {
     uint32_t i;
-    jb_putc(b, '"');
+    b->putc( '"');
     for (i = 0; i < len; i++) {
         unsigned char c = (unsigned char)s[i];
         switch (c) {
-        case '"': jb_puts(b, "\\\""); break;
-        case '\\': jb_puts(b, "\\\\"); break;
-        case '\n': jb_puts(b, "\\n"); break;
-        case '\r': jb_puts(b, "\\r"); break;
-        case '\t': jb_puts(b, "\\t"); break;
-        case '\b': jb_puts(b, "\\b"); break;
-        case '\f': jb_puts(b, "\\f"); break;
+        case '"': b->puts( "\\\""); break;
+        case '\\': b->puts( "\\\\"); break;
+        case '\n': b->puts( "\\n"); break;
+        case '\r': b->puts( "\\r"); break;
+        case '\t': b->puts( "\\t"); break;
+        case '\b': b->puts( "\\b"); break;
+        case '\f': b->puts( "\\f"); break;
         default:
             if (c < 0x20u) {
                 char tmp[8];
                 snprintf(tmp, sizeof(tmp), "\\u%04x", (unsigned)c);
-                jb_puts(b, tmp);
+                b->puts( tmp);
             } else {
-                jb_putc(b, (char)c);
+                b->putc( (char)c);
             }
         }
     }
-    jb_putc(b, '"');
+    b->putc( '"');
 }
 
-static int json_stringify_value(fc_js_vm *vm, jbuf *b, fc_js_value v, int indent, int depth, uint32_t *stack, int slen);
+static int json_stringify_value(fc_js_vm *vm, JBuf *b, fc_js_value v, int indent, int depth, uint32_t *stack, int slen);
 
-static void json_indent(jbuf *b, int indent, int depth) {
+static void json_indent(JBuf *b, int indent, int depth) {
     int i;
-    jb_putc(b, '\n');
+    b->putc( '\n');
     for (i = 0; i < indent * depth; i++)
-        jb_putc(b, ' ');
+        b->putc( ' ');
 }
 
-static int json_stringify_value(fc_js_vm *vm, jbuf *b, fc_js_value v, int indent, int depth, uint32_t *stack, int slen) {
+static int json_stringify_value(fc_js_vm *vm, JBuf *b, fc_js_value v, int indent, int depth, uint32_t *stack, int slen) {
     if (depth > 64) { b->oom = 1; return 0; }
     if (fcjs_is_undef(v) || fcjs_is_symbol(v))
         return 0;
-    if (fcjs_is_null(v)) { jb_puts(b, "null"); return 1; }
-    if (fcjs_is_bool(v)) { jb_puts(b, tag_is_true(v) ? "true" : "false"); return 1; }
+    if (fcjs_is_null(v)) { b->puts( "null"); return 1; }
+    if (fcjs_is_bool(v)) { b->puts( tag_is_true(v) ? "true" : "false"); return 1; }
     if (fcjs_is_number(v)) {
         double d = fcjs_num_of(v);
         char buf[64];
-        if (isnan(d) || isinf(d)) { jb_puts(b, "null"); return 1; }
+        if (isnan(d) || isinf(d)) { b->puts( "null"); return 1; }
         fcjs_value_format_number(d, buf, sizeof(buf));
-        jb_puts(b, buf);
+        b->puts( buf);
         return 1;
     }
     if (fcjs_is_string(v)) {
@@ -459,51 +473,51 @@ static int json_stringify_value(fc_js_vm *vm, jbuf *b, fc_js_value v, int indent
         if (o->kind == JSO_ARRAY) {
             uint32_t k;
             int first = 1;
-            jb_putc(b, '[');
+            b->putc( '[');
             for (k = 0; k < o->length; k++) {
-                jbuf tmp;
+                JBuf tmp;
                 fc_js_value e = o->items[k];
                 int wrote;
                 memset(&tmp, 0, sizeof(tmp));
                 wrote = json_stringify_value(vm, &tmp, e, indent, depth + 1, stack, slen);
                 if (b->oom) { fcjs_zone_drop(tmp.data); return 0; }
-                if (!first) jb_putc(b, ',');
+                if (!first) b->putc( ',');
                 if (indent > 0) json_indent(b, indent, depth + 1);
                 if (wrote && tmp.data != (char *)0)
-                    jb_put(b, tmp.data, tmp.len);
+                    b->put( tmp.data, tmp.len);
                 else
-                    jb_puts(b, "null");
+                    b->puts( "null");
                 fcjs_zone_drop(tmp.data);
                 first = 0;
             }
             if (indent > 0 && !first) json_indent(b, indent, depth);
-            jb_putc(b, ']');
+            b->putc( ']');
         } else {
             uint32_t k;
             int first = 1;
-            jb_putc(b, '{');
+            b->putc( '{');
             for (k = 0; k < o->prop_count; k++) {
                 fc_js_prop *p = &o->props[k];
                 fc_js_value val = fcjs_get_prop(vm, v, p->name);
-                jbuf tmp;
+                JBuf tmp;
                 int wrote;
                 if (p->name == 0u) continue;
                 memset(&tmp, 0, sizeof(tmp));
                 wrote = json_stringify_value(vm, &tmp, val, indent, depth + 1, stack, slen);
                 if (b->oom) { fcjs_zone_drop(tmp.data); return 0; }
                 if (!wrote) { fcjs_zone_drop(tmp.data); continue; }
-                if (!first) jb_putc(b, ',');
+                if (!first) b->putc( ',');
                 if (indent > 0) json_indent(b, indent, depth + 1);
                 json_escape(b, fcjs_str_data(vm, p->name), fcjs_str_len(vm, p->name));
-                jb_putc(b, ':');
-                if (indent > 0) jb_putc(b, ' ');
+                b->putc( ':');
+                if (indent > 0) b->putc( ' ');
                 if (tmp.data != (char *)0)
-                    jb_put(b, tmp.data, tmp.len);
+                    b->put( tmp.data, tmp.len);
                 fcjs_zone_drop(tmp.data);
                 first = 0;
             }
             if (indent > 0 && !first) json_indent(b, indent, depth);
-            jb_putc(b, '}');
+            b->putc( '}');
         }
         return 1;
     }
@@ -511,7 +525,7 @@ static int json_stringify_value(fc_js_vm *vm, jbuf *b, fc_js_value v, int indent
 }
 
 static fc_js_value native_json_stringify(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac) {
-    jbuf b;
+    JBuf b;
     fc_js_value v = arg_at(a, ac, 0);
     int indent = 0;
     uint32_t stack[64];
@@ -558,7 +572,7 @@ static void jp_ws(jparse *p) {
 static fc_js_value jp_value(jparse *p, int depth);
 
 static fc_js_value jp_string(jparse *p) {
-    jbuf b;
+    JBuf b;
     memset(&b, 0, sizeof(b));
     if (p->pos >= p->len || p->s[p->pos] != '"') { p->err = 1; return fcjs_undef(); }
     p->pos++;
@@ -573,14 +587,14 @@ static fc_js_value jp_string(jparse *p) {
             if (p->pos >= p->len) break;
             c = (unsigned char)p->s[p->pos++];
             switch (c) {
-            case 'n': jb_putc(&b, '\n'); break;
-            case 't': jb_putc(&b, '\t'); break;
-            case 'r': jb_putc(&b, '\r'); break;
-            case 'b': jb_putc(&b, '\b'); break;
-            case 'f': jb_putc(&b, '\f'); break;
-            case '"': jb_putc(&b, '"'); break;
-            case '\\': jb_putc(&b, '\\'); break;
-            case '/': jb_putc(&b, '/'); break;
+            case 'n': b.putc( '\n'); break;
+            case 't': b.putc( '\t'); break;
+            case 'r': b.putc( '\r'); break;
+            case 'b': b.putc( '\b'); break;
+            case 'f': b.putc( '\f'); break;
+            case '"': b.putc( '"'); break;
+            case '\\': b.putc( '\\'); break;
+            case '/': b.putc( '/'); break;
             case 'u': {
                 uint32_t cp = 0;
                 int i;
@@ -597,7 +611,7 @@ static fc_js_value jp_string(jparse *p) {
                 if (!p->err) {
                     char tmp[4];
                     uint32_t n = fcjs_utf8_encode(cp, tmp);
-                    jb_put(&b, tmp, n);
+                    b.put( tmp, n);
                 }
                 break;
             }
@@ -606,7 +620,7 @@ static fc_js_value jp_string(jparse *p) {
             if (p->err) break;
             continue;
         }
-        jb_putc(&b, (char)c);
+        b.putc( (char)c);
     }
     fcjs_zone_drop(b.data);
     p->err = 1;
@@ -987,7 +1001,7 @@ static fc_js_value global_encodeuricomponent(fc_js_vm *vm, fc_js_value t, fc_js_
     const char *s = fcjs_str_data(vm, sid);
     uint32_t len = fcjs_str_len(vm, sid);
     uint32_t i;
-    jbuf b;
+    JBuf b;
     char hex[4];
     (void)t;
     memset(&b, 0, sizeof(b));
@@ -996,10 +1010,10 @@ static fc_js_value global_encodeuricomponent(fc_js_vm *vm, fc_js_value t, fc_js_
         if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
             c == '-' || c == '_' || c == '.' || c == '!' || c == '~' || c == '*' ||
             c == '\'' || c == '(' || c == ')') {
-            jb_putc(&b, (char)c);
+            b.putc( (char)c);
         } else {
             snprintf(hex, sizeof(hex), "%%%02X", (unsigned)c);
-            jb_put(&b, hex, 3u);
+            b.put( hex, 3u);
         }
     }
     {
@@ -1014,7 +1028,7 @@ static fc_js_value global_decodeuricomponent(fc_js_vm *vm, fc_js_value t, fc_js_
     const char *s = fcjs_str_data(vm, sid);
     uint32_t len = fcjs_str_len(vm, sid);
     uint32_t i;
-    jbuf b;
+    JBuf b;
     (void)t;
     memset(&b, 0, sizeof(b));
     for (i = 0; i < len; i++) {
@@ -1031,12 +1045,12 @@ static fc_js_value global_decodeuricomponent(fc_js_vm *vm, fc_js_value t, fc_js_
                 v = v * 16 + hh;
             }
             if (v > 0) {
-                jb_putc(&b, (char)(unsigned char)v);
+                b.putc( (char)(unsigned char)v);
                 i += 2u;
                 continue;
             }
         }
-        jb_putc(&b, s[i]);
+        b.putc( s[i]);
     }
     {
         fc_js_value r = fcjs_str(vm, b.data != (char *)0 ? b.data : "", b.len);

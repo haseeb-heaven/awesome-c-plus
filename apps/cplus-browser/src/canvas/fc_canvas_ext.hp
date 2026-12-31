@@ -6,7 +6,12 @@
 #define FC_CANVAS_EXT_HP
 
 #include <stdint.h>
+#include <stdlib.h>
+#include <math.h>
+#include "../include/fc_base.hp"
 #include "../include/fc_canvas.hp"
+
+#define FC_PATH_PI 3.14159265358979323846f
 
 /* Path fill rules. */
 #define FC_FILL_NONZERO 0
@@ -29,10 +34,13 @@
 #define FC_PATH_CUBIC 3
 #define FC_PATH_CLOSE 4
 
+void *fc_path_buf_realloc(void *p, size_t n);
+void fc_path_buf_free(void *p);
+
 /* Device-space path: a verb stream plus a packed coordinate stream.
  * move/line take 2 coords, quad 4 (cx, cy, x, y), cubic 6 (c1x, c1y,
  * c2x, c2y, x, y), close takes none. */
-typedef struct fc_path {
+class FCPath {
     unsigned char *verbs;
     uint32_t verb_count;
     uint32_t verb_cap;
@@ -45,29 +53,250 @@ typedef struct fc_path {
     float cur_y;
     int has_current;
     int subpath_open;
-} fc_path;
 
-void fc_path_init(fc_path *p);
-void fc_path_drop(fc_path *p);
-void fc_path_clear(fc_path *p);
-int fc_path_move_to(fc_path *p, float x, float y);
-int fc_path_line_to(fc_path *p, float x, float y);
-int fc_path_quad_to(fc_path *p, float cx, float cy, float x, float y);
-int fc_path_cubic_to(fc_path *p, float c1x, float c1y, float c2x, float c2y, float x, float y);
-int fc_path_arc(fc_path *p, float cx, float cy, float r, float start_deg, float end_deg, int ccw);
-int fc_path_close(fc_path *p);
-int fc_path_rect(fc_path *p, const fc_rect *r);
-int fc_path_round_rect(fc_path *p, const fc_rect *r, float radius);
+    FCPath(void) {
+        this->verbs = (unsigned char *)0;
+        this->verb_count = 0u;
+        this->verb_cap = 0u;
+        this->coords = (float *)0;
+        this->coord_count = 0u;
+        this->coord_cap = 0u;
+        this->start_x = 0.0f;
+        this->start_y = 0.0f;
+        this->cur_x = 0.0f;
+        this->cur_y = 0.0f;
+        this->has_current = 0;
+        this->subpath_open = 0;
+    }
+
+    void init(void) {
+        this->verbs = (unsigned char *)0;
+        this->verb_count = 0u;
+        this->verb_cap = 0u;
+        this->coords = (float *)0;
+        this->coord_count = 0u;
+        this->coord_cap = 0u;
+        this->start_x = 0.0f;
+        this->start_y = 0.0f;
+        this->cur_x = 0.0f;
+        this->cur_y = 0.0f;
+        this->has_current = 0;
+        this->subpath_open = 0;
+    }
+
+    void drop(void) {
+        if (this->verbs != (unsigned char *)0)
+            fc_path_buf_free(this->verbs);
+        if (this->coords != (float *)0)
+            fc_path_buf_free(this->coords);
+        this->verbs = (unsigned char *)0;
+        this->verb_count = 0u;
+        this->verb_cap = 0u;
+        this->coords = (float *)0;
+        this->coord_count = 0u;
+        this->coord_cap = 0u;
+        this->start_x = 0.0f;
+        this->start_y = 0.0f;
+        this->cur_x = 0.0f;
+        this->cur_y = 0.0f;
+        this->has_current = 0;
+        this->subpath_open = 0;
+    }
+
+    void clear(void) {
+        this->verb_count = 0u;
+        this->coord_count = 0u;
+        this->start_x = 0.0f;
+        this->start_y = 0.0f;
+        this->cur_x = 0.0f;
+        this->cur_y = 0.0f;
+        this->has_current = 0;
+        this->subpath_open = 0;
+    }
+
+    int reserve(uint32_t ncoords) {
+        if (this->verb_count == this->verb_cap) {
+            uint32_t nc = this->verb_cap == 0u ? 32u : this->verb_cap * 2u;
+            unsigned char *nv = (unsigned char *)fc_path_buf_realloc(this->verbs, nc);
+            if (nv == (unsigned char *)0)
+                return -1;
+            this->verbs = nv;
+            this->verb_cap = nc;
+        }
+        if (this->coord_count + ncoords > this->coord_cap) {
+            uint32_t nc = this->coord_cap == 0u ? 64u : this->coord_cap;
+            float *nv;
+            while (nc < this->coord_count + ncoords)
+                nc *= 2u;
+            nv = (float *)fc_path_buf_realloc(this->coords, (size_t)nc * sizeof(float));
+            if (nv == (float *)0)
+                return -1;
+            this->coords = nv;
+            this->coord_cap = nc;
+        }
+        return 0;
+    }
+
+    int push(unsigned char verb, int ncoords, float a, float b, float c, float d, float e, float f) {
+        if (this->reserve((uint32_t)ncoords) != 0)
+            return -1;
+        this->verbs[this->verb_count++] = verb;
+        if (ncoords >= 2) { this->coords[this->coord_count++] = a; this->coords[this->coord_count++] = b; }
+        if (ncoords >= 4) { this->coords[this->coord_count++] = c; this->coords[this->coord_count++] = d; }
+        if (ncoords >= 6) { this->coords[this->coord_count++] = e; this->coords[this->coord_count++] = f; }
+        return 0;
+    }
+
+    int move_to(float x, float y) {
+        if (this->push(FC_PATH_MOVE, 2, x, y, 0.0f, 0.0f, 0.0f, 0.0f) != 0)
+            return -1;
+        this->start_x = x;
+        this->start_y = y;
+        this->cur_x = x;
+        this->cur_y = y;
+        this->has_current = 1;
+        this->subpath_open = 1;
+        return 0;
+    }
+
+    int line_to(float x, float y) {
+        if (!this->has_current)
+            return this->move_to(x, y);
+        if (this->push(FC_PATH_LINE, 2, x, y, 0.0f, 0.0f, 0.0f, 0.0f) != 0)
+            return -1;
+        this->cur_x = x;
+        this->cur_y = y;
+        return 0;
+    }
+
+    int quad_to(float cx, float cy, float x, float y) {
+        if (!this->has_current)
+            return this->move_to(x, y);
+        if (this->push(FC_PATH_QUAD, 4, cx, cy, x, y, 0.0f, 0.0f) != 0)
+            return -1;
+        this->cur_x = x;
+        this->cur_y = y;
+        return 0;
+    }
+
+    int cubic_to(float c1x, float c1y, float c2x, float c2y, float x, float y) {
+        if (!this->has_current)
+            return this->move_to(x, y);
+        if (this->push(FC_PATH_CUBIC, 6, c1x, c1y, c2x, c2y, x, y) != 0)
+            return -1;
+        this->cur_x = x;
+        this->cur_y = y;
+        return 0;
+    }
+
+    int close(void) {
+        if (!this->has_current)
+            return 0;
+        if (this->push(FC_PATH_CLOSE, 0, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f) != 0)
+            return -1;
+        this->cur_x = this->start_x;
+        this->cur_y = this->start_y;
+        this->subpath_open = 0;
+        return 0;
+    }
+
+    int arc(float cx, float cy, float r, float start_deg, float end_deg, int ccw) {
+        float sweep, start;
+        int steps, i;
+        if (!(r > 0.0f))
+            return 0;
+        sweep = end_deg - start_deg;
+        if (ccw) {
+            if (sweep > 0.0f)
+                sweep -= 360.0f;
+        } else {
+            if (sweep < 0.0f)
+                sweep += 360.0f;
+        }
+        if (fabsf(sweep) < 1e-6f)
+            return 0;
+        steps = (int)ceilf(fabsf(sweep) / 4.0f);
+        if (steps < 1) steps = 1;
+        if (steps > 360) steps = 360;
+        start = start_deg * (FC_PATH_PI / 180.0f);
+        sweep = sweep * (FC_PATH_PI / 180.0f);
+        for (i = 0; i <= steps; i++) {
+            float ang = start + sweep * (float)i / (float)steps;
+            float x = cx + r * cosf(ang);
+            float y = cy + r * sinf(ang);
+            int rc;
+            if (i == 0 && !this->subpath_open)
+                rc = this->move_to(x, y);
+            else
+                rc = this->line_to(x, y);
+            if (rc != 0)
+                return -1;
+        }
+        return 0;
+    }
+
+    int rect(const fc_rect *r) {
+        if (r == (const fc_rect *)0)
+            return -1;
+        if (this->move_to(r->x, r->y) != 0) return -1;
+        if (this->line_to(r->x + r->w, r->y) != 0) return -1;
+        if (this->line_to(r->x + r->w, r->y + r->h) != 0) return -1;
+        if (this->line_to(r->x, r->y + r->h) != 0) return -1;
+        return this->close();
+    }
+
+    int round_rect(const fc_rect *r, float radius) {
+        float x, y, w, h, rad, min_dim;
+        int steps, i;
+        if (r == (const fc_rect *)0)
+            return -1;
+        x = r->x; y = r->y; w = r->w; h = r->h;
+        if (w < 0.0f) { x += w; w = -w; }
+        if (h < 0.0f) { y += h; h = -h; }
+        min_dim = w < h ? w : h;
+        rad = radius > min_dim * 0.5f ? min_dim * 0.5f : radius;
+        if (!(rad > 0.0f)) {
+            fc_rect rr;
+            rr.x = x; rr.y = y; rr.w = w; rr.h = h;
+            return this->rect(&rr);
+        }
+        steps = (int)(rad * 0.75f);
+        if (steps < 3) steps = 3;
+        if (steps > 24) steps = 24;
+        if (this->move_to(x + rad, y) != 0) return -1;
+        if (this->line_to(x + w - rad, y) != 0) return -1;
+        for (i = 1; i <= steps; i++) {
+            float ang = -0.5f * FC_PATH_PI + (0.5f * FC_PATH_PI) * (float)i / (float)steps;
+            if (this->line_to(x + w - rad + rad * cosf(ang), y + rad + rad * sinf(ang)) != 0) return -1;
+        }
+        if (this->line_to(x + w, y + h - rad) != 0) return -1;
+        for (i = 1; i <= steps; i++) {
+            float ang = (0.5f * FC_PATH_PI) * (float)i / (float)steps;
+            if (this->line_to(x + w - rad + rad * cosf(ang), y + h - rad + rad * sinf(ang)) != 0) return -1;
+        }
+        if (this->line_to(x + rad, y + h) != 0) return -1;
+        for (i = 1; i <= steps; i++) {
+            float ang = 0.5f * FC_PATH_PI + (0.5f * FC_PATH_PI) * (float)i / (float)steps;
+            if (this->line_to(x + rad + rad * cosf(ang), y + h - rad + rad * sinf(ang)) != 0) return -1;
+        }
+        if (this->line_to(x, y + rad) != 0) return -1;
+        for (i = 1; i <= steps; i++) {
+            float ang = FC_PATH_PI + (0.5f * FC_PATH_PI) * (float)i / (float)steps;
+            if (this->line_to(x + rad + rad * cosf(ang), y + rad + rad * sinf(ang)) != 0) return -1;
+        }
+        return this->close();
+    }
+};
 
 /* Fill a path with anti-aliased scanline coverage.  Subpaths are implicitly
  * closed.  fill_rule is FC_FILL_NONZERO or FC_FILL_EVENODD. */
-void fc_canvas_fill_path(fc_canvas *c, const fc_path *path, fc_color color, int fill_rule);
+void fc_canvas_fill_path(fc_canvas *c, const FCPath *path, fc_color color, int fill_rule);
 /* Fill a path with a linear gradient (same geometry as the rect gradient). */
-void fc_canvas_fill_path_linear_gradient(fc_canvas *c, const fc_path *path, int fill_rule,
+void fc_canvas_fill_path_linear_gradient(fc_canvas *c, const FCPath *path, int fill_rule,
                                          const fc_gradient_stop *stops, uint32_t stop_count,
                                          float angle_deg);
 /* Stroke a path with the given width, cap and join style. */
-void fc_canvas_stroke_path(fc_canvas *c, const fc_path *path, float width, fc_color color,
+void fc_canvas_stroke_path(fc_canvas *c, const FCPath *path, float width, fc_color color,
                            int cap, int join);
 
 /* Resampled source-over blit: draws src into dst_rect (nearest or bilinear). */
@@ -81,5 +310,20 @@ int fc_canvas_clip_get(const fc_canvas *c, fc_rect *out);
 
 /* Self-test: prints one line per check, returns 0 on success. */
 int fc_canvas_selftest(void);
+
+/* ---- frozen free-function API over FCPath ---- */
+typedef FCPath fc_path;
+
+static inline void fc_path_init(FCPath *p) { p->init(); }
+static inline void fc_path_drop(FCPath *p) { p->drop(); }
+static inline void fc_path_clear(FCPath *p) { p->clear(); }
+static inline int fc_path_move_to(FCPath *p, float x, float y) { return p->move_to(x, y); }
+static inline int fc_path_line_to(FCPath *p, float x, float y) { return p->line_to(x, y); }
+static inline int fc_path_quad_to(FCPath *p, float cx, float cy, float x, float y) { return p->quad_to(cx, cy, x, y); }
+static inline int fc_path_cubic_to(FCPath *p, float c1x, float c1y, float c2x, float c2y, float x, float y) { return p->cubic_to(c1x, c1y, c2x, c2y, x, y); }
+static inline int fc_path_arc(FCPath *p, float cx, float cy, float r, float start_deg, float end_deg, int ccw) { return p->arc(cx, cy, r, start_deg, end_deg, ccw); }
+static inline int fc_path_close(FCPath *p) { return p->close(); }
+static inline int fc_path_rect(FCPath *p, const fc_rect *r) { return p->rect(r); }
+static inline int fc_path_round_rect(FCPath *p, const fc_rect *r, float radius) { return p->round_rect(r, radius); }
 
 #endif /* FC_CANVAS_EXT_HP */

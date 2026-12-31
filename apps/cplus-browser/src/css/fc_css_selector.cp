@@ -131,35 +131,130 @@ static int sel_starts_ident(const char *s, uint32_t len, uint32_t pos) {
     return 0;
 }
 
-typedef struct sel_parse {
+static void sel_lower(char *buf, uint32_t n);
+
+class SelParse {
     fc_stylesheet *sheet;
     const char *s;
     uint32_t len;
     uint32_t pos;
     int depth;
     int err;
-} sel_parse;
 
-static int sp_skip_ws(sel_parse *p) {
-    int skipped = 0;
-    for (;;) {
-        if (p->pos < p->len && sel_is_ws((int)(unsigned char)p->s[p->pos])) {
-            p->pos++;
-            skipped = 1;
-            continue;
-        }
-        if (p->pos + 1u < p->len && p->s[p->pos] == '/' && p->s[p->pos + 1u] == '*') {
-            uint32_t q = p->pos + 2u;
-            while (q + 1u < p->len && !(p->s[q] == '*' && p->s[q + 1u] == '/'))
-                q++;
-            p->pos = (q + 1u < p->len) ? q + 2u : p->len;
-            skipped = 1;
-            continue;
-        }
-        break;
+    SelParse(void) {
+        this->sheet = (fc_stylesheet *)0;
+        this->s = (const char *)0;
+        this->len = 0u;
+        this->pos = 0u;
+        this->depth = 0;
+        this->err = 0;
     }
-    return skipped;
-}
+
+    int skip_ws(void) {
+        int skipped = 0;
+        for (;;) {
+            if (this->pos < this->len && sel_is_ws((int)(unsigned char)this->s[this->pos])) {
+                this->pos++;
+                skipped = 1;
+                continue;
+            }
+            if (this->pos + 1u < this->len && this->s[this->pos] == '/' && this->s[this->pos + 1u] == '*') {
+                uint32_t q = this->pos + 2u;
+                while (q + 1u < this->len && !(this->s[q] == '*' && this->s[q + 1u] == '/'))
+                    q++;
+                this->pos = (q + 1u < this->len) ? q + 2u : this->len;
+                skipped = 1;
+                continue;
+            }
+            break;
+        }
+        return skipped;
+    }
+
+    uint32_t read_ident(char *buf, uint32_t cap, int lower) {
+        uint32_t start;
+        uint32_t q;
+        if (!sel_starts_ident(this->s, this->len, this->pos))
+            return 0u;
+        start = this->pos;
+        q = start;
+        while (q < this->len) {
+            int c = (int)(unsigned char)this->s[q];
+            if (c == '\\' && sel_valid_escape(this->s, this->len, q)) {
+                q = sel_consume_escape(this->s, this->len, q);
+                continue;
+            }
+            if (sel_ident_char(c)) {
+                q++;
+                continue;
+            }
+            break;
+        }
+        this->pos = q;
+        return this->decode_name(start, q, buf, cap, lower);
+    }
+
+    uint32_t decode_name(uint32_t start, uint32_t end, char *out, uint32_t cap, int lower) {
+        int n;
+        uint32_t raw_len = end - start;
+        if (raw_len == 0u || raw_len >= 256u)
+            return 0u;
+        n = fc_css_unescape(this->s + start, raw_len, out, cap);
+        if (n <= 0)
+            return 0u;
+        if (lower)
+            sel_lower(out, (uint32_t)n);
+        return (uint32_t)n;
+    }
+
+    int read_paren_arg(uint32_t *out_start, uint32_t *out_len) {
+        uint32_t q;
+        int depth;
+        if (this->pos >= this->len || this->s[this->pos] != '(')
+            return 0;
+        q = this->pos + 1u;
+        depth = 1;
+        *out_start = q;
+        while (q < this->len) {
+            int c = (int)(unsigned char)this->s[q];
+            if (c == '"' || c == '\'') {
+                int quote = c;
+                q++;
+                while (q < this->len) {
+                    int cc = (int)(unsigned char)this->s[q];
+                    if (cc == '\\' && q + 1u < this->len) {
+                        q += 2u;
+                        continue;
+                    }
+                    if (cc == quote) {
+                        q++;
+                        break;
+                    }
+                    q++;
+                }
+                continue;
+            }
+            if (c == '(') {
+                depth++;
+                q++;
+                continue;
+            }
+            if (c == ')') {
+                depth--;
+                if (depth == 0) {
+                    *out_len = q - *out_start;
+                    this->pos = q + 1u;
+                    return 1;
+                }
+                q++;
+                continue;
+            }
+            q++;
+        }
+        this->pos = q;
+        return 0;
+    }
+};
 
 static void sel_lower(char *buf, uint32_t n) {
     uint32_t i;
@@ -171,43 +266,8 @@ static void sel_lower(char *buf, uint32_t n) {
 }
 
 /* Decode an ident-ish span into `out`; returns decoded length or 0. */
-static uint32_t sp_decode_name(sel_parse *p, uint32_t start, uint32_t end,
-                               char *out, uint32_t cap, int lower) {
-    int n;
-    uint32_t raw_len = end - start;
-    if (raw_len == 0u || raw_len >= 256u)
-        return 0u;
-    n = fc_css_unescape(p->s + start, raw_len, out, cap);
-    if (n <= 0)
-        return 0u;
-    if (lower)
-        sel_lower(out, (uint32_t)n);
-    return (uint32_t)n;
-}
 
 /* Read an ident at p->pos, decode into buf (lower-cased when `lower`). */
-static uint32_t sp_read_ident(sel_parse *p, char *buf, uint32_t cap, int lower) {
-    uint32_t start;
-    uint32_t q;
-    if (!sel_starts_ident(p->s, p->len, p->pos))
-        return 0u;
-    start = p->pos;
-    q = start;
-    while (q < p->len) {
-        int c = (int)(unsigned char)p->s[q];
-        if (c == '\\' && sel_valid_escape(p->s, p->len, q)) {
-            q = sel_consume_escape(p->s, p->len, q);
-            continue;
-        }
-        if (sel_ident_char(c)) {
-            q++;
-            continue;
-        }
-        break;
-    }
-    p->pos = q;
-    return sp_decode_name(p, start, q, buf, cap, lower);
-}
 
 static int sp_name_eq(const char *a, uint32_t alen, const char *b) {
     uint32_t blen;
@@ -418,59 +478,12 @@ static int sel_parse_anb(const char *raw, uint32_t len, int32_t *out_a, int32_t 
     return 1;
 }
 
-static int sel_parse_list_inner(sel_parse *p, int relative, uint32_t *out_off,
+static int sel_parse_list_inner(SelParse *p, int relative, uint32_t *out_off,
                                 uint32_t *out_count, fc_specificity *out_max);
-static int sel_parse_compound(sel_parse *p, sel_part_tmp *part, fc_specificity *spec);
+static int sel_parse_compound(SelParse *p, sel_part_tmp *part, fc_specificity *spec);
 
-static int sp_read_paren_arg(sel_parse *p, uint32_t *out_start, uint32_t *out_len) {
-    uint32_t q;
-    int depth;
-    if (p->pos >= p->len || p->s[p->pos] != '(')
-        return 0;
-    q = p->pos + 1u;
-    depth = 1;
-    *out_start = q;
-    while (q < p->len) {
-        int c = (int)(unsigned char)p->s[q];
-        if (c == '"' || c == '\'') {
-            int quote = c;
-            q++;
-            while (q < p->len) {
-                int cc = (int)(unsigned char)p->s[q];
-                if (cc == '\\' && q + 1u < p->len) {
-                    q += 2u;
-                    continue;
-                }
-                if (cc == quote) {
-                    q++;
-                    break;
-                }
-                q++;
-            }
-            continue;
-        }
-        if (c == '(') {
-            depth++;
-            q++;
-            continue;
-        }
-        if (c == ')') {
-            depth--;
-            if (depth == 0) {
-                *out_len = q - *out_start;
-                p->pos = q + 1u;
-                return 1;
-            }
-            q++;
-            continue;
-        }
-        q++;
-    }
-    p->pos = q;
-    return 0;
-}
 
-static int sp_parse_pseudo(sel_parse *p, fc_sel_simple *out, fc_specificity *spec) {
+static int sp_parse_pseudo(SelParse *p, fc_sel_simple *out, fc_specificity *spec) {
     char name[128];
     uint32_t nlen;
     uint32_t id;
@@ -482,7 +495,7 @@ static int sp_parse_pseudo(sel_parse *p, fc_sel_simple *out, fc_specificity *spe
         is_element = 1;
         p->pos++;
     }
-    nlen = sp_read_ident(p, name, (uint32_t)sizeof(name), 1);
+    nlen = p->read_ident( name, (uint32_t)sizeof(name), 1);
     if (nlen == 0u)
         return 0;
     if (!is_element && sel_is_pseudo_element_name(name, nlen)) {
@@ -491,7 +504,7 @@ static int sp_parse_pseudo(sel_parse *p, fc_sel_simple *out, fc_specificity *spe
         if (has_arg) {
             uint32_t astart = 0u;
             uint32_t alen = 0u;
-            if (!sp_read_paren_arg(p, &astart, &alen))
+            if (!p->read_paren_arg( &astart, &alen))
                 return 0;
         }
         is_element = 1;
@@ -513,13 +526,13 @@ static int sp_parse_pseudo(sel_parse *p, fc_sel_simple *out, fc_specificity *spe
     if (p->pos < p->len && p->s[p->pos] == '(') {
         uint32_t astart = 0u;
         uint32_t alen = 0u;
-        if (!sp_read_paren_arg(p, &astart, &alen)) {
+        if (!p->read_paren_arg( &astart, &alen)) {
             p->err = 1;
             return 0;
         }
         if (id == FC_PSEUDO_IS || id == FC_PSEUDO_WHERE || id == FC_PSEUDO_NOT ||
             id == FC_PSEUDO_HAS) {
-            sel_parse sub;
+            SelParse sub;
             uint32_t noff = FC_NONE_ID;
             uint32_t ncount = 0u;
             fc_specificity nmax = spec_make(0u, 0u, 0u);
@@ -609,7 +622,7 @@ static int sp_parse_pseudo(sel_parse *p, fc_sel_simple *out, fc_specificity *spe
                 (id == FC_PSEUDO_NTH_CHILD || id == FC_PSEUDO_NTH_LAST_CHILD)) {
                 uint32_t sstart = astart + of_pos + 2u;
                 uint32_t slen = astart + alen - sstart;
-                sel_parse sub;
+                SelParse sub;
                 uint32_t noff = FC_NONE_ID;
                 uint32_t ncount = 0u;
                 fc_specificity nmax = spec_make(0u, 0u, 0u);
@@ -669,7 +682,7 @@ static int sp_parse_pseudo(sel_parse *p, fc_sel_simple *out, fc_specificity *spe
     return 1;
 }
 
-static int sp_parse_attr(sel_parse *p, fc_sel_simple *out, fc_specificity *spec) {
+static int sp_parse_attr(SelParse *p, fc_sel_simple *out, fc_specificity *spec) {
     char name[128];
     uint32_t nlen;
     char value[256];
@@ -679,11 +692,11 @@ static int sp_parse_attr(sel_parse *p, fc_sel_simple *out, fc_specificity *spec)
     if (p->pos >= p->len || p->s[p->pos] != '[')
         return 0;
     p->pos++;
-    sp_skip_ws(p);
-    nlen = sp_read_ident(p, name, (uint32_t)sizeof(name), 1);
+    p->skip_ws();
+    nlen = p->read_ident( name, (uint32_t)sizeof(name), 1);
     if (nlen == 0u)
         return 0;
-    sp_skip_ws(p);
+    p->skip_ws();
     if (p->pos >= p->len)
         return 0;
     if (p->s[p->pos] != ']') {
@@ -707,7 +720,7 @@ static int sp_parse_attr(sel_parse *p, fc_sel_simple *out, fc_specificity *spec)
         } else {
             return 0;
         }
-        sp_skip_ws(p);
+        p->skip_ws();
         if (p->pos >= p->len)
             return 0;
         if (p->s[p->pos] == '"' || p->s[p->pos] == '\'') {
@@ -722,14 +735,14 @@ static int sp_parse_attr(sel_parse *p, fc_sel_simple *out, fc_specificity *spec)
             }
             if (q >= p->len)
                 return 0;
-            vlen = sp_decode_name(p, start, q, value, (uint32_t)sizeof(value), 0);
+            vlen = p->decode_name( start, q, value, (uint32_t)sizeof(value), 0);
             p->pos = q + 1u;
         } else {
-            vlen = sp_read_ident(p, value, (uint32_t)sizeof(value), 0);
+            vlen = p->read_ident( value, (uint32_t)sizeof(value), 0);
             if (vlen == 0u)
                 return 0;
         }
-        sp_skip_ws(p);
+        p->skip_ws();
         if (p->pos < p->len &&
             (p->s[p->pos] == 'i' || p->s[p->pos] == 'I' || p->s[p->pos] == 's' ||
              p->s[p->pos] == 'S')) {
@@ -739,7 +752,7 @@ static int sp_parse_attr(sel_parse *p, fc_sel_simple *out, fc_specificity *spec)
                 if (flag == 'i' || flag == 'I')
                     op |= FC_ATTR_CI_FLAG;
                 p->pos++;
-                sp_skip_ws(p);
+                p->skip_ws();
             }
         }
         if (p->pos >= p->len || p->s[p->pos] != ']')
@@ -765,7 +778,7 @@ static int sp_parse_attr(sel_parse *p, fc_sel_simple *out, fc_specificity *spec)
     return 1;
 }
 
-static int sp_parse_compound(sel_parse *p, sel_part_tmp *part, fc_specificity *spec) {
+static int sp_parse_compound(SelParse *p, sel_part_tmp *part, fc_specificity *spec) {
     part->simples.n = 0u;
     while (p->pos < p->len) {
         int c = (int)(unsigned char)p->s[p->pos];
@@ -786,7 +799,7 @@ static int sp_parse_compound(sel_parse *p, sel_part_tmp *part, fc_specificity *s
         }
         if (c == '#') {
             p->pos++;
-            nlen = sp_read_ident(p, name, (uint32_t)sizeof(name), 0);
+            nlen = p->read_ident( name, (uint32_t)sizeof(name), 0);
             if (nlen == 0u)
                 return 0;
             simple_clear(&simple);
@@ -802,7 +815,7 @@ static int sp_parse_compound(sel_parse *p, sel_part_tmp *part, fc_specificity *s
         }
         if (c == '.') {
             p->pos++;
-            nlen = sp_read_ident(p, name, (uint32_t)sizeof(name), 0);
+            nlen = p->read_ident( name, (uint32_t)sizeof(name), 0);
             if (nlen == 0u)
                 return 0;
             simple_clear(&simple);
@@ -829,7 +842,7 @@ static int sp_parse_compound(sel_parse *p, sel_part_tmp *part, fc_specificity *s
             continue;
         }
         if (sel_starts_ident(p->s, p->len, p->pos)) {
-            nlen = sp_read_ident(p, name, (uint32_t)sizeof(name), 1);
+            nlen = p->read_ident( name, (uint32_t)sizeof(name), 1);
             if (nlen == 0u)
                 return 0;
             simple_clear(&simple);
@@ -851,12 +864,13 @@ static int sp_parse_compound(sel_parse *p, sel_part_tmp *part, fc_specificity *s
 }
 
 static int sp_store_part(fc_stylesheet *sheet, sel_part_tmp *part, fc_sel_part *out) {
+    FCArena *fc_ref_0 = &sheet->selectors;
     uint32_t bytes = part->simples.n * (uint32_t)sizeof(fc_sel_simple);
-    uint32_t off = fc_arena_alloc(&sheet->selectors, bytes);
+    uint32_t off = fc_ref_0->alloc( bytes);
     fc_sel_simple *dst;
     if (off == FC_NONE_ID)
         return 0;
-    dst = (fc_sel_simple *)fc_arena_ptr(&sheet->selectors, off);
+    dst = (fc_sel_simple *)fc_ref_0->ptr( off);
     if (dst == (fc_sel_simple *)0)
         return 0;
     memcpy(dst, part->simples.v, bytes);
@@ -867,7 +881,8 @@ static int sp_store_part(fc_stylesheet *sheet, sel_part_tmp *part, fc_sel_part *
 }
 
 /* Parse one complex selector into `out` (values in arena). */
-static int sp_parse_complex(sel_parse *p, int relative, fc_sel *out) {
+static int sp_parse_complex(SelParse *p, int relative, fc_sel *out) {
+    FCArena *fc_ref_0 = &p->sheet->selectors;
     sel_part_tmp parts[SEL_MAX_PARTS];
     uint32_t part_count = 0u;
     fc_specificity spec = spec_make(0u, 0u, 0u);
@@ -876,21 +891,21 @@ static int sp_parse_complex(sel_parse *p, int relative, fc_sel *out) {
     uint32_t i;
     parts[0].combinator = FC_COMB_DESCENDANT;
     if (relative) {
-        sp_skip_ws(p);
+        p->skip_ws();
         if (p->pos < p->len) {
             int c = (int)(unsigned char)p->s[p->pos];
             if (c == '>') {
                 parts[0].combinator = FC_COMB_CHILD;
                 p->pos++;
-                sp_skip_ws(p);
+                p->skip_ws();
             } else if (c == '+') {
                 parts[0].combinator = FC_COMB_ADJACENT;
                 p->pos++;
-                sp_skip_ws(p);
+                p->skip_ws();
             } else if (c == '~') {
                 parts[0].combinator = FC_COMB_GENERAL;
                 p->pos++;
-                sp_skip_ws(p);
+                p->skip_ws();
             }
         }
     }
@@ -898,7 +913,7 @@ static int sp_parse_complex(sel_parse *p, int relative, fc_sel *out) {
         return 0;
     part_count = 1u;
     for (;;) {
-        int had_ws = sp_skip_ws(p);
+        int had_ws = p->skip_ws();
         int c;
         uint32_t comb = FC_COMB_DESCENDANT;
         if (p->pos >= p->len)
@@ -909,15 +924,15 @@ static int sp_parse_complex(sel_parse *p, int relative, fc_sel *out) {
         if (c == '>') {
             comb = FC_COMB_CHILD;
             p->pos++;
-            sp_skip_ws(p);
+            p->skip_ws();
         } else if (c == '+') {
             comb = FC_COMB_ADJACENT;
             p->pos++;
-            sp_skip_ws(p);
+            p->skip_ws();
         } else if (c == '~') {
             comb = FC_COMB_GENERAL;
             p->pos++;
-            sp_skip_ws(p);
+            p->skip_ws();
         } else if (!had_ws) {
             return 0;
         }
@@ -930,14 +945,14 @@ static int sp_parse_complex(sel_parse *p, int relative, fc_sel *out) {
         parts[part_count].combinator = comb;
         part_count++;
     }
-    parts_off = fc_arena_alloc(&p->sheet->selectors, part_count * (uint32_t)sizeof(fc_sel_part));
+    parts_off = fc_ref_0->alloc( part_count * (uint32_t)sizeof(fc_sel_part));
     if (parts_off == FC_NONE_ID)
         return 0;
     for (i = 0u; i < part_count; i++) {
         fc_sel_part stored_part;
         if (!sp_store_part(p->sheet, &parts[i], &stored_part))
             return 0;
-        stored = (fc_sel_part *)fc_arena_ptr(&p->sheet->selectors, parts_off + i * (uint32_t)sizeof(fc_sel_part));
+        stored = (fc_sel_part *)fc_ref_0->ptr( parts_off + i * (uint32_t)sizeof(fc_sel_part));
         if (stored == (fc_sel_part *)0)
             return 0;
         *stored = stored_part;
@@ -948,8 +963,9 @@ static int sp_parse_complex(sel_parse *p, int relative, fc_sel *out) {
     return 1;
 }
 
-static int sel_parse_list_inner(sel_parse *p, int relative, uint32_t *out_off,
+static int sel_parse_list_inner(SelParse *p, int relative, uint32_t *out_off,
                                 uint32_t *out_count, fc_specificity *out_max) {
+    FCArena *fc_ref_0 = &p->sheet->selectors;
     fc_sel items[SEL_MAX_LIST];
     uint32_t count = 0u;
     fc_specificity max_spec = spec_make(0u, 0u, 0u);
@@ -961,7 +977,7 @@ static int sel_parse_list_inner(sel_parse *p, int relative, uint32_t *out_off,
         *out_max = max_spec;
     for (;;) {
         fc_sel one;
-        sp_skip_ws(p);
+        p->skip_ws();
         if (p->pos >= p->len)
             break;
         if ((int)(unsigned char)p->s[p->pos] == ',') {
@@ -978,7 +994,7 @@ static int sel_parse_list_inner(sel_parse *p, int relative, uint32_t *out_off,
         if (spec_cmp(one.spec, max_spec) > 0)
             max_spec = one.spec;
         count++;
-        sp_skip_ws(p);
+        p->skip_ws();
         if (p->pos < p->len && (int)(unsigned char)p->s[p->pos] == ',') {
             p->pos++;
             continue;
@@ -988,11 +1004,11 @@ static int sel_parse_list_inner(sel_parse *p, int relative, uint32_t *out_off,
     if (count == 0u)
         return 0;
     {
-        uint32_t off = fc_arena_alloc(&p->sheet->selectors, count * (uint32_t)sizeof(fc_sel));
+        uint32_t off = fc_ref_0->alloc( count * (uint32_t)sizeof(fc_sel));
         fc_sel *dst;
         if (off == FC_NONE_ID)
             return 0;
-        dst = (fc_sel *)fc_arena_ptr(&p->sheet->selectors, off);
+        dst = (fc_sel *)fc_ref_0->ptr( off);
         if (dst == (fc_sel *)0)
             return 0;
         memcpy(dst, items, count * (uint32_t)sizeof(fc_sel));
@@ -1008,7 +1024,7 @@ static int sel_parse_list_inner(sel_parse *p, int relative, uint32_t *out_off,
 
 int fc_css_compile_selector_list(fc_stylesheet *sheet, const char *text, uint32_t len,
                                  uint32_t *out_off, uint32_t *out_count, int relative) {
-    sel_parse p;
+    SelParse p;
     fc_specificity max_spec = spec_make(0u, 0u, 0u);
     int ok;
     if (out_off != (uint32_t *)0)
@@ -1024,7 +1040,7 @@ int fc_css_compile_selector_list(fc_stylesheet *sheet, const char *text, uint32_
     p.depth = 0;
     p.err = 0;
     ok = sel_parse_list_inner(&p, relative, out_off, out_count, &max_spec);
-    sp_skip_ws(&p);
+    p.skip_ws();
     if (!ok || p.err || p.pos < p.len) {
         if (out_off != (uint32_t *)0)
             *out_off = FC_NONE_ID;
@@ -1128,19 +1144,20 @@ static int dom_tag_is(const fc_document *doc, fc_node_id id, const char *name, u
 
 static int dom_attr_find(const fc_document *doc, fc_node_id id, const char *name, uint32_t nlen,
                          uint32_t *out_off, uint32_t *out_len) {
+    FCArena *fc_ref_0 = &doc->attrs;
+    FCIntern *fc_ref_1 = doc->intern;
     const fc_node *n = dom_node(doc, id);
     uint32_t i;
-    if (n == (const fc_node *)0 || doc->intern == (fc_intern *)0)
+    if (n == (const fc_node *)0 || doc->intern == (FCIntern *)0)
         return 0;
     for (i = 0u; i < n->attr_count; i++) {
-        const fc_attr *a = (const fc_attr *)fc_arena_ptr(
-            &doc->attrs, n->attrs_off + i * (uint32_t)sizeof(fc_attr));
+        const fc_attr *a = (const fc_attr *)fc_ref_0->ptr( n->attrs_off + i * (uint32_t)sizeof(fc_attr));
         const char *an;
         uint32_t alen;
         if (a == (const fc_attr *)0)
             continue;
-        an = fc_intern_str(doc->intern, a->name_id);
-        alen = fc_intern_len(doc->intern, a->name_id);
+        an = fc_ref_1->str( a->name_id);
+        alen = fc_ref_1->length_of( a->name_id);
         if (alen == nlen && fc_css_ieq_n(an, name, nlen)) {
             *out_off = a->value_off;
             *out_len = a->value_len;
@@ -1152,6 +1169,7 @@ static int dom_attr_find(const fc_document *doc, fc_node_id id, const char *name
 
 static const char *dom_attr_value(const fc_document *doc, fc_node_id id, const char *name,
                                   uint32_t *out_len) {
+    FCArena *fc_ref_0 = &doc->text;
     uint32_t off = 0u;
     uint32_t len = 0u;
     const char *v;
@@ -1163,7 +1181,7 @@ static const char *dom_attr_value(const fc_document *doc, fc_node_id id, const c
         *out_len = 0u;
         return "";
     }
-    v = (const char *)fc_arena_ptr(&doc->text, off);
+    v = (const char *)fc_ref_0->ptr( off);
     if (v == (const char *)0) {
         *out_len = 0u;
         return "";
@@ -1186,10 +1204,11 @@ static int mem_contains(const char *hay, uint32_t hlen, const char *needle, uint
 }
 
 static const char *sheet_text(const fc_stylesheet *sheet, uint32_t off, uint32_t len) {
+    FCArena *fc_ref_0 = &sheet->text;
     const char *p;
     if (len == 0u)
         return "";
-    p = (const char *)fc_arena_ptr(&sheet->text, off);
+    p = (const char *)fc_ref_0->ptr( off);
     return p == (const char *)0 ? "" : p;
 }
 
@@ -1204,6 +1223,7 @@ static int sel_match_parts(const fc_stylesheet *sheet, const fc_sel_part *parts,
 
 static int sel_attr_matches(const fc_stylesheet *sheet, const fc_sel_simple *sp,
                             const fc_document *doc, fc_node_id node) {
+    FCArena *fc_ref_0 = &doc->text;
     uint32_t voff = 0u;
     uint32_t vlen = 0u;
     const char *name = sheet_text(sheet, sp->name_off, sp->name_len);
@@ -1218,7 +1238,7 @@ static int sel_attr_matches(const fc_stylesheet *sheet, const fc_sel_simple *sp,
         return 1;
     if (g_fc_css_falco_compat)
         return 1;
-    av = (vlen > 0u) ? (const char *)fc_arena_ptr(&doc->text, voff) : "";
+    av = (vlen > 0u) ? (const char *)fc_ref_0->ptr( voff) : "";
     if (av == (const char *)0)
         av = "";
     if (op == FC_ATTR_EQUALS) {
@@ -1322,6 +1342,7 @@ static int sel_nth_formula(int32_t a, int32_t b, int32_t pos) {
 
 static int sel_match_nth(const fc_stylesheet *sheet, const fc_sel_simple *sp,
                          const fc_document *doc, fc_node_id node) {
+    FCArena *fc_ref_0 = &sheet->selectors;
     fc_node_id parent = dom_parent(doc, node);
     int of_type;
     int from_end;
@@ -1338,7 +1359,7 @@ static int sel_match_nth(const fc_stylesheet *sheet, const fc_sel_simple *sp,
     of_type = (id == FC_PSEUDO_NTH_OF_TYPE || id == FC_PSEUDO_NTH_LAST_OF_TYPE);
     from_end = (id == FC_PSEUDO_NTH_LAST_CHILD || id == FC_PSEUDO_NTH_LAST_OF_TYPE);
     if (sp->nth_of_count > 0u) {
-        of_list = (const fc_sel *)fc_arena_ptr(&sheet->selectors, sp->nth_of_off);
+        of_list = (const fc_sel *)fc_ref_0->ptr( sp->nth_of_off);
         of_count = sp->nth_of_count;
         if (of_list == (const fc_sel *)0) {
             of_count = 0u;
@@ -1521,7 +1542,8 @@ static int sel_match_parts_anchored(const fc_stylesheet *sheet, const fc_sel_par
 
 static int sel_has_search(const fc_stylesheet *sheet, const fc_sel *rel, const fc_document *doc,
                           fc_node_id anchor, fc_node_id root) {
-    const fc_sel_part *parts = (const fc_sel_part *)fc_arena_ptr(&sheet->selectors, rel->part_off);
+    FCArena *fc_ref_0 = &sheet->selectors;
+    const fc_sel_part *parts = (const fc_sel_part *)fc_ref_0->ptr( rel->part_off);
     uint32_t lead;
     fc_node_id child;
     if (parts == (const fc_sel_part *)0 || rel->part_count == 0u)
@@ -1540,13 +1562,14 @@ static int sel_has_search(const fc_stylesheet *sheet, const fc_sel *rel, const f
 
 static int sel_has_match(const fc_stylesheet *sheet, const fc_sel_simple *sp,
                          const fc_document *doc, fc_node_id node) {
-    const fc_sel *list = (const fc_sel *)fc_arena_ptr(&sheet->selectors, sp->list_off);
+    FCArena *fc_ref_0 = &sheet->selectors;
+    const fc_sel *list = (const fc_sel *)fc_ref_0->ptr( sp->list_off);
     uint32_t i;
     if (list == (const fc_sel *)0 || sp->list_count == 0u)
         return 0;
     for (i = 0u; i < sp->list_count; i++) {
         const fc_sel *rel = &list[i];
-        const fc_sel_part *parts = (const fc_sel_part *)fc_arena_ptr(&sheet->selectors, rel->part_off);
+        const fc_sel_part *parts = (const fc_sel_part *)fc_ref_0->ptr( rel->part_off);
         uint32_t lead;
         if (parts == (const fc_sel_part *)0 || rel->part_count == 0u)
             continue;
@@ -1572,7 +1595,8 @@ static int sel_has_match(const fc_stylesheet *sheet, const fc_sel_simple *sp,
 
 static int sel_list_any(const fc_stylesheet *sheet, uint32_t off, uint32_t count,
                         const fc_document *doc, fc_node_id node) {
-    const fc_sel *list = (const fc_sel *)fc_arena_ptr(&sheet->selectors, off);
+    FCArena *fc_ref_0 = &sheet->selectors;
+    const fc_sel *list = (const fc_sel *)fc_ref_0->ptr( off);
     uint32_t i;
     if (list == (const fc_sel *)0 || count == 0u)
         return 0;
@@ -1585,12 +1609,13 @@ static int sel_list_any(const fc_stylesheet *sheet, uint32_t off, uint32_t count
 
 static int sel_lang_matches(const fc_document *doc, fc_node_id node, const char *want,
                             uint32_t wlen) {
+    FCArena *fc_ref_0 = &doc->text;
     fc_node_id cur = node;
     while (cur != FC_NONE_ID) {
         uint32_t voff = 0u;
         uint32_t vlen = 0u;
         if (dom_attr_find(doc, cur, "lang", 4u, &voff, &vlen)) {
-            const char *v = (vlen > 0u) ? (const char *)fc_arena_ptr(&doc->text, voff) : "";
+            const char *v = (vlen > 0u) ? (const char *)fc_ref_0->ptr( voff) : "";
             if (v == (const char *)0)
                 return 0;
             if (vlen == wlen && fc_css_ieq_n(v, want, wlen))
@@ -1733,11 +1758,12 @@ static int sel_simple_matches(const fc_stylesheet *sheet, const fc_sel_simple *s
 
 static int sel_compound_match(const fc_stylesheet *sheet, const fc_sel_part *part,
                               const fc_document *doc, fc_node_id node) {
+    FCArena *fc_ref_0 = &sheet->selectors;
     const fc_sel_simple *simples;
     uint32_t i;
     if (!dom_is_element(doc, node))
         return 0;
-    simples = (const fc_sel_simple *)fc_arena_ptr(&sheet->selectors, part->simple_off);
+    simples = (const fc_sel_simple *)fc_ref_0->ptr( part->simple_off);
     if (simples == (const fc_sel_simple *)0)
         return 0;
     for (i = 0u; i < part->simple_count; i++) {
@@ -1789,10 +1815,11 @@ static int sel_match_parts(const fc_stylesheet *sheet, const fc_sel_part *parts,
 
 static int sel_match_complex(const fc_stylesheet *sheet, const fc_sel *sel,
                              const fc_document *doc, fc_node_id node) {
+    FCArena *fc_ref_0 = &sheet->selectors;
     const fc_sel_part *parts;
     if (sel == (const fc_sel *)0 || sel->part_count == 0u)
         return 0;
-    parts = (const fc_sel_part *)fc_arena_ptr(&sheet->selectors, sel->part_off);
+    parts = (const fc_sel_part *)fc_ref_0->ptr( sel->part_off);
     if (parts == (const fc_sel_part *)0)
         return 0;
     return sel_match_parts(sheet, parts, sel->part_count - 1u, doc, node);
@@ -1800,6 +1827,7 @@ static int sel_match_complex(const fc_stylesheet *sheet, const fc_sel *sel,
 
 int fc_css_selector_match(const fc_stylesheet *sheet, uint32_t selector_off,
                           const fc_document *doc, fc_node_id node, fc_specificity *out_spec) {
+    FCArena *fc_ref_0 = &sheet->selectors;
     const fc_sel *sel;
     if (out_spec != (fc_specificity *)0) {
         out_spec->a = 0u;
@@ -1808,7 +1836,7 @@ int fc_css_selector_match(const fc_stylesheet *sheet, uint32_t selector_off,
     }
     if (sheet == (fc_stylesheet *)0 || doc == (const fc_document *)0)
         return 0;
-    sel = (const fc_sel *)fc_arena_ptr(&sheet->selectors, selector_off);
+    sel = (const fc_sel *)fc_ref_0->ptr( selector_off);
     if (sel == (const fc_sel *)0)
         return 0;
     if (!sel_match_complex(sheet, sel, doc, node))
@@ -1820,6 +1848,7 @@ int fc_css_selector_match(const fc_stylesheet *sheet, uint32_t selector_off,
 
 int fc_css_selector_specificity(const fc_stylesheet *sheet, uint32_t selector_off,
                                 fc_specificity *out_spec) {
+    FCArena *fc_ref_0 = &sheet->selectors;
     const fc_sel *sel;
     if (out_spec != (fc_specificity *)0) {
         out_spec->a = 0u;
@@ -1828,7 +1857,7 @@ int fc_css_selector_specificity(const fc_stylesheet *sheet, uint32_t selector_of
     }
     if (sheet == (fc_stylesheet *)0 || out_spec == (fc_specificity *)0)
         return -1;
-    sel = (const fc_sel *)fc_arena_ptr(&sheet->selectors, selector_off);
+    sel = (const fc_sel *)fc_ref_0->ptr( selector_off);
     if (sel == (const fc_sel *)0)
         return -1;
     *out_spec = sel->spec;
@@ -1842,6 +1871,7 @@ uint32_t fc_css_selector_stride(void) {
 
 int fc_css_selector_fast_key(const fc_stylesheet *sheet, uint32_t selector_off,
                              uint32_t *out_kind, const char **out_name, uint32_t *out_len) {
+    FCArena *fc_ref_0 = &sheet->selectors;
     const fc_sel *sel;
     const fc_sel_part *parts;
     const fc_sel_part *part;
@@ -1858,14 +1888,14 @@ int fc_css_selector_fast_key(const fc_stylesheet *sheet, uint32_t selector_off,
         *out_len = 0u;
     if (sheet == (const fc_stylesheet *)0)
         return 0;
-    sel = (const fc_sel *)fc_arena_ptr(&sheet->selectors, selector_off);
+    sel = (const fc_sel *)fc_ref_0->ptr( selector_off);
     if (sel == (const fc_sel *)0 || sel->part_count == 0u)
         return 0;
-    parts = (const fc_sel_part *)fc_arena_ptr(&sheet->selectors, sel->part_off);
+    parts = (const fc_sel_part *)fc_ref_0->ptr( sel->part_off);
     if (parts == (const fc_sel_part *)0)
         return 0;
     part = &parts[sel->part_count - 1u];
-    simples = (const fc_sel_simple *)fc_arena_ptr(&sheet->selectors, part->simple_off);
+    simples = (const fc_sel_simple *)fc_ref_0->ptr( part->simple_off);
     if (simples == (const fc_sel_simple *)0)
         return 0;
     for (i = 0u; i < part->simple_count; i++) {

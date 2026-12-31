@@ -33,17 +33,85 @@
 #include "../fonts/fc_fonts_ext.hp"
 #include "fc_subres.hp"
 
+static void *fc_subres_mem_alloc(size_t n) { return malloc(n); }
+static void *fc_subres_mem_calloc(size_t n, size_t size) { return calloc(n, size); }
+static void *fc_subres_mem_realloc(void *p, size_t n) { return realloc(p, n); }
+static void fc_subres_mem_free(void *p) { free(p); }
+
 #define FC_SUBRES_DEFAULT_MAX 96
 #define FC_SUBRES_DEFAULT_TIMEOUT_MS 5000
 #define FC_SUBRES_DEFAULT_DEADLINE_MS 20000
 #define FC_SUBRES_MAX_DEPTH 8
 #define FC_SUBRES_MAX_URL 2048
 
-typedef struct sr_buf {
+class SrBuf {
     char *data;
     uint32_t len;
     uint32_t cap;
-} sr_buf;
+
+    SrBuf(void) {
+        this->data = (char *)0;
+        this->len = 0u;
+        this->cap = 0u;
+    }
+
+    int reserve(uint32_t extra) {
+        uint32_t need;
+        char *grown;
+        uint32_t ncap;
+        need = this->len + extra + 1u;
+        if (need <= this->cap)
+            return 0;
+        ncap = this->cap > 0u ? this->cap : 256u;
+        while (ncap < need)
+            ncap *= 2u;
+        grown = (char *)fc_subres_mem_realloc(this->data, ncap);
+        if (grown == (char *)0)
+            return -1;
+        this->data = grown;
+        this->cap = ncap;
+        return 0;
+    }
+
+    void put(const char *s, uint32_t n) {
+        if (n == 0u || s == (const char *)0)
+            return;
+        if (this->reserve(n) != 0)
+            return;
+        memcpy(this->data + this->len, s, n);
+        this->len += n;
+        this->data[this->len] = '\0';
+    }
+
+    void byte(char c) {
+        if (this->reserve(1u) != 0)
+            return;
+        this->data[this->len++] = c;
+        this->data[this->len] = '\0';
+    }
+
+    void str(const char *s) {
+        if (s == (const char *)0)
+            return;
+        this->put(s, (uint32_t)strlen(s));
+    }
+
+    void drop(void) {
+        if (this->data != (char *)0)
+            fc_subres_mem_free(this->data);
+        this->data = (char *)0;
+        this->len = 0u;
+        this->cap = 0u;
+    }
+
+    char *detach(void) {
+        char *p = this->data;
+        this->data = (char *)0;
+        this->len = 0u;
+        this->cap = 0u;
+        return p;
+    }
+};
 
 typedef struct sr_font_alias {
     char *family;
@@ -92,61 +160,6 @@ static int64_t sr_now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
-}
-
-static int sr_buf_reserve(sr_buf *b, uint32_t extra) {
-    uint32_t need;
-    char *grown;
-    uint32_t ncap;
-    if (b == (sr_buf *)0)
-        return -1;
-    need = b->len + extra + 1u;
-    if (need <= b->cap)
-        return 0;
-    ncap = b->cap > 0u ? b->cap : 256u;
-    while (ncap < need)
-        ncap *= 2u;
-    grown = (char *)realloc(b->data, ncap);
-    if (grown == (char *)0)
-        return -1;
-    b->data = grown;
-    b->cap = ncap;
-    return 0;
-}
-
-static void sr_buf_put(sr_buf *b, const char *s, uint32_t n) {
-    if (b == (sr_buf *)0 || n == 0u || s == (const char *)0)
-        return;
-    if (sr_buf_reserve(b, n) != 0)
-        return;
-    memcpy(b->data + b->len, s, n);
-    b->len += n;
-    b->data[b->len] = '\0';
-}
-
-static void sr_buf_byte(sr_buf *b, char c) {
-    if (b == (sr_buf *)0)
-        return;
-    if (sr_buf_reserve(b, 1u) != 0)
-        return;
-    b->data[b->len++] = c;
-    b->data[b->len] = '\0';
-}
-
-static void sr_buf_str(sr_buf *b, const char *s) {
-    if (s == (const char *)0)
-        return;
-    sr_buf_put(b, s, (uint32_t)strlen(s));
-}
-
-static void sr_buf_free(sr_buf *b) {
-    if (b == (sr_buf *)0)
-        return;
-    if (b->data != (char *)0)
-        free(b->data);
-    b->data = (char *)0;
-    b->len = 0u;
-    b->cap = 0u;
 }
 
 static int sr_ci_prefix(const char *s, uint32_t len, const char *lit) {
@@ -436,7 +449,7 @@ static int sr_parse_url_token(const char *s, uint32_t len, uint32_t pos,
     return 0;
 }
 
-static void sr_rewrite_urls(const char *css, uint32_t len, const char *base, sr_buf *out) {
+static void sr_rewrite_urls(const char *css, uint32_t len, const char *base, SrBuf *out) {
     uint32_t i = 0u;
     uint32_t seg = 0u;
     while (i < len) {
@@ -473,17 +486,17 @@ static void sr_rewrite_urls(const char *css, uint32_t len, const char *base, sr_
                 if (ulen < sizeof(raw)) {
                     memcpy(raw, css + ustart, ulen);
                     raw[ulen] = '\0';
-                    sr_buf_put(out, css + seg, i - seg);
+                    out->put( css + seg, i - seg);
                     if (raw[0] == '#' || sr_ci_prefix(raw, ulen, "data:") ||
                         sr_ci_prefix(raw, ulen, "about:") || sr_ci_prefix(raw, ulen, "blob:")) {
-                        sr_buf_put(out, css + i, next - i);
+                        out->put( css + i, next - i);
                     } else {
                         if (sr_resolve(base, raw, abs, (uint32_t)sizeof(abs)) == 0 && abs[0] != '\0') {
-                            sr_buf_str(out, "url(\"");
-                            sr_buf_str(out, abs);
-                            sr_buf_str(out, "\")");
+                            out->str( "url(\"");
+                            out->str( abs);
+                            out->str( "\")");
                         } else {
-                            sr_buf_put(out, css + i, next - i);
+                            out->put( css + i, next - i);
                         }
                     }
                     seg = next;
@@ -494,11 +507,11 @@ static void sr_rewrite_urls(const char *css, uint32_t len, const char *base, sr_
         }
         i++;
     }
-    sr_buf_put(out, css + seg, len - seg);
+    out->put( css + seg, len - seg);
 }
 
 static void sr_expand_css(fc_subres_ctx *ctx, const char *css, uint32_t len,
-                          const char *base, int depth, sr_buf *out);
+                          const char *base, int depth, SrBuf *out);
 
 static void sr_visit_push(fc_subres_ctx *ctx, const char *url) {
     if (ctx->visited_count >= FC_SUBRES_MAX_DEPTH)
@@ -540,7 +553,7 @@ static void sr_skip_ws_comments(const char *s, uint32_t len, uint32_t *pos) {
 }
 
 static void sr_expand_css(fc_subres_ctx *ctx, const char *css, uint32_t len,
-                          const char *base, int depth, sr_buf *out) {
+                          const char *base, int depth, SrBuf *out) {
     uint32_t i = 0u;
     uint32_t seg = 0u;
     int brace = 0;
@@ -646,7 +659,7 @@ static void sr_expand_css(fc_subres_ctx *ctx, const char *css, uint32_t len,
                             unsigned char * CPLUS_NULLABLE bytes = sr_fetch(ctx, abs, &blen, final_url,
                                                             (uint32_t)sizeof(final_url));
                             if (bytes != (unsigned char *)0) {
-                                sr_buf inner;
+                                SrBuf inner;
                                 int wrap = media[0] != '\0' && !sr_ci_eq(media, "all") &&
                                            !sr_ci_eq(media, "screen");
                                 memset(&inner, 0, sizeof(inner));
@@ -656,14 +669,14 @@ static void sr_expand_css(fc_subres_ctx *ctx, const char *css, uint32_t len,
                                               depth + 1, &inner);
                                 sr_visit_pop(ctx);
                                 if (wrap) {
-                                    sr_buf_str(out, "@media ");
-                                    sr_buf_str(out, media);
-                                    sr_buf_str(out, " {\n");
+                                    out->str( "@media ");
+                                    out->str( media);
+                                    out->str( " {\n");
                                 }
-                                sr_buf_put(out, inner.data != (char *)0 ? inner.data : "", inner.len);
+                                out->put( inner.data != (char *)0 ? inner.data : "", inner.len);
                                 if (wrap)
-                                    sr_buf_str(out, "\n}\n");
-                                sr_buf_free(&inner);
+                                    out->str( "\n}\n");
+                                inner.drop();
                                 free(bytes);
                             }
                         }
@@ -702,7 +715,7 @@ static int sr_attr_has_token(const char *val, const char *tok) {
     return 0;
 }
 
-static void sr_collect_style_text(const fc_document *doc, fc_node_id id, sr_buf *b) {
+static void sr_collect_style_text(const fc_document *doc, fc_node_id id, SrBuf *b) {
     const fc_node *n = fc_dom_node(doc, id);
     fc_node_id cur;
     if (n == (const fc_node *)0)
@@ -711,7 +724,7 @@ static void sr_collect_style_text(const fc_document *doc, fc_node_id id, sr_buf 
         uint32_t len = 0u;
         const char *txt = fc_dom_text(doc, id, &len);
         if (txt != (const char *)0 && len > 0u)
-            sr_buf_put(b, txt, len);
+            b->put( txt, len);
         return;
     }
     cur = n->first_child;
@@ -759,7 +772,7 @@ static void sr_find_base_walk(const fc_document *doc, fc_node_id id, const char 
 }
 
 static void sr_walk_css(fc_subres_ctx *ctx, const fc_document *doc, fc_node_id id,
-                        sr_buf *out, int *chunks) {
+                        SrBuf *out, int *chunks) {
     const fc_node *n = fc_dom_node(doc, id);
     fc_node_id cur;
     if (n == (const fc_node *)0)
@@ -767,15 +780,15 @@ static void sr_walk_css(fc_subres_ctx *ctx, const fc_document *doc, fc_node_id i
     if (n->kind == FC_NODE_ELEMENT) {
         const char *tag = fc_dom_tag(doc, id);
         if (tag != (const char *)0 && strcasecmp(tag, "style") == 0) {
-            sr_buf text;
+            SrBuf text;
             memset(&text, 0, sizeof(text));
             sr_collect_style_text(doc, n->first_child, &text);
             if (*chunks > 0)
-                sr_buf_byte(out, '\n');
+                out->byte( '\n');
             (*chunks)++;
             sr_expand_css(ctx, text.data != (char *)0 ? text.data : "", text.len,
                           ctx->base_url, 0, out);
-            sr_buf_free(&text);
+            text.drop();
             return;
         }
         if (tag != (const char *)0 && strcasecmp(tag, "link") == 0) {
@@ -798,24 +811,24 @@ static void sr_walk_css(fc_subres_ctx *ctx, const fc_document *doc, fc_node_id i
                     sr_resolve(ctx->base_url, href, abs, (uint32_t)sizeof(abs));
                     bytes = sr_fetch(ctx, abs, &blen, final_url, (uint32_t)sizeof(final_url));
                     if (bytes != (unsigned char *)0) {
-                        sr_buf tmp;
+                        SrBuf tmp;
                         int wrap = media != (const char *)0 && media[0] != '\0' &&
                                    !sr_ci_eq(media, "all") && !sr_ci_eq(media, "screen");
                         memset(&tmp, 0, sizeof(tmp));
                         if (*chunks > 0)
-                            sr_buf_byte(out, '\n');
+                            out->byte( '\n');
                         (*chunks)++;
                         if (wrap) {
-                            sr_buf_str(&tmp, "@media ");
-                            sr_buf_str(&tmp, media);
-                            sr_buf_str(&tmp, " {\n");
+                            tmp.str( "@media ");
+                            tmp.str( media);
+                            tmp.str( " {\n");
                         }
                         sr_expand_css(ctx, (const char *)bytes, blen,
                                       final_url[0] != '\0' ? final_url : abs, 0, &tmp);
                         if (wrap)
-                            sr_buf_str(&tmp, "\n}\n");
-                        sr_buf_put(out, tmp.data != (char *)0 ? tmp.data : "", tmp.len);
-                        sr_buf_free(&tmp);
+                            tmp.str( "\n}\n");
+                        out->put( tmp.data != (char *)0 ? tmp.data : "", tmp.len);
+                        tmp.drop();
                         free(bytes);
                     }
                 }
@@ -839,7 +852,7 @@ static void sr_walk_css(fc_subres_ctx *ctx, const fc_document *doc, fc_node_id i
 
 int fc_subres_collect_css(fc_subres_ctx *ctx, const fc_document *doc, const char *doc_url,
                           char **out_css, uint32_t *out_len) {
-    sr_buf css_buf;
+    SrBuf css_buf;
     int chunks = 0;
     char base[2048];
     if (ctx == (fc_subres_ctx *)0 || doc == (const fc_document *)0 ||
@@ -865,15 +878,19 @@ int fc_subres_collect_css(fc_subres_ctx *ctx, const fc_document *doc, const char
     css_buf.len = 0u;
     css_buf.cap = 0u;
     sr_walk_css(ctx, doc, 0u, &css_buf, &chunks);
-    if (css_buf.data == (char *)0) {
-        css_buf.data = (char *)malloc(1u);
-        if (css_buf.data == (char *)0)
-            return -1;
-        css_buf.data[0] = '\0';
-        css_buf.len = 0u;
+    {
+        uint32_t n = css_buf.len;
+        char *p = css_buf.detach();
+        if (p == (char *)0) {
+            p = (char *)malloc(1u);
+            if (p == (char *)0)
+                return -1;
+            p[0] = '\0';
+            n = 0u;
+        }
+        *out_css = p;
+        *out_len = n;
     }
-    *out_css = css_buf.data;
-    *out_len = css_buf.len;
     return 0;
 }
 

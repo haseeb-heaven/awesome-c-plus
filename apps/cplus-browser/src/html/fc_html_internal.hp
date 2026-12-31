@@ -10,23 +10,114 @@
 #include "../include/fc_html.hp"
 
 /* ---- growable byte buffer ---- */
-typedef struct fc_sbuf {
-    char *data;
-    uint32_t len;
-    uint32_t cap;
-} fc_sbuf;
-
-void fc_sbuf_init(fc_sbuf *b);
-void fc_sbuf_free(fc_sbuf *b);
-int fc_sbuf_reserve(fc_sbuf *b, uint32_t extra);
-int fc_sbuf_append(fc_sbuf *b, const char *s, uint32_t len);
-int fc_sbuf_append_byte(fc_sbuf *b, char c);
-int fc_sbuf_append_utf8(fc_sbuf *b, uint32_t cp);
-int fc_sbuf_lower_append(fc_sbuf *b, unsigned char c);
-char * CPLUS_NULLABLE fc_sbuf_cstr(fc_sbuf *b);
+#include <stdlib.h>
+#include <string.h>
 
 void fc_utf8_encode(uint32_t cp, char out[8], uint32_t *out_len);
 uint32_t fc_utf8_decode_lossy(const unsigned char *src, uint32_t len, char **out, uint32_t *out_len);
+
+void *fc_html_buf_realloc(void *p, size_t n);
+void fc_html_buf_free(void *p);
+
+class FCSBuf {
+    char *data;
+    uint32_t len;
+    uint32_t cap;
+
+    FCSBuf(void) {
+        this->data = (char *)0;
+        this->len = 0u;
+        this->cap = 0u;
+    }
+
+    void init(void) {
+        this->data = (char *)0;
+        this->len = 0u;
+        this->cap = 0u;
+    }
+
+    void drop(void) {
+        if (this->data != (char *)0)
+            fc_html_buf_free(this->data);
+        this->data = (char *)0;
+        this->len = 0u;
+        this->cap = 0u;
+    }
+
+    int reserve(uint32_t extra) {
+        uint32_t need;
+        uint32_t ncap;
+        char *grown;
+        need = this->len + extra + 1u;
+        if (need <= this->cap && this->data != (char *)0)
+            return 0;
+        ncap = this->cap == 0u ? 64u : this->cap;
+        while (ncap < need) {
+            if (ncap > 0x40000000u)
+                return -1;
+            ncap *= 2u;
+        }
+        grown = (char *)fc_html_buf_realloc(this->data, ncap);
+        if (grown == (char *)0)
+            return -1;
+        this->data = grown;
+        this->cap = ncap;
+        return 0;
+    }
+
+    int append(const char *s, uint32_t n) {
+        if (n == 0u) {
+            if (this->data == (char *)0) {
+                if (this->reserve(0u) != 0)
+                    return -1;
+                this->data[0] = '\0';
+            }
+            return 0;
+        }
+        if (this->reserve(n) != 0)
+            return -1;
+        if (s != (const char *)0)
+            memcpy(this->data + this->len, s, n);
+        this->len += n;
+        this->data[this->len] = '\0';
+        return 0;
+    }
+
+    int append_byte(char c) {
+        return this->append(&c, 1u);
+    }
+
+    int append_utf8(uint32_t cp) {
+        char tmp[8];
+        uint32_t n = 0u;
+        fc_utf8_encode(cp, tmp, &n);
+        return this->append(tmp, n);
+    }
+
+    int lower_append(unsigned char c) {
+        if (c >= 'A' && c <= 'Z')
+            c = (unsigned char)(c + 32);
+        return this->append((const char *)&c, 1u);
+    }
+
+    char * CPLUS_NULLABLE cstr(void) {
+        static char empty_buf[1] = {'\0'};
+        if (this->data == (char *)0) {
+            if (this->reserve(0u) != 0)
+                return empty_buf;
+            this->data[0] = '\0';
+        }
+        return this->data;
+    }
+
+    char *detach(void) {
+        char *p = this->data;
+        this->data = (char *)0;
+        this->len = 0u;
+        this->cap = 0u;
+        return p;
+    }
+};
 
 /* ---- entities ---- */
 int fc_html_entity_at(const unsigned char *src, uint32_t len, uint32_t pos,
@@ -81,12 +172,12 @@ typedef struct fc_html_tok {
     int state;
     int eof_emitted;
     char last_start_tag[64];
-    fc_sbuf text;
-    fc_sbuf name;
-    fc_sbuf comment;
-    fc_sbuf attr_name;
-    fc_sbuf attr_value;
-    fc_sbuf doctype;
+    FCSBuf text;
+    FCSBuf name;
+    FCSBuf comment;
+    FCSBuf attr_name;
+    FCSBuf attr_value;
+    FCSBuf doctype;
     int is_end_tag;
     int self_closing;
     int have_attr_name;
@@ -112,5 +203,18 @@ int fc_dom_insert_before(fc_document *doc, fc_node_id parent, fc_node_id child, 
 int fc_dom_reset(fc_document *doc);
 fc_node_id fc_dom_clone_element(fc_document *doc, fc_node_id src_id);
 int fc_dom_set_attr_exact(fc_document *doc, fc_node_id node, const char *name, const char *value);
+
+/* ---- frozen free-function API over FCSBuf ---- */
+typedef FCSBuf fc_sbuf;
+
+static inline void fc_sbuf_init(FCSBuf *b) { b->init(); }
+static inline void fc_sbuf_free(FCSBuf *b) { b->drop(); }
+static inline void fc_sbuf_drop(FCSBuf *b) { b->drop(); }
+static inline int fc_sbuf_reserve(FCSBuf *b, uint32_t extra) { return b->reserve(extra); }
+static inline int fc_sbuf_append(FCSBuf *b, const char *s, uint32_t n) { return b->append(s, n); }
+static inline int fc_sbuf_append_byte(FCSBuf *b, char c) { return b->append_byte(c); }
+static inline int fc_sbuf_append_utf8(FCSBuf *b, uint32_t cp) { return b->append_utf8(cp); }
+static inline int fc_sbuf_lower_append(FCSBuf *b, unsigned char c) { return b->lower_append(c); }
+static inline char * CPLUS_NULLABLE fc_sbuf_cstr(FCSBuf *b) { return b->cstr(); }
 
 #endif /* FC_HTML_INTERNAL_HP */

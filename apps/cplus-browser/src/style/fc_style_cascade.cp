@@ -12,40 +12,15 @@
 #include "fc_style_internal.hp"
 #include "../css/fc_css_internal.hp"
 
-int fc_style_cand_add(fc_style_cand_list *list, const fc_style_cand *c) {
-    fc_style_cand *grown;
-    uint32_t ncap;
-    if (list == (fc_style_cand_list *)0 || c == (const fc_style_cand *)0)
-        return -1;
-    if (list->len >= list->cap) {
-        ncap = list->cap == 0 ? 32u : list->cap * 2u;
-        grown = (fc_style_cand *)realloc(list->items, (size_t)ncap * sizeof(fc_style_cand));
-        if (grown == (fc_style_cand *)0)
-            return -1;
-        list->items = grown;
-        list->cap = ncap;
-    }
-    list->items[list->len] = *c;
-    list->len++;
-    return 0;
-}
+void *fc_style_buf_realloc(void *p, size_t n) { return realloc(p, n); }
+void fc_style_buf_free(void *p) { free(p); }
 
-void fc_style_cand_free(fc_style_cand_list *list) {
-    if (list == (fc_style_cand_list *)0)
-        return;
-    if (list->items != (fc_style_cand *)0)
-        free(list->items);
-    list->items = (fc_style_cand *)0;
-    list->len = 0;
-    list->cap = 0;
-}
-
-static uint32_t fc_style_intern_norm(fc_intern *t, const char *s, uint32_t len) {
+static uint32_t fc_style_intern_norm(FCIntern *t, const char *s, uint32_t len) {
     char buf[128];
     uint32_t a = 0;
     uint32_t b = len;
     uint32_t i;
-    if (s == (const char *)0 || t == (fc_intern *)0)
+    if (s == (const char *)0 || t == (FCIntern *)0)
         return 0u;
     while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\n' || s[a] == '\r'))
         a++;
@@ -56,37 +31,37 @@ static uint32_t fc_style_intern_norm(fc_intern *t, const char *s, uint32_t len) 
     for (i = a; i < b; i++)
         buf[i - a] = (char)tolower((unsigned char)s[i]);
     buf[b - a] = '\0';
-    return fc_intern_put(t, buf, b - a);
+    return t->put( buf, b - a);
 }
 
-static uint32_t fc_style_intern_val(fc_intern *t, const char *s, uint32_t len) {
+static uint32_t fc_style_intern_val(FCIntern *t, const char *s, uint32_t len) {
     uint32_t a = 0;
     uint32_t b = len;
-    if (s == (const char *)0 || t == (fc_intern *)0)
+    if (s == (const char *)0 || t == (FCIntern *)0)
         return 0u;
     while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\n' || s[a] == '\r'))
         a++;
     while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\n' || s[b - 1] == '\r'))
         b--;
-    return fc_intern_put(t, s + a, b - a);
+    return t->put( s + a, b - a);
 }
 
-static void fc_style_push(fc_style_cand_list *list, fc_intern *t, const fc_style_cand *tpl,
+static void fc_style_push(StyleCandList *list, FCIntern *t, const fc_style_cand *tpl,
                           const char *prop, const char *val, uint32_t sub) {
     fc_style_cand c = *tpl;
     c.prop_id = fc_style_intern_norm(t, prop, (uint32_t)strlen(prop));
     c.value_id = fc_style_intern_val(t, val, (uint32_t)strlen(val));
     c.sub = sub;
-    fc_style_cand_add(list, &c);
+    list->add( &c);
 }
 
-static void fc_style_push_n(fc_style_cand_list *list, fc_intern *t, const fc_style_cand *tpl,
+static void fc_style_push_n(StyleCandList *list, FCIntern *t, const fc_style_cand *tpl,
                             const char *prop, const char *val, uint32_t vlen, uint32_t sub) {
     fc_style_cand c = *tpl;
     c.prop_id = fc_style_intern_norm(t, prop, (uint32_t)strlen(prop));
     c.value_id = fc_style_intern_val(t, val, vlen);
     c.sub = sub;
-    fc_style_cand_add(list, &c);
+    list->add( &c);
 }
 
 static const char *fc_style_side_name(uint32_t side) {
@@ -99,7 +74,7 @@ static const char *fc_style_side_name(uint32_t side) {
     return "left";
 }
 
-static void fc_style_expand_edges(fc_style_cand_list *list, fc_intern *t, const fc_style_cand *tpl,
+static void fc_style_expand_edges(StyleCandList *list, FCIntern *t, const fc_style_cand *tpl,
                                   const char *prefix, const fc_style_tokens *toks) {
     uint32_t idx[4];
     char prop[64];
@@ -174,7 +149,7 @@ static int fc_style_is_border_width(const char *tok, uint32_t len) {
     return fc_style_length_px(buf, 16.0f, 16.0f, 0.0f, 0.0f, &px) == 0;
 }
 
-static void fc_style_expand_border(fc_style_cand_list *list, fc_intern *t,
+static void fc_style_expand_border(StyleCandList *list, FCIntern *t,
                                    const fc_style_cand *tpl, const fc_style_tokens *toks,
                                    int side_only, uint32_t side) {
     char width[64];
@@ -219,7 +194,7 @@ static void fc_style_expand_border(fc_style_cand_list *list, fc_intern *t,
     }
 }
 
-static void fc_style_expand_flex(fc_style_cand_list *list, fc_intern *t,
+static void fc_style_expand_flex(StyleCandList *list, FCIntern *t,
                                  const fc_style_cand *tpl, const fc_style_tokens *toks) {
     int set_grow = 0;
     int set_shrink = 0;
@@ -290,7 +265,7 @@ static void fc_style_expand_flex(fc_style_cand_list *list, fc_intern *t,
         fc_style_push(list, t, tpl, "flex-basis", "0px", 5u);
 }
 
-static void fc_style_collect_raw(fc_style_cand_list *list, fc_intern *t,
+static void fc_style_collect_raw(StyleCandList *list, FCIntern *t,
                                  const char *prop, const char *value, uint32_t important,
                                  uint32_t origin, const fc_specificity *spec, uint32_t order,
                                  uint32_t vw, uint32_t vh) {
@@ -508,13 +483,13 @@ static void fc_style_collect_raw(fc_style_cand_list *list, fc_intern *t,
     fc_style_push(list, t, &tpl, pbuf, vbuf, 0u);
 }
 
-void fc_style_collect_inline(fc_style_cand_list *list, fc_intern *t, const char *style_text,
+void fc_style_collect_inline(StyleCandList *list, FCIntern *t, const char *style_text,
                              uint32_t vw, uint32_t vh, uint32_t *order_counter) {
     uint32_t len;
     uint32_t i;
     uint32_t start = 0;
     uint32_t order;
-    if (list == (fc_style_cand_list *)0 || t == (fc_intern *)0 || style_text == (const char *)0)
+    if (list == (StyleCandList *)0 || t == (FCIntern *)0 || style_text == (const char *)0)
         return;
     len = (uint32_t)strlen(style_text);
     order = order_counter != (uint32_t *)0 ? *order_counter : 0u;
@@ -594,16 +569,19 @@ void fc_style_collect_inline(fc_style_cand_list *list, fc_intern *t, const char 
         *order_counter = order;
 }
 
-void fc_style_collect_sheet(fc_style_cand_list *list, fc_intern *t, const fc_stylesheet *sheet,
+void fc_style_collect_sheet(StyleCandList *list, FCIntern *t, const fc_stylesheet *sheet,
                             const fc_document *doc, fc_node_id node, uint32_t origin, uint32_t vw,
                             uint32_t vh, uint32_t *order_counter) {
+    FCArena *fc_ref_0 = &sheet->rules;
+    FCArena *fc_ref_1 = &sheet->text;
+    FCArena *fc_ref_2 = &sheet->decls;
     const fc_rule *rules;
     uint32_t rule_cap;
     uint32_t r;
-    if (list == (fc_style_cand_list *)0 || t == (fc_intern *)0 ||
+    if (list == (StyleCandList *)0 || t == (FCIntern *)0 ||
         sheet == (const fc_stylesheet *)0 || doc == (const fc_document *)0)
         return;
-    rules = (const fc_rule *)fc_arena_ptr(&sheet->rules, 0);
+    rules = (const fc_rule *)fc_ref_0->ptr( 0);
     if (rules == (const fc_rule *)0)
         return;
     rule_cap = sheet->rules.len / (uint32_t)sizeof(fc_rule);
@@ -612,7 +590,7 @@ void fc_style_collect_sheet(fc_style_cand_list *list, fc_intern *t, const fc_sty
         fc_specificity best = {0u, 0u, 0u};
         uint32_t d;
         if (rule->media_len > 0u && rule->media_off != FC_NONE_ID) {
-            const char *prelude = (const char *)fc_arena_ptr(&sheet->text, rule->media_off);
+            const char *prelude = (const char *)fc_ref_1->ptr( rule->media_off);
             if (prelude != (const char *)0 &&
                 fc_css_media_matches(prelude, rule->media_len, vw, vh) == 0)
                 continue;
@@ -630,9 +608,9 @@ void fc_style_collect_sheet(fc_style_cand_list *list, fc_intern *t, const fc_sty
             uint32_t order;
             if (di < rule->decl_off || di + (uint32_t)sizeof(fc_decl) > sheet->decls.len)
                 break;
-            decl = (const fc_decl *)fc_arena_ptr(&sheet->decls, di);
-            prop = fc_intern_str(t, decl->prop_id);
-            value = fc_intern_str(t, decl->value_id);
+            decl = (const fc_decl *)fc_ref_2->ptr( di);
+            prop = t->str( decl->prop_id);
+            value = t->str( decl->value_id);
             order = order_counter != (uint32_t *)0 ? *order_counter : r;
             fc_style_collect_raw(list, t, prop, value, decl->important, origin, &best, order, vw, vh);
             if (order_counter != (uint32_t *)0)
@@ -758,6 +736,8 @@ static void idx_make_key(char *out, uint32_t cap, uint32_t kind, const char *nam
 
 void fc_style_sheet_index_build(fc_style_sheet_index *idx, const fc_stylesheet *sheet,
                                 uint32_t vw, uint32_t vh) {
+    FCArena *fc_ref_0 = &sheet->rules;
+    FCArena *fc_ref_1 = &sheet->text;
     const fc_rule *rules;
     uint32_t r;
     if (idx == (fc_style_sheet_index *)0)
@@ -766,7 +746,7 @@ void fc_style_sheet_index_build(fc_style_sheet_index *idx, const fc_stylesheet *
     idx->sheet = sheet;
     if (sheet == (const fc_stylesheet *)0)
         return;
-    rules = (const fc_rule *)fc_arena_ptr(&sheet->rules, 0);
+    rules = (const fc_rule *)fc_ref_0->ptr( 0);
     if (rules == (const fc_rule *)0)
         return;
     idx->rule_cap = sheet->rules.len / (uint32_t)sizeof(fc_rule);
@@ -782,7 +762,7 @@ void fc_style_sheet_index_build(fc_style_sheet_index *idx, const fc_stylesheet *
         const fc_rule *rule = &rules[r];
         uint32_t s;
         if (rule->media_len > 0u && rule->media_off != FC_NONE_ID) {
-            const char *prelude = (const char *)fc_arena_ptr(&sheet->text, rule->media_off);
+            const char *prelude = (const char *)fc_ref_1->ptr( rule->media_off);
             if (prelude != (const char *)0 &&
                 fc_css_media_matches(prelude, rule->media_len, vw, vh) == 0)
                 continue;
@@ -887,18 +867,20 @@ static void idx_mark_node(fc_style_sheet_index *idx, uint32_t mark, const fc_doc
     }
 }
 
-void fc_style_collect_sheet_indexed(fc_style_cand_list *list, fc_intern *t,
+void fc_style_collect_sheet_indexed(StyleCandList *list, FCIntern *t,
                                     fc_style_sheet_index *idx, const fc_document *doc,
                                     fc_node_id node, uint32_t origin, uint32_t *order_counter) {
+    FCArena *fc_ref_0 = &idx->sheet->rules;
+    FCArena *fc_ref_1 = &idx->sheet->decls;
     const fc_rule *rules;
     uint32_t r;
     uint32_t mark;
-    if (list == (fc_style_cand_list *)0 || t == (fc_intern *)0 ||
+    if (list == (StyleCandList *)0 || t == (FCIntern *)0 ||
         idx == (fc_style_sheet_index *)0 || idx->sheet == (const fc_stylesheet *)0 ||
         doc == (const fc_document *)0 || idx->active == (uint32_t *)0 ||
         idx->stamp == (uint32_t *)0)
         return;
-    rules = (const fc_rule *)fc_arena_ptr(&idx->sheet->rules, 0);
+    rules = (const fc_rule *)fc_ref_0->ptr( 0);
     if (rules == (const fc_rule *)0)
         return;
     mark = ++idx->current;
@@ -928,9 +910,9 @@ void fc_style_collect_sheet_indexed(fc_style_cand_list *list, fc_intern *t,
             uint32_t order;
             if (di < rule->decl_off || di + (uint32_t)sizeof(fc_decl) > idx->sheet->decls.len)
                 break;
-            decl = (const fc_decl *)fc_arena_ptr(&idx->sheet->decls, di);
-            prop = fc_intern_str(t, decl->prop_id);
-            value = fc_intern_str(t, decl->value_id);
+            decl = (const fc_decl *)fc_ref_1->ptr( di);
+            prop = t->str( decl->prop_id);
+            value = t->str( decl->value_id);
             order = order_counter != (uint32_t *)0 ? *order_counter : r;
             fc_style_collect_raw(list, t, prop, value, decl->important, origin, &best, order, 0u, 0u);
             if (order_counter != (uint32_t *)0)
@@ -960,8 +942,8 @@ static int fc_style_cand_cmp(const void *pa, const void *pb) {
     return 0;
 }
 
-void fc_style_sort_candidates(fc_style_cand_list *list) {
-    if (list == (fc_style_cand_list *)0 || list->len < 2u)
+void fc_style_sort_candidates(StyleCandList *list) {
+    if (list == (StyleCandList *)0 || list->len < 2u)
         return;
     qsort(list->items, list->len, sizeof(fc_style_cand), fc_style_cand_cmp);
 }

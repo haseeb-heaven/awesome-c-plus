@@ -9,21 +9,36 @@
 #include "semver.hp"
 #include "util.hp"
 
-typedef struct Req {
+class Req {
     char name[64];
     char range[64];
     char requester[96];
-} Req;
 
-typedef struct Selection {
+    Req() {
+        this->name[0] = '\0';
+        this->range[0] = '\0';
+        this->requester[0] = '\0';
+    }
+};
+
+class Selection {
     char name[64];
     int pkg_idx;
     int ver_idx;
     char range[64];
     char requester[96];
-} Selection;
 
-typedef struct Resolver {
+    Selection() {
+        this->name[0] = '\0';
+        this->pkg_idx = 0;
+        this->ver_idx = 0;
+        this->range[0] = '\0';
+        this->requester[0] = '\0';
+    }
+};
+
+/* Backtracking search over one registry and an open requirement stack. */
+class Resolver {
     Registry *reg;
     Selection *sel;
     int nsel;
@@ -33,129 +48,167 @@ typedef struct Resolver {
     int reqcap;
     char fail[512];
     int fail_priority;
-} Resolver;
+
+    Resolver(Registry *registry) {
+        this->reg = registry;
+        this->sel = nullptr;
+        this->nsel = 0;
+        this->selcap = 0;
+        this->reqs = nullptr;
+        this->nreq = 0;
+        this->reqcap = 0;
+        this->fail[0] = '\0';
+        this->fail_priority = 0;
+    }
+
+    void drop(void) {
+        cpm_free(this->sel);
+        cpm_free(this->reqs);
+        this->sel = nullptr;
+        this->reqs = nullptr;
+        this->nsel = 0;
+        this->nreq = 0;
+    }
+
+    void push_sel(const char *name, int pkg_idx, int ver_idx, const char *range, const char *requester) {
+        if (this->nsel + 1 > this->selcap) {
+            this->selcap = this->selcap ? this->selcap * 2 : 8;
+            this->sel = (Selection *)cpm_xrealloc(this->sel, sizeof(Selection) * (size_t)this->selcap);
+        }
+        Selection *s = &this->sel[this->nsel++];
+        *s = Selection();
+        cpm_copy(s->name, sizeof(s->name), name);
+        s->pkg_idx = pkg_idx;
+        s->ver_idx = ver_idx;
+        cpm_copy(s->range, sizeof(s->range), range);
+        cpm_copy(s->requester, sizeof(s->requester), requester);
+    }
+
+    void push_req(const char *name, const char *range, const char *requester) {
+        if (this->nreq + 1 > this->reqcap) {
+            this->reqcap = this->reqcap ? this->reqcap * 2 : 16;
+            this->reqs = (Req *)cpm_xrealloc(this->reqs, sizeof(Req) * (size_t)this->reqcap);
+        }
+        Req *q = &this->reqs[this->nreq++];
+        *q = Req();
+        cpm_copy(q->name, sizeof(q->name), name);
+        cpm_copy(q->range, sizeof(q->range), range && range[0] ? range : "*");
+        cpm_copy(q->requester, sizeof(q->requester), requester);
+    }
+
+    void fail_with(int priority, const char *msg) {
+        if (priority > this->fail_priority) {
+            this->fail_priority = priority;
+            cpm_copy(this->fail, sizeof(this->fail), msg);
+        }
+    }
+
+    int selected(const char *name) {
+        for (int i = 0; i < this->nsel; i++) {
+            if (strcmp(this->sel[i].name, name) == 0)
+                return i;
+        }
+        return -1;
+    }
+
+    int solve(int pos) {
+        if (pos >= this->nreq)
+            return 1;
+        Req req = this->reqs[pos];
+        int se = this->selected(req.name);
+        if (se >= 0) {
+            Selection *s = &this->sel[se];
+            RegPackage *p = &this->reg->pkgs[s->pkg_idx];
+            RegVersion *v = &p->vers[s->ver_idx];
+            if (semver_satisfies(v->version, req.range))
+                return this->solve(pos + 1);
+            char msg[512];
+            snprintf(msg, sizeof(msg),
+                     "version conflict on %s: %s (selected for %s, required by %s) does not satisfy %s (required by %s)",
+                     req.name, v->version, s->range, s->requester, req.range, req.requester);
+            this->fail_with(3, msg);
+            return 0;
+        }
+        int pidx = -1;
+        for (int i = 0; i < this->reg->npkgs; i++) {
+            if (strcmp(this->reg->pkgs[i].name, req.name) == 0) {
+                pidx = i;
+                break;
+            }
+        }
+        if (pidx < 0) {
+            char msg[512];
+            snprintf(msg, sizeof(msg), "package '%s' not found in registry (required by %s)", req.name, req.requester);
+            this->fail_with(1, msg);
+            return 0;
+        }
+        RegPackage *p = &this->reg->pkgs[pidx];
+        int any_candidate = 0;
+        for (int vi = 0; vi < p->nvers; vi++) {
+            if (!semver_satisfies(p->vers[vi].version, req.range))
+                continue;
+            any_candidate = 1;
+            int saved_sel = this->nsel;
+            int saved_req = this->nreq;
+            this->push_sel(req.name, pidx, vi, req.range, req.requester);
+            char who[96];
+            snprintf(who, sizeof(who), "%s %s", req.name, p->vers[vi].version);
+            for (int di = 0; di < p->vers[vi].deps.count; di++)
+                this->push_req(p->vers[vi].deps.items[di].name, p->vers[vi].deps.items[di].range, who);
+            if (this->solve(pos + 1))
+                return 1;
+            this->nsel = saved_sel;
+            this->nreq = saved_req;
+        }
+        char msg[512];
+        if (!any_candidate) {
+            snprintf(msg, sizeof(msg), "no version of %s satisfies %s (required by %s)", req.name, req.range,
+                     req.requester);
+            this->fail_with(2, msg);
+        }
+        return 0;
+    }
+};
 
 static void resolver_init(Resolver *r, Registry *reg) {
-    memset(r, 0, sizeof(*r));
-    r->reg = reg;
+    *r = Resolver(reg);
 }
 
 static void resolver_free(Resolver *r) {
-    cpm_free(r->sel);
-    cpm_free(r->reqs);
-    r->sel = nullptr;
-    r->reqs = nullptr;
+    r->drop();
 }
 
-static void resolver_push_sel(Resolver *r, const char *name, int pkg_idx, int ver_idx, const char *range, const char *requester) {
-    if (r->nsel + 1 > r->selcap) {
-        r->selcap = r->selcap ? r->selcap * 2 : 8;
-        r->sel = (Selection *)cpm_xrealloc(r->sel, sizeof(Selection) * (size_t)r->selcap);
-    }
-    Selection *s = &r->sel[r->nsel++];
-    memset(s, 0, sizeof(*s));
-    cpm_copy(s->name, sizeof(s->name), name);
-    s->pkg_idx = pkg_idx;
-    s->ver_idx = ver_idx;
-    cpm_copy(s->range, sizeof(s->range), range);
-    cpm_copy(s->requester, sizeof(s->requester), requester);
+static void resolver_push_sel(Resolver *r, const char *name, int pkg_idx, int ver_idx, const char *range,
+                              const char *requester) {
+    r->push_sel(name, pkg_idx, ver_idx, range, requester);
 }
 
 static void resolver_push_req(Resolver *r, const char *name, const char *range, const char *requester) {
-    if (r->nreq + 1 > r->reqcap) {
-        r->reqcap = r->reqcap ? r->reqcap * 2 : 16;
-        r->reqs = (Req *)cpm_xrealloc(r->reqs, sizeof(Req) * (size_t)r->reqcap);
-    }
-    Req *q = &r->reqs[r->nreq++];
-    memset(q, 0, sizeof(*q));
-    cpm_copy(q->name, sizeof(q->name), name);
-    cpm_copy(q->range, sizeof(q->range), range && range[0] ? range : "*");
-    cpm_copy(q->requester, sizeof(q->requester), requester);
+    r->push_req(name, range, requester);
 }
 
 static void resolver_fail(Resolver *r, int priority, const char *msg) {
-    if (priority > r->fail_priority) {
-        r->fail_priority = priority;
-        cpm_copy(r->fail, sizeof(r->fail), msg);
-    }
+    r->fail_with(priority, msg);
 }
 
 static int resolver_selected(Resolver *r, const char *name) {
-    for (int i = 0; i < r->nsel; i++) {
-        if (strcmp(r->sel[i].name, name) == 0)
-            return i;
-    }
-    return -1;
+    return r->selected(name);
 }
 
 static int resolver_solve(Resolver *r, int pos) {
-    if (pos >= r->nreq)
-        return 1;
-    Req req = r->reqs[pos];
-    int se = resolver_selected(r, req.name);
-    if (se >= 0) {
-        Selection *s = &r->sel[se];
-        RegPackage *p = &r->reg->pkgs[s->pkg_idx];
-        RegVersion *v = &p->vers[s->ver_idx];
-        if (semver_satisfies(v->version, req.range))
-            return resolver_solve(r, pos + 1);
-        char msg[512];
-        snprintf(msg, sizeof(msg),
-                 "version conflict on %s: %s (selected for %s, required by %s) does not satisfy %s (required by %s)",
-                 req.name, v->version, s->range, s->requester, req.range, req.requester);
-        resolver_fail(r, 3, msg);
-        return 0;
-    }
-    int pidx = -1;
-    for (int i = 0; i < r->reg->npkgs; i++) {
-        if (strcmp(r->reg->pkgs[i].name, req.name) == 0) {
-            pidx = i;
-            break;
-        }
-    }
-    if (pidx < 0) {
-        char msg[512];
-        snprintf(msg, sizeof(msg), "package '%s' not found in registry (required by %s)", req.name, req.requester);
-        resolver_fail(r, 1, msg);
-        return 0;
-    }
-    RegPackage *p = &r->reg->pkgs[pidx];
-    int any_candidate = 0;
-    for (int vi = 0; vi < p->nvers; vi++) {
-        if (!semver_satisfies(p->vers[vi].version, req.range))
-            continue;
-        any_candidate = 1;
-        int saved_sel = r->nsel;
-        int saved_req = r->nreq;
-        resolver_push_sel(r, req.name, pidx, vi, req.range, req.requester);
-        char who[96];
-        snprintf(who, sizeof(who), "%s %s", req.name, p->vers[vi].version);
-        for (int di = 0; di < p->vers[vi].ndeps; di++)
-            resolver_push_req(r, p->vers[vi].deps[di].name, p->vers[vi].deps[di].range, who);
-        if (resolver_solve(r, pos + 1))
-            return 1;
-        r->nsel = saved_sel;
-        r->nreq = saved_req;
-    }
-    char msg[512];
-    if (!any_candidate) {
-        snprintf(msg, sizeof(msg), "no version of %s satisfies %s (required by %s)", req.name, req.range, req.requester);
-        resolver_fail(r, 2, msg);
-    }
-    return 0;
+    return r->solve(pos);
 }
 
 /* Resolve a manifest against the registry. On success fills `out` (sorted by
  * name, with source/integrity/dependencies). Returns 1 on success. */
-static int resolve_manifest(Registry *reg, const Manifest *m, Lockfile *out, char *err, size_t errcap) {
+static int resolve_manifest(Registry *reg, Manifest *m, Lockfile *out, char *err, size_t errcap) {
     lock_init(out);
     cpm_copy(out->manifest_hash, sizeof(out->manifest_hash), m->raw_sha);
-    Resolver r;
-    resolver_init(&r, reg);
+    Resolver r = Resolver(reg);
     char rootwho[96];
     snprintf(rootwho, sizeof(rootwho), "%s %s", m->name, m->version);
-    for (int i = 0; i < m->ndeps; i++)
-        resolver_push_req(&r, m->deps[i].name, m->deps[i].range, rootwho);
+    for (int i = 0; i < m->deps.count; i++)
+        resolver_push_req(&r, m->deps.items[i].name, m->deps.items[i].range, rootwho);
     if (!resolver_solve(&r, 0)) {
         cpm_copy(err, errcap, r.fail[0] ? r.fail : "dependency resolution failed");
         resolver_free(&r);
@@ -170,9 +223,7 @@ static int resolve_manifest(Registry *reg, const Manifest *m, Lockfile *out, cha
         cpm_copy(lp->version, sizeof(lp->version), v->version);
         cpm_copy(lp->source, sizeof(lp->source), v->tarball);
         cpm_copy(lp->integrity, sizeof(lp->integrity), v->integrity);
-        lp->ndeps = v->ndeps;
-        for (int d = 0; d < v->ndeps; d++)
-            lp->deps[d] = v->deps[d];
+        lp->deps = v->deps;
     }
     lock_sort(out);
     resolver_free(&r);

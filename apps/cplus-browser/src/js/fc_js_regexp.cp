@@ -7,29 +7,66 @@
 #include <regex.h>
 #include "fc_js_internal.hp"
 
-typedef struct restrbuf {
+static void *fc_re_mem_alloc(size_t n) { return malloc(n); }
+static void *fc_re_mem_calloc(size_t n, size_t size) { return calloc(n, size); }
+static void *fc_re_mem_realloc(void *p, size_t n) { return realloc(p, n); }
+static void fc_re_mem_free(void *p) { free(p); }
+
+class ReStrBuf {
     char *data;
     uint32_t len;
     uint32_t cap;
-} restrbuf;
 
-static void rb_put(restrbuf *b, const char *s, uint32_t n) {
-    if (b->len + n + 1u > b->cap) {
-        uint32_t ncap = b->cap == 0u ? 64u : b->cap * 2u;
-        char *nd;
-        while (ncap < b->len + n + 1u) ncap *= 2u;
-        nd = (char *)realloc(b->data, ncap);
-        if (nd == (char *)0) return;
-        b->data = nd;
-        b->cap = ncap;
+    ReStrBuf(void) {
+        this->data = (char *)0;
+        this->len = 0u;
+        this->cap = 0u;
     }
-    if (n > 0u) memcpy(b->data + b->len, s, n);
-    b->len += n;
-    b->data[b->len] = '\0';
-}
 
-static void rb_puts(restrbuf *b, const char *s) { rb_put(b, s, (uint32_t)strlen(s)); }
-static void rb_putc(restrbuf *b, char c) { rb_put(b, &c, 1u); }
+    int init(void) {
+        this->data = (char *)fc_re_mem_alloc(64u);
+        if (this->data == (char *)0)
+            return -1;
+        this->cap = 64u;
+        this->len = 0u;
+        this->data[0] = '\0';
+        return 0;
+    }
+
+    void put(const char *s, uint32_t n) {
+        if (this->len + n + 1u > this->cap) {
+            uint32_t ncap = this->cap == 0u ? 64u : this->cap * 2u;
+            char *nd;
+            while (ncap < this->len + n + 1u) ncap *= 2u;
+            nd = (char *)fc_re_mem_realloc(this->data, ncap);
+            if (nd == (char *)0) return;
+            this->data = nd;
+            this->cap = ncap;
+        }
+        if (n > 0u) memcpy(this->data + this->len, s, n);
+        this->len += n;
+        this->data[this->len] = '\0';
+    }
+
+    void puts(const char *s) { this->put(s, (uint32_t)strlen(s)); }
+    void putc(char c) { this->put(&c, 1u); }
+
+    void drop(void) {
+        if (this->data != (char *)0)
+            fc_re_mem_free(this->data);
+        this->data = (char *)0;
+        this->len = 0u;
+        this->cap = 0u;
+    }
+
+    char * CPLUS_NULLABLE take(void) {
+        char *d = this->data;
+        this->data = (char *)0;
+        this->len = 0u;
+        this->cap = 0u;
+        return d;
+    }
+};
 
 static int re_flags_bits(const char *s, uint32_t len) {
     uint32_t i;
@@ -61,54 +98,49 @@ static void re_flags_str(int bits, char *out, uint32_t cap) {
 }
 
 static char * CPLUS_NULLABLE re_translate(const char *pat, uint32_t plen, int bits, uint32_t *out_len) {
-    restrbuf *b = (restrbuf *)malloc(sizeof(restrbuf));
+    ReStrBuf b;
     uint32_t i = 0u;
     int in_class = 0;
     char *outp;
-    if (b == (restrbuf *)0) return (char *)0;
-    b->data = (char *)malloc(64u);
-    if (b->data == (char *)0) { free(b); return (char *)0; }
-    b->cap = 64u;
-    b->len = 0u;
-    b->data[0] = '\0';
+    if (b.init() != 0) return (char *)0;
     while (i < plen) {
         char c = pat[i];
         if (c == '\\' && i + 1u < plen) {
             char n = pat[i + 1u];
             if (!in_class) {
-                if (n == 'd') { rb_puts(b, "[0-9]"); i += 2u; continue; }
-                if (n == 'D') { rb_puts(b, "[^0-9]"); i += 2u; continue; }
-                if (n == 'w') { rb_puts(b, "[A-Za-z0-9_]"); i += 2u; continue; }
-                if (n == 'W') { rb_puts(b, "[^A-Za-z0-9_]"); i += 2u; continue; }
-                if (n == 's') { rb_puts(b, "[ \t\n\r\f\v]"); i += 2u; continue; }
-                if (n == 'S') { rb_puts(b, "[^ \t\n\r\f\v]"); i += 2u; continue; }
-                if (n == 'b') { rb_puts(b, "\\b"); i += 2u; continue; }
-                if (n == '/') { rb_putc(b, '/'); i += 2u; continue; }
+                if (n == 'd') { b.puts( "[0-9]"); i += 2u; continue; }
+                if (n == 'D') { b.puts( "[^0-9]"); i += 2u; continue; }
+                if (n == 'w') { b.puts( "[A-Za-z0-9_]"); i += 2u; continue; }
+                if (n == 'W') { b.puts( "[^A-Za-z0-9_]"); i += 2u; continue; }
+                if (n == 's') { b.puts( "[ \t\n\r\f\v]"); i += 2u; continue; }
+                if (n == 'S') { b.puts( "[^ \t\n\r\f\v]"); i += 2u; continue; }
+                if (n == 'b') { b.puts( "\\b"); i += 2u; continue; }
+                if (n == '/') { b.putc( '/'); i += 2u; continue; }
             } else {
-                if (n == 'd') { rb_puts(b, "0-9"); i += 2u; continue; }
-                if (n == 'w') { rb_puts(b, "A-Za-z0-9_"); i += 2u; continue; }
-                if (n == 's') { rb_puts(b, " \t\n\r\f\v"); i += 2u; continue; }
-                if (n == '/') { rb_putc(b, '/'); i += 2u; continue; }
+                if (n == 'd') { b.puts( "0-9"); i += 2u; continue; }
+                if (n == 'w') { b.puts( "A-Za-z0-9_"); i += 2u; continue; }
+                if (n == 's') { b.puts( " \t\n\r\f\v"); i += 2u; continue; }
+                if (n == '/') { b.putc( '/'); i += 2u; continue; }
             }
-            rb_putc(b, '\\');
-            rb_putc(b, n);
+            b.putc( '\\');
+            b.putc( n);
             i += 2u;
             continue;
         }
         if (!in_class && c == '(' && i + 1u < plen && pat[i + 1u] == '?') {
             if (i + 2u < plen && pat[i + 2u] == ':') {
-                rb_putc(b, '(');
+                b.putc( '(');
                 i += 3u;
                 continue;
             }
             if (i + 2u < plen && (pat[i + 2u] == '=' || pat[i + 2u] == '!')) {
-                rb_putc(b, '(');
+                b.putc( '(');
                 i += 3u;
                 continue;
             }
             if (i + 2u < plen && pat[i + 2u] == '<' && i + 3u < plen && pat[i + 3u] != '=' &&
                 pat[i + 3u] != '!') {
-                rb_putc(b, '(');
+                b.putc( '(');
                 i += 3u;
                 while (i < plen && pat[i] != '>') i++;
                 if (i < plen) i++;
@@ -117,38 +149,37 @@ static char * CPLUS_NULLABLE re_translate(const char *pat, uint32_t plen, int bi
         }
         if (c == '[' && !in_class) {
             in_class = 1;
-            rb_putc(b, c);
+            b.putc( c);
             i++;
             continue;
         }
         if (c == ']' && in_class) {
             in_class = 0;
-            rb_putc(b, c);
+            b.putc( c);
             i++;
             continue;
         }
         if (c == '.' && !in_class && !(bits & 8)) {
-            rb_puts(b, "[^\\n]");
+            b.puts( "[^\\n]");
             i++;
             continue;
         }
         if (!in_class && (c == '*' || c == '+' || c == '?')) {
-            rb_putc(b, c);
+            b.putc( c);
             i++;
             if (i < plen && pat[i] == '?') i++;
             continue;
         }
         if (!in_class && c == '}' && i + 1u < plen && pat[i + 1u] == '?') {
-            rb_putc(b, c);
+            b.putc( c);
             i += 2u;
             continue;
         }
-        rb_putc(b, c);
+        b.putc( c);
         i++;
     }
-    *out_len = b->len;
-    outp = b->data;
-    free(b);
+    *out_len = b.len;
+    outp = b.take();
     return outp;
 }
 
@@ -358,19 +389,18 @@ static fc_js_value regexp_test_fn(fc_js_vm *vm, fc_js_value t, fc_js_value *a, u
 static fc_js_value regexp_tostring_fn(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_t ac) {
     fc_js_object *o = fcjs_obj_of(vm, t);
     char fl[16];
-    restrbuf b;
+    ReStrBuf b;
     (void)a; (void)ac;
     if (o == (fc_js_object *)0 || o->kind != JSO_REGEXP)
         return fcjs_cstr(vm, "/(?:)/");
     re_flags_str(o->re_flags_bits, fl, sizeof(fl));
-    memset(&b, 0, sizeof(b));
-    rb_putc(&b, '/');
-    rb_puts(&b, o->re_pattern != (char *)0 ? o->re_pattern : "");
-    rb_putc(&b, '/');
-    rb_puts(&b, fl);
+    b.putc( '/');
+    b.puts( o->re_pattern != (char *)0 ? o->re_pattern : "");
+    b.putc( '/');
+    b.puts( fl);
     {
         fc_js_value r = fcjs_str(vm, b.data != (char *)0 ? b.data : "", b.len);
-        free(b.data);
+        b.drop();
         return r;
     }
 }
@@ -455,7 +485,7 @@ fc_js_value fcjs_str_search(fc_js_vm *vm, fc_js_value t, fc_js_value *a, uint32_
     return fcjs_num((double)m.start);
 }
 
-static void re_append_expansion(fc_js_vm *vm, restrbuf *b, uint32_t rsid,
+static void re_append_expansion(fc_js_vm *vm, ReStrBuf *b, uint32_t rsid,
                                 const char *hay, uint32_t hlen, const fcjs_rematch *m) {
     const char *r = fcjs_str_data(vm, rsid);
     uint32_t rlen = fcjs_str_len(vm, rsid);
@@ -464,22 +494,22 @@ static void re_append_expansion(fc_js_vm *vm, restrbuf *b, uint32_t rsid,
         if (r[k] == '$' && k + 1u < rlen) {
             char n = r[k + 1u];
             if (n == '&') {
-                rb_put(b, hay + m->start, m->end - m->start);
+                b->put( hay + m->start, m->end - m->start);
                 k += 2u;
                 continue;
             }
             if (n == '$') {
-                rb_putc(b, '$');
+                b->putc( '$');
                 k += 2u;
                 continue;
             }
             if (n == '`') {
-                rb_put(b, hay, m->start);
+                b->put( hay, m->start);
                 k += 2u;
                 continue;
             }
             if (n == '\'') {
-                rb_put(b, hay + m->end, hlen - m->end);
+                b->put( hay + m->end, hlen - m->end);
                 k += 2u;
                 continue;
             }
@@ -493,12 +523,12 @@ static void re_append_expansion(fc_js_vm *vm, restrbuf *b, uint32_t rsid,
                     }
                 }
                 if (gi < m->ngroups && m->gstart[gi] != 0xFFFFFFFFu)
-                    rb_put(b, hay + m->gstart[gi], m->gend[gi] - m->gstart[gi]);
+                    b->put( hay + m->gstart[gi], m->gend[gi] - m->gstart[gi]);
                 k += 2u;
                 continue;
             }
         }
-        rb_putc(b, r[k]);
+        b->putc( r[k]);
         k++;
     }
 }
@@ -514,21 +544,21 @@ fc_js_value fcjs_str_replace_regex(fc_js_vm *vm, fc_js_value t, fc_js_value re,
     int global;
     uint32_t pos = 0u;
     int guard = 0;
-    restrbuf b;
+    ReStrBuf b;
     if (o == (fc_js_object *)0 || o->kind != JSO_REGEXP)
         return fcjs_str_id(vm, sid);
     global = force_all || ((o->re_flags_bits & 1) != 0);
     if (!is_fn) rsid = fcjs_to_string_id(vm, repl);
-    memset(&b, 0, sizeof(b));
     b.data = (char *)malloc(64u);
     if (b.data == (char *)0) return fcjs_str_id(vm, sid);
+    b.len = 0u;
     b.cap = 64u;
     b.data[0] = '\0';
     while (pos <= hlen && guard++ < 100000) {
         fcjs_rematch m;
         if (fcjs_regexp_match_at(vm, re, hay, hlen, pos, &m) != 0) break;
         if (!m.matched) break;
-        rb_put(&b, hay + pos, m.start - pos);
+        b.put( hay + pos, m.start - pos);
         if (is_fn) {
             fc_js_value fargs[36];
             uint32_t fc = 0u, gi;
@@ -541,27 +571,27 @@ fc_js_value fcjs_str_replace_regex(fc_js_vm *vm, fc_js_value t, fc_js_value re,
             fargs[fc++] = fcjs_str_id(vm, sid);
             {
                 fc_js_value rr = fcjs_call(vm, repl, fcjs_undef(), fargs, fc);
-                if (vm->has_exc) { free(b.data); return fcjs_undef(); }
+                if (vm->has_exc) { b.drop(); return fcjs_undef(); }
                 {
                     uint32_t rs = fcjs_to_string_id(vm, rr);
-                    rb_put(&b, fcjs_str_data(vm, rs), fcjs_str_len(vm, rs));
+                    b.put( fcjs_str_data(vm, rs), fcjs_str_len(vm, rs));
                 }
             }
         } else {
             re_append_expansion(vm, &b, rsid, hay, hlen, &m);
         }
         if (m.end == m.start) {
-            if (m.end < hlen) rb_putc(&b, hay[m.end]);
+            if (m.end < hlen) b.putc( hay[m.end]);
             pos = m.end + 1u;
         } else {
             pos = m.end;
         }
         if (!global) break;
     }
-    if (pos <= hlen) rb_put(&b, hay + pos, hlen - pos);
+    if (pos <= hlen) b.put( hay + pos, hlen - pos);
     {
         fc_js_value out = fcjs_str(vm, b.data != (char *)0 ? b.data : "", b.len);
-        free(b.data);
+        b.drop();
         return out;
     }
 }

@@ -23,13 +23,13 @@ static const char *val_skip_ws(const char *s) {
 /* normalize_prop / keyword / gradient                                */
 /* ------------------------------------------------------------------ */
 
-uint32_t fc_css_normalize_prop(fc_intern *t, const char *prop, uint32_t len) {
+uint32_t fc_css_normalize_prop(FCIntern *t, const char *prop, uint32_t len) {
     char buf[160];
     uint32_t i;
     uint32_t start = 0u;
     uint32_t end = len;
     uint32_t n = 0u;
-    if (t == (fc_intern *)0 || prop == (const char *)0)
+    if (t == (FCIntern *)0 || prop == (const char *)0)
         return FC_NONE_ID;
     while (start < end && val_is_ws((int)(unsigned char)prop[start]))
         start++;
@@ -42,7 +42,7 @@ uint32_t fc_css_normalize_prop(fc_intern *t, const char *prop, uint32_t len) {
         ((unsigned char *)buf)[n++] = (unsigned char)c;
     }
     buf[n] = '\0';
-    return fc_intern_put(t, buf, n);
+    return t->put( buf, n);
 }
 
 int fc_css_is_keyword(const char *value, const char *keyword) {

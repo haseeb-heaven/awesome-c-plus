@@ -11,20 +11,6 @@
 #include "tar.hp"
 #include "util.hp"
 
-typedef struct InstallStats {
-    int installed;
-    int cached;
-    int total;
-} InstallStats;
-
-typedef struct InstalledInfo {
-    char name[64];
-    char version[32];
-    char include_path[CPM_PATH_MAX];
-    char libs[CPM_MAX_LIBS][64];
-    int nlibs;
-} InstalledInfo;
-
 static void cpm_ident_upper(const char *in, char *out, size_t cap) {
     size_t o = 0;
     for (const char *p = in; *p && o + 1 < cap; p++) {
@@ -37,211 +23,274 @@ static void cpm_ident_upper(const char *in, char *out, size_t cap) {
     out[o] = '\0';
 }
 
-static void cpm_vendor_paths(const char *project_dir, char *vendor, size_t vcap, char *cache, size_t ccap, char *tarballs, size_t tcap) {
-    cpm_join(vendor, vcap, project_dir, "vendor");
-    cpm_join(cache, ccap, vendor, "cache");
-    cpm_join(tarballs, tcap, cache, ".tarballs");
-}
+class InstallStats {
+    int installed;
+    int cached;
+    int total;
 
-/* Read the stamp file; returns 1 if it matches the expected integrity. */
-static int install_stamp_ok(const char *pkg_dir, const char *integrity) {
-    char stamp[CPM_PATH_MAX];
-    cpm_join(stamp, sizeof(stamp), pkg_dir, ".cpm-integrity");
-    size_t n = 0;
-    char *s = cpm_read_file(stamp, &n);
-    if (!s)
-        return 0;
-    cpm_trim(s);
-    int ok = strcmp(s, integrity) == 0;
-    cpm_free(s);
-    return ok;
-}
-
-static int install_write_stamp(const char *pkg_dir, const char *integrity) {
-    char stamp[CPM_PATH_MAX];
-    cpm_join(stamp, sizeof(stamp), pkg_dir, ".cpm-integrity");
-    return cpm_write_file(stamp, integrity, strlen(integrity));
-}
-
-/* Fetch + verify + unpack every lock entry into vendor/cache/<name>-<version>.
- * Returns 1 on success, 0 on failure (cpm_exit_code set). */
-static int install_lock(const char *project_dir, const RegistrySource *src, Lockfile *lock, int offline, int force,
-                        InstallStats *stats, char *err, size_t errcap) {
-    memset(stats, 0, sizeof(*stats));
-    stats->total = lock->npkgs;
-    char vendor[CPM_PATH_MAX], cache[CPM_PATH_MAX], tarballs[CPM_PATH_MAX];
-    cpm_vendor_paths(project_dir, vendor, sizeof(vendor), cache, sizeof(cache), tarballs, sizeof(tarballs));
-    if (!cpm_mkdir_p(cache) || !cpm_mkdir_p(tarballs)) {
-        snprintf(err, errcap, "cannot create vendor directory under %s", project_dir);
-        cpm_exit_code = 1;
-        return 0;
+    InstallStats() {
+        this->installed = 0;
+        this->cached = 0;
+        this->total = 0;
     }
-    for (int i = 0; i < lock->npkgs; i++) {
-        LockPkg *p = &lock->pkgs[i];
-        char pkg_dir[CPM_PATH_MAX];
-        snprintf(pkg_dir, sizeof(pkg_dir), "%s/%s-%s", cache, p->name, p->version);
-        char expected[65];
-        cpm_integrity_hex(p->integrity, expected);
-        if (strlen(expected) != 64) {
-            snprintf(err, errcap, "package %s %s has no valid sha256 integrity in lockfile", p->name, p->version);
+};
+
+class InstalledInfo {
+    char name[64];
+    char version[32];
+    char include_path[CPM_PATH_MAX];
+    char libs[CPM_MAX_LIBS][64];
+    int nlibs;
+
+    InstalledInfo() {
+        this->name[0] = '\0';
+        this->version[0] = '\0';
+        this->include_path[0] = '\0';
+        this->nlibs = 0;
+    }
+};
+
+/* Per-project vendor directory layout: vendor/, cache/ and tarballs/. */
+class VendorPaths {
+    char vendor[CPM_PATH_MAX];
+    char cache[CPM_PATH_MAX];
+    char tarballs[CPM_PATH_MAX];
+
+    VendorPaths(const char *project_dir) {
+        cpm_join(this->vendor, sizeof(this->vendor), project_dir, "vendor");
+        cpm_join(this->cache, sizeof(this->cache), this->vendor, "cache");
+        cpm_join(this->tarballs, sizeof(this->tarballs), this->cache, ".tarballs");
+    }
+};
+
+/* Fetch + verify + unpack lock entries and write build integration. */
+class Installer {
+    char project_dir[CPM_PATH_MAX];
+    VendorPaths paths;
+    InstallStats stats;
+
+    Installer(const char *project_dir) {
+        cpm_copy(this->project_dir, sizeof(this->project_dir), project_dir);
+        this->paths = VendorPaths(project_dir);
+    }
+
+    /* Read the stamp file; returns 1 if it matches the expected integrity. */
+    int stamp_ok(const char *pkg_dir, const char *integrity) {
+        char stamp[CPM_PATH_MAX];
+        cpm_join(stamp, sizeof(stamp), pkg_dir, ".cpm-integrity");
+        size_t n = 0;
+        char *s = cpm_read_file(stamp, &n);
+        if (!s)
+            return 0;
+        cpm_trim(s);
+        int ok = strcmp(s, integrity) == 0;
+        cpm_free(s);
+        return ok;
+    }
+
+    int write_stamp(const char *pkg_dir, const char *integrity) {
+        char stamp[CPM_PATH_MAX];
+        cpm_join(stamp, sizeof(stamp), pkg_dir, ".cpm-integrity");
+        return cpm_write_file(stamp, integrity, strlen(integrity));
+    }
+
+    /* Fetch + verify + unpack every lock entry into vendor/cache/<name>-<version>.
+     * Returns 1 on success, 0 on failure (cpm_exit_code set). */
+    int install(RegistrySource *src, Lockfile *lock, int offline, int force, char *err, size_t errcap) {
+        this->stats = InstallStats();
+        this->stats.total = lock->npkgs;
+        if (!cpm_mkdir_p(this->paths.cache) || !cpm_mkdir_p(this->paths.tarballs)) {
+            snprintf(err, errcap, "cannot create vendor directory under %s", this->project_dir);
             cpm_exit_code = 1;
             return 0;
         }
-        if (!force && cpm_dir_exists(pkg_dir) && install_stamp_ok(pkg_dir, p->integrity)) {
-            stats->cached++;
-            continue;
-        }
-        char tb_path[CPM_PATH_MAX];
-        snprintf(tb_path, sizeof(tb_path), "%s/%s-%s.tar.gz", tarballs, p->name, p->version);
-        if (offline) {
-            if (!cpm_file_exists(tb_path)) {
-                snprintf(err, errcap, "offline mode: %s %s is not cached (missing %s)", p->name, p->version, tb_path);
-                cpm_exit_code = 5;
-                return 0;
-            }
-        } else {
-            char ferr[256];
-            if (!registry_fetch_tarball(src, p->source, tb_path, ferr, sizeof(ferr))) {
-                snprintf(err, errcap, "failed to fetch %s %s: %s", p->name, p->version, ferr);
+        for (int i = 0; i < lock->npkgs; i++) {
+            LockPkg *p = &lock->pkgs[i];
+            char pkg_dir[CPM_PATH_MAX];
+            snprintf(pkg_dir, sizeof(pkg_dir), "%s/%s-%s", this->paths.cache, p->name, p->version);
+            char expected[65];
+            cpm_integrity_hex(p->integrity, expected);
+            if (strlen(expected) != 64) {
+                snprintf(err, errcap, "package %s %s has no valid sha256 integrity in lockfile", p->name, p->version);
                 cpm_exit_code = 1;
                 return 0;
             }
+            if (!force && cpm_dir_exists(pkg_dir) && this->stamp_ok(pkg_dir, p->integrity)) {
+                this->stats.cached++;
+                continue;
+            }
+            char tb_path[CPM_PATH_MAX];
+            snprintf(tb_path, sizeof(tb_path), "%s/%s-%s.tar.gz", this->paths.tarballs, p->name, p->version);
+            if (offline) {
+                if (!cpm_file_exists(tb_path)) {
+                    snprintf(err, errcap, "offline mode: %s %s is not cached (missing %s)", p->name, p->version, tb_path);
+                    cpm_exit_code = 5;
+                    return 0;
+                }
+            } else {
+                char ferr[256];
+                if (!registry_fetch_tarball(src, p->source, tb_path, ferr, sizeof(ferr))) {
+                    snprintf(err, errcap, "failed to fetch %s %s: %s", p->name, p->version, ferr);
+                    cpm_exit_code = 1;
+                    return 0;
+                }
+            }
+            char actual[65];
+            if (!cpm_sha256_file(tb_path, actual)) {
+                snprintf(err, errcap, "cannot hash fetched tarball %s", tb_path);
+                cpm_exit_code = 1;
+                return 0;
+            }
+            if (strcmp(actual, expected) != 0) {
+                cpm_remove_file(tb_path);
+                snprintf(err, errcap,
+                         "integrity mismatch for %s %s: expected sha256:%s, got sha256:%s",
+                         p->name, p->version, expected, actual);
+                cpm_exit_code = 4;
+                return 0;
+            }
+            if (cpm_dir_exists(pkg_dir))
+                cpm_rm_rf(pkg_dir);
+            if (!cpm_mkdir_p(pkg_dir)) {
+                snprintf(err, errcap, "cannot create %s", pkg_dir);
+                cpm_exit_code = 1;
+                return 0;
+            }
+            char terr[256];
+            if (!tar_gz_extract(tb_path, pkg_dir, terr, sizeof(terr))) {
+                cpm_rm_rf(pkg_dir);
+                snprintf(err, errcap, "failed to unpack %s %s: %s", p->name, p->version, terr);
+                cpm_exit_code = 1;
+                return 0;
+            }
+            /* Every package carries its own manifest; check it matches the lock. */
+            char mpath[CPM_PATH_MAX];
+            cpm_join(mpath, sizeof(mpath), pkg_dir, "cplus.json");
+            if (cpm_file_exists(mpath)) {
+                Manifest pm;
+                char merr[256];
+                if (!manifest_load(mpath, &pm, merr, sizeof(merr))) {
+                    snprintf(err, errcap, "package %s %s has an invalid manifest: %s", p->name, p->version, merr);
+                    cpm_exit_code = 1;
+                    return 0;
+                }
+                if (strcmp(pm.name, p->name) != 0 || strcmp(pm.version, p->version) != 0) {
+                    snprintf(err, errcap, "package manifest mismatch: lock expects %s %s, tarball contains %s %s",
+                             p->name, p->version, pm.name, pm.version);
+                    cpm_exit_code = 1;
+                    return 0;
+                }
+            } else {
+                snprintf(err, errcap, "package %s %s tarball has no cplus.json manifest", p->name, p->version);
+                cpm_exit_code = 1;
+                return 0;
+            }
+            if (!this->write_stamp(pkg_dir, p->integrity)) {
+                snprintf(err, errcap, "cannot write install stamp in %s", pkg_dir);
+                cpm_exit_code = 1;
+                return 0;
+            }
+            this->stats.installed++;
         }
-        char actual[65];
-        if (!cpm_sha256_file(tb_path, actual)) {
-            snprintf(err, errcap, "cannot hash fetched tarball %s", tb_path);
-            cpm_exit_code = 1;
-            return 0;
+        return 1;
+    }
+
+    /* Write vendor/cpm_deps.h and vendor/cpm_flags.txt describing the installed
+     * build inputs. Returns 1 on success. */
+    int write_integration(Lockfile *lock, char *err, size_t errcap) {
+        Buf h, flags;
+        buf_init(&h);
+        buf_init(&flags);
+        buf_printf(&h, "/* Generated by cpm %s. Do not edit; run `cpm install` to refresh. */\n", CPM_VERSION);
+        buf_adds(&h, "#ifndef CPM_DEPS_H\n#define CPM_DEPS_H\n\n");
+        buf_printf(&h, "#define CPM_DEP_COUNT %d\n", lock->npkgs);
+        for (int i = 0; i < lock->npkgs; i++) {
+            char id[96];
+            cpm_ident_upper(lock->pkgs[i].name, id, sizeof(id));
+            buf_printf(&h, "#define CPM_DEP_%s_VERSION \"%s\"\n", id, lock->pkgs[i].version);
         }
-        if (strcmp(actual, expected) != 0) {
-            cpm_remove_file(tb_path);
-            snprintf(err, errcap,
-                     "integrity mismatch for %s %s: expected sha256:%s, got sha256:%s",
-                     p->name, p->version, expected, actual);
-            cpm_exit_code = 4;
-            return 0;
-        }
-        if (cpm_dir_exists(pkg_dir))
-            cpm_rm_rf(pkg_dir);
-        if (!cpm_mkdir_p(pkg_dir)) {
-            snprintf(err, errcap, "cannot create %s", pkg_dir);
-            cpm_exit_code = 1;
-            return 0;
-        }
-        char terr[256];
-        if (!tar_gz_extract(tb_path, pkg_dir, terr, sizeof(terr))) {
-            cpm_rm_rf(pkg_dir);
-            snprintf(err, errcap, "failed to unpack %s %s: %s", p->name, p->version, terr);
-            cpm_exit_code = 1;
-            return 0;
-        }
-        /* Every package carries its own manifest; check it matches the lock. */
-        char mpath[CPM_PATH_MAX];
-        cpm_join(mpath, sizeof(mpath), pkg_dir, "cplus.json");
-        if (cpm_file_exists(mpath)) {
+        buf_adds(&h, "\n");
+        Buf incs, libs;
+        buf_init(&incs);
+        buf_init(&libs);
+        int nincludes = 0;
+        int nlibflags = 0;
+        for (int i = 0; i < lock->npkgs; i++) {
+            LockPkg *p = &lock->pkgs[i];
+            char pkg_dir[CPM_PATH_MAX];
+            snprintf(pkg_dir, sizeof(pkg_dir), "%s/%s-%s", this->paths.cache, p->name, p->version);
+            char include_rel[128] = "include";
             Manifest pm;
-            char merr[256];
-            if (!manifest_load(mpath, &pm, merr, sizeof(merr))) {
-                snprintf(err, errcap, "package %s %s has an invalid manifest: %s", p->name, p->version, merr);
-                cpm_exit_code = 1;
-                return 0;
+            char merr[128];
+            char mpath[CPM_PATH_MAX];
+            cpm_join(mpath, sizeof(mpath), pkg_dir, "cplus.json");
+            int have_manifest = 0;
+            if (cpm_file_exists(mpath) && manifest_load(mpath, &pm, merr, sizeof(merr))) {
+                have_manifest = 1;
+                cpm_copy(include_rel, sizeof(include_rel), pm.include_dir);
             }
-            if (strcmp(pm.name, p->name) != 0 || strcmp(pm.version, p->version) != 0) {
-                snprintf(err, errcap, "package manifest mismatch: lock expects %s %s, tarball contains %s %s",
-                         p->name, p->version, pm.name, pm.version);
-                cpm_exit_code = 1;
-                return 0;
+            char inc_abs[CPM_PATH_MAX];
+            cpm_join(inc_abs, sizeof(inc_abs), pkg_dir, include_rel);
+            char inc_rel[CPM_PATH_MAX];
+            snprintf(inc_rel, sizeof(inc_rel), "vendor/cache/%s-%s/%s", p->name, p->version, include_rel);
+            if (nincludes > 0)
+                buf_adds(&incs, ", ");
+            buf_printf(&incs, "\"%s\"", inc_rel);
+            buf_printf(&flags, "-I%s\n", inc_rel);
+            nincludes++;
+            if (have_manifest) {
+                for (int li = 0; li < pm.nlibs; li++) {
+                    if (nlibflags > 0)
+                        buf_adds(&libs, ", ");
+                    buf_printf(&libs, "\"-l%s\"", pm.libs[li]);
+                    buf_printf(&flags, "-l%s\n", pm.libs[li]);
+                    nlibflags++;
+                }
             }
-        } else {
-            snprintf(err, errcap, "package %s %s tarball has no cplus.json manifest", p->name, p->version);
-            cpm_exit_code = 1;
-            return 0;
         }
-        if (!install_write_stamp(pkg_dir, p->integrity)) {
-            snprintf(err, errcap, "cannot write install stamp in %s", pkg_dir);
-            cpm_exit_code = 1;
-            return 0;
-        }
-        stats->installed++;
+        buf_printf(&h, "#define CPM_INCLUDE_COUNT %d\n", nincludes);
+        buf_adds(&h, "static const char *const cpm_include_paths[] = { ");
+        buf_adds(&h, incs.data ? incs.data : "");
+        buf_adds(&h, " };\n");
+        buf_printf(&h, "#define CPM_LIB_COUNT %d\n", nlibflags);
+        buf_adds(&h, "static const char *const cpm_lib_flags[] = { ");
+        buf_adds(&h, libs.data ? libs.data : "");
+        buf_adds(&h, " };\n\n#endif /* CPM_DEPS_H */\n");
+        buf_free(&incs);
+        buf_free(&libs);
+
+        char hpath[CPM_PATH_MAX], fpath[CPM_PATH_MAX];
+        cpm_join(hpath, sizeof(hpath), this->paths.vendor, "cpm_deps.h");
+        cpm_join(fpath, sizeof(fpath), this->paths.vendor, "cpm_flags.txt");
+        int ok = cpm_write_file(hpath, h.data, h.len) && cpm_write_file(fpath, flags.data, flags.len);
+        if (!ok)
+            snprintf(err, errcap, "cannot write build integration files under %s", this->paths.vendor);
+        buf_free(&h);
+        buf_free(&flags);
+        return ok;
     }
-    return 1;
+};
+
+static void cpm_vendor_paths(const char *project_dir, char *vendor, size_t vcap, char *cache, size_t ccap,
+                             char *tarballs, size_t tcap) {
+    VendorPaths vp = VendorPaths(project_dir);
+    cpm_copy(vendor, vcap, vp.vendor);
+    cpm_copy(cache, ccap, vp.cache);
+    cpm_copy(tarballs, tcap, vp.tarballs);
 }
 
-/* Write vendor/cpm_deps.h and vendor/cpm_flags.txt describing the installed
- * build inputs. Returns 1 on success. */
-static int install_write_integration(const char *project_dir, Lockfile *lock, char *err, size_t errcap) {
-    char vendor[CPM_PATH_MAX], cache[CPM_PATH_MAX], tarballs[CPM_PATH_MAX];
-    cpm_vendor_paths(project_dir, vendor, sizeof(vendor), cache, sizeof(cache), tarballs, sizeof(tarballs));
-    Buf h, flags;
-    buf_init(&h);
-    buf_init(&flags);
-    buf_printf(&h, "/* Generated by cpm %s. Do not edit; run `cpm install` to refresh. */\n", CPM_VERSION);
-    buf_adds(&h, "#ifndef CPM_DEPS_H\n#define CPM_DEPS_H\n\n");
-    buf_printf(&h, "#define CPM_DEP_COUNT %d\n", lock->npkgs);
-    for (int i = 0; i < lock->npkgs; i++) {
-        char id[96];
-        cpm_ident_upper(lock->pkgs[i].name, id, sizeof(id));
-        buf_printf(&h, "#define CPM_DEP_%s_VERSION \"%s\"\n", id, lock->pkgs[i].version);
-    }
-    buf_adds(&h, "\n");
-    Buf incs, libs;
-    buf_init(&incs);
-    buf_init(&libs);
-    int nincludes = 0;
-    int nlibflags = 0;
-    for (int i = 0; i < lock->npkgs; i++) {
-        LockPkg *p = &lock->pkgs[i];
-        char pkg_dir[CPM_PATH_MAX];
-        snprintf(pkg_dir, sizeof(pkg_dir), "%s/%s-%s", cache, p->name, p->version);
-        char include_rel[128] = "include";
-        Manifest pm;
-        char merr[128];
-        char mpath[CPM_PATH_MAX];
-        cpm_join(mpath, sizeof(mpath), pkg_dir, "cplus.json");
-        int have_manifest = 0;
-        if (cpm_file_exists(mpath) && manifest_load(mpath, &pm, merr, sizeof(merr))) {
-            have_manifest = 1;
-            cpm_copy(include_rel, sizeof(include_rel), pm.include_dir);
-        }
-        char inc_abs[CPM_PATH_MAX];
-        cpm_join(inc_abs, sizeof(inc_abs), pkg_dir, include_rel);
-        char inc_rel[CPM_PATH_MAX];
-        snprintf(inc_rel, sizeof(inc_rel), "vendor/cache/%s-%s/%s", p->name, p->version, include_rel);
-        if (nincludes > 0)
-            buf_adds(&incs, ", ");
-        buf_printf(&incs, "\"%s\"", inc_rel);
-        buf_printf(&flags, "-I%s\n", inc_rel);
-        nincludes++;
-        if (have_manifest) {
-            for (int li = 0; li < pm.nlibs; li++) {
-                if (nlibflags > 0)
-                    buf_adds(&libs, ", ");
-                buf_printf(&libs, "\"-l%s\"", pm.libs[li]);
-                buf_printf(&flags, "-l%s\n", pm.libs[li]);
-                nlibflags++;
-            }
-        }
-    }
-    buf_printf(&h, "#define CPM_INCLUDE_COUNT %d\n", nincludes);
-    buf_adds(&h, "static const char *const cpm_include_paths[] = { ");
-    buf_adds(&h, incs.data ? incs.data : "");
-    buf_adds(&h, " };\n");
-    buf_printf(&h, "#define CPM_LIB_COUNT %d\n", nlibflags);
-    buf_adds(&h, "static const char *const cpm_lib_flags[] = { ");
-    buf_adds(&h, libs.data ? libs.data : "");
-    buf_adds(&h, " };\n\n#endif /* CPM_DEPS_H */\n");
-    buf_free(&incs);
-    buf_free(&libs);
-
-    char hpath[CPM_PATH_MAX], fpath[CPM_PATH_MAX];
-    cpm_join(hpath, sizeof(hpath), vendor, "cpm_deps.h");
-    cpm_join(fpath, sizeof(fpath), vendor, "cpm_flags.txt");
-    int ok = cpm_write_file(hpath, h.data, h.len) && cpm_write_file(fpath, flags.data, flags.len);
-    if (!ok)
-        snprintf(err, errcap, "cannot write build integration files under %s", vendor);
-    buf_free(&h);
-    buf_free(&flags);
+static int install_lock(const char *project_dir, RegistrySource *src, Lockfile *lock, int offline, int force,
+                        InstallStats *stats, char *err, size_t errcap) {
+    Installer inst = Installer(project_dir);
+    int ok = inst.install(src, lock, offline, force, err, errcap);
+    if (stats)
+        *stats = inst.stats;
     return ok;
+}
+
+static int install_write_integration(const char *project_dir, Lockfile *lock, char *err, size_t errcap) {
+    Installer inst = Installer(project_dir);
+    return inst.write_integration(lock, err, errcap);
 }
 
 #endif

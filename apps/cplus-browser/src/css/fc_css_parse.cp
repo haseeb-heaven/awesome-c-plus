@@ -5,7 +5,7 @@
  * at-rule (@keyframes, @font-face, @container, @import, ...) skipped
  * cleanly.  Rules are stored in fc_stylesheet's arenas as fc_rule arrays;
  * selectors are compiled by fc_css_selector.cp and values are interned in
- * the shared fc_intern table.
+ * the shared FCIntern table.
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -13,59 +13,70 @@
 #include <string.h>
 #include "fc_css_internal.hp"
 
+static void *fc_css_mem_alloc(size_t n) { return malloc(n); }
+static void *fc_css_mem_calloc(size_t n, size_t size) { return calloc(n, size); }
+static void *fc_css_mem_realloc(void *p, size_t n) { return realloc(p, n); }
+static void fc_css_mem_free(void *p) { free(p); }
+
 /* ------------------------------------------------------------------ */
 /* growable byte buffer                                               */
 /* ------------------------------------------------------------------ */
 
-typedef struct css_buf {
+class CssBuf {
     char *data;
     uint32_t len;
     uint32_t cap;
-} css_buf;
 
-static void css_buf_init(css_buf *b) {
-    b->data = (char *)0;
-    b->len = 0u;
-    b->cap = 0u;
-}
-
-static void css_buf_free(css_buf *b) {
-    if (b->data != (char *)0)
-        free(b->data);
-    b->data = (char *)0;
-    b->len = 0u;
-    b->cap = 0u;
-}
-
-static int css_buf_append(css_buf *b, const char *s, uint32_t n) {
-    if (n == 0u)
-        return 1;
-    if (b->len + n + 1u > b->cap) {
-        uint32_t ncap = b->cap == 0u ? 64u : b->cap;
-        char *grown;
-        while (ncap < b->len + n + 1u) {
-            if (ncap > 0x3FFFFFFFu)
-                return 0;
-            ncap *= 2u;
-        }
-        grown = (char *)realloc(b->data, ncap);
-        if (grown == (char *)0)
-            return 0;
-        b->data = grown;
-        b->cap = ncap;
+    CssBuf(void) {
+        this->data = (char *)0;
+        this->len = 0u;
+        this->cap = 0u;
     }
-    memcpy(b->data + b->len, s, n);
-    b->len += n;
-    b->data[b->len] = '\0';
-    return 1;
-}
+
+    void init(void) {
+        this->data = (char *)0;
+        this->len = 0u;
+        this->cap = 0u;
+    }
+
+    void drop(void) {
+        if (this->data != (char *)0)
+            fc_css_mem_free(this->data);
+        this->data = (char *)0;
+        this->len = 0u;
+        this->cap = 0u;
+    }
+
+    int append(const char *s, uint32_t n) {
+        if (n == 0u)
+            return 1;
+        if (this->len + n + 1u > this->cap) {
+            uint32_t ncap = this->cap == 0u ? 64u : this->cap;
+            char *grown;
+            while (ncap < this->len + n + 1u) {
+                if (ncap > 0x3FFFFFFFu)
+                    return 0;
+                ncap *= 2u;
+            }
+            grown = (char *)fc_css_mem_realloc(this->data, ncap);
+            if (grown == (char *)0)
+                return 0;
+            this->data = grown;
+            this->cap = ncap;
+        }
+        memcpy(this->data + this->len, s, n);
+        this->len += n;
+        this->data[this->len] = '\0';
+        return 1;
+    }
+};
 
 static int css_is_ws(int c) {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
 }
 
 /* Strip comments, collapse whitespace outside strings and trim. */
-static int css_clean_span(const char *src, uint32_t start, uint32_t end, css_buf *out) {
+static int css_clean_span(const char *src, uint32_t start, uint32_t end, CssBuf *out) {
     uint32_t i = start;
     int pending_ws = 0;
     while (i < end) {
@@ -82,7 +93,7 @@ static int css_clean_span(const char *src, uint32_t start, uint32_t end, css_buf
             uint32_t st = i;
             int quote = c;
             if (pending_ws && out->len > 0u)
-                css_buf_append(out, " ", 1u);
+                out->append( " ", 1u);
             pending_ws = 0;
             i++;
             while (i < end) {
@@ -97,7 +108,7 @@ static int css_clean_span(const char *src, uint32_t start, uint32_t end, css_buf
                 }
                 i++;
             }
-            css_buf_append(out, src + st, i - st);
+            out->append( src + st, i - st);
             continue;
         }
         if (css_is_ws(c)) {
@@ -106,15 +117,15 @@ static int css_clean_span(const char *src, uint32_t start, uint32_t end, css_buf
             continue;
         }
         if (pending_ws && out->len > 0u)
-            css_buf_append(out, " ", 1u);
+            out->append( " ", 1u);
         pending_ws = 0;
-        css_buf_append(out, src + i, 1u);
+        out->append( src + i, 1u);
         i++;
     }
     return 1;
 }
 
-static int css_strip_important(css_buf *b) {
+static int css_strip_important(CssBuf *b) {
     uint32_t n = b->len;
     uint32_t k;
     if (n < 9u || b->data == (char *)0)
@@ -140,7 +151,7 @@ static int css_strip_important(css_buf *b) {
 
 typedef struct css_parser {
     fc_stylesheet *sheet;
-    fc_intern *intern;
+    FCIntern *intern;
     const char *src;
     uint32_t len;
     uint32_t vw;
@@ -247,6 +258,8 @@ static uint32_t p_scan_value_end(css_parser *p) {
 /* ------------------------------------------------------------------ */
 
 static void p_parse_decls(css_parser *p, uint32_t origin, uint32_t *out_off, uint32_t *out_count) {
+    FCIntern *fc_ref_0 = p->intern;
+    FCArena *fc_ref_1 = &p->sheet->decls;
     uint32_t first_off = FC_NONE_ID;
     uint32_t count = 0u;
     for (;;) {
@@ -254,7 +267,7 @@ static void p_parse_decls(css_parser *p, uint32_t origin, uint32_t *out_off, uin
         uint32_t prop_end;
         uint32_t val_start;
         uint32_t val_end;
-        css_buf vb;
+        CssBuf vb;
         int important;
         p_skip_ws(p);
         if (p->cur.kind == FC_TOK_EOF || p->cur.kind == FC_TOK_RBRACE)
@@ -284,17 +297,17 @@ static void p_parse_decls(css_parser *p, uint32_t origin, uint32_t *out_off, uin
         val_end = p_scan_value_end(p);
         if (p->cur.kind == FC_TOK_SEMICOLON)
             p_advance(p);
-        css_buf_init(&vb);
+        vb.init();
         css_clean_span(p->src, val_start, val_end, &vb);
         important = css_strip_important(&vb);
         if (vb.len > 0u && vb.data != (char *)0) {
             uint32_t prop_id = fc_css_normalize_prop(p->intern, p->src + prop_start,
                                                      prop_end - prop_start);
-            uint32_t value_id = fc_intern_put(p->intern, vb.data, vb.len);
+            uint32_t value_id = fc_ref_0->put( vb.data, vb.len);
             if (prop_id != FC_NONE_ID && value_id != FC_NONE_ID) {
-                uint32_t doff = fc_arena_alloc(&p->sheet->decls, (uint32_t)sizeof(fc_decl));
+                uint32_t doff = fc_ref_1->alloc( (uint32_t)sizeof(fc_decl));
                 if (doff != FC_NONE_ID) {
-                    fc_decl *d = (fc_decl *)fc_arena_ptr(&p->sheet->decls, doff);
+                    fc_decl *d = (fc_decl *)fc_ref_1->ptr( doff);
                     if (d != (fc_decl *)0) {
                         d->prop_id = prop_id;
                         d->value_id = value_id;
@@ -307,7 +320,7 @@ static void p_parse_decls(css_parser *p, uint32_t origin, uint32_t *out_off, uin
                 }
             }
         }
-        css_buf_free(&vb);
+        vb.drop();
     }
     if (out_off != (uint32_t *)0)
         *out_off = first_off;
@@ -325,11 +338,12 @@ static void p_parse_rules(css_parser *p, uint32_t media_off, uint32_t media_len,
 static void p_append_rule(css_parser *p, uint32_t sel_off, uint32_t sel_count,
                           uint32_t decl_off, uint32_t decl_count, uint32_t media_off,
                           uint32_t media_len) {
-    uint32_t roff = fc_arena_alloc(&p->sheet->rules, (uint32_t)sizeof(fc_rule));
+    FCArena *fc_ref_0 = &p->sheet->rules;
+    uint32_t roff = fc_ref_0->alloc( (uint32_t)sizeof(fc_rule));
     fc_rule *r;
     if (roff == FC_NONE_ID)
         return;
-    r = (fc_rule *)fc_arena_ptr(&p->sheet->rules, roff);
+    r = (fc_rule *)fc_ref_0->ptr( roff);
     if (r == (fc_rule *)0)
         return;
     r->selector_off = sel_off;
@@ -386,7 +400,7 @@ static void p_parse_at_rule(css_parser *p, uint32_t media_off, uint32_t media_le
     uint32_t prelude_start;
     uint32_t prelude_end;
     uint32_t i;
-    css_buf prelude;
+    CssBuf prelude;
     for (i = 1u; i < at_len && nlen + 1u < (uint32_t)sizeof(name); i++) {
         int c = (int)(unsigned char)p->src[at_start + i];
         if (c >= 'A' && c <= 'Z')
@@ -403,15 +417,15 @@ static void p_parse_at_rule(css_parser *p, uint32_t media_off, uint32_t media_le
         p_advance(p);
     }
     prelude_end = p->cur.off;
-    css_buf_init(&prelude);
+    prelude.init();
     css_clean_span(p->src, prelude_start, prelude_end, &prelude);
     if (p->cur.kind == FC_TOK_SEMICOLON) {
         p_advance(p);
-        css_buf_free(&prelude);
+        prelude.drop();
         return;
     }
     if (p->cur.kind != FC_TOK_LBRACE) {
-        css_buf_free(&prelude);
+        prelude.drop();
         return;
     }
     p_advance(p);
@@ -439,7 +453,7 @@ static void p_parse_at_rule(css_parser *p, uint32_t media_off, uint32_t media_le
         /* @keyframes, @font-face, @container, @import, @page, @scope, ... */
         p_skip_block(p);
     }
-    css_buf_free(&prelude);
+    prelude.drop();
 }
 
 static void p_parse_rules(css_parser *p, uint32_t media_off, uint32_t media_len,
@@ -474,8 +488,12 @@ static void p_parse_rules(css_parser *p, uint32_t media_off, uint32_t media_len,
 /* public surface                                                     */
 /* ------------------------------------------------------------------ */
 
-int fc_css_parse(fc_stylesheet *sheet, fc_intern *intern, const char *css, uint32_t len,
+int fc_css_parse(fc_stylesheet *sheet, FCIntern *intern, const char *css, uint32_t len,
                  uint32_t viewport_w, uint32_t viewport_h) {
+    FCArena *fc_ref_0 = &sheet->rules;
+    FCArena *fc_ref_1 = &sheet->selectors;
+    FCArena *fc_ref_2 = &sheet->decls;
+    FCArena *fc_ref_3 = &sheet->text;
     css_parser p;
     if (sheet == (fc_stylesheet *)0)
         return -1;
@@ -483,16 +501,16 @@ int fc_css_parse(fc_stylesheet *sheet, fc_intern *intern, const char *css, uint3
     sheet->intern = intern;
     sheet->viewport_w = viewport_w;
     sheet->viewport_h = viewport_h;
-    if (fc_arena_init(&sheet->rules, 64u) != 0 || fc_arena_init(&sheet->selectors, 256u) != 0 ||
-        fc_arena_init(&sheet->decls, 256u) != 0 || fc_arena_init(&sheet->text, 256u) != 0) {
+    if (fc_ref_0->init( 64u) != 0 || fc_ref_1->init( 256u) != 0 ||
+        fc_ref_2->init( 256u) != 0 || fc_ref_3->init( 256u) != 0) {
         fc_css_drop(sheet);
         return -1;
     }
-    if (intern == (fc_intern *)0)
+    if (intern == (FCIntern *)0)
         return -1;
     if (css == (const char *)0 || len == 0u)
         return 0;
-    memset(&p, 0, sizeof(p));
+    memset(&p, 0, sizeof(css_parser));
     p.sheet = sheet;
     p.intern = intern;
     p.src = css;
@@ -506,41 +524,46 @@ int fc_css_parse(fc_stylesheet *sheet, fc_intern *intern, const char *css, uint3
 }
 
 void fc_css_drop(fc_stylesheet *sheet) {
+    FCArena *fc_ref_0 = &sheet->rules;
+    FCArena *fc_ref_1 = &sheet->selectors;
+    FCArena *fc_ref_2 = &sheet->decls;
+    FCArena *fc_ref_3 = &sheet->text;
     if (sheet == (fc_stylesheet *)0)
         return;
-    fc_arena_drop(&sheet->rules);
-    fc_arena_drop(&sheet->selectors);
-    fc_arena_drop(&sheet->decls);
-    fc_arena_drop(&sheet->text);
+    fc_ref_0->drop();
+    fc_ref_1->drop();
+    fc_ref_2->drop();
+    fc_ref_3->drop();
     sheet->rule_count = 0u;
-    sheet->intern = (fc_intern *)0;
+    sheet->intern = (FCIntern *)0;
 }
 
 void fc_css_set_origin(fc_stylesheet *sheet, uint32_t origin) {
+    FCArena *fc_ref_0 = &sheet->decls;
     uint32_t n;
     uint32_t i;
     if (sheet == (fc_stylesheet *)0)
         return;
     n = sheet->decls.len / (uint32_t)sizeof(fc_decl);
     for (i = 0u; i < n; i++) {
-        fc_decl *d = (fc_decl *)fc_arena_ptr(&sheet->decls, i * (uint32_t)sizeof(fc_decl));
+        fc_decl *d = (fc_decl *)fc_ref_0->ptr( i * (uint32_t)sizeof(fc_decl));
         if (d != (fc_decl *)0)
             d->origin = origin;
     }
 }
 
-int fc_css_parse_decl_list(fc_stylesheet *sheet, fc_intern *intern, const char *src, uint32_t len,
+int fc_css_parse_decl_list(fc_stylesheet *sheet, FCIntern *intern, const char *src, uint32_t len,
                            uint32_t origin, uint32_t *out_off, uint32_t *out_count) {
     css_parser p;
     if (out_off != (uint32_t *)0)
         *out_off = FC_NONE_ID;
     if (out_count != (uint32_t *)0)
         *out_count = 0u;
-    if (sheet == (fc_stylesheet *)0 || intern == (fc_intern *)0)
+    if (sheet == (fc_stylesheet *)0 || intern == (FCIntern *)0)
         return -1;
     if (src == (const char *)0 || len == 0u)
         return 0;
-    memset(&p, 0, sizeof(p));
+    memset(&p, 0, sizeof(css_parser));
     p.sheet = sheet;
     p.intern = intern;
     p.src = src;
@@ -567,12 +590,16 @@ static void st_check(const char *name, int ok) {
 
 typedef struct st_dom {
     fc_document doc;
-    fc_intern intern;
+    FCIntern intern;
 } st_dom;
 
 static fc_node_id st_node(st_dom *d, fc_node_id parent, const char *tag,
                           const char *a1, const char *v1, const char *a2, const char *v2) {
-    uint32_t noff = fc_arena_alloc(&d->doc.nodes, (uint32_t)sizeof(fc_node));
+    FCArena *fc_ref_0 = &d->doc.nodes;
+    FCIntern *fc_ref_1 = &d->intern;
+    FCArena *fc_ref_2 = &d->doc.attrs;
+    FCArena *fc_ref_3 = &d->doc.text;
+    uint32_t noff = fc_ref_0->alloc( (uint32_t)sizeof(fc_node));
     fc_node *n;
     fc_node_id id;
     uint32_t attrs[2];
@@ -583,12 +610,12 @@ static fc_node_id st_node(st_dom *d, fc_node_id parent, const char *tag,
     if (noff == FC_NONE_ID)
         return FC_NONE_ID;
     id = noff / (uint32_t)sizeof(fc_node);
-    n = (fc_node *)fc_arena_ptr(&d->doc.nodes, noff);
+    n = (fc_node *)fc_ref_0->ptr( noff);
     if (n == (fc_node *)0)
         return FC_NONE_ID;
     memset(n, 0, sizeof(*n));
     n->kind = FC_NODE_ELEMENT;
-    n->tag_id = fc_intern_cstr(&d->intern, tag);
+    n->tag_id = fc_ref_1->cstr( tag);
     n->parent = parent;
     n->first_child = FC_NONE_ID;
     n->last_child = FC_NONE_ID;
@@ -609,7 +636,7 @@ static fc_node_id st_node(st_dom *d, fc_node_id parent, const char *tag,
         }
     }
     if (acount > 0u) {
-        uint32_t aoff = fc_arena_alloc(&d->doc.attrs, acount * (uint32_t)sizeof(fc_attr));
+        uint32_t aoff = fc_ref_2->alloc( acount * (uint32_t)sizeof(fc_attr));
         if (aoff != FC_NONE_ID) {
             n->attrs_off = aoff;
             n->attr_count = acount;
@@ -617,10 +644,10 @@ static fc_node_id st_node(st_dom *d, fc_node_id parent, const char *tag,
                 const char *name = an[attrs[i]];
                 const char *val = av[attrs[i]];
                 uint32_t vlen = (uint32_t)strlen(val);
-                uint32_t voff = fc_arena_copy(&d->doc.text, val, vlen);
-                fc_attr *a = (fc_attr *)fc_arena_ptr(&d->doc.attrs, aoff + i * (uint32_t)sizeof(fc_attr));
+                uint32_t voff = fc_ref_3->copy( val, vlen);
+                fc_attr *a = (fc_attr *)fc_ref_2->ptr( aoff + i * (uint32_t)sizeof(fc_attr));
                 if (a != (fc_attr *)0) {
-                    a->name_id = fc_intern_cstr(&d->intern, name);
+                    a->name_id = fc_ref_1->cstr( name);
                     a->value_off = voff;
                     a->value_len = vlen;
                 }
@@ -628,10 +655,10 @@ static fc_node_id st_node(st_dom *d, fc_node_id parent, const char *tag,
         }
     }
     if (parent != FC_NONE_ID) {
-        fc_node *pn = (fc_node *)fc_arena_ptr(&d->doc.nodes, parent * (uint32_t)sizeof(fc_node));
+        fc_node *pn = (fc_node *)fc_ref_0->ptr( parent * (uint32_t)sizeof(fc_node));
         if (pn != (fc_node *)0) {
             if (pn->last_child != FC_NONE_ID) {
-                fc_node *ln = (fc_node *)fc_arena_ptr(&d->doc.nodes,
+                fc_node *ln = (fc_node *)fc_ref_0->ptr(
                                                       pn->last_child * (uint32_t)sizeof(fc_node));
                 if (ln != (fc_node *)0)
                     ln->next_sibling = id;
@@ -674,10 +701,13 @@ static int st_matches(const fc_stylesheet *sheet, const char *sel, st_dom *d, fc
 }
 
 int fc_css_selftest(void) {
-    fc_intern t;
+    FCIntern t;
     fc_stylesheet sheet;
     fc_stylesheet sel_sheet;
     st_dom d;
+    FCArena *fc_ref_0 = &sheet.rules;
+    FCArena *fc_ref_1 = &sheet.decls;
+    FCIntern *fc_ref_2 = &d.intern;
     fc_node_id html;
     fc_node_id body;
     fc_node_id box;
@@ -700,7 +730,7 @@ int fc_css_selftest(void) {
     st_check("tokenizer handles comments",
              fc_css_token_count("/* c */ a{}", (uint32_t)strlen("/* c */ a{}")) == 4);
 
-    if (fc_intern_init(&t) != 0) {
+    if (t.init() != 0) {
         fprintf(stderr, "fc_css: FAIL (intern init)\n");
         return 1;
     }
@@ -712,26 +742,26 @@ int fc_css_selftest(void) {
     st_check("parse returns 0", fc_css_parse(&sheet, &t, css1, (uint32_t)strlen(css1), 800u, 600u) == 0);
     st_check("parse rule count", sheet.rule_count == 2u);
     if (sheet.rule_count == 2u) {
-        const fc_rule *r = (const fc_rule *)fc_arena_ptr(&sheet.rules, 0u);
+        const fc_rule *r = (const fc_rule *)fc_ref_0->ptr( 0u);
         st_check("rule 0 selector list count", r != (const fc_rule *)0 && r->selector_count == 2u);
         st_check("rule 0 declaration count", r != (const fc_rule *)0 && r->decl_count == 2u);
         if (r != (const fc_rule *)0 && r->decl_count == 2u) {
-            const fc_decl *d0 = (const fc_decl *)fc_arena_ptr(&sheet.decls, r->decl_off);
-            const fc_decl *d1 = (const fc_decl *)fc_arena_ptr(&sheet.decls,
+            const fc_decl *d0 = (const fc_decl *)fc_ref_1->ptr( r->decl_off);
+            const fc_decl *d1 = (const fc_decl *)fc_ref_1->ptr(
                                                               r->decl_off + (uint32_t)sizeof(fc_decl));
             st_check("decl color: red",
                      d0 != (const fc_decl *)0 &&
-                     strcmp(fc_intern_str(&t, d0->prop_id), "color") == 0 &&
-                     strcmp(fc_intern_str(&t, d0->value_id), "red") == 0 && d0->important == 0u);
+                     strcmp(t.str( d0->prop_id), "color") == 0 &&
+                     strcmp(t.str( d0->value_id), "red") == 0 && d0->important == 0u);
             st_check("decl margin !important",
                      d1 != (const fc_decl *)0 &&
-                     strcmp(fc_intern_str(&t, d1->prop_id), "margin") == 0 &&
-                     strcmp(fc_intern_str(&t, d1->value_id), "4px 8px") == 0 && d1->important == 1u);
+                     strcmp(t.str( d1->prop_id), "margin") == 0 &&
+                     strcmp(t.str( d1->value_id), "4px 8px") == 0 && d1->important == 1u);
         }
     }
     st_check("rule order increments",
              sheet.rule_count == 2u &&
-             ((const fc_rule *)fc_arena_ptr(&sheet.rules, (uint32_t)sizeof(fc_rule)))->order == 1u);
+             ((const fc_rule *)fc_ref_0->ptr( (uint32_t)sizeof(fc_rule)))->order == 1u);
 
     if (fc_css_parse(&sel_sheet, &t, "", 0u, 800u, 600u) != 0) {
         fprintf(stderr, "fc_css: FAIL (parse empty)\n");
@@ -753,7 +783,7 @@ int fc_css_selftest(void) {
     st_check("gradient absent", fc_css_has_gradient("url(img.png)") == 0);
     st_check("keyword match", fc_css_is_keyword("  Bold ", "bold") == 1);
     st_check("keyword mismatch", fc_css_is_keyword("block", "none") == 0);
-    st_check("normalize prop", strcmp(fc_intern_str(&t, fc_css_normalize_prop(&t, " Background-Color ", 17u)), "background-color") == 0);
+    st_check("normalize prop", strcmp(t.str( fc_css_normalize_prop(&t, " Background-Color ", 17u)), "background-color") == 0);
     st_check("color named rebeccapurple", fc_css_color_value("rebeccapurple", &col) == 0 && (int)(col.r * 255.0f + 0.5f) == 102 && (int)(col.b * 255.0f + 0.5f) == 153);
     st_check("color hsl", fc_css_color_value("hsl(120, 100%, 50%)", &col) == 0 && col.r < 0.01f && col.g > 0.99f && col.b < 0.01f);
     st_check("color rgb space alpha", fc_css_color_value("rgb(255 0 0 / 50%)", &col) == 0 && col.r > 0.99f && col.a > 0.49f && col.a < 0.51f);
@@ -779,7 +809,7 @@ int fc_css_selftest(void) {
     fc_css_parse(&sheet, &t, css1, (uint32_t)strlen(css1), 800u, 600u);
     st_check("media block included/skipped", sheet.rule_count == 2u);
     if (sheet.rule_count == 2u) {
-        const fc_rule *r1 = (const fc_rule *)fc_arena_ptr(&sheet.rules, 0u);
+        const fc_rule *r1 = (const fc_rule *)fc_ref_0->ptr( 0u);
         st_check("rule media prelude stored", r1 != (const fc_rule *)0 && r1->media_len > 0u);
     }
     fc_css_drop(&sheet);
@@ -806,7 +836,7 @@ int fc_css_selftest(void) {
 
     /* --- selector matching over a synthetic DOM --- */
     memset(&d, 0, sizeof(d));
-    if (fc_intern_init(&d.intern) != 0 || fc_dom_init(&d.doc, &d.intern) != 0) {
+    if (fc_ref_2->init() != 0 || fc_dom_init(&d.doc, &d.intern) != 0) {
         fprintf(stderr, "fc_css: FAIL (dom init)\n");
         return 1;
     }
@@ -894,8 +924,8 @@ int fc_css_selftest(void) {
 
     fc_css_drop(&sel_sheet);
     fc_dom_drop(&d.doc);
-    fc_intern_drop(&d.intern);
-    fc_intern_drop(&t);
+    fc_ref_2->drop();
+    t.drop();
 
     fprintf(stderr, "fc_css: %s (%d failure%s)\n", st_fail == 0 ? "PASS" : "FAIL", st_fail,
             st_fail == 1 ? "" : "s");

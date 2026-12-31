@@ -11,6 +11,11 @@
 #include "../include/fc_svg.hp"
 #include "fc_svg_internal.h"
 
+static void *fc_svg_mem_alloc(size_t n) { return malloc(n); }
+static void *fc_svg_mem_calloc(size_t n, size_t size) { return calloc(n, size); }
+static void *fc_svg_mem_realloc(void *p, size_t n) { return realloc(p, n); }
+static void fc_svg_mem_free(void *p) { free(p); }
+
 /* ------------------------------------------------------------------ */
 /* matrices                                                           */
 /* ------------------------------------------------------------------ */
@@ -259,24 +264,46 @@ static int fc_svg_tag_name_of(const char *p, const char *limit, char *out, size_
 /* path data / points / transforms                                    */
 /* ------------------------------------------------------------------ */
 
-typedef struct fc_svg_cmd_buf {
+class SvgCmdBuf {
     fc_svg_cmd *items;
     int count;
     int cap;
-} fc_svg_cmd_buf;
 
-static int fc_svg_cmd_push(fc_svg_cmd_buf *b, const fc_svg_cmd *c) {
-    if (b->count == b->cap) {
-        int ncap = b->cap == 0 ? 16 : b->cap * 2;
-        fc_svg_cmd *grown = (fc_svg_cmd *)realloc(b->items, (size_t)ncap * sizeof(fc_svg_cmd));
-        if (grown == (fc_svg_cmd *)0)
-            return -1;
-        b->items = grown;
-        b->cap = ncap;
+    SvgCmdBuf(void) {
+        this->items = (fc_svg_cmd *)0;
+        this->count = 0;
+        this->cap = 0;
     }
-    b->items[b->count++] = *c;
-    return 0;
-}
+
+    int push(const fc_svg_cmd *c) {
+        if (this->count == this->cap) {
+            int ncap = this->cap == 0 ? 16 : this->cap * 2;
+            fc_svg_cmd *grown = (fc_svg_cmd *)fc_svg_mem_realloc(this->items, (size_t)ncap * sizeof(fc_svg_cmd));
+            if (grown == (fc_svg_cmd *)0)
+                return -1;
+            this->items = grown;
+            this->cap = ncap;
+        }
+        this->items[this->count++] = *c;
+        return 0;
+    }
+
+    void drop(void) {
+        if (this->items != (fc_svg_cmd *)0)
+            fc_svg_mem_free(this->items);
+        this->items = (fc_svg_cmd *)0;
+        this->count = 0;
+        this->cap = 0;
+    }
+
+    fc_svg_cmd *detach(void) {
+        fc_svg_cmd *p = this->items;
+        this->items = (fc_svg_cmd *)0;
+        this->count = 0;
+        this->cap = 0;
+        return p;
+    }
+};
 
 static fc_svg_cmd fc_svg_cmd_make(int kind) {
     fc_svg_cmd c;
@@ -303,7 +330,7 @@ static int fc_svg_read_num(const char **pp, float *out) {
 }
 
 int fc_svg_parse_path_d(const char *d, fc_svg_cmd_p *out_list, int *out_count) {
-    fc_svg_cmd_buf buf;
+    SvgCmdBuf buf;
     const char *p = d;
     char cmd = '\0';
     float cx = 0.0f, cy = 0.0f, sx = 0.0f, sy = 0.0f;
@@ -342,7 +369,7 @@ int fc_svg_parse_path_d(const char *d, fc_svg_cmd_p *out_list, int *out_count) {
                     fc_svg_cmd c = fc_svg_cmd_make(FC_SVG_CMD_MOVE);
                     c.a = x;
                     c.b = y;
-                    fc_svg_cmd_push(&buf, &c);
+                    buf.push( &c);
                 }
                 cx = x;
                 cy = y;
@@ -362,7 +389,7 @@ int fc_svg_parse_path_d(const char *d, fc_svg_cmd_p *out_list, int *out_count) {
                     fc_svg_cmd c = fc_svg_cmd_make(FC_SVG_CMD_LINE);
                     c.a = x;
                     c.b = y;
-                    fc_svg_cmd_push(&buf, &c);
+                    buf.push( &c);
                 }
                 cx = x;
                 cy = y;
@@ -376,7 +403,7 @@ int fc_svg_parse_path_d(const char *d, fc_svg_cmd_p *out_list, int *out_count) {
                 {
                     fc_svg_cmd c = fc_svg_cmd_make(FC_SVG_CMD_HLINE);
                     c.a = x;
-                    fc_svg_cmd_push(&buf, &c);
+                    buf.push( &c);
                 }
                 cx = x;
                 last_ctrl = 0;
@@ -389,7 +416,7 @@ int fc_svg_parse_path_d(const char *d, fc_svg_cmd_p *out_list, int *out_count) {
                 {
                     fc_svg_cmd c = fc_svg_cmd_make(FC_SVG_CMD_VLINE);
                     c.a = y;
-                    fc_svg_cmd_push(&buf, &c);
+                    buf.push( &c);
                 }
                 cy = y;
                 last_ctrl = 0;
@@ -405,7 +432,7 @@ int fc_svg_parse_path_d(const char *d, fc_svg_cmd_p *out_list, int *out_count) {
                 {
                     fc_svg_cmd c = fc_svg_cmd_make(FC_SVG_CMD_CUBIC);
                     c.a = x1; c.b = y1; c.c = x2; c.d = y2; c.e = x; c.f = y;
-                    fc_svg_cmd_push(&buf, &c);
+                    buf.push( &c);
                 }
                 ctrl_x = x2;
                 ctrl_y = y2;
@@ -430,7 +457,7 @@ int fc_svg_parse_path_d(const char *d, fc_svg_cmd_p *out_list, int *out_count) {
                 {
                     fc_svg_cmd c = fc_svg_cmd_make(FC_SVG_CMD_CUBIC);
                     c.a = x1; c.b = y1; c.c = x2; c.d = y2; c.e = x; c.f = y;
-                    fc_svg_cmd_push(&buf, &c);
+                    buf.push( &c);
                 }
                 ctrl_x = x2;
                 ctrl_y = y2;
@@ -448,7 +475,7 @@ int fc_svg_parse_path_d(const char *d, fc_svg_cmd_p *out_list, int *out_count) {
                 {
                     fc_svg_cmd c = fc_svg_cmd_make(FC_SVG_CMD_QUAD);
                     c.a = x1; c.b = y1; c.c = x; c.d = y;
-                    fc_svg_cmd_push(&buf, &c);
+                    buf.push( &c);
                 }
                 ctrl_x = x1;
                 ctrl_y = y1;
@@ -473,7 +500,7 @@ int fc_svg_parse_path_d(const char *d, fc_svg_cmd_p *out_list, int *out_count) {
                 {
                     fc_svg_cmd c = fc_svg_cmd_make(FC_SVG_CMD_QUAD);
                     c.a = x1; c.b = y1; c.c = x; c.d = y;
-                    fc_svg_cmd_push(&buf, &c);
+                    buf.push( &c);
                 }
                 ctrl_x = x1;
                 ctrl_y = y1;
@@ -498,14 +525,14 @@ int fc_svg_parse_path_d(const char *d, fc_svg_cmd_p *out_list, int *out_count) {
                     c.flag2 = sweep != 0.0f ? 1 : 0;
                     c.e = x;
                     c.f = y;
-                    fc_svg_cmd_push(&buf, &c);
+                    buf.push( &c);
                 }
                 cx = x;
                 cy = y;
                 last_ctrl = 0;
             } else if (up == 'Z') {
                 fc_svg_cmd c = fc_svg_cmd_make(FC_SVG_CMD_CLOSE);
-                fc_svg_cmd_push(&buf, &c);
+                buf.push( &c);
                 cx = sx;
                 cy = sy;
                 last_ctrl = 0;
@@ -516,8 +543,11 @@ int fc_svg_parse_path_d(const char *d, fc_svg_cmd_p *out_list, int *out_count) {
             }
         }
     }
-    *out_list = buf.items;
-    *out_count = buf.count;
+    {
+        int n = buf.count;
+        *out_list = buf.detach();
+        *out_count = n;
+    }
     return 0;
 }
 
@@ -891,62 +921,68 @@ typedef struct fc_svg_def_entry {
     fc_svg_el el;
 } fc_svg_def_entry;
 
-typedef struct fc_svg_defs {
+class SvgDefs {
     fc_svg_def_entry *items;
     int count;
     int cap;
-} fc_svg_defs;
 
-static CPLUS_NULLABLE fc_svg_el *fc_svg_defs_lookup(const fc_svg_defs *defs, const char *id) {
-    int i;
-    if (defs == (const fc_svg_defs *)0 || id == (const char *)0)
+    SvgDefs(void) {
+        this->items = (fc_svg_def_entry *)0;
+        this->count = 0;
+        this->cap = 0;
+    }
+
+    CPLUS_NULLABLE fc_svg_el *lookup(const char *id) {
+        int i;
+        if (id == (const char *)0)
+            return (fc_svg_el *)0;
+        for (i = 0; i < this->count; i++) {
+            if (strcmp(this->items[i].id, id) == 0)
+                return &this->items[i].el;
+        }
         return (fc_svg_el *)0;
-    for (i = 0; i < defs->count; i++) {
-        if (strcmp(defs->items[i].id, id) == 0)
-            return &defs->items[i].el;
     }
-    return (fc_svg_el *)0;
-}
 
-static int fc_svg_defs_put(fc_svg_defs *defs, const char *id, const fc_svg_el *el) {
-    if (defs == (fc_svg_defs *)0 || id == (const char *)0 || el == (const fc_svg_el *)0)
-        return -1;
-    if (fc_svg_defs_lookup(defs, id) != (fc_svg_el *)0)
-        return 0;
-    if (strlen(id) >= 64u)
-        return 0;
-    if (defs->count == defs->cap) {
-        int ncap = defs->cap == 0 ? 8 : defs->cap * 2;
-        fc_svg_def_entry *grown = (fc_svg_def_entry *)realloc(defs->items, (size_t)ncap * sizeof(fc_svg_def_entry));
-        if (grown == (fc_svg_def_entry *)0)
+    int put(const char *id, const fc_svg_el *el) {
+        if (id == (const char *)0 || el == (const fc_svg_el *)0)
             return -1;
-        defs->items = grown;
-        defs->cap = ncap;
+        if (this->lookup(id) != (fc_svg_el *)0)
+            return 0;
+        if (strlen(id) >= 64u)
+            return 0;
+        if (this->count == this->cap) {
+            int ncap = this->cap == 0 ? 8 : this->cap * 2;
+            fc_svg_def_entry *grown = (fc_svg_def_entry *)fc_svg_mem_realloc(this->items, (size_t)ncap * sizeof(fc_svg_def_entry));
+            if (grown == (fc_svg_def_entry *)0)
+                return -1;
+            this->items = grown;
+            this->cap = ncap;
+        }
+        memset(&this->items[this->count], 0, sizeof(fc_svg_def_entry));
+        strcpy(this->items[this->count].id, id);
+        fc_svg_el_clone(el, &this->items[this->count].el);
+        this->count++;
+        return 0;
     }
-    memset(&defs->items[defs->count], 0, sizeof(fc_svg_def_entry));
-    strcpy(defs->items[defs->count].id, id);
-    fc_svg_el_clone(el, &defs->items[defs->count].el);
-    defs->count++;
-    return 0;
-}
 
-static void fc_svg_defs_free(fc_svg_defs *defs) {
-    int i;
-    if (defs == (fc_svg_defs *)0)
-        return;
-    for (i = 0; i < defs->count; i++)
-        fc_svg_el_drop(&defs->items[i].el);
-    if (defs->items != (fc_svg_def_entry *)0)
-        free(defs->items);
-    memset(defs, 0, sizeof(*defs));
-}
+    void drop(void) {
+        int i;
+        for (i = 0; i < this->count; i++)
+            fc_svg_el_drop(&this->items[i].el);
+        if (this->items != (fc_svg_def_entry *)0)
+            fc_svg_mem_free(this->items);
+        this->items = (fc_svg_def_entry *)0;
+        this->count = 0;
+        this->cap = 0;
+    }
+};
 
 /* ------------------------------------------------------------------ */
 /* forward declarations                                               */
 /* ------------------------------------------------------------------ */
 
 static void fc_svg_parse_children(const char *start, const char *end, const fc_svg_doc *doc,
-                                  const fc_svg_defs *defs, fc_svg_el *parent);
+                                  const SvgDefs *defs, fc_svg_el *parent);
 
 static CPLUS_NULLABLE const char *fc_svg_find_matching_close(const char *from, const char *limit, const char *name,
                                               const char **after) {
@@ -1186,7 +1222,7 @@ static void fc_svg_parse_gradients(const char *content, const char *end, fc_svg_
 /* ------------------------------------------------------------------ */
 
 static void fc_svg_parse_inner_children(const char *inner_start, const char *inner_end,
-                                        const fc_svg_doc *doc, const fc_svg_defs *defs,
+                                        const fc_svg_doc *doc, const SvgDefs *defs,
                                         fc_svg_el *parent) {
     fc_svg_parse_children(inner_start, inner_end, doc, defs, parent);
 }
@@ -1194,7 +1230,7 @@ static void fc_svg_parse_inner_children(const char *inner_start, const char *inn
 /* Returns 1 when an element was produced, 0 when the tag is not rendered. */
 static int fc_svg_parse_element_at(const char *content, const char *limit, const char *tag_start,
                                    const char *tag_end, const fc_svg_doc *doc,
-                                   const fc_svg_defs *defs, fc_svg_el *out,
+                                   const SvgDefs *defs, fc_svg_el *out,
                                    const char **next_pos) {
     fc_svg_attr attrs[FC_SVG_MAX_ATTRS];
     int na;
@@ -1356,7 +1392,7 @@ static int fc_svg_parse_element_at(const char *content, const char *limit, const
             if (*id == '#')
                 id++;
             {
-                fc_svg_el *ref = fc_svg_defs_lookup(defs, id);
+                fc_svg_el *ref = defs->lookup( id);
                 if (ref != (fc_svg_el *)0) {
                     float ux = fc_svg_attr_float(fc_svg_attr_get(attrs, na, "x"), 0.0f);
                     float uy = fc_svg_attr_float(fc_svg_attr_get(attrs, na, "y"), 0.0f);
@@ -1395,7 +1431,7 @@ static int fc_svg_parse_element_at(const char *content, const char *limit, const
 /* ------------------------------------------------------------------ */
 
 static void fc_svg_parse_children(const char *start, const char *end, const fc_svg_doc *doc,
-                                  const fc_svg_defs *defs, fc_svg_el *parent) {
+                                  const SvgDefs *defs, fc_svg_el *parent) {
     const char *p = start;
     while (p < end && *p != '\0') {
         const char *lt = p;
@@ -1481,7 +1517,7 @@ static void fc_svg_parse_children(const char *start, const char *end, const fc_s
 /* ------------------------------------------------------------------ */
 
 static void fc_svg_collect_defs(const char *content, const char *end, const fc_svg_doc *doc,
-                                fc_svg_defs *defs) {
+                                SvgDefs *defs) {
     const char *p = content;
     int round;
     /* Pass 1: collect ids of non-<use> elements. */
@@ -1527,12 +1563,12 @@ static void fc_svg_collect_defs(const char *content, const char *end, const fc_s
             na = fc_svg_parse_attrs(lt + 1, (size_t)(gt - (lt + 1)), attrs, FC_SVG_MAX_ATTRS);
             {
                 const char *id = fc_svg_attr_get(attrs, na, "id");
-                if (id != (const char *)0 && fc_svg_defs_lookup(defs, id) == (fc_svg_el *)0) {
+                if (id != (const char *)0 && defs->lookup( id) == (fc_svg_el *)0) {
                     fc_svg_el el;
                     CPLUS_NULLABLE const char *next = (const char *)0;
                     memset(&el, 0, sizeof(el));
                     if (fc_svg_parse_element_at(content, end, lt, gt, doc, defs, &el, &next) != 0) {
-                        fc_svg_defs_put(defs, id, &el);
+                        defs->put( id, &el);
                         fc_svg_el_drop(&el);
                     }
                 }
@@ -1573,12 +1609,12 @@ static void fc_svg_collect_defs(const char *content, const char *end, const fc_s
                 na = fc_svg_parse_attrs(lt + 1, (size_t)(gt - (lt + 1)), attrs, FC_SVG_MAX_ATTRS);
                 {
                     const char *id = fc_svg_attr_get(attrs, na, "id");
-                    if (id != (const char *)0 && fc_svg_defs_lookup(defs, id) == (fc_svg_el *)0) {
+                    if (id != (const char *)0 && defs->lookup( id) == (fc_svg_el *)0) {
                         fc_svg_el el;
                         CPLUS_NULLABLE const char *next = (const char *)0;
                         memset(&el, 0, sizeof(el));
                         if (fc_svg_parse_element_at(content, end, lt, gt, doc, defs, &el, &next) != 0) {
-                            fc_svg_defs_put(defs, id, &el);
+                            defs->put( id, &el);
                             fc_svg_el_drop(&el);
                         }
                     }
@@ -1638,7 +1674,7 @@ fc_svg_doc *fc_svg_parse(const char *xml, uint32_t len) {
     const char *close_svg;
     fc_svg_attr attrs[FC_SVG_MAX_ATTRS];
     int na = 0;
-    fc_svg_defs defs;
+    SvgDefs defs;
 
     if (xml == (const char *)0 || len == 0u)
         return (fc_svg_doc *)0;
@@ -1705,7 +1741,7 @@ fc_svg_doc *fc_svg_parse(const char *xml, uint32_t len) {
         root.child_count = 0;
         root.child_cap = 0;
     }
-    fc_svg_defs_free(&defs);
+    defs.drop();
     cplus_release(buf);
     return doc;
 }

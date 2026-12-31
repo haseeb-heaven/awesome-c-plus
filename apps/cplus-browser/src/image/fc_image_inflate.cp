@@ -71,47 +71,56 @@ void fc_buf_free(fc_buf *b) {
 /* bit reader                                                         */
 /* ------------------------------------------------------------------ */
 
-typedef struct fc_bits {
+class FIBits {
     const unsigned char *src;
     uint32_t len;
     uint32_t pos;
     uint32_t bitbuf;
     int bitcnt;
     int overrun;
-} fc_bits;
 
-static void fc_bits_init(fc_bits *b, const unsigned char *src, uint32_t len) {
-    b->src = src;
-    b->len = len;
-    b->pos = 0u;
-    b->bitbuf = 0u;
-    b->bitcnt = 0;
-    b->overrun = 0;
-}
-
-static int fc_bits_need(fc_bits *b, int n) {
-    while (b->bitcnt < n) {
-        if (b->pos >= b->len) {
-            b->overrun = 1;
-            return -1;
-        }
-        b->bitbuf |= ((uint32_t)b->src[b->pos++]) << b->bitcnt;
-        b->bitcnt += 8;
+    FIBits(void) {
+        this->src = (const unsigned char *)0;
+        this->len = 0u;
+        this->pos = 0u;
+        this->bitbuf = 0u;
+        this->bitcnt = 0;
+        this->overrun = 0;
     }
-    return 0;
-}
 
-static uint32_t fc_bits_get(fc_bits *b, int n) {
-    uint32_t v;
-    if (n <= 0)
-        return 0u;
-    if (fc_bits_need(b, n) != 0)
-        return 0u;
-    v = b->bitbuf & ((1u << n) - 1u);
-    b->bitbuf >>= n;
-    b->bitcnt -= n;
-    return v;
-}
+    void init(const unsigned char *src, uint32_t len) {
+        this->src = src;
+        this->len = len;
+        this->pos = 0u;
+        this->bitbuf = 0u;
+        this->bitcnt = 0;
+        this->overrun = 0;
+    }
+
+    int need(int n) {
+        while (this->bitcnt < n) {
+            if (this->pos >= this->len) {
+                this->overrun = 1;
+                return -1;
+            }
+            this->bitbuf |= ((uint32_t)this->src[this->pos++]) << this->bitcnt;
+            this->bitcnt += 8;
+        }
+        return 0;
+    }
+
+    uint32_t get(int n) {
+        uint32_t v;
+        if (n <= 0)
+            return 0u;
+        if (this->need(n) != 0)
+            return 0u;
+        v = this->bitbuf & ((1u << n) - 1u);
+        this->bitbuf >>= n;
+        this->bitcnt -= n;
+        return v;
+    }
+};
 
 /* ------------------------------------------------------------------ */
 /* canonical Huffman tables                                           */
@@ -120,51 +129,57 @@ static uint32_t fc_bits_get(fc_bits *b, int n) {
 #define FC_HUFF_MAXBITS 15
 #define FC_HUFF_MAXSYMS 288
 
-typedef struct fc_huff {
+class FIHuff {
     int count[FC_HUFF_MAXBITS + 1];
     int symbol[FC_HUFF_MAXSYMS];
-} fc_huff;
 
-static int fc_huff_build(fc_huff *h, const int *lengths, int nsyms) {
+    FIHuff(void) {
+        int i;
+        for (i = 0; i <= FC_HUFF_MAXBITS; i++) this->count[i] = 0;
+        for (i = 0; i < FC_HUFF_MAXSYMS; i++) this->symbol[i] = 0;
+    }
+
+int build(const int *lengths, int nsyms) {
     int offs[FC_HUFF_MAXBITS + 1];
     int len, sym, left;
     for (len = 0; len <= FC_HUFF_MAXBITS; len++)
-        h->count[len] = 0;
+        this->count[len] = 0;
     for (sym = 0; sym < nsyms; sym++) {
         if (lengths[sym] < 0 || lengths[sym] > FC_HUFF_MAXBITS)
             return -1;
-        h->count[lengths[sym]]++;
+        this->count[lengths[sym]]++;
     }
     /* Reject over-subscribed or incomplete codes (an empty code is allowed). */
     left = 1;
     for (len = 1; len <= FC_HUFF_MAXBITS; len++) {
         left <<= 1;
-        left -= h->count[len];
+        left -= this->count[len];
         if (left < 0)
             return -1;
     }
     offs[1] = 0;
     for (len = 1; len < FC_HUFF_MAXBITS; len++)
-        offs[len + 1] = offs[len] + h->count[len];
+        offs[len + 1] = offs[len] + this->count[len];
     for (sym = 0; sym < nsyms; sym++) {
         if (lengths[sym] != 0) {
             int idx = offs[lengths[sym]]++;
             if (idx < 0 || idx >= FC_HUFF_MAXSYMS)
                 return -1;
-            h->symbol[idx] = sym;
+            this->symbol[idx] = sym;
         }
     }
     return 0;
 }
+};
 
-static int fc_huff_decode(fc_bits *b, const fc_huff *h) {
+static int fc_huff_decode(FIBits *b, const FIHuff *h) {
     int code = 0;
     int first = 0;
     int index = 0;
     int len;
     for (len = 1; len <= FC_HUFF_MAXBITS; len++) {
         int count;
-        code |= (int)fc_bits_get(b, 1);
+        code |= (int)b->get( 1);
         if (b->overrun)
             return -1;
         count = h->count[len];
@@ -200,7 +215,7 @@ static const unsigned char fc_dist_extra[30] = {
     7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
 };
 
-static int fc_inflate_codes(fc_bits *b, const fc_huff *lencode, const fc_huff *distcode, fc_buf *out) {
+static int fc_inflate_codes(FIBits *b, const FIHuff *lencode, const FIHuff *distcode, fc_buf *out) {
     for (;;) {
         int sym = fc_huff_decode(b, lencode);
         if (sym < 0)
@@ -216,11 +231,11 @@ static int fc_inflate_codes(fc_bits *b, const fc_huff *lencode, const fc_huff *d
             int dsym;
             if (li >= 29)
                 return -1;
-            length = (uint32_t)fc_len_base[li] + fc_bits_get(b, (int)fc_len_extra[li]);
+            length = (uint32_t)fc_len_base[li] + b->get( (int)fc_len_extra[li]);
             dsym = fc_huff_decode(b, distcode);
             if (dsym < 0 || dsym >= 30)
                 return -1;
-            dist = (uint32_t)fc_dist_base[dsym] + fc_bits_get(b, (int)fc_dist_extra[dsym]);
+            dist = (uint32_t)fc_dist_base[dsym] + b->get( (int)fc_dist_extra[dsym]);
             if (b->overrun || dist == 0u || dist > out->len)
                 return -1;
             if (fc_buf_reserve(out, length) != 0)
@@ -233,39 +248,41 @@ static int fc_inflate_codes(fc_bits *b, const fc_huff *lencode, const fc_huff *d
     }
 }
 
-static int fc_inflate_fixed(fc_bits *b, fc_buf *out) {
-    fc_huff lencode, distcode;
+static int fc_inflate_fixed(FIBits *b, fc_buf *out) {
+    FIHuff lencode;
+    FIHuff distcode;
     int lengths[288];
     int i;
     for (i = 0; i < 144; i++) lengths[i] = 8;
     for (i = 144; i < 256; i++) lengths[i] = 9;
     for (i = 256; i < 280; i++) lengths[i] = 7;
     for (i = 280; i < 288; i++) lengths[i] = 8;
-    if (fc_huff_build(&lencode, lengths, 288) != 0)
+    if (lencode.build( lengths, 288) != 0)
         return -1;
     for (i = 0; i < 30; i++) lengths[i] = 5;
-    if (fc_huff_build(&distcode, lengths, 30) != 0)
+    if (distcode.build( lengths, 30) != 0)
         return -1;
     return fc_inflate_codes(b, &lencode, &distcode, out);
 }
 
-static int fc_inflate_dynamic(fc_bits *b, fc_buf *out) {
+static int fc_inflate_dynamic(FIBits *b, fc_buf *out) {
     static const int order[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
-    fc_huff lencode, distcode;
+    FIHuff lencode;
+    FIHuff distcode;
     int lengths[320];
     int nlen, ndist, ncode, index, i;
-    nlen = (int)fc_bits_get(b, 5) + 257;
-    ndist = (int)fc_bits_get(b, 5) + 1;
-    ncode = (int)fc_bits_get(b, 4) + 4;
+    nlen = (int)b->get( 5) + 257;
+    ndist = (int)b->get( 5) + 1;
+    ncode = (int)b->get( 4) + 4;
     if (b->overrun || nlen > 286 || ndist > 30)
         return -1;
     for (i = 0; i < 19; i++)
         lengths[i] = 0;
     for (i = 0; i < ncode; i++)
-        lengths[order[i]] = (int)fc_bits_get(b, 3);
+        lengths[order[i]] = (int)b->get( 3);
     if (b->overrun)
         return -1;
-    if (fc_huff_build(&lencode, lengths, 19) != 0)
+    if (lencode.build( lengths, 19) != 0)
         return -1;
     index = 0;
     while (index < nlen + ndist) {
@@ -280,13 +297,13 @@ static int fc_inflate_dynamic(fc_bits *b, fc_buf *out) {
                 if (index == 0)
                     return -1;
                 val = lengths[index - 1];
-                rep = 3 + (int)fc_bits_get(b, 2);
+                rep = 3 + (int)b->get( 2);
             } else if (sym == 17) {
                 val = 0;
-                rep = 3 + (int)fc_bits_get(b, 3);
+                rep = 3 + (int)b->get( 3);
             } else {
                 val = 0;
-                rep = 11 + (int)fc_bits_get(b, 7);
+                rep = 11 + (int)b->get( 7);
             }
             if (b->overrun)
                 return -1;
@@ -296,21 +313,21 @@ static int fc_inflate_dynamic(fc_bits *b, fc_buf *out) {
     }
     if (lengths[256] == 0)
         return -1;
-    if (fc_huff_build(&lencode, lengths, nlen) != 0)
+    if (lencode.build( lengths, nlen) != 0)
         return -1;
-    if (fc_huff_build(&distcode, lengths + nlen, ndist) != 0)
+    if (distcode.build( lengths + nlen, ndist) != 0)
         return -1;
     return fc_inflate_codes(b, &lencode, &distcode, out);
 }
 
 static int fc_inflate_raw(const unsigned char *src, uint32_t len, fc_buf *out) {
-    fc_bits b;
+    FIBits b;
     int last = 0;
-    fc_bits_init(&b, src, len);
+    b.init( src, len);
     while (!last) {
         int type;
-        last = (int)fc_bits_get(&b, 1);
-        type = (int)fc_bits_get(&b, 2);
+        last = (int)b.get( 1);
+        type = (int)b.get( 2);
         if (b.overrun)
             return -1;
         if (type == 0) {

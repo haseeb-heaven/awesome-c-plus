@@ -30,7 +30,7 @@ static void wire_put_varint(Buf *b, uint64_t v) {
         v >>= 7;
     }
     tmp[n++] = (unsigned char)v;
-    buf_putn(b, (const char *)tmp, n);
+    b->putn((const char *)tmp, n);
 }
 
 /* returns 1 on success, 0 on truncated/overlong varint */
@@ -75,13 +75,13 @@ static void wire_put_fixed32(Buf *b, uint32_t v) {
     tmp[1] = (char)((v >> 8) & 0xffu);
     tmp[2] = (char)((v >> 16) & 0xffu);
     tmp[3] = (char)((v >> 24) & 0xffu);
-    buf_putn(b, tmp, 4);
+    b->putn(tmp, 4);
 }
 
 static void wire_put_fixed64(Buf *b, uint64_t v) {
     char tmp[8];
     for (int i = 0; i < 8; i++) tmp[i] = (char)((v >> (i * 8)) & 0xffu);
-    buf_putn(b, tmp, 8);
+    b->putn(tmp, 8);
 }
 
 static uint32_t wire_read_fixed32(const uint8_t *p) {
@@ -155,14 +155,43 @@ typedef enum {
 
 typedef struct PVal PVal;
 
-typedef struct {
+typedef struct PFieldSlot PFieldSlot;
+typedef struct PVal PVal;
+
+class PFieldSlot {
     int present;
     PVal **vals;
     int n;
     int cap;
-} PFieldSlot;
 
-struct PVal {
+    PFieldSlot() {
+        this->present = 0;
+        this->vals = nullptr;
+        this->n = 0;
+        this->cap = 0;
+    }
+
+    void push(PbArena *a, PVal *v) {
+        if (this->n == this->cap) {
+            int nc = this->cap ? this->cap * 2 : 2;
+            PVal **nv = (PVal **)a->alloc(sizeof(PVal *) * (size_t)nc);
+            if (this->n) memcpy(nv, this->vals, sizeof(PVal *) * (size_t)this->n);
+            this->vals = nv;
+            this->cap = nc;
+        }
+        this->vals[this->n++] = v;
+        this->present = 1;
+    }
+
+    void clear(void) {
+        this->n = 0;
+        this->present = 0;
+    }
+
+    void drop(void) { }
+};
+
+class PVal {
     int kind;
     int64_t i;
     uint64_t u;
@@ -171,11 +200,71 @@ struct PVal {
     int slen;
     PbMessage *desc;
     PFieldSlot *slots;
+
+    PVal() {
+        this->kind = 0;
+        this->i = 0;
+        this->u = 0;
+        this->d = 0.0;
+        this->s = nullptr;
+        this->slen = 0;
+        this->desc = nullptr;
+        this->slots = nullptr;
+    }
+
+    PVal *get_value(PbField *f) {
+        PFieldSlot *slot = &this->slots[f->id];
+        if (slot->n == 0) return nullptr;
+        return slot->vals[0];
+    }
+
+    void clear_oneof(PbField *f) {
+        if (f->oneof_index < 0) return;
+        PbMessage *d = this->desc;
+        for (int i = 0; i < d->nfields; i++) {
+            if (i != f->id && d->fields[i].oneof_index == f->oneof_index) {
+                PFieldSlot *sl = &this->slots[i];
+                sl->clear();
+            }
+        }
+    }
+
+    PFieldSlot *set_single(PbArena *a, PbField *f, PVal *v) {
+        this->clear_oneof(f);
+        PFieldSlot *slot = &this->slots[f->id];
+        slot->n = 0;
+        slot->push(a, v);
+        return slot;
+    }
+
+    PFieldSlot *add_repeated(PbArena *a, PbField *f, PVal *v) {
+        PFieldSlot *slot = &this->slots[f->id];
+        slot->push(a, v);
+        return slot;
+    }
+
+    int is_default_for(PbField *f) {
+        switch (f->type) {
+            case PB_TYPE_DOUBLE:
+            case PB_TYPE_FLOAT: return this->kind == PV_DOUBLE && this->d == 0.0;
+            case PB_TYPE_UINT32:
+            case PB_TYPE_UINT64:
+            case PB_TYPE_FIXED32:
+            case PB_TYPE_FIXED64: return this->kind == PV_UINT && this->u == 0;
+            case PB_TYPE_BOOL: return this->kind == PV_BOOL && this->i == 0;
+            case PB_TYPE_STRING:
+            case PB_TYPE_BYTES: return this->slen == 0;
+            case PB_TYPE_MESSAGE: return 0;
+            default: return this->kind == PV_INT && this->i == 0;
+        }
+    }
+
+    void drop(void) { }
 };
 
 static PVal *pval_new(PbArena *a, int kind) {
-    PVal *v = (PVal *)arena_alloc(a, sizeof(PVal));
-    memset(v, 0, sizeof(PVal));
+    PVal *v = (PVal *)a->alloc(sizeof(PVal));
+    *v = PVal();
     v->kind = kind;
     return v;
 }
@@ -206,7 +295,7 @@ static PVal *pval_double(PbArena *a, double d) {
 
 static PVal *pval_str(PbArena *a, int kind, const char *s, int len) {
     PVal *v = pval_new(a, kind);
-    v->s = arena_strndup(a, s, len);
+    v->s = a->strndup(s, len);
     v->slen = len;
     return v;
 }
@@ -215,105 +304,14 @@ static PVal *pval_msg(PbArena *a, PbMessage *desc) {
     PVal *v = pval_new(a, PV_MSG);
     v->desc = desc;
     int n = desc->nfields > 0 ? desc->nfields : 1;
-    v->slots = (PFieldSlot *)arena_alloc(a, sizeof(PFieldSlot) * (size_t)n);
-    if (desc->nfields > 0) memset(v->slots, 0, sizeof(PFieldSlot) * (size_t)desc->nfields);
+    v->slots = (PFieldSlot *)a->alloc(sizeof(PFieldSlot) * (size_t)n);
+    if (desc->nfields > 0) {
+        for (int i = 0; i < desc->nfields; i++) {
+            PFieldSlot tmp = PFieldSlot();
+            v->slots[i] = tmp;
+        }
+    }
     return v;
-}
-
-static void pslot_push(PbArena *a, PFieldSlot *slot, PVal *v) {
-    if (slot->n == slot->cap) {
-        int nc = slot->cap ? slot->cap * 2 : 2;
-        PVal **nv = (PVal **)arena_alloc(a, sizeof(PVal *) * (size_t)nc);
-        if (slot->n) memcpy(nv, slot->vals, sizeof(PVal *) * (size_t)slot->n);
-        slot->vals = nv;
-        slot->cap = nc;
-    }
-    slot->vals[slot->n++] = v;
-    slot->present = 1;
-}
-
-static void pslot_clear(PFieldSlot *slot) {
-    slot->n = 0;
-    slot->present = 0;
-}
-
-static PbField *pmsg_field_by_number(PbMessage *m, int number) {
-    int lo = 0, hi = m->nfields - 1;
-    while (lo <= hi) {
-        int mid = (lo + hi) / 2;
-        PbField *f = &m->fields[m->sorted[mid]];
-        if (f->number == number) return f;
-        if (f->number < number) lo = mid + 1;
-        else hi = mid - 1;
-    }
-    return nullptr;
-}
-
-static PbField *pmsg_field_by_name(PbMessage *m, const char *name, int by_json) {
-    for (int i = 0; i < m->nfields; i++) {
-        PbField *f = &m->fields[i];
-        if (by_json) {
-            if (pb_streq(f->json_name, name)) return f;
-        } else {
-            if (pb_streq(f->name, name)) return f;
-        }
-    }
-    return nullptr;
-}
-
-/* the current single value of a singular field, or NULL */
-static PVal *pmsg_get(PVal *m, PbField *f) {
-    PFieldSlot *slot = &m->slots[f->id];
-    if (slot->n == 0) return nullptr;
-    return slot->vals[0];
-}
-
-/* clear the other members of a oneof (if any) */
-static void pmsg_clear_oneof(PVal *m, PbField *f) {
-    if (f->oneof_index < 0) return;
-    PbMessage *d = m->desc;
-    for (int i = 0; i < d->nfields; i++) {
-        if (i != f->id && d->fields[i].oneof_index == f->oneof_index) {
-            pslot_clear(&m->slots[i]);
-        }
-    }
-}
-
-/* replace the value of a singular field (returns the slot) */
-static PFieldSlot *pmsg_set_single(PbArena *a, PVal *m, PbField *f, PVal *v) {
-    pmsg_clear_oneof(m, f);
-    PFieldSlot *slot = &m->slots[f->id];
-    slot->n = 0;
-    pslot_push(a, slot, v);
-    return slot;
-}
-
-/* append to a repeated field (returns the slot) */
-static PFieldSlot *pmsg_add_repeated(PbArena *a, PVal *m, PbField *f, PVal *v) {
-    PFieldSlot *slot = &m->slots[f->id];
-    pslot_push(a, slot, v);
-    return slot;
-}
-
-/* default value test for implicit-presence scalar fields */
-static int pval_is_default(PbField *f, PVal *v) {
-    switch (f->type) {
-        case PB_TYPE_DOUBLE:
-        case PB_TYPE_FLOAT: return v->kind == PV_DOUBLE && v->d == 0.0;
-        case PB_TYPE_UINT32:
-        case PB_TYPE_UINT64:
-        case PB_TYPE_FIXED32:
-        case PB_TYPE_FIXED64: return v->kind == PV_UINT && v->u == 0;
-        case PB_TYPE_BOOL: return v->kind == PV_BOOL && v->i == 0;
-        case PB_TYPE_STRING:
-        case PB_TYPE_BYTES: return v->slen == 0;
-        case PB_TYPE_MESSAGE: return 0;
-        default: return v->kind == PV_INT && v->i == 0;
-    }
-}
-
-static int field_explicit_presence(PbField *f) {
-    return f->proto3_optional || f->oneof_index >= 0 || f->type == PB_TYPE_MESSAGE;
 }
 
 /* ------------------------------------------------------------------ */
@@ -377,19 +375,18 @@ static void enc_message(PbArena *a, Buf *out, PVal *msg, PbError *e);
 
 static void enc_field_value(PbArena *a, Buf *out, PbField *f, PVal *v, PbError *e) {
     if (f->type == PB_TYPE_MESSAGE) {
-        Buf tmp;
-        buf_init(&tmp);
+        Buf tmp = Buf();
         enc_message(a, &tmp, v, e);
         wire_put_tag(out, f->number, 2);
         wire_put_varint(out, (uint64_t)tmp.n);
-        buf_append(out, &tmp);
-        buf_free(&tmp);
+        out->append(&tmp);
+        tmp.drop();
         return;
     }
     if (f->type == PB_TYPE_STRING || f->type == PB_TYPE_BYTES) {
         wire_put_tag(out, f->number, 2);
         wire_put_varint(out, (uint64_t)v->slen);
-        if (v->slen > 0) buf_putn(out, v->s, v->slen);
+        if (v->slen > 0) out->putn(v->s, v->slen);
         return;
     }
     wire_put_tag(out, f->number, pb_type_wire_type(f->type));
@@ -405,21 +402,20 @@ static void enc_message(PbArena *a, Buf *out, PVal *msg, PbError *e) {
         if (sl->n == 0) continue;
         if (f->repeated) {
             if (f->packed) {
-                Buf tmp;
-                buf_init(&tmp);
+                Buf tmp = Buf();
                 for (int i = 0; i < sl->n; i++) enc_scalar_payload(&tmp, f, sl->vals[i], e);
                 if (tmp.n > 0) {
                     wire_put_tag(out, f->number, 2);
                     wire_put_varint(out, (uint64_t)tmp.n);
-                    buf_append(out, &tmp);
+                    out->append(&tmp);
                 }
-                buf_free(&tmp);
+                tmp.drop();
             } else {
                 for (int i = 0; i < sl->n; i++) enc_field_value(a, out, f, sl->vals[i], e);
             }
         } else {
             PVal *v = sl->vals[0];
-            if (!field_explicit_presence(f) && pval_is_default(f, v)) continue;
+            if (!f->has_explicit_presence() && v->is_default_for(f)) continue;
             enc_field_value(a, out, f, v, e);
         }
     }
@@ -483,7 +479,7 @@ static size_t wire_message_size(PVal *msg) {
             }
         } else {
             PVal *v = sl->vals[0];
-            if (!field_explicit_presence(f) && pval_is_default(f, v)) continue;
+            if (!f->has_explicit_presence() && v->is_default_for(f)) continue;
             int nt = pb_type_wire_type(f->type);
             size_t psz = field_value_size(v, f);
             total += (size_t)wire_varint_size(((uint64_t)(uint32_t)f->number << 3) | (uint64_t)nt);
@@ -603,7 +599,7 @@ static int dec_message_into(PbArena *a, PVal *msg, const uint8_t *p, size_t len)
         uint64_t fnum64 = key >> 3;
         if (fnum64 == 0 || fnum64 > 536870911u) return dec_fail_off(tagpos, "invalid field number 0 in tag");
         int fnum = (int)fnum64;
-        PbField *f = pmsg_field_by_number(m, fnum);
+        PbField *f = m->field_by_number(fnum);
         if (!f) {
             if (!dec_skip_unknown(p, len, &pos, wire_type)) return 0;
             continue;
@@ -619,16 +615,16 @@ static int dec_message_into(PbArena *a, PVal *msg, const uint8_t *p, size_t len)
             if (f->repeated) {
                 PVal *sub = pval_msg(a, f->msg_type);
                 if (!dec_message_into(a, sub, p + pos, (size_t)n)) return 0;
-                pmsg_add_repeated(a, msg, f, sub);
+                msg->add_repeated(a, f, sub);
             } else {
-                PVal *cur = pmsg_get(msg, f);
+                PVal *cur = msg->get_value(f);
                 if (cur) {
                     /* protobuf merge semantics: repeated occurrences merge */
                     if (!dec_message_into(a, cur, p + pos, (size_t)n)) return 0;
                 } else {
                     PVal *sub = pval_msg(a, f->msg_type);
                     if (!dec_message_into(a, sub, p + pos, (size_t)n)) return 0;
-                    pmsg_set_single(a, msg, f, sub);
+                    msg->set_single(a, f, sub);
                 }
             }
             pos += (size_t)n;
@@ -647,8 +643,8 @@ static int dec_message_into(PbArena *a, PVal *msg, const uint8_t *p, size_t len)
                 return 0;
             }
             PVal *v = pval_str(a, f->type == PB_TYPE_STRING ? PV_STR : PV_BYTES, (const char *)(p + pos), (int)n);
-            if (f->repeated) pmsg_add_repeated(a, msg, f, v);
-            else pmsg_set_single(a, msg, f, v);
+            if (f->repeated) msg->add_repeated(a, f, v);
+            else msg->set_single(a, f, v);
             pos += (size_t)n;
             continue;
         }
@@ -663,7 +659,7 @@ static int dec_message_into(PbArena *a, PVal *msg, const uint8_t *p, size_t len)
             while (subpos < subend) {
                 PVal *v = nullptr;
                 if (!decode_scalar(a, p, subend, &subpos, f, nat, &v)) return 0;
-                pmsg_add_repeated(a, msg, f, v);
+                msg->add_repeated(a, f, v);
             }
             if (subpos != subend) return dec_fail_off(subpos, "packed payload length mismatch");
             pos = subend;
@@ -671,8 +667,8 @@ static int dec_message_into(PbArena *a, PVal *msg, const uint8_t *p, size_t len)
         }
         PVal *v = nullptr;
         if (!decode_scalar(a, p, len, &pos, f, wire_type, &v)) return 0;
-        if (f->repeated) pmsg_add_repeated(a, msg, f, v);
-        else pmsg_set_single(a, msg, f, v);
+        if (f->repeated) msg->add_repeated(a, f, v);
+        else msg->set_single(a, f, v);
     }
     return 1;
 }

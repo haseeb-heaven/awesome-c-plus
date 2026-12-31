@@ -21,7 +21,8 @@
 #include "install.hp"
 #include "selftest.hp"
 
-typedef struct Cli {
+/* Parsed command line plus one method per subcommand. */
+class Cli {
     char command[32];
     char args[6][256];
     int nargs;
@@ -34,7 +35,36 @@ typedef struct Cli {
     int force;
     int json;
     int no_install;
-} Cli;
+
+    Cli() {
+        this->command[0] = '\0';
+        this->nargs = 0;
+        this->registry[0] = '\0';
+        this->dir[0] = '\0';
+        this->out[0] = '\0';
+        this->name[0] = '\0';
+        this->offline = 0;
+        this->frozen = 0;
+        this->force = 0;
+        this->json = 0;
+        this->no_install = 0;
+    }
+
+    int parse(int argc, char **argv);
+    int registry_spec(Manifest *m, char *out, size_t cap);
+    void print_deps_brief(Lockfile *l);
+    int prune_vendor(const char *proj, Lockfile *lock);
+    int init(void);
+    int add(void);
+    int remove(void);
+    int resolve(void);
+    int install(void);
+    int list(void);
+    int outdated(void);
+    int explain(void);
+    int pack(void);
+    int publish(void);
+};
 
 static void print_usage(FILE *out) {
     fprintf(out,
@@ -78,9 +108,9 @@ static void proj_path(const char *proj, const char *leaf, char *out, size_t cap)
     cpm_join(out, cap, proj, leaf);
 }
 
-static int cli_registry(const Cli *c, const Manifest *m, char *out, size_t cap) {
-    if (c->registry[0]) {
-        cpm_copy(out, cap, c->registry);
+int Cli::registry_spec(Manifest *m, char *out, size_t cap) {
+    if (this->registry[0]) {
+        cpm_copy(out, cap, this->registry);
         return 1;
     }
     const char *env = getenv("CPM_REGISTRY");
@@ -96,15 +126,15 @@ static int cli_registry(const Cli *c, const Manifest *m, char *out, size_t cap) 
     return 0;
 }
 
-static void print_deps_brief(const Lockfile *l) {
+void Cli::print_deps_brief(Lockfile *l) {
     for (int i = 0; i < l->npkgs; i++)
         printf("  %-20s %s\n", l->pkgs[i].name, l->pkgs[i].version);
 }
 
 /* ---------------- init ---------------- */
 
-static int cmd_init(Cli *c) {
-    const char *dir = c->nargs > 0 ? c->args[0] : ".";
+int Cli::init(void) {
+    const char *dir = this->nargs > 0 ? this->args[0] : ".";
     if (!cpm_mkdir_p(dir)) {
         fprintf(stderr, "cpm: cannot create directory %s\n", dir);
         return 1;
@@ -117,8 +147,8 @@ static int cmd_init(Cli *c) {
     }
     Manifest m;
     manifest_init(&m);
-    if (c->name[0]) {
-        cpm_copy(m.name, sizeof(m.name), c->name);
+    if (this->name[0]) {
+        cpm_copy(m.name, sizeof(m.name), this->name);
     } else {
         char absdir[CPM_PATH_MAX];
         if (realpath(dir, absdir))
@@ -128,8 +158,8 @@ static int cmd_init(Cli *c) {
         if (strcmp(m.name, ".") == 0 || m.name[0] == '\0')
             cpm_copy(m.name, sizeof(m.name), "cplus-app");
     }
-    if (c->registry[0])
-        cpm_copy(m.registry, sizeof(m.registry), c->registry);
+    if (this->registry[0])
+        cpm_copy(m.registry, sizeof(m.registry), this->registry);
     if (!manifest_save(mpath, &m)) {
         fprintf(stderr, "cpm: cannot write %s\n", mpath);
         return 1;
@@ -155,13 +185,13 @@ static int cmd_init(Cli *c) {
 
 /* ---------------- add / remove ---------------- */
 
-static int cmd_add(Cli *c) {
-    if (c->nargs < 1) {
+int Cli::add(void) {
+    if (this->nargs < 1) {
         fprintf(stderr, "cpm: add requires <name>[@<range>]\n");
         return 2;
     }
     char spec[256];
-    cpm_copy(spec, sizeof(spec), c->args[0]);
+    cpm_copy(spec, sizeof(spec), this->args[0]);
     char name[64], range[64];
     split_pkg_spec(spec, name, sizeof(name), range, sizeof(range));
     if (!name_is_valid(name)) {
@@ -169,8 +199,8 @@ static int cmd_add(Cli *c) {
         return 2;
     }
     char proj[CPM_PATH_MAX];
-    if (!realpath(c->dir[0] ? c->dir : ".", proj)) {
-        cpm_copy(proj, sizeof(proj), c->dir[0] ? c->dir : ".");
+    if (!realpath(this->dir[0] ? this->dir : ".", proj)) {
+        cpm_copy(proj, sizeof(proj), this->dir[0] ? this->dir : ".");
     }
     char mpath[CPM_PATH_MAX];
     proj_path(proj, "cplus.json", mpath, sizeof(mpath));
@@ -188,7 +218,7 @@ static int cmd_add(Cli *c) {
         return 1;
     }
     char regspec[512];
-    if (!cli_registry(c, &m, regspec, sizeof(regspec))) {
+    if (!this->registry_spec(&m, regspec, sizeof(regspec))) {
         fprintf(stderr, "cpm: no registry configured (pass --registry or set CPM_REGISTRY)\n");
         cpm_free(orig);
         return 1;
@@ -222,19 +252,17 @@ static int cmd_add(Cli *c) {
         }
         snprintf(range, sizeof(range), "^%s", latest->version);
     }
-    DepSpec *existing = manifest_find_dep(&m, name);
+    DepSpec *existing = (DepSpec *)manifest_find_dep(&m, name);
     if (existing) {
         cpm_copy(existing->range, sizeof(existing->range), range);
     } else {
-        if (m.ndeps >= CPM_MAX_DEPS) {
+        if (m.deps.count >= CPM_MAX_DEPS) {
             fprintf(stderr, "cpm: too many dependencies (max %d)\n", CPM_MAX_DEPS);
             registry_free(&reg);
             cpm_free(orig);
             return 1;
         }
-        cpm_copy(m.deps[m.ndeps].name, sizeof(m.deps[m.ndeps].name), name);
-        cpm_copy(m.deps[m.ndeps].range, sizeof(m.deps[m.ndeps].range), range);
-        m.ndeps++;
+        deps_add(&m.deps, name, range);
     }
     if (!manifest_save(mpath, &m)) {
         fprintf(stderr, "cpm: cannot write %s\n", mpath);
@@ -271,10 +299,10 @@ static int cmd_add(Cli *c) {
     }
     printf("added %s %s\n", name, range);
     printf("resolved %d package(s) -> cplus.lock\n", lock.npkgs);
-    print_deps_brief(&lock);
-    if (!c->no_install) {
+    this->print_deps_brief(&lock);
+    if (!this->no_install) {
         InstallStats st;
-        if (!install_lock(proj, &src, &lock, c->offline, c->force, &st, err, sizeof(err))) {
+        if (!install_lock(proj, &src, &lock, this->offline, this->force, &st, err, sizeof(err))) {
             fprintf(stderr, "cpm: %s\n", err);
             int code = cpm_exit_code;
             lock_free(&lock);
@@ -292,7 +320,7 @@ static int cmd_add(Cli *c) {
     return 0;
 }
 
-static int prune_vendor(const char *proj, const Lockfile *lock) {
+int Cli::prune_vendor(const char *proj, Lockfile *lock) {
     char vendor[CPM_PATH_MAX], cache[CPM_PATH_MAX], tarballs[CPM_PATH_MAX];
     cpm_vendor_paths(proj, vendor, sizeof(vendor), cache, sizeof(cache), tarballs, sizeof(tarballs));
     DIR *d = opendir(cache);
@@ -344,15 +372,15 @@ static int prune_vendor(const char *proj, const Lockfile *lock) {
     return 1;
 }
 
-static int cmd_remove(Cli *c) {
-    if (c->nargs < 1) {
+int Cli::remove(void) {
+    if (this->nargs < 1) {
         fprintf(stderr, "cpm: remove requires <name>\n");
         return 2;
     }
-    const char *name = c->args[0];
+    const char *name = this->args[0];
     char proj[CPM_PATH_MAX];
-    if (!realpath(c->dir[0] ? c->dir : ".", proj))
-        cpm_copy(proj, sizeof(proj), c->dir[0] ? c->dir : ".");
+    if (!realpath(this->dir[0] ? this->dir : ".", proj))
+        cpm_copy(proj, sizeof(proj), this->dir[0] ? this->dir : ".");
     char mpath[CPM_PATH_MAX];
     proj_path(proj, "cplus.json", mpath, sizeof(mpath));
     size_t orig_len = 0;
@@ -382,11 +410,11 @@ static int cmd_remove(Cli *c) {
     manifest_load(mpath, &saved, err, sizeof(err));
     Lockfile lock;
     char regspec[512];
-    if (saved.ndeps == 0) {
+    if (saved.deps.count == 0) {
         lock_init(&lock);
         cpm_copy(lock.manifest_hash, sizeof(lock.manifest_hash), saved.raw_sha);
     } else {
-        if (!cli_registry(c, &saved, regspec, sizeof(regspec))) {
+        if (!this->registry_spec(&saved, regspec, sizeof(regspec))) {
             fprintf(stderr, "cpm: no registry configured to re-resolve remaining dependencies\n");
             cpm_write_file(mpath, orig, orig_len);
             cpm_free(orig);
@@ -413,7 +441,7 @@ static int cmd_remove(Cli *c) {
     char lpath[CPM_PATH_MAX];
     proj_path(proj, "cplus.lock", lpath, sizeof(lpath));
     lock_save(lpath, &lock);
-    prune_vendor(proj, &lock);
+    this->prune_vendor(proj, &lock);
     install_write_integration(proj, &lock, err, sizeof(err));
     printf("removed %s\n", name);
     printf("resolved %d package(s) -> cplus.lock\n", lock.npkgs);
@@ -424,10 +452,10 @@ static int cmd_remove(Cli *c) {
 
 /* ---------------- resolve ---------------- */
 
-static int cmd_resolve(Cli *c) {
+int Cli::resolve(void) {
     char proj[CPM_PATH_MAX];
-    if (!realpath(c->dir[0] ? c->dir : ".", proj))
-        cpm_copy(proj, sizeof(proj), c->dir[0] ? c->dir : ".");
+    if (!realpath(this->dir[0] ? this->dir : ".", proj))
+        cpm_copy(proj, sizeof(proj), this->dir[0] ? this->dir : ".");
     char mpath[CPM_PATH_MAX];
     proj_path(proj, "cplus.json", mpath, sizeof(mpath));
     Manifest m;
@@ -437,12 +465,12 @@ static int cmd_resolve(Cli *c) {
         return 1;
     }
     Lockfile lock;
-    if (m.ndeps == 0) {
+    if (m.deps.count == 0) {
         lock_init(&lock);
         cpm_copy(lock.manifest_hash, sizeof(lock.manifest_hash), m.raw_sha);
     } else {
         char regspec[512];
-        if (!cli_registry(c, &m, regspec, sizeof(regspec))) {
+        if (!this->registry_spec(&m, regspec, sizeof(regspec))) {
             fprintf(stderr, "cpm: no registry configured (pass --registry or set CPM_REGISTRY)\n");
             return 1;
         }
@@ -468,17 +496,17 @@ static int cmd_resolve(Cli *c) {
         return 1;
     }
     printf("resolved %d package(s) -> cplus.lock\n", lock.npkgs);
-    print_deps_brief(&lock);
+    this->print_deps_brief(&lock);
     lock_free(&lock);
     return 0;
 }
 
 /* ---------------- install ---------------- */
 
-static int cmd_install(Cli *c) {
+int Cli::install(void) {
     char proj[CPM_PATH_MAX];
-    if (!realpath(c->dir[0] ? c->dir : ".", proj))
-        cpm_copy(proj, sizeof(proj), c->dir[0] ? c->dir : ".");
+    if (!realpath(this->dir[0] ? this->dir : ".", proj))
+        cpm_copy(proj, sizeof(proj), this->dir[0] ? this->dir : ".");
     char mpath[CPM_PATH_MAX], lpath[CPM_PATH_MAX];
     proj_path(proj, "cplus.json", mpath, sizeof(mpath));
     proj_path(proj, "cplus.lock", lpath, sizeof(lpath));
@@ -497,7 +525,7 @@ static int cmd_install(Cli *c) {
             return 1;
         }
         if (strcmp(lock.manifest_hash, m.raw_sha) != 0) {
-            if (c->frozen || c->offline) {
+            if (this->frozen || this->offline) {
                 fprintf(stderr, "cpm: cplus.lock is out of date with cplus.json (run cpm resolve)\n");
                 lock_free(&lock);
                 return 1;
@@ -505,11 +533,11 @@ static int cmd_install(Cli *c) {
             need_resolve = 1;
         }
     } else {
-        if (c->frozen) {
+        if (this->frozen) {
             fprintf(stderr, "cpm: --frozen requires an existing cplus.lock\n");
             return 1;
         }
-        if (c->offline) {
+        if (this->offline) {
             fprintf(stderr, "cpm: --offline requires an existing cplus.lock\n");
             return 1;
         }
@@ -518,12 +546,12 @@ static int cmd_install(Cli *c) {
     if (need_resolve) {
         if (have_lock)
             lock_free(&lock);
-        if (m.ndeps == 0) {
+        if (m.deps.count == 0) {
             lock_init(&lock);
             cpm_copy(lock.manifest_hash, sizeof(lock.manifest_hash), m.raw_sha);
         } else {
             char regspec[512];
-            if (!cli_registry(c, &m, regspec, sizeof(regspec))) {
+            if (!this->registry_spec(&m, regspec, sizeof(regspec))) {
                 fprintf(stderr, "cpm: no registry configured (pass --registry or set CPM_REGISTRY)\n");
                 return 1;
             }
@@ -550,9 +578,9 @@ static int cmd_install(Cli *c) {
     }
     RegistrySource src;
     memset(&src, 0, sizeof(src));
-    if (!c->offline && lock.npkgs > 0) {
+    if (!this->offline && lock.npkgs > 0) {
         char regspec[512];
-        if (!cli_registry(c, &m, regspec, sizeof(regspec))) {
+        if (!this->registry_spec(&m, regspec, sizeof(regspec))) {
             fprintf(stderr, "cpm: no registry configured (pass --registry or set CPM_REGISTRY)\n");
             lock_free(&lock);
             return 1;
@@ -564,7 +592,7 @@ static int cmd_install(Cli *c) {
         }
     }
     InstallStats st;
-    if (!install_lock(proj, &src, &lock, c->offline, c->force, &st, err, sizeof(err))) {
+    if (!install_lock(proj, &src, &lock, this->offline, this->force, &st, err, sizeof(err))) {
         fprintf(stderr, "cpm: %s\n", err);
         int code = cpm_exit_code;
         lock_free(&lock);
@@ -583,10 +611,10 @@ static int cmd_install(Cli *c) {
 
 /* ---------------- list / outdated ---------------- */
 
-static int cmd_list(Cli *c) {
+int Cli::list(void) {
     char proj[CPM_PATH_MAX];
-    if (!realpath(c->dir[0] ? c->dir : ".", proj))
-        cpm_copy(proj, sizeof(proj), c->dir[0] ? c->dir : ".");
+    if (!realpath(this->dir[0] ? this->dir : ".", proj))
+        cpm_copy(proj, sizeof(proj), this->dir[0] ? this->dir : ".");
     char lpath[CPM_PATH_MAX], mpath[CPM_PATH_MAX];
     proj_path(proj, "cplus.lock", lpath, sizeof(lpath));
     proj_path(proj, "cplus.json", mpath, sizeof(mpath));
@@ -600,7 +628,7 @@ static int cmd_list(Cli *c) {
     int have_manifest = manifest_load(mpath, &m, err, sizeof(err));
     char vendor[CPM_PATH_MAX], cache[CPM_PATH_MAX], tarballs[CPM_PATH_MAX];
     cpm_vendor_paths(proj, vendor, sizeof(vendor), cache, sizeof(cache), tarballs, sizeof(tarballs));
-    if (c->json) {
+    if (this->json) {
         Buf b;
         buf_init(&b);
         buf_adds(&b, "{\n  \"packages\": [\n");
@@ -646,10 +674,10 @@ static int cmd_list(Cli *c) {
     return 0;
 }
 
-static int cmd_outdated(Cli *c) {
+int Cli::outdated(void) {
     char proj[CPM_PATH_MAX];
-    if (!realpath(c->dir[0] ? c->dir : ".", proj))
-        cpm_copy(proj, sizeof(proj), c->dir[0] ? c->dir : ".");
+    if (!realpath(this->dir[0] ? this->dir : ".", proj))
+        cpm_copy(proj, sizeof(proj), this->dir[0] ? this->dir : ".");
     char lpath[CPM_PATH_MAX], mpath[CPM_PATH_MAX];
     proj_path(proj, "cplus.lock", lpath, sizeof(lpath));
     proj_path(proj, "cplus.json", mpath, sizeof(mpath));
@@ -665,7 +693,7 @@ static int cmd_outdated(Cli *c) {
         return 1;
     }
     char regspec[512];
-    if (!cli_registry(c, &m, regspec, sizeof(regspec))) {
+    if (!this->registry_spec(&m, regspec, sizeof(regspec))) {
         fprintf(stderr, "cpm: no registry configured (pass --registry or set CPM_REGISTRY)\n");
         lock_free(&lock);
         return 1;
@@ -679,7 +707,7 @@ static int cmd_outdated(Cli *c) {
         return 1;
     }
     int outdated = 0;
-    if (c->json) {
+    if (this->json) {
         Buf b;
         buf_init(&b);
         buf_adds(&b, "{\n  \"packages\": [\n");
@@ -742,14 +770,14 @@ static void explain_tree(const Lockfile *lock, const char *name, const char *ran
     }
     if (!p)
         return;
-    for (int d = 0; d < p->ndeps; d++)
-        explain_tree(lock, p->deps[d].name, p->deps[d].range, depth + 1, 0);
+    for (int d = 0; d < p->deps.count; d++)
+        explain_tree(lock, p->deps.items[d].name, p->deps.items[d].range, depth + 1, 0);
 }
 
-static int cmd_explain(Cli *c) {
+int Cli::explain(void) {
     char proj[CPM_PATH_MAX];
-    if (!realpath(c->dir[0] ? c->dir : ".", proj))
-        cpm_copy(proj, sizeof(proj), c->dir[0] ? c->dir : ".");
+    if (!realpath(this->dir[0] ? this->dir : ".", proj))
+        cpm_copy(proj, sizeof(proj), this->dir[0] ? this->dir : ".");
     char lpath[CPM_PATH_MAX], mpath[CPM_PATH_MAX];
     proj_path(proj, "cplus.lock", lpath, sizeof(lpath));
     proj_path(proj, "cplus.json", mpath, sizeof(mpath));
@@ -764,16 +792,16 @@ static int cmd_explain(Cli *c) {
         fprintf(stderr, "cpm: %s (run cpm resolve first)\n", err);
         return 1;
     }
-    if (c->nargs == 0) {
+    if (this->nargs == 0) {
         printf("%s %s\n", m.name, m.version);
-        for (int i = 0; i < m.ndeps; i++)
-            explain_tree(&lock, m.deps[i].name, m.deps[i].range, 1, 0);
-        if (m.ndeps == 0)
+        for (int i = 0; i < m.deps.count; i++)
+            explain_tree(&lock, m.deps.items[i].name, m.deps.items[i].range, 1, 0);
+        if (m.deps.count == 0)
             printf("  (no dependencies)\n");
         lock_free(&lock);
         return 0;
     }
-    const char *name = c->args[0];
+    const char *name = this->args[0];
     LockPkg *target = lock_find(&lock, name);
     if (!target) {
         fprintf(stderr, "cpm: package '%s' is not in the dependency graph\n", name);
@@ -783,16 +811,16 @@ static int cmd_explain(Cli *c) {
     printf("%s %s\n", target->name, target->version);
     printf("  required by:\n");
     int reqs = 0;
-    DepSpec *direct = manifest_find_dep(&m, name);
+    DepSpec *direct = (DepSpec *)manifest_find_dep(&m, name);
     if (direct) {
         printf("    - %s %s (%s)\n", m.name, m.version, direct->range);
         reqs++;
     }
     for (int i = 0; i < lock.npkgs; i++) {
         LockPkg *p = &lock.pkgs[i];
-        for (int d = 0; d < p->ndeps; d++) {
-            if (strcmp(p->deps[d].name, name) == 0) {
-                printf("    - %s %s (%s)\n", p->name, p->version, p->deps[d].range);
+        for (int d = 0; d < p->deps.count; d++) {
+            if (strcmp(p->deps.items[d].name, name) == 0) {
+                printf("    - %s %s (%s)\n", p->name, p->version, p->deps.items[d].range);
                 reqs++;
             }
         }
@@ -803,11 +831,11 @@ static int cmd_explain(Cli *c) {
     printf("  source: %s\n", target->source);
     printf("  integrity: %s\n", target->integrity);
     printf("  depends on:\n");
-    if (target->ndeps == 0)
+    if (target->deps.count == 0)
         printf("    (none)\n");
-    for (int d = 0; d < target->ndeps; d++) {
-        LockPkg *dp = lock_find(&lock, target->deps[d].name);
-        printf("    - %s %s (%s)\n", target->deps[d].name, dp ? dp->version : "?", target->deps[d].range);
+    for (int d = 0; d < target->deps.count; d++) {
+        LockPkg *dp = lock_find(&lock, target->deps.items[d].name);
+        printf("    - %s %s (%s)\n", target->deps.items[d].name, dp ? dp->version : "?", target->deps.items[d].range);
     }
     lock_free(&lock);
     return 0;
@@ -815,118 +843,137 @@ static int cmd_explain(Cli *c) {
 
 /* ---------------- pack / publish ---------------- */
 
-typedef struct PackResult {
+/* Outcome of a pack: tarball path, integrity digest and byte count. */
+class PackResult {
     char tarball[CPM_PATH_MAX];
     char integrity[96];
     int files;
     size_t bytes;
-} PackResult;
 
-static void add_tar_entry(TarEnt *ents, int *n, const char *proj, const char *rel, size_t *total_bytes) {
-    if (*n >= 4000)
-        return;
-    char full[CPM_PATH_MAX];
-    if (!cpm_join(full, sizeof(full), proj, rel))
-        return;
-    struct stat st;
-    if (stat(full, &st) != 0 || !S_ISREG(st.st_mode))
-        return;
-    size_t len = 0;
-    char *data = cpm_read_file(full, &len);
-    if (!data)
-        return;
-    ents[*n].rel = rel;
-    ents[*n].data = data;
-    ents[*n].len = len;
-    ents[*n].mode = (st.st_mode & 0111) ? 0755 : 0644;
-    (*total_bytes) += len;
-    (*n)++;
-}
+    PackResult() {
+        this->tarball[0] = '\0';
+        this->integrity[0] = '\0';
+        this->files = 0;
+        this->bytes = 0;
+    }
+};
 
-/* Helper used by the packer: does <proj>/<leaf> exist as a regular file? */
-static int cpm_file_exists_join(const char *proj, const char *leaf) {
-    char p[CPM_PATH_MAX];
-    if (!cpm_join(p, sizeof(p), proj, leaf))
-        return 0;
-    return cpm_file_exists(p);
-}
-
-static int cpm_pack(const char *proj, const Manifest *m, const char *out_path, PackResult *res, char *err, size_t errcap) {
-    FileList fl;
-    fl_init(&fl);
-    fl_push(&fl, "cplus.json");
-    if (cpm_file_exists_join(proj, "README.md"))
-        fl_push(&fl, "README.md");
-    if (cpm_file_exists_join(proj, "LICENSE"))
-        fl_push(&fl, "LICENSE");
-    if (cpm_file_exists_join(proj, "LICENSE.md"))
-        fl_push(&fl, "LICENSE.md");
-    const char *dirs[2] = {"src", "include"};
-    for (int di = 0; di < 2; di++) {
-        char dpath[CPM_PATH_MAX];
-        if (!cpm_join(dpath, sizeof(dpath), proj, dirs[di]))
-            continue;
-        if (!cpm_dir_exists(dpath))
-            continue;
-        FileList sub;
-        fl_init(&sub);
-        cpm_list_files(dpath, &sub);
-        for (int i = 0; i < sub.n; i++) {
-            char rel[CPM_PATH_MAX];
-            snprintf(rel, sizeof(rel), "%s/%s", dirs[di], sub.items[i]);
-            fl_push(&fl, rel);
-        }
-        fl_free(&sub);
-    }
-    int cap = fl.n;
-    TarEnt *ents = (TarEnt *)malloc(sizeof(TarEnt) * (size_t)(cap > 0 ? cap : 1));
-    int nents = 0;
-    size_t total = 0;
-    for (int i = 0; i < fl.n; i++)
-        add_tar_entry(ents, &nents, proj, fl.items[i], &total);
-    if (nents == 0) {
-        fl_free(&fl);
-        cpm_free(ents);
-        cpm_copy(err, errcap, "no files to pack");
-        return 0;
-    }
-    unsigned long long mtime = 0;
-    const char *sde = getenv("SOURCE_DATE_EPOCH");
-    if (sde && sde[0])
-        mtime = strtoull(sde, nullptr, 10);
-    char outdir[CPM_PATH_MAX];
-    cpm_dirname(out_path, outdir, sizeof(outdir));
-    if (strcmp(outdir, ".") != 0)
-        cpm_mkdir_p(outdir);
-    char terr[256];
-    int ok = tar_gz_write(out_path, ents, nents, mtime, terr, sizeof(terr));
-    fl_free(&fl);
-    for (int i = 0; i < nents; i++)
-        cpm_free((void *)ents[i].data);
-    cpm_free(ents);
-    if (!ok) {
-        cpm_copy(err, errcap, terr);
-        return 0;
-    }
-    char hex[65];
-    if (!cpm_sha256_file(out_path, hex)) {
-        cpm_copy(err, errcap, "cannot hash packed tarball");
-        return 0;
-    }
-    struct stat st;
-    stat(out_path, &st);
-    cpm_copy(res->tarball, sizeof(res->tarball), out_path);
-    snprintf(res->integrity, sizeof(res->integrity), "sha256:%s", hex);
-    res->files = nents;
-    res->bytes = (size_t)st.st_size;
-    (void)m;
-    return 1;
-}
-
-static int cmd_pack(Cli *c) {
+/* Collects project files into a reproducible .tar.gz package. */
+class Packer {
     char proj[CPM_PATH_MAX];
-    if (!realpath(c->dir[0] ? c->dir : ".", proj))
-        cpm_copy(proj, sizeof(proj), c->dir[0] ? c->dir : ".");
+
+    Packer(const char *proj) {
+        cpm_copy(this->proj, sizeof(this->proj), proj);
+    }
+
+    int file_exists(const char *leaf) {
+        char p[CPM_PATH_MAX];
+        if (!cpm_join(p, sizeof(p), this->proj, leaf))
+            return 0;
+        return cpm_file_exists(p);
+    }
+
+    void add_tar_entry(TarEnt *ents, int *n, const char *rel, size_t *total_bytes) {
+        if (*n >= 4000)
+            return;
+        char full[CPM_PATH_MAX];
+        if (!cpm_join(full, sizeof(full), this->proj, rel))
+            return;
+        struct stat st;
+        if (stat(full, &st) != 0 || !S_ISREG(st.st_mode))
+            return;
+        size_t len = 0;
+        char *data = cpm_read_file(full, &len);
+        if (!data)
+            return;
+        ents[*n] = TarEnt();
+        ents[*n].rel = cpm_strdup(rel);
+        ents[*n].data = data;
+        ents[*n].len = len;
+        ents[*n].mode = (st.st_mode & 0111) ? 0755 : 0644;
+        (*total_bytes) += len;
+        (*n)++;
+    }
+
+    int pack(Manifest *m, const char *out_path, PackResult *res, char *err, size_t errcap) {
+        FileList fl;
+        fl_init(&fl);
+        fl_push(&fl, "cplus.json");
+        if (this->file_exists("README.md"))
+            fl_push(&fl, "README.md");
+        if (this->file_exists("LICENSE"))
+            fl_push(&fl, "LICENSE");
+        if (this->file_exists("LICENSE.md"))
+            fl_push(&fl, "LICENSE.md");
+        const char *dirs[2] = {"src", "include"};
+        for (int di = 0; di < 2; di++) {
+            char dpath[CPM_PATH_MAX];
+            if (!cpm_join(dpath, sizeof(dpath), this->proj, dirs[di]))
+                continue;
+            if (!cpm_dir_exists(dpath))
+                continue;
+            FileList sub;
+            fl_init(&sub);
+            cpm_list_files(dpath, &sub);
+            for (int i = 0; i < sub.n; i++) {
+                char rel[CPM_PATH_MAX];
+                snprintf(rel, sizeof(rel), "%s/%s", dirs[di], sub.items[i]);
+                fl_push(&fl, rel);
+            }
+            fl_free(&sub);
+        }
+        int cap = fl.n;
+        TarEnt *ents = (TarEnt *)malloc(sizeof(TarEnt) * (size_t)(cap > 0 ? cap : 1));
+        int nents = 0;
+        size_t total = 0;
+        for (int i = 0; i < fl.n; i++)
+            this->add_tar_entry(ents, &nents, fl.items[i], &total);
+        if (nents == 0) {
+            fl_free(&fl);
+            cpm_free(ents);
+            cpm_copy(err, errcap, "no files to pack");
+            return 0;
+        }
+        unsigned long long mtime = 0;
+        const char *sde = getenv("SOURCE_DATE_EPOCH");
+        if (sde && sde[0])
+            mtime = strtoull(sde, nullptr, 10);
+        char outdir[CPM_PATH_MAX];
+        cpm_dirname(out_path, outdir, sizeof(outdir));
+        if (strcmp(outdir, ".") != 0)
+            cpm_mkdir_p(outdir);
+        char terr[256];
+        int ok = tar_gz_write(out_path, ents, nents, mtime, terr, sizeof(terr));
+        fl_free(&fl);
+        for (int i = 0; i < nents; i++) {
+            cpm_free((void *)ents[i].rel);
+            cpm_free((void *)ents[i].data);
+        }
+        cpm_free(ents);
+        if (!ok) {
+            cpm_copy(err, errcap, terr);
+            return 0;
+        }
+        char hex[65];
+        if (!cpm_sha256_file(out_path, hex)) {
+            cpm_copy(err, errcap, "cannot hash packed tarball");
+            return 0;
+        }
+        struct stat st;
+        stat(out_path, &st);
+        cpm_copy(res->tarball, sizeof(res->tarball), out_path);
+        snprintf(res->integrity, sizeof(res->integrity), "sha256:%s", hex);
+        res->files = nents;
+        res->bytes = (size_t)st.st_size;
+        (void)m;
+        return 1;
+    }
+};
+
+int Cli::pack(void) {
+    char proj[CPM_PATH_MAX];
+    if (!realpath(this->dir[0] ? this->dir : ".", proj))
+        cpm_copy(proj, sizeof(proj), this->dir[0] ? this->dir : ".");
     char mpath[CPM_PATH_MAX];
     proj_path(proj, "cplus.json", mpath, sizeof(mpath));
     Manifest m;
@@ -936,8 +983,8 @@ static int cmd_pack(Cli *c) {
         return 1;
     }
     char outpath[CPM_PATH_MAX];
-    if (c->out[0]) {
-        cpm_copy(outpath, sizeof(outpath), c->out);
+    if (this->out[0]) {
+        cpm_copy(outpath, sizeof(outpath), this->out);
     } else {
         char dist[CPM_PATH_MAX];
         proj_path(proj, "dist", dist, sizeof(dist));
@@ -945,11 +992,12 @@ static int cmd_pack(Cli *c) {
     }
     PackResult res;
     memset(&res, 0, sizeof(res));
-    if (!cpm_pack(proj, &m, outpath, &res, err, sizeof(err))) {
+    Packer packer = Packer(proj);
+    if (!packer.pack(&m, outpath, &res, err, sizeof(err))) {
         fprintf(stderr, "cpm: %s\n", err);
         return 1;
     }
-    if (c->json) {
+    if (this->json) {
         Buf b;
         buf_init(&b);
         buf_adds(&b, "{\"name\": ");
@@ -1014,7 +1062,7 @@ static int registry_add_version(const char *reg_dir, const Manifest *m, const ch
     JVal *v = jnew_obj();
     jobj_set(v, "tarball", jnew_str(tarball_rel));
     jobj_set(v, "integrity", jnew_str(integrity));
-    jobj_set(v, "dependencies", deps_to_json(m->deps, m->ndeps));
+    jobj_set(v, "dependencies", deps_to_json(&m->deps));
     jobj_set(versions, m->version, v);
     Buf b;
     buf_init(&b);
@@ -1028,10 +1076,10 @@ static int registry_add_version(const char *reg_dir, const Manifest *m, const ch
     return ok;
 }
 
-static int cmd_publish(Cli *c) {
+int Cli::publish(void) {
     char proj[CPM_PATH_MAX];
-    if (!realpath(c->dir[0] ? c->dir : ".", proj))
-        cpm_copy(proj, sizeof(proj), c->dir[0] ? c->dir : ".");
+    if (!realpath(this->dir[0] ? this->dir : ".", proj))
+        cpm_copy(proj, sizeof(proj), this->dir[0] ? this->dir : ".");
     char mpath[CPM_PATH_MAX];
     proj_path(proj, "cplus.json", mpath, sizeof(mpath));
     Manifest m;
@@ -1041,7 +1089,7 @@ static int cmd_publish(Cli *c) {
         return 1;
     }
     char regspec[512];
-    if (!cli_registry(c, &m, regspec, sizeof(regspec))) {
+    if (!this->registry_spec(&m, regspec, sizeof(regspec))) {
         fprintf(stderr, "cpm: no registry configured (pass --registry <local-dir>)\n");
         return 1;
     }
@@ -1055,8 +1103,8 @@ static int cmd_publish(Cli *c) {
         return 1;
     }
     char outpath[CPM_PATH_MAX];
-    if (c->out[0]) {
-        cpm_copy(outpath, sizeof(outpath), c->out);
+    if (this->out[0]) {
+        cpm_copy(outpath, sizeof(outpath), this->out);
     } else {
         char dist[CPM_PATH_MAX];
         proj_path(proj, "dist", dist, sizeof(dist));
@@ -1064,7 +1112,8 @@ static int cmd_publish(Cli *c) {
     }
     PackResult res;
     memset(&res, 0, sizeof(res));
-    if (!cpm_pack(proj, &m, outpath, &res, err, sizeof(err))) {
+    Packer packer = Packer(proj);
+    if (!packer.pack(&m, outpath, &res, err, sizeof(err))) {
         fprintf(stderr, "cpm: %s\n", err);
         return 1;
     }
@@ -1093,8 +1142,7 @@ static int cmd_publish(Cli *c) {
 
 /* ---------------- main ---------------- */
 
-static int parse_cli(int argc, char **argv, Cli *c) {
-    memset(c, 0, sizeof(*c));
+int Cli::parse(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0) {
@@ -1104,40 +1152,40 @@ static int parse_cli(int argc, char **argv, Cli *c) {
             printf("cpm %s\n", CPM_VERSION);
             return 2;
         } else if (strcmp(a, "--selftest") == 0) {
-            cpm_copy(c->command, sizeof(c->command), "--selftest");
+            cpm_copy(this->command, sizeof(this->command), "--selftest");
         } else if (strcmp(a, "--registry") == 0 && i + 1 < argc) {
-            cpm_copy(c->registry, sizeof(c->registry), argv[++i]);
+            cpm_copy(this->registry, sizeof(this->registry), argv[++i]);
         } else if (strcmp(a, "-C") == 0 && i + 1 < argc) {
-            cpm_copy(c->dir, sizeof(c->dir), argv[++i]);
+            cpm_copy(this->dir, sizeof(this->dir), argv[++i]);
         } else if (strcmp(a, "--out") == 0 && i + 1 < argc) {
-            cpm_copy(c->out, sizeof(c->out), argv[++i]);
+            cpm_copy(this->out, sizeof(this->out), argv[++i]);
         } else if (strcmp(a, "--name") == 0 && i + 1 < argc) {
-            cpm_copy(c->name, sizeof(c->name), argv[++i]);
+            cpm_copy(this->name, sizeof(this->name), argv[++i]);
         } else if (strcmp(a, "--offline") == 0) {
-            c->offline = 1;
+            this->offline = 1;
         } else if (strcmp(a, "--frozen") == 0) {
-            c->frozen = 1;
+            this->frozen = 1;
         } else if (strcmp(a, "--force") == 0) {
-            c->force = 1;
+            this->force = 1;
         } else if (strcmp(a, "--json") == 0) {
-            c->json = 1;
+            this->json = 1;
         } else if (strcmp(a, "--no-install") == 0) {
-            c->no_install = 1;
+            this->no_install = 1;
         } else if (a[0] == '-' && a[1] != '\0') {
             fprintf(stderr, "cpm: unknown option %s\n", a);
             return -1;
-        } else if (c->command[0] == '\0') {
-            cpm_copy(c->command, sizeof(c->command), a);
-        } else if (c->nargs < 6) {
-            cpm_copy(c->args[c->nargs++], sizeof(c->args[0]), a);
+        } else if (this->command[0] == '\0') {
+            cpm_copy(this->command, sizeof(this->command), a);
+        } else if (this->nargs < 6) {
+            cpm_copy(this->args[this->nargs++], sizeof(this->args[0]), a);
         }
     }
     return 0;
 }
 
 int main(int argc, char **argv) {
-    Cli c;
-    int pr = parse_cli(argc, argv, &c);
+    Cli c = Cli();
+    int pr = c.parse(argc, argv);
     if (pr == 2)
         return 0;
     if (pr < 0)
@@ -1153,25 +1201,25 @@ int main(int argc, char **argv) {
     if (strcmp(c.command, "--selftest") == 0) {
         return cpm_selftest();
     } else if (strcmp(c.command, "init") == 0) {
-        return cmd_init(&c);
+        return c.init();
     } else if (strcmp(c.command, "add") == 0) {
-        return cmd_add(&c);
+        return c.add();
     } else if (strcmp(c.command, "remove") == 0 || strcmp(c.command, "rm") == 0) {
-        return cmd_remove(&c);
+        return c.remove();
     } else if (strcmp(c.command, "resolve") == 0 || strcmp(c.command, "lock") == 0) {
-        return cmd_resolve(&c);
+        return c.resolve();
     } else if (strcmp(c.command, "install") == 0) {
-        return cmd_install(&c);
+        return c.install();
     } else if (strcmp(c.command, "list") == 0 || strcmp(c.command, "ls") == 0) {
-        return cmd_list(&c);
+        return c.list();
     } else if (strcmp(c.command, "outdated") == 0) {
-        return cmd_outdated(&c);
+        return c.outdated();
     } else if (strcmp(c.command, "explain") == 0) {
-        return cmd_explain(&c);
+        return c.explain();
     } else if (strcmp(c.command, "pack") == 0) {
-        return cmd_pack(&c);
+        return c.pack();
     } else if (strcmp(c.command, "publish") == 0) {
-        return cmd_publish(&c);
+        return c.publish();
     } else if (strcmp(c.command, "version") == 0) {
         printf("cpm %s\n", CPM_VERSION);
         return 0;

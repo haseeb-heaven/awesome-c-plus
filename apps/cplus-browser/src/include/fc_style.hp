@@ -59,7 +59,7 @@ typedef struct fc_computed {
 } fc_computed;
 
 typedef struct fc_style_set {
-    fc_arena computed;        /* one fc_computed per DOM node slot */
+    FCArena computed;        /* one fc_computed per DOM node slot */
     uint32_t node_count;
 } fc_style_set;
 
@@ -68,6 +68,6 @@ int fc_style_compute(fc_style_set *out, fc_document *doc, fc_stylesheet *author,
                      const char *inline_css, uint32_t viewport_w, uint32_t viewport_h);
 void fc_style_drop(fc_style_set *out);
 const fc_computed *fc_style_for(const fc_style_set *set, fc_node_id node);
-int fc_style_ua_attach(fc_intern *t, fc_stylesheet *sheet, uint32_t vw, uint32_t vh);
+int fc_style_ua_attach(FCIntern *t, fc_stylesheet *sheet, uint32_t vw, uint32_t vh);
 
 #endif /* FC_STYLE_HP */

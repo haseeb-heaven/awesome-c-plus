@@ -119,17 +119,23 @@ void fc_html_token_free(fc_html_token *tok) {
 }
 
 void fc_html_tok_init(fc_html_tok *t, const unsigned char *src, uint32_t len) {
+    FCSBuf *fc_ref_0 = &t->text;
+    FCSBuf *fc_ref_1 = &t->name;
+    FCSBuf *fc_ref_2 = &t->comment;
+    FCSBuf *fc_ref_3 = &t->attr_name;
+    FCSBuf *fc_ref_4 = &t->attr_value;
+    FCSBuf *fc_ref_5 = &t->doctype;
     memset(t, 0, sizeof(*t));
     t->src = src;
     t->len = len;
     t->pos = 0u;
     t->state = S_DATA;
-    fc_sbuf_init(&t->text);
-    fc_sbuf_init(&t->name);
-    fc_sbuf_init(&t->comment);
-    fc_sbuf_init(&t->attr_name);
-    fc_sbuf_init(&t->attr_value);
-    fc_sbuf_init(&t->doctype);
+    fc_ref_0->init();
+    fc_ref_1->init();
+    fc_ref_2->init();
+    fc_ref_3->init();
+    fc_ref_4->init();
+    fc_ref_5->init();
 }
 
 static void tok_free_attrs(fc_html_tok *t) {
@@ -152,14 +158,20 @@ static void tok_free_attrs(fc_html_tok *t) {
 }
 
 void fc_html_tok_free(fc_html_tok *t) {
+    FCSBuf *fc_ref_0 = &t->text;
+    FCSBuf *fc_ref_1 = &t->name;
+    FCSBuf *fc_ref_2 = &t->comment;
+    FCSBuf *fc_ref_3 = &t->attr_name;
+    FCSBuf *fc_ref_4 = &t->attr_value;
+    FCSBuf *fc_ref_5 = &t->doctype;
     if (t == (fc_html_tok *)0)
         return;
-    fc_sbuf_free(&t->text);
-    fc_sbuf_free(&t->name);
-    fc_sbuf_free(&t->comment);
-    fc_sbuf_free(&t->attr_name);
-    fc_sbuf_free(&t->attr_value);
-    fc_sbuf_free(&t->doctype);
+    fc_ref_0->drop();
+    fc_ref_1->drop();
+    fc_ref_2->drop();
+    fc_ref_3->drop();
+    fc_ref_4->drop();
+    fc_ref_5->drop();
     tok_free_attrs(t);
     memset(t, 0, sizeof(*t));
 }
@@ -210,6 +222,8 @@ static void tok_reset_tag(fc_html_tok *t) {
 }
 
 static void tok_commit_attr(fc_html_tok *t) {
+    FCSBuf *fc_ref_0 = &t->attr_name;
+    FCSBuf *fc_ref_1 = &t->attr_value;
     uint32_t i;
     fc_html_rawattr *na;
     char *nm;
@@ -218,7 +232,7 @@ static void tok_commit_attr(fc_html_tok *t) {
         t->have_attr_name = 0;
         return;
     }
-    nm = fc_sbuf_cstr(&t->attr_name);
+    nm = fc_ref_0->cstr();
     if (nm == (char *)0) {
         t->have_attr_name = 0;
         return;
@@ -229,7 +243,7 @@ static void tok_commit_attr(fc_html_tok *t) {
             return;
         }
     }
-    vl = fc_sbuf_cstr(&t->attr_value);
+    vl = fc_ref_1->cstr();
     if (t->attr_count >= t->attr_cap) {
         uint32_t ncap = t->attr_cap == 0u ? 8u : t->attr_cap * 2u;
         na = (fc_html_rawattr *)realloc(t->attrs, ncap * sizeof(fc_html_rawattr));
@@ -265,11 +279,12 @@ static void tok_commit_attr(fc_html_tok *t) {
 }
 
 static void tok_emit_tag(fc_html_tok *t, fc_html_token *out) {
+    FCSBuf *fc_ref_0 = &t->name;
     if (t->have_attr_name)
         tok_commit_attr(t);
     out->type = t->is_end_tag ? FC_HTOK_END : FC_HTOK_START;
     out->name_len = t->name.len;
-    out->name = fc_sbuf_cstr(&t->name);
+    out->name = fc_ref_0->cstr();
     t->name.data = (char *)0;
     t->name.len = 0u;
     t->name.cap = 0u;
@@ -288,46 +303,51 @@ static void tok_emit_tag(fc_html_tok *t, fc_html_token *out) {
 }
 
 static void tok_emit_text(fc_html_tok *t, fc_html_token *out) {
+    FCSBuf *fc_ref_0 = &t->text;
     out->type = FC_HTOK_TEXT;
     out->text_len = t->text.len;
-    out->text = fc_sbuf_cstr(&t->text);
+    out->text = fc_ref_0->cstr();
     t->text.data = (char *)0;
     t->text.len = 0u;
     t->text.cap = 0u;
 }
 
 static void tok_emit_comment(fc_html_tok *t, fc_html_token *out) {
+    FCSBuf *fc_ref_0 = &t->comment;
     out->type = FC_HTOK_COMMENT;
     out->text_len = t->comment.len;
-    out->text = fc_sbuf_cstr(&t->comment);
+    out->text = fc_ref_0->cstr();
     t->comment.data = (char *)0;
     t->comment.len = 0u;
     t->comment.cap = 0u;
 }
 
 static void tok_app_byte_text(fc_html_tok *t, unsigned char c) {
+    FCSBuf *fc_ref_0 = &t->text;
     if (c == 0u)
-        fc_sbuf_append_utf8(&t->text, 0xFFFDu);
+        fc_ref_0->append_utf8( 0xFFFDu);
     else
-        fc_sbuf_append_byte(&t->text, (char)c);
+        fc_ref_0->append_byte( (char)c);
 }
 
 /* Try to consume a character reference at t->pos (src[pos] == '&'). */
 static void tok_consume_entity(fc_html_tok *t, int in_attr) {
+    FCSBuf *fc_ref_0 = &t->text;
     char dec[16];
     uint32_t dlen = 0u;
     uint32_t consumed = 0u;
     if (fc_html_entity_at(t->src, t->len, t->pos, dec, &dlen, &consumed, in_attr) && dlen > 0u) {
-        fc_sbuf_append(&t->text, dec, dlen);
+        fc_ref_0->append( dec, dlen);
         t->pos += consumed;
     } else {
-        fc_sbuf_append_byte(&t->text, '&');
+        fc_ref_0->append_byte( '&');
         t->pos++;
     }
 }
 
 /* Match </last_start_tag followed by whitespace, '/' or '>' at src[pos]=='/'. */
 static int tok_try_raw_end_tag(fc_html_tok *t) {
+    FCSBuf *fc_ref_0 = &t->name;
     const char *tag = t->last_start_tag;
     uint32_t tl = (uint32_t)strlen(tag);
     uint32_t i;
@@ -350,11 +370,17 @@ static int tok_try_raw_end_tag(fc_html_tok *t) {
     if (t->pos < t->len)
         t->pos++;
     tok_begin_tag(t, 1);
-    fc_sbuf_append(&t->name, tag, tl);
+    fc_ref_0->append( tag, tl);
     return 1;
 }
 
 int fc_html_tok_next(fc_html_tok *t, fc_html_token *out) {
+    FCSBuf *fc_ref_0 = &t->text;
+    FCSBuf *fc_ref_1 = &t->text;
+    FCSBuf *fc_ref_2 = &t->comment;
+    FCSBuf *fc_ref_3 = &t->name;
+    FCSBuf *fc_ref_4 = &t->attr_name;
+    FCSBuf *fc_ref_5 = &t->attr_value;
     fc_html_token_free(out);
     if (t->eof_emitted) {
         out->type = FC_HTOK_EOF;
@@ -394,7 +420,7 @@ int fc_html_tok_next(fc_html_tok *t, fc_html_token *out) {
 
         case S_TAG_OPEN:
             if (t->pos >= t->len) {
-                fc_sbuf_append_byte(&t->text, '<');
+                fc_ref_1->append_byte( '<');
                 t->state = S_DATA;
                 continue;
             }
@@ -418,16 +444,16 @@ int fc_html_tok_next(fc_html_tok *t, fc_html_token *out) {
                 t->pos++;
                 t->state = S_BOGUS_COMMENT;
                 t->comment.len = 0u;
-                fc_sbuf_append_byte(&t->comment, '?');
+                fc_ref_2->append_byte( '?');
                 continue;
             }
-            fc_sbuf_append_byte(&t->text, '<');
+            fc_ref_1->append_byte( '<');
             t->state = S_DATA;
             continue;
 
         case S_END_TAG_OPEN:
             if (t->pos >= t->len) {
-                fc_sbuf_append(&t->text, "</", 2u);
+                fc_ref_1->append( "</", 2u);
                 t->state = S_DATA;
                 continue;
             }
@@ -467,9 +493,9 @@ int fc_html_tok_next(fc_html_tok *t, fc_html_token *out) {
                 }
                 t->pos++;
                 if (c == 0u)
-                    fc_sbuf_append_utf8(&t->name, 0xFFFDu);
+                    fc_ref_3->append_utf8( 0xFFFDu);
                 else
-                    fc_sbuf_lower_append(&t->name, c);
+                    fc_ref_3->lower_append( c);
             }
             if (t->pos >= t->len) {
                 if (t->name.len > 0u) {
@@ -541,9 +567,9 @@ int fc_html_tok_next(fc_html_tok *t, fc_html_token *out) {
                 }
                 t->pos++;
                 if (c == 0u)
-                    fc_sbuf_append_utf8(&t->attr_name, 0xFFFDu);
+                    fc_ref_4->append_utf8( 0xFFFDu);
                 else
-                    fc_sbuf_lower_append(&t->attr_name, c);
+                    fc_ref_4->lower_append( c);
             }
             if (t->pos >= t->len) {
                 tok_commit_attr(t);
@@ -648,19 +674,19 @@ int fc_html_tok_next(fc_html_tok *t, fc_html_token *out) {
                     uint32_t dlen = 0u;
                     uint32_t consumed = 0u;
                     if (fc_html_entity_at(t->src, t->len, t->pos, dec, &dlen, &consumed, 1) && dlen > 0u) {
-                        fc_sbuf_append(&t->attr_value, dec, dlen);
+                        fc_ref_5->append( dec, dlen);
                         t->pos += consumed;
                     } else {
-                        fc_sbuf_append_byte(&t->attr_value, '&');
+                        fc_ref_5->append_byte( '&');
                         t->pos++;
                     }
                     continue;
                 }
                 t->pos++;
                 if (c == 0u)
-                    fc_sbuf_append_utf8(&t->attr_value, 0xFFFDu);
+                    fc_ref_5->append_utf8( 0xFFFDu);
                 else
-                    fc_sbuf_append_byte(&t->attr_value, (char)c);
+                    fc_ref_5->append_byte( (char)c);
             }
             if (t->pos >= t->len) {
                 tok_commit_attr(t);
@@ -697,19 +723,19 @@ int fc_html_tok_next(fc_html_tok *t, fc_html_token *out) {
                     uint32_t dlen = 0u;
                     uint32_t consumed = 0u;
                     if (fc_html_entity_at(t->src, t->len, t->pos, dec, &dlen, &consumed, 1) && dlen > 0u) {
-                        fc_sbuf_append(&t->attr_value, dec, dlen);
+                        fc_ref_5->append( dec, dlen);
                         t->pos += consumed;
                     } else {
-                        fc_sbuf_append_byte(&t->attr_value, '&');
+                        fc_ref_5->append_byte( '&');
                         t->pos++;
                     }
                     continue;
                 }
                 t->pos++;
                 if (c == 0u)
-                    fc_sbuf_append_utf8(&t->attr_value, 0xFFFDu);
+                    fc_ref_5->append_utf8( 0xFFFDu);
                 else
-                    fc_sbuf_append_byte(&t->attr_value, (char)c);
+                    fc_ref_5->append_byte( (char)c);
             }
             if (t->pos >= t->len) {
                 tok_commit_attr(t);
@@ -812,7 +838,7 @@ int fc_html_tok_next(fc_html_tok *t, fc_html_token *out) {
                 t->state = S_DATA;
                 return 1;
             }
-            fc_sbuf_append_byte(&t->text, '<');
+            fc_ref_1->append_byte( '<');
             t->state = S_RCDATA;
             continue;
 
@@ -848,7 +874,7 @@ int fc_html_tok_next(fc_html_tok *t, fc_html_token *out) {
                 t->state = S_DATA;
                 return 1;
             }
-            fc_sbuf_append_byte(&t->text, '<');
+            fc_ref_1->append_byte( '<');
             t->state = S_RAWTEXT;
             continue;
 
@@ -884,7 +910,7 @@ int fc_html_tok_next(fc_html_tok *t, fc_html_token *out) {
                 t->state = S_DATA;
                 return 1;
             }
-            fc_sbuf_append_byte(&t->text, '<');
+            fc_ref_1->append_byte( '<');
             t->state = S_SCRIPT;
             continue;
 
@@ -913,9 +939,9 @@ int fc_html_tok_next(fc_html_tok *t, fc_html_token *out) {
                 }
                 t->pos++;
                 if (c == 0u)
-                    fc_sbuf_append_utf8(&t->comment, 0xFFFDu);
+                    fc_ref_2->append_utf8( 0xFFFDu);
                 else
-                    fc_sbuf_append_byte(&t->comment, (char)c);
+                    fc_ref_2->append_byte( (char)c);
             }
             tok_emit_comment(t, out);
             t->state = S_DATA;
@@ -1003,7 +1029,7 @@ int fc_html_tok_next(fc_html_tok *t, fc_html_token *out) {
                 t->state = S_DATA;
                 return 1;
             }
-            fc_sbuf_append_byte(&t->comment, '-');
+            fc_ref_2->append_byte( '-');
             t->state = S_COMMENT;
             continue;
 
@@ -1017,9 +1043,9 @@ int fc_html_tok_next(fc_html_tok *t, fc_html_token *out) {
                 }
                 t->pos++;
                 if (c == 0u)
-                    fc_sbuf_append_utf8(&t->comment, 0xFFFDu);
+                    fc_ref_2->append_utf8( 0xFFFDu);
                 else
-                    fc_sbuf_append_byte(&t->comment, (char)c);
+                    fc_ref_2->append_byte( (char)c);
             }
             if (t->pos >= t->len) {
                 tok_emit_comment(t, out);
@@ -1030,7 +1056,7 @@ int fc_html_tok_next(fc_html_tok *t, fc_html_token *out) {
 
         case S_COMMENT_END_DASH:
             if (t->pos >= t->len) {
-                fc_sbuf_append_byte(&t->comment, '-');
+                fc_ref_2->append_byte( '-');
                 tok_emit_comment(t, out);
                 t->state = S_DATA;
                 return 1;
@@ -1041,13 +1067,13 @@ int fc_html_tok_next(fc_html_tok *t, fc_html_token *out) {
                 t->state = S_COMMENT_END;
                 continue;
             }
-            fc_sbuf_append_byte(&t->comment, '-');
+            fc_ref_2->append_byte( '-');
             t->state = S_COMMENT;
             continue;
 
         case S_COMMENT_END:
             if (t->pos >= t->len) {
-                fc_sbuf_append(&t->comment, "--", 2u);
+                fc_ref_2->append( "--", 2u);
                 tok_emit_comment(t, out);
                 t->state = S_DATA;
                 return 1;
@@ -1066,16 +1092,16 @@ int fc_html_tok_next(fc_html_tok *t, fc_html_token *out) {
             }
             if (c == '-') {
                 t->pos++;
-                fc_sbuf_append_byte(&t->comment, '-');
+                fc_ref_2->append_byte( '-');
                 continue;
             }
-            fc_sbuf_append(&t->comment, "--", 2u);
+            fc_ref_2->append( "--", 2u);
             t->state = S_COMMENT;
             continue;
 
         case S_COMMENT_END_BANG:
             if (t->pos >= t->len) {
-                fc_sbuf_append(&t->comment, "--!", 3u);
+                fc_ref_2->append( "--!", 3u);
                 tok_emit_comment(t, out);
                 t->state = S_DATA;
                 return 1;
@@ -1083,7 +1109,7 @@ int fc_html_tok_next(fc_html_tok *t, fc_html_token *out) {
             c = t->src[t->pos];
             if (c == '-') {
                 t->pos++;
-                fc_sbuf_append(&t->comment, "--!", 3u);
+                fc_ref_2->append( "--!", 3u);
                 t->state = S_COMMENT_END_DASH;
                 continue;
             }
@@ -1093,7 +1119,7 @@ int fc_html_tok_next(fc_html_tok *t, fc_html_token *out) {
                 t->state = S_DATA;
                 return 1;
             }
-            fc_sbuf_append(&t->comment, "--!", 3u);
+            fc_ref_2->append( "--!", 3u);
             t->state = S_COMMENT;
             continue;
 
@@ -1141,7 +1167,7 @@ int fc_html_tok_next(fc_html_tok *t, fc_html_token *out) {
                     out->type = FC_HTOK_DOCTYPE;
                     out->has_name = t->name.len > 0u;
                     out->force_quirks = !(t->name.len == 4u && memcmp(t->name.data, "html", 4u) == 0);
-                    out->name = fc_sbuf_cstr(&t->name);
+                    out->name = fc_ref_3->cstr();
                     out->name_len = t->name.len;
                     t->name.data = (char *)0;
                     t->name.len = 0u;
@@ -1150,13 +1176,13 @@ int fc_html_tok_next(fc_html_tok *t, fc_html_token *out) {
                     return 1;
                 }
                 t->pos++;
-                fc_sbuf_lower_append(&t->name, c);
+                fc_ref_3->lower_append( c);
             }
             if (t->pos >= t->len) {
                 out->type = FC_HTOK_DOCTYPE;
                 out->has_name = t->name.len > 0u;
                 out->force_quirks = 1;
-                out->name = fc_sbuf_cstr(&t->name);
+                out->name = fc_ref_3->cstr();
                 out->name_len = t->name.len;
                 t->name.data = (char *)0;
                 t->name.len = 0u;
@@ -1186,7 +1212,7 @@ int fc_html_tok_next(fc_html_tok *t, fc_html_token *out) {
                     out->type = FC_HTOK_DOCTYPE;
                     out->has_name = t->name.len > 0u;
                     out->force_quirks = !(t->name.len == 4u && memcmp(t->name.data, "html", 4u) == 0);
-                    out->name = fc_sbuf_cstr(&t->name);
+                    out->name = fc_ref_3->cstr();
                     out->name_len = t->name.len;
                     t->name.data = (char *)0;
                     t->name.len = 0u;
@@ -1199,7 +1225,7 @@ int fc_html_tok_next(fc_html_tok *t, fc_html_token *out) {
             out->type = FC_HTOK_DOCTYPE;
             out->has_name = t->name.len > 0u;
             out->force_quirks = 1;
-            out->name = fc_sbuf_cstr(&t->name);
+            out->name = fc_ref_3->cstr();
             out->name_len = t->name.len;
             t->name.data = (char *)0;
             t->name.len = 0u;

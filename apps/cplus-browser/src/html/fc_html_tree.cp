@@ -2381,19 +2381,19 @@ static int fc_html_check(const char *name, int ok) {
     return ok ? 0 : 1;
 }
 
-static uint32_t fc_html_ser_tmp(const fc_document *doc, fc_node_id node, fc_arena *a) {
+static uint32_t fc_html_ser_tmp(const fc_document *doc, fc_node_id node, FCArena *a) {
     uint32_t n;
-    fc_arena_reset(a);
+    a->reset();
     n = fc_html_serialize(doc, node, a);
     return n;
 }
 
 int fc_html_selftest(void) {
     int fails = 0;
-    fc_intern intern;
+    FCIntern intern;
     fc_document doc;
     fc_html_error err;
-    fc_arena out;
+    FCArena out;
     fc_node_id frag = FC_NONE_ID;
     const char *src;
     char decoded[128];
@@ -2404,11 +2404,11 @@ int fc_html_selftest(void) {
 
     memset(&intern, 0, sizeof(intern));
     memset(&doc, 0, sizeof(doc));
-    if (fc_intern_init(&intern) != 0)
+    if (intern.init() != 0)
         return 1;
     if (fc_dom_init(&doc, &intern) != 0)
         return 1;
-    if (fc_arena_init(&out, 256u) != 0)
+    if (out.init( 256u) != 0)
         return 1;
 
     src = "<!DOCTYPE html><html><head><title>T</title></head><body id=\"b\"><p>Hello <b>world</b></p><br><img src=\"x.png\"></body></html>";
@@ -2511,9 +2511,9 @@ int fc_html_selftest(void) {
     fails += fc_html_check("parse_xml rejects mismatch",
                            fc_html_parse_xml(&doc, "<a><b></a></b>", 13u) != 0);
 
-    fc_arena_drop(&out);
+    out.drop();
     fc_dom_drop(&doc);
-    fc_intern_drop(&intern);
+    intern.drop();
     fprintf(stderr, "fc_html: %s (%d failure%s)\n", fails == 0 ? "PASS" : "FAIL", fails, fails == 1 ? "" : "s");
     return fails == 0 ? 0 : 1;
 }

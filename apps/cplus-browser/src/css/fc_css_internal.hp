@@ -173,7 +173,7 @@ typedef struct fc_sel {
 } fc_sel;
 
 /* ---- helpers shared across the css translation units ---- */
-uint32_t fc_css_text_store(fc_arena *text, const char *s, uint32_t len);
+uint32_t fc_css_text_store(FCArena *text, const char *s, uint32_t len);
 int fc_css_ieq_n(const char *a, const char *b, uint32_t n);
 int fc_css_ieq(const char *a, const char *b);
 int fc_css_selector_specificity(const fc_stylesheet *sheet, uint32_t selector_off,
@@ -193,7 +193,7 @@ int fc_css_selector_fast_key(const fc_stylesheet *sheet, uint32_t selector_off,
                              uint32_t *out_kind, const char **out_name, uint32_t *out_len);
 int fc_css_compile_selector_list(fc_stylesheet *sheet, const char *text, uint32_t len,
                                  uint32_t *out_off, uint32_t *out_count, int relative);
-int fc_css_parse_decl_list(fc_stylesheet *sheet, fc_intern *intern, const char *src, uint32_t len,
+int fc_css_parse_decl_list(fc_stylesheet *sheet, FCIntern *intern, const char *src, uint32_t len,
                            uint32_t origin, uint32_t *out_off, uint32_t *out_count);
 void fc_css_set_origin(fc_stylesheet *sheet, uint32_t origin);
 int fc_css_color_value(const char *s, fc_color *out);
@@ -201,7 +201,7 @@ int fc_css_parse_supports(const char *prelude, uint32_t len);
 
 /* UA stylesheet (fc_css_ua.cp) */
 const char *fc_css_ua_text(void);
-int fc_css_ua_attach(fc_intern *t, fc_stylesheet *sheet, uint32_t vw, uint32_t vh);
+int fc_css_ua_attach(FCIntern *t, fc_stylesheet *sheet, uint32_t vw, uint32_t vh);
 
 /* Built-in module self-test (fc_css_parse.cp) */
 int fc_css_selftest(void);

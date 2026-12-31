@@ -17,21 +17,23 @@
 /* ---- internal helpers (also used by fc_html) ---- */
 
 static fc_node *fc_dom_mut(const fc_document *doc, fc_node_id id) {
+    FCArena *fc_ref_0 = &doc->nodes;
     uint32_t off;
     if (doc == (const fc_document *)0 || id == FC_NONE_ID)
         return (fc_node *)0;
     off = id * (uint32_t)sizeof(fc_node);
     if (off > doc->nodes.len || (uint32_t)sizeof(fc_node) > doc->nodes.len - off)
         return (fc_node *)0;
-    return (fc_node *)fc_arena_ptr(&doc->nodes, off);
+    return (fc_node *)fc_ref_0->ptr( off);
 }
 
 static uint32_t fc_dom_new_node(fc_document *doc, uint32_t kind, uint32_t tag_id) {
-    uint32_t off = fc_arena_alloc(&doc->nodes, (uint32_t)sizeof(fc_node));
+    FCArena *fc_ref_0 = &doc->nodes;
+    uint32_t off = fc_ref_0->alloc( (uint32_t)sizeof(fc_node));
     fc_node *n;
     if (off == FC_NONE_ID)
         return FC_NONE_ID;
-    n = (fc_node *)fc_arena_ptr(&doc->nodes, off);
+    n = (fc_node *)fc_ref_0->ptr( off);
     if (n == (fc_node *)0)
         return FC_NONE_ID;
     n->kind = kind;
@@ -49,14 +51,15 @@ static uint32_t fc_dom_new_node(fc_document *doc, uint32_t kind, uint32_t tag_id
 }
 
 static uint32_t fc_dom_store_text(fc_document *doc, const char *text, uint32_t len) {
+    FCArena *fc_ref_0 = &doc->text;
     uint32_t off;
     char *p;
     if (len == 0u)
         return FC_NONE_ID;
-    off = fc_arena_alloc(&doc->text, len + 1u);
+    off = fc_ref_0->alloc( len + 1u);
     if (off == FC_NONE_ID)
         return FC_NONE_ID;
-    p = (char *)fc_arena_ptr(&doc->text, off);
+    p = (char *)fc_ref_0->ptr( off);
     if (p == (char *)0)
         return FC_NONE_ID;
     if (text != (const char *)0)
@@ -65,39 +68,45 @@ static uint32_t fc_dom_store_text(fc_document *doc, const char *text, uint32_t l
     return off;
 }
 
-int fc_dom_init(fc_document *doc, fc_intern *intern) {
+int fc_dom_init(fc_document *doc, FCIntern *intern) {
+    FCArena *fc_ref_0 = &doc->nodes;
+    FCArena *fc_ref_1 = &doc->attrs;
+    FCArena *fc_ref_2 = &doc->text;
     if (doc == (fc_document *)0)
         return -1;
     memset(doc, 0, sizeof(*doc));
     doc->intern = intern;
     doc->root = FC_NONE_ID;
-    if (fc_arena_init(&doc->nodes, 4096u) != 0)
+    if (fc_ref_0->init( 4096u) != 0)
         return -1;
-    if (fc_arena_init(&doc->attrs, 1024u) != 0) {
-        fc_arena_drop(&doc->nodes);
+    if (fc_ref_1->init( 1024u) != 0) {
+        fc_ref_0->drop();
         return -1;
     }
-    if (fc_arena_init(&doc->text, 4096u) != 0) {
-        fc_arena_drop(&doc->nodes);
-        fc_arena_drop(&doc->attrs);
+    if (fc_ref_2->init( 4096u) != 0) {
+        fc_ref_0->drop();
+        fc_ref_1->drop();
         return -1;
     }
     return 0;
 }
 
 void fc_dom_drop(fc_document *doc) {
+    FCArena *fc_ref_0 = &doc->nodes;
+    FCArena *fc_ref_1 = &doc->attrs;
+    FCArena *fc_ref_2 = &doc->text;
     if (doc == (fc_document *)0)
         return;
-    fc_arena_drop(&doc->nodes);
-    fc_arena_drop(&doc->attrs);
-    fc_arena_drop(&doc->text);
-    doc->intern = (fc_intern *)0;
+    fc_ref_0->drop();
+    fc_ref_1->drop();
+    fc_ref_2->drop();
+    doc->intern = (FCIntern *)0;
     doc->root = FC_NONE_ID;
 }
 
 /* Reset a document to an empty arena set while keeping the intern table. */
 int fc_dom_reset(fc_document *doc) {
-    fc_intern *keep;
+    FCIntern *keep;
     if (doc == (fc_document *)0)
         return -1;
     keep = doc->intern;
@@ -127,8 +136,9 @@ fc_node_id fc_dom_create_text(fc_document *doc, const char *text, uint32_t len) 
 }
 
 fc_node_id fc_dom_create_element(fc_document *doc, const char *tag) {
+    FCIntern *fc_ref_0 = doc->intern;
     fc_node_id id;
-    uint32_t tag_id = fc_intern_cstr(doc->intern, tag == (const char *)0 ? "" : tag);
+    uint32_t tag_id = fc_ref_0->cstr( tag == (const char *)0 ? "" : tag);
     if (tag_id == FC_NONE_ID)
         return FC_NONE_ID;
     id = fc_dom_create(doc, FC_NODE_ELEMENT, tag_id);
@@ -264,6 +274,7 @@ int fc_dom_set_text(fc_document *doc, fc_node_id node, const char *text, uint32_
 
 /* Append bytes to a text/comment node. */
 int fc_dom_append_text(fc_document *doc, fc_node_id node, const char *text, uint32_t len) {
+    FCArena *fc_ref_0 = &doc->text;
     fc_node *n = fc_dom_mut(doc, node);
     uint32_t old_len;
     uint32_t off;
@@ -271,14 +282,14 @@ int fc_dom_append_text(fc_document *doc, fc_node_id node, const char *text, uint
     if (n == (fc_node *)0 || text == (const char *)0 || len == 0u)
         return 0;
     old_len = (n->text_off == FC_NONE_ID) ? 0u : n->text_len;
-    off = fc_arena_alloc(&doc->text, old_len + len + 1u);
+    off = fc_ref_0->alloc( old_len + len + 1u);
     if (off == FC_NONE_ID)
         return -1;
-    p = (char *)fc_arena_ptr(&doc->text, off);
+    p = (char *)fc_ref_0->ptr( off);
     if (p == (char *)0)
         return -1;
     if (old_len > 0u) {
-        const char *old = (const char *)fc_arena_ptr(&doc->text, n->text_off);
+        const char *old = (const char *)fc_ref_0->ptr( n->text_off);
         if (old != (const char *)0)
             memcpy(p, old, old_len);
     }
@@ -293,12 +304,15 @@ int fc_dom_append_text(fc_document *doc, fc_node_id node, const char *text, uint
 }
 
 static const fc_attr *fc_dom_attrs(const fc_document *doc, const fc_node *n) {
+    FCArena *fc_ref_0 = &doc->attrs;
     if (n == (fc_node *)0 || n->attrs_off == FC_NONE_ID || n->attr_count == 0u)
         return (const fc_attr *)0;
-    return (const fc_attr *)fc_arena_ptr(&doc->attrs, n->attrs_off);
+    return (const fc_attr *)fc_ref_0->ptr( n->attrs_off);
 }
 
 int fc_dom_set_attr(fc_document *doc, fc_node_id node, const char *name, const char *value) {
+    FCIntern *fc_ref_0 = doc->intern;
+    FCArena *fc_ref_1 = &doc->attrs;
     fc_node *n;
     uint32_t name_id;
     uint32_t vlen;
@@ -310,7 +324,7 @@ int fc_dom_set_attr(fc_document *doc, fc_node_id node, const char *name, const c
     if (doc == (fc_document *)0 || name == (const char *)0 || value == (const char *)0)
         return -1;
     n = fc_dom_mut(doc, node);
-    if (n == (fc_node *)0 || doc->intern == (fc_intern *)0)
+    if (n == (fc_node *)0 || doc->intern == (FCIntern *)0)
         return -1;
     nlen = strlen(name);
     lower = (char *)malloc(nlen + 1u);
@@ -319,7 +333,7 @@ int fc_dom_set_attr(fc_document *doc, fc_node_id node, const char *name, const c
     for (i = 0; i < (uint32_t)nlen; i++)
         ((unsigned char *)lower)[i] = (unsigned char)tolower((unsigned char)name[i]);
     lower[nlen] = '\0';
-    name_id = fc_intern_put(doc->intern, lower, (uint32_t)nlen);
+    name_id = fc_ref_0->put( lower, (uint32_t)nlen);
     free(lower);
     if (name_id == FC_NONE_ID)
         return -1;
@@ -334,7 +348,7 @@ int fc_dom_set_attr(fc_document *doc, fc_node_id node, const char *name, const c
     attrs = fc_dom_attrs(doc, n);
     for (i = 0; i < n->attr_count; i++) {
         if (attrs[i].name_id == name_id) {
-            fc_attr *w = (fc_attr *)fc_arena_ptr(&doc->attrs, n->attrs_off);
+            fc_attr *w = (fc_attr *)fc_ref_1->ptr( n->attrs_off);
             if (w != (fc_attr *)0) {
                 w[i].value_off = voff;
                 w[i].value_len = vlen;
@@ -346,10 +360,10 @@ int fc_dom_set_attr(fc_document *doc, fc_node_id node, const char *name, const c
         uint32_t new_off;
         uint32_t new_count = n->attr_count + 1u;
         fc_attr *dst;
-        new_off = fc_arena_alloc(&doc->attrs, new_count * (uint32_t)sizeof(fc_attr));
+        new_off = fc_ref_1->alloc( new_count * (uint32_t)sizeof(fc_attr));
         if (new_off == FC_NONE_ID)
             return -1;
-        dst = (fc_attr *)fc_arena_ptr(&doc->attrs, new_off);
+        dst = (fc_attr *)fc_ref_1->ptr( new_off);
         if (dst == (fc_attr *)0)
             return -1;
         if (n->attr_count > 0u && attrs != (const fc_attr *)0)
@@ -368,6 +382,8 @@ int fc_dom_set_attr(fc_document *doc, fc_node_id node, const char *name, const c
 
 /* XML/XHTML variant: attribute names keep their original case. */
 int fc_dom_set_attr_exact(fc_document *doc, fc_node_id node, const char *name, const char *value) {
+    FCIntern *fc_ref_0 = doc->intern;
+    FCArena *fc_ref_1 = &doc->attrs;
     fc_node *n;
     uint32_t name_id;
     uint32_t vlen;
@@ -377,9 +393,9 @@ int fc_dom_set_attr_exact(fc_document *doc, fc_node_id node, const char *name, c
     if (doc == (fc_document *)0 || name == (const char *)0 || value == (const char *)0)
         return -1;
     n = fc_dom_mut(doc, node);
-    if (n == (fc_node *)0 || doc->intern == (fc_intern *)0)
+    if (n == (fc_node *)0 || doc->intern == (FCIntern *)0)
         return -1;
-    name_id = fc_intern_cstr(doc->intern, name);
+    name_id = fc_ref_0->cstr( name);
     if (name_id == FC_NONE_ID)
         return -1;
     vlen = (uint32_t)strlen(value);
@@ -392,7 +408,7 @@ int fc_dom_set_attr_exact(fc_document *doc, fc_node_id node, const char *name, c
     attrs = fc_dom_attrs(doc, n);
     for (i = 0u; i < n->attr_count; i++) {
         if (attrs[i].name_id == name_id) {
-            fc_attr *w = (fc_attr *)fc_arena_ptr(&doc->attrs, n->attrs_off);
+            fc_attr *w = (fc_attr *)fc_ref_1->ptr( n->attrs_off);
             if (w != (fc_attr *)0) {
                 w[i].value_off = voff;
                 w[i].value_len = vlen;
@@ -401,11 +417,11 @@ int fc_dom_set_attr_exact(fc_document *doc, fc_node_id node, const char *name, c
         }
     }
     {
-        uint32_t new_off = fc_arena_alloc(&doc->attrs, (n->attr_count + 1u) * (uint32_t)sizeof(fc_attr));
+        uint32_t new_off = fc_ref_1->alloc( (n->attr_count + 1u) * (uint32_t)sizeof(fc_attr));
         fc_attr *dst;
         if (new_off == FC_NONE_ID)
             return -1;
-        dst = (fc_attr *)fc_arena_ptr(&doc->attrs, new_off);
+        dst = (fc_attr *)fc_ref_1->ptr( new_off);
         if (dst == (fc_attr *)0)
             return -1;
         if (n->attr_count > 0u && attrs != (const fc_attr *)0)
@@ -423,6 +439,8 @@ int fc_dom_set_attr_exact(fc_document *doc, fc_node_id node, const char *name, c
 }
 
 const char *fc_dom_get_attr(const fc_document *doc, fc_node_id node, const char *name) {
+    FCIntern *fc_ref_0 = doc->intern;
+    FCArena *fc_ref_1 = &doc->text;
     const fc_node *n;
     const fc_attr *attrs;
     uint32_t name_id;
@@ -432,12 +450,12 @@ const char *fc_dom_get_attr(const fc_document *doc, fc_node_id node, const char 
     n = fc_dom_node(doc, node);
     if (n == (const fc_node *)0)
         return "";
-    if (n->attrs_off == FC_NONE_ID || n->attr_count == 0u || doc->intern == (fc_intern *)0)
+    if (n->attrs_off == FC_NONE_ID || n->attr_count == 0u || doc->intern == (FCIntern *)0)
         return "";
     attrs = fc_dom_attrs(doc, n);
     if (attrs == (const fc_attr *)0)
         return "";
-    if (doc->intern != (fc_intern *)0 && name[0] != '\0') {
+    if (doc->intern != (FCIntern *)0 && name[0] != '\0') {
         char lower[64];
         size_t i2;
         size_t nlen = strlen(name);
@@ -445,31 +463,33 @@ const char *fc_dom_get_attr(const fc_document *doc, fc_node_id node, const char 
             for (i2 = 0; i2 < nlen; i2++)
                 ((unsigned char *)lower)[i2] = (unsigned char)tolower((unsigned char)name[i2]);
             lower[nlen] = '\0';
-            name_id = fc_intern_id(doc->intern, lower, (uint32_t)nlen);
+            name_id = fc_ref_0->id( lower, (uint32_t)nlen);
             if (name_id == FC_NONE_ID)
                 return "";
             for (i = 0; i < n->attr_count; i++) {
                 if (attrs[i].name_id == name_id) {
                     if (attrs[i].value_len == 0u)
                         return "";
-                    return (const char *)fc_arena_ptr(&doc->text, attrs[i].value_off);
+                    return (const char *)fc_ref_1->ptr( attrs[i].value_off);
                 }
             }
             return "";
         }
     }
     for (i = 0; i < n->attr_count; i++) {
-        const char *an = fc_intern_str(doc->intern, attrs[i].name_id);
+        const char *an = fc_ref_0->str( attrs[i].name_id);
         if (an != (const char *)0 && strcmp(an, name) == 0) {
             if (attrs[i].value_len == 0u)
                 return "";
-            return (const char *)fc_arena_ptr(&doc->text, attrs[i].value_off);
+            return (const char *)fc_ref_1->ptr( attrs[i].value_off);
         }
     }
     return "";
 }
 
 int fc_dom_remove_attr(fc_document *doc, fc_node_id node, const char *name) {
+    FCIntern *fc_ref_0 = doc->intern;
+    FCArena *fc_ref_1 = &doc->attrs;
     fc_node *n;
     fc_attr *attrs;
     uint32_t name_id;
@@ -488,12 +508,12 @@ int fc_dom_remove_attr(fc_document *doc, fc_node_id node, const char *name) {
     for (i2 = 0; i2 < nlen; i2++)
         ((unsigned char *)lower)[i2] = (unsigned char)tolower((unsigned char)name[i2]);
     lower[nlen] = '\0';
-    if (doc->intern == (fc_intern *)0)
+    if (doc->intern == (FCIntern *)0)
         return -1;
-    name_id = fc_intern_id(doc->intern, lower, (uint32_t)nlen);
+    name_id = fc_ref_0->id( lower, (uint32_t)nlen);
     if (name_id == FC_NONE_ID)
         return -1;
-    attrs = (fc_attr *)fc_arena_ptr(&doc->attrs, n->attrs_off);
+    attrs = (fc_attr *)fc_ref_1->ptr( n->attrs_off);
     if (attrs == (fc_attr *)0)
         return -1;
     for (i = 0; i < n->attr_count; i++) {
@@ -514,16 +534,18 @@ const fc_node *fc_dom_node(const fc_document *doc, fc_node_id id) {
 }
 
 const char *fc_dom_tag(const fc_document *doc, fc_node_id id) {
+    FCIntern *fc_ref_0 = doc->intern;
     const fc_node *n;
-    if (doc == (const fc_document *)0 || doc->intern == (fc_intern *)0)
+    if (doc == (const fc_document *)0 || doc->intern == (FCIntern *)0)
         return "";
     n = fc_dom_node(doc, id);
     if (n == (const fc_node *)0)
         return "";
-    return fc_intern_str(doc->intern, n->tag_id);
+    return fc_ref_0->str( n->tag_id);
 }
 
 const char *fc_dom_text(const fc_document *doc, fc_node_id id, uint32_t *len) {
+    FCArena *fc_ref_0 = &doc->text;
     const fc_node *n;
     const char *p;
     if (len != (uint32_t *)0)
@@ -533,7 +555,7 @@ const char *fc_dom_text(const fc_document *doc, fc_node_id id, uint32_t *len) {
     n = fc_dom_node(doc, id);
     if (n == (fc_node *)0 || n->text_off == FC_NONE_ID || n->text_len == 0u)
         return "";
-    p = (const char *)fc_arena_ptr(&doc->text, n->text_off);
+    p = (const char *)fc_ref_0->ptr( n->text_off);
     if (p == (const char *)0)
         return "";
     if (len != (uint32_t *)0)
@@ -598,6 +620,8 @@ uint32_t fc_dom_count(const fc_document *doc) {
  * Used by the HTML tree builder's active formatting reconstruction and
  * adoption agency algorithm. */
 fc_node_id fc_dom_clone_element(fc_document *doc, fc_node_id src_id) {
+    FCIntern *fc_ref_0 = doc->intern;
+    FCArena *fc_ref_1 = &doc->text;
     const fc_node *src;
     fc_node_id dst_id;
     uint32_t i;
@@ -617,10 +641,10 @@ fc_node_id fc_dom_clone_element(fc_document *doc, fc_node_id src_id) {
     if (attrs == (const fc_attr *)0 || src->attr_count == 0u)
         return dst_id;
     for (i = 0u; i < src->attr_count; i++) {
-        const char *nm = fc_intern_str(doc->intern, attrs[i].name_id);
+        const char *nm = fc_ref_0->str( attrs[i].name_id);
         const char *vl = "";
         if (attrs[i].value_len > 0u) {
-            const char *p = (const char *)fc_arena_ptr(&doc->text, attrs[i].value_off);
+            const char *p = (const char *)fc_ref_1->ptr( attrs[i].value_off);
             if (p != (const char *)0)
                 vl = p;
         }
@@ -639,7 +663,7 @@ static int fc_dom_check(const char *name, int ok) {
 
 int fc_dom_selftest(void) {
     int fails = 0;
-    fc_intern intern;
+    FCIntern intern;
     fc_document doc;
     fc_node_id root, body, div, span, text, comment;
     const fc_node *dn;
@@ -648,7 +672,7 @@ int fc_dom_selftest(void) {
 
     memset(&intern, 0, sizeof(intern));
     memset(&doc, 0, sizeof(doc));
-    if (fc_intern_init(&intern) != 0)
+    if (intern.init() != 0)
         return 1;
     fails += fc_dom_check("init", fc_dom_init(&doc, &intern) == 0);
     root = fc_dom_create(&doc, FC_NODE_DOCUMENT, 0u);
@@ -710,7 +734,7 @@ int fc_dom_selftest(void) {
     fails += fc_dom_check("count nodes", fc_dom_count(&doc) == 6u);
 
     fc_dom_drop(&doc);
-    fc_intern_drop(&intern);
+    intern.drop();
     fprintf(stderr, "fc_dom: %s (%d failure%s)\n", fails == 0 ? "PASS" : "FAIL", fails, fails == 1 ? "" : "s");
     return fails == 0 ? 0 : 1;
 }

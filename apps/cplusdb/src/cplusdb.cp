@@ -32,10 +32,146 @@
 
 static void write_all(FILE *fp, const void *p, size_t n);
 
-typedef struct Blob { char sha[SHA_LEN + 1]; char kind; char *data; int len; } Blob;
-typedef struct Rev { long rev; char *id; char kind; char blob[SHA_LEN + 1]; } Rev;
-typedef struct Entry { char *key; long rev; } Entry;
-typedef struct Commit {
+typedef struct Blob Blob;
+typedef struct Rev Rev;
+typedef struct Entry Entry;
+typedef struct Commit Commit;
+typedef struct Ref Ref;
+typedef struct Pend Pend;
+typedef struct Choice Choice;
+typedef struct Tok Tok;
+typedef struct TokList TokList;
+typedef struct SDoc SDoc;
+
+class JField {
+    char *name;
+    const char *raw;
+    int raw_len;
+
+    JField(void) { this->name = nullptr; this->raw = ""; this->raw_len = 0; }
+    JField(char *name, const char *raw, int raw_len) {
+        this->name = name;
+        this->raw = raw;
+        this->raw_len = raw_len;
+    }
+    void drop(void) {}
+};
+
+class Tok {
+    char *w;
+    int n;
+
+    Tok(char *w, int n) {
+        this->w = w;
+        this->n = n;
+    }
+};
+
+class Blob {
+    char sha[SHA_LEN + 1];
+    char kind;
+    char *data;
+    int len;
+
+    Blob(const char *sha, char kind, char *data, int len) {
+        snprintf(this->sha, sizeof(this->sha), "%s", sha);
+        this->kind = kind;
+        this->data = data;
+        this->len = len;
+    }
+    void drop(void) {}
+};
+
+class Rev {
+    long rev;
+    char *id;
+    char kind;
+    char blob[SHA_LEN + 1];
+
+    Rev(long rev, char *id, char kind, const char *blob) {
+        this->rev = rev;
+        this->id = id;
+        this->kind = kind;
+        if (blob) snprintf(this->blob, sizeof(this->blob), "%s", blob);
+        else this->blob[0] = 0;
+    }
+    void drop(void) {}
+};
+
+class Entry {
+    char *key;
+    long rev;
+
+    Entry(char *key, long rev) {
+        this->key = key;
+        this->rev = rev;
+    }
+    Entry(void) { this->key = nullptr; this->rev = 0; }
+    void drop(void) {}
+};
+
+/* Per-commit entry/change lists.  These grow geometrically on the heap
+   instead of through CTL vector<..., arena>: the STL policy arena allows at
+   most 128 live scopes, and one vector per commit exhausts that at ~60
+   commits in one process. */
+class EntryList {
+    Entry *items;
+    int n;
+    int cap;
+
+    EntryList(void) { this->items = nullptr; this->n = 0; this->cap = 0; }
+    void drop(void) {
+        if (this->items) free(this->items);
+        this->items = nullptr;
+        this->n = 0;
+        this->cap = 0;
+    }
+    int size(void) { return this->n; }
+    void push(char *key, long rev) {
+        if (this->n == this->cap) {
+            int nc = this->cap ? this->cap * 2 : 8;
+            Entry *grown = (Entry *)realloc(this->items, sizeof(Entry) * (size_t)nc);
+            if (!grown) return;
+            this->items = grown;
+            this->cap = nc;
+        }
+        this->items[this->n] = Entry(key, rev);
+        this->n++;
+    }
+    void erase_at(int i) {
+        for (int k = i + 1; k < this->n; k++) this->items[k - 1] = this->items[k];
+        this->n--;
+    }
+};
+
+class ChangeList {
+    long *items;
+    int n;
+    int cap;
+
+    ChangeList(void) { this->items = nullptr; this->n = 0; this->cap = 0; }
+    void drop(void) {
+        if (this->items) free(this->items);
+        this->items = nullptr;
+        this->n = 0;
+        this->cap = 0;
+    }
+    int size(void) { return this->n; }
+    long at(int i) { return this->items[i]; }
+    void push(long rev) {
+        if (this->n == this->cap) {
+            int nc = this->cap ? this->cap * 2 : 8;
+            long *grown = (long *)realloc(this->items, sizeof(long) * (size_t)nc);
+            if (!grown) return;
+            this->items = grown;
+            this->cap = nc;
+        }
+        this->items[this->n] = rev;
+        this->n++;
+    }
+};
+
+class Commit {
     long gen;
     long p1, p2;
     long ts;
@@ -43,16 +179,99 @@ typedef struct Commit {
     long nchanges;
     char *branch;
     char *msg;
-    Entry *ent;
-    int nent, cent;
-    long *chg;
-    int nchg, cchg;
-} Commit;
-typedef struct Ref { char type; char *name; long gen; } Ref;
-typedef struct Line { const char *p; int len; } Line;
-typedef struct JField { char *name; const char *raw; int raw_len; } JField;
-typedef struct Pend { char *id; char kind; char blob[SHA_LEN + 1]; } Pend;
-typedef struct Choice { char *key; char *choice; } Choice;
+    EntryList ent;
+    ChangeList chg;
+
+    Commit(void) {
+        this->gen = 0;
+        this->p1 = 0;
+        this->p2 = 0;
+        this->ts = 0;
+        this->latest = 0;
+        this->nchanges = 0;
+        this->branch = nullptr;
+        this->msg = nullptr;
+    }
+    void drop(void) {
+        this->ent.drop();
+        this->chg.drop();
+    }
+    int nent(void) { return this->ent.size(); }
+    int nchg(void) { return this->chg.size(); }
+    char *entry_key(int i) { return this->ent.items[i].key; }
+    long entry_rev(int i) { return this->ent.items[i].rev; }
+    long chg_at(int i) { return this->chg.at(i); }
+    int find_entry(const char *key) {
+        for (int i = 0; i < this->ent.size(); i++) {
+            if (strcmp(this->ent.items[i].key, key) == 0) return i;
+        }
+        return -1;
+    }
+    void set_entry_rev(int i, long rev) {
+        if (i < 0 || i >= this->ent.n) return;
+        this->ent.items[i].rev = rev;
+    }
+    void set_entry(char *key, long rev) {
+        int i = this->find_entry(key);
+        if (i >= 0) { this->set_entry_rev(i, rev); return; }
+        this->ent.push(key, rev);
+    }
+    void del_entry(const char *key) {
+        int i = this->find_entry(key);
+        if (i >= 0) this->ent.erase_at(i);
+    }
+    void add_change(long rev) { this->chg.push(rev); }
+    void sort_entries(void) {
+        int n = this->ent.size();
+        for (int i = 1; i < n; i++) {
+            Entry cur = this->ent.items[i];
+            int j = i - 1;
+            while (j >= 0 && strcmp(this->ent.items[j].key, cur.key) > 0) {
+                this->ent.items[j + 1] = this->ent.items[j];
+                j--;
+            }
+            this->ent.items[j + 1] = cur;
+        }
+    }
+};
+
+class Ref {
+    char type;
+    char *name;
+    long gen;
+
+    Ref(char type, char *name, long gen) {
+        this->type = type;
+        this->name = name;
+        this->gen = gen;
+    }
+    void drop(void) {}
+};
+
+class Pend {
+    char *id;
+    char kind;
+    char blob[SHA_LEN + 1];
+
+    Pend(char *id, char kind, const char *blob) {
+        this->id = id;
+        this->kind = kind;
+        if (blob) snprintf(this->blob, sizeof(this->blob), "%s", blob);
+        else this->blob[0] = 0;
+    }
+    void drop(void) {}
+};
+
+class Choice {
+    char *key;
+    char *choice;
+
+    Choice(char *key, char *choice) {
+        this->key = key;
+        this->choice = choice;
+    }
+    void drop(void) {}
+};
 
 /* ------------------------------------------------------------------ */
 /* error state                                                         */
@@ -305,8 +524,6 @@ static int parse_u64_strict(const char *s, long *out, int allow_zero) {
 /* JSON validation, decoding, splitting                                */
 /* ------------------------------------------------------------------ */
 
-typedef struct Jp { const char *p; int len; int pos; int err; int depth; } Jp;
-
 static int hexval(char c) {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
@@ -314,216 +531,257 @@ static int hexval(char c) {
     return -1;
 }
 
-static void jp_ws(Jp *j) {
-    while (j->pos < j->len) {
-        char c = j->p[j->pos];
-        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') j->pos++;
-        else break;
-    }
-}
-
-/* returns 0 ok, 1 invalid string */
-static int jp_string(Jp *j) {
-    if (j->pos >= j->len || j->p[j->pos] != '"') return 1;
-    j->pos++;
-    while (j->pos < j->len) {
-        unsigned char c = (unsigned char)j->p[j->pos];
-        if (c == '"') { j->pos++; return 0; }
-        if (c == '\\') {
-            j->pos++;
-            if (j->pos >= j->len) return 1;
-            char e = j->p[j->pos++];
-            if (e == 'u') {
-                if (j->pos + 4 > j->len) return 1;
-                int cp = 0;
-                for (int k = 0; k < 4; k++) {
-                    int hv = hexval(j->p[j->pos + k]);
-                    if (hv < 0) return 1;
-                    cp = cp * 16 + hv;
-                }
-                j->pos += 4;
-                if (cp >= 0xD800 && cp <= 0xDBFF) {
-                    if (j->pos + 6 > j->len || j->p[j->pos] != '\\' || j->p[j->pos + 1] != 'u') return 1;
-                    int lo = 0;
-                    for (int k = 0; k < 4; k++) {
-                        int hv = hexval(j->p[j->pos + 2 + k]);
-                        if (hv < 0) return 1;
-                        lo = lo * 16 + hv;
-                    }
-                    if (lo < 0xDC00 || lo > 0xDFFF) return 1;
-                    j->pos += 6;
-                } else if (cp >= 0xDC00 && cp <= 0xDFFF) return 1;
-            } else if (e != '"' && e != '\\' && e != '/' && e != 'b' && e != 'f' && e != 'n' && e != 'r' && e != 't') {
-                return 1;
-            }
-            continue;
-        }
-        if (c < 0x20) return 1;
-        if (c < 0x80) { j->pos++; continue; }
-        int n;
-        unsigned int cp;
-        if ((c & 0xE0) == 0xC0) { n = 2; cp = c & 0x1F; }
-        else if ((c & 0xF0) == 0xE0) { n = 3; cp = c & 0x0F; }
-        else if ((c & 0xF8) == 0xF0) { n = 4; cp = c & 0x07; }
-        else return 1;
-        if (j->pos + n > j->len) return 1;
-        for (int k = 1; k < n; k++) {
-            unsigned char cc = (unsigned char)j->p[j->pos + k];
-            if ((cc & 0xC0) != 0x80) return 1;
-            cp = (cp << 6) | (cc & 0x3F);
-        }
-        if (n == 2 && cp < 0x80) return 1;
-        if (n == 3 && (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF))) return 1;
-        if (n == 4 && (cp < 0x10000 || cp > 0x10FFFF)) return 1;
-        j->pos += n;
-    }
-    return 1;
-}
-
-static int jp_number(Jp *j) {
-    int start = j->pos;
-    int p = j->pos;
-    if (p < j->len && j->p[p] == '-') p++;
-    if (p >= j->len) return 1;
-    if (j->p[p] == '0') p++;
-    else if (j->p[p] >= '1' && j->p[p] <= '9') {
-        p++;
-        while (p < j->len && j->p[p] >= '0' && j->p[p] <= '9') p++;
-    } else return 1;
-    if (p < j->len && j->p[p] == '.') {
-        p++;
-        if (p >= j->len || j->p[p] < '0' || j->p[p] > '9') return 1;
-        while (p < j->len && j->p[p] >= '0' && j->p[p] <= '9') p++;
-    }
-    if (p < j->len && (j->p[p] == 'e' || j->p[p] == 'E')) {
-        p++;
-        if (p < j->len && (j->p[p] == '+' || j->p[p] == '-')) p++;
-        if (p >= j->len || j->p[p] < '0' || j->p[p] > '9') return 1;
-        while (p < j->len && j->p[p] >= '0' && j->p[p] <= '9') p++;
-    }
-    int nlen = p - start;
-    if (nlen > 128) { j->err = 3; return 3; }
-    char tmp[160];
-    memcpy(tmp, j->p + start, (size_t)nlen);
-    tmp[nlen] = 0;
-    errno = 0;
-    char *endp = nullptr;
-    double dv = strtod(tmp, &endp);
-    if (!isfinite(dv) || errno == ERANGE) { j->err = 1; return 1; }
-    j->pos = p;
-    return 0;
-}
-
-static int jp_literal(Jp *j, const char *lit) {
-    int n = (int)strlen(lit);
-    if (j->pos + n > j->len) return 1;
-    if (memcmp(j->p + j->pos, lit, (size_t)n) != 0) return 1;
-    j->pos += n;
-    return 0;
-}
-
 static char *js_decode_token(const char *p, int len, int *outlen);
 
-static int jp_value(Jp *j) {
-    jp_ws(j);
-    if (j->pos >= j->len) return 1;
-    char c = j->p[j->pos];
-    if (c == '{') {
-        j->depth++;
-        if (j->depth > 64) { j->err = 3; return 3; }
-        j->pos++;
-        jp_ws(j);
-        if (j->pos < j->len && j->p[j->pos] == '}') { j->pos++; j->depth--; return 0; }
-        int cap = 8;
-        char **names = (char **)malloc(sizeof(char *) * (size_t)cap);
-        int nn = 0;
-        int bad = 0;
-        for (;;) {
-            jp_ws(j);
-            if (j->pos >= j->len || j->p[j->pos] != '"') { bad = 1; break; }
-            int ks = j->pos;
-            if (jp_string(j)) { bad = 1; break; }
-            int nlen = 0;
-            char *nm = js_decode_token(j->p + ks, j->pos - ks, &nlen);
-            if (!nm) { bad = 1; break; }
-            int dup = 0;
-            for (int k = 0; k < nn; k++) {
-                if (strcmp(names[k], nm) == 0) { dup = 1; break; }
-            }
-            if (dup) {
-                free(nm);
-                for (int q = 0; q < nn; q++) free(names[q]);
-                free(names);
-                j->depth--;
-                return 2;
-            }
-            if (nn == cap) {
-                int ncap = cap * 2;
-                char **grown = (char **)realloc(names, sizeof(char *) * (size_t)ncap);
-                if (!grown) { free(nm); bad = 1; break; }
-                names = grown;
-                cap = ncap;
-            }
-            names[nn++] = nm;
-            jp_ws(j);
-            if (j->pos >= j->len || j->p[j->pos] != ':') { bad = 1; break; }
-            j->pos++;
-            int r = jp_value(j);
-            if (r) {
-                for (int q = 0; q < nn; q++) free(names[q]);
-                free(names);
-                j->depth--;
-                return r;
-            }
-            jp_ws(j);
-            if (j->pos < j->len && j->p[j->pos] == ',') { j->pos++; continue; }
-            if (j->pos < j->len && j->p[j->pos] == '}') { j->pos++; break; }
-            bad = 1;
-            break;
-        }
-        for (int q = 0; q < nn; q++) free(names[q]);
-        free(names);
-        j->depth--;
-        return bad ? 1 : 0;
+class Jp {
+    const char *p;
+    int len;
+    int pos;
+    int err;
+    int depth;
+
+    Jp(const char *p, int len) {
+        this->p = p;
+        this->len = len;
+        this->pos = 0;
+        this->err = 0;
+        this->depth = 0;
     }
-    if (c == '[') {
-        j->depth++;
-        if (j->depth > 64) { j->err = 3; return 3; }
-        j->pos++;
-        jp_ws(j);
-        if (j->pos < j->len && j->p[j->pos] == ']') { j->pos++; j->depth--; return 0; }
-        for (;;) {
-            int r = jp_value(j);
-            if (r) { j->depth--; return r; }
-            jp_ws(j);
-            if (j->pos < j->len && j->p[j->pos] == ',') { j->pos++; continue; }
-            if (j->pos < j->len && j->p[j->pos] == ']') { j->pos++; break; }
-            j->depth--;
-            return 1;
+    void drop(void) {}
+
+    void ws(void) {
+        while (this->pos < this->len) {
+            char c = this->p[this->pos];
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r') this->pos++;
+            else break;
         }
-        j->depth--;
+    }
+
+    /* returns 0 ok, 1 invalid string */
+    int string(void) {
+        if (this->pos >= this->len || this->p[this->pos] != '"') return 1;
+        this->pos++;
+        while (this->pos < this->len) {
+            unsigned char c = (unsigned char)this->p[this->pos];
+            if (c == '"') { this->pos++; return 0; }
+            if (c == '\\') {
+                this->pos++;
+                if (this->pos >= this->len) return 1;
+                char e = this->p[this->pos++];
+                if (e == 'u') {
+                    if (this->pos + 4 > this->len) return 1;
+                    int cp = 0;
+                    for (int k = 0; k < 4; k++) {
+                        int hv = hexval(this->p[this->pos + k]);
+                        if (hv < 0) return 1;
+                        cp = cp * 16 + hv;
+                    }
+                    this->pos += 4;
+                    if (cp >= 0xD800 && cp <= 0xDBFF) {
+                        if (this->pos + 6 > this->len || this->p[this->pos] != '\\' || this->p[this->pos + 1] != 'u') return 1;
+                        int lo = 0;
+                        for (int k = 0; k < 4; k++) {
+                            int hv = hexval(this->p[this->pos + 2 + k]);
+                            if (hv < 0) return 1;
+                            lo = lo * 16 + hv;
+                        }
+                        if (lo < 0xDC00 || lo > 0xDFFF) return 1;
+                        this->pos += 6;
+                    } else if (cp >= 0xDC00 && cp <= 0xDFFF) return 1;
+                } else if (e != '"' && e != '\\' && e != '/' && e != 'b' && e != 'f' && e != 'n' && e != 'r' && e != 't') {
+                    return 1;
+                }
+                continue;
+            }
+            if (c < 0x20) return 1;
+            if (c < 0x80) { this->pos++; continue; }
+            int n;
+            unsigned int cp;
+            if ((c & 0xE0) == 0xC0) { n = 2; cp = c & 0x1F; }
+            else if ((c & 0xF0) == 0xE0) { n = 3; cp = c & 0x0F; }
+            else if ((c & 0xF8) == 0xF0) { n = 4; cp = c & 0x07; }
+            else return 1;
+            if (this->pos + n > this->len) return 1;
+            for (int k = 1; k < n; k++) {
+                unsigned char cc = (unsigned char)this->p[this->pos + k];
+                if ((cc & 0xC0) != 0x80) return 1;
+                cp = (cp << 6) | (cc & 0x3F);
+            }
+            if (n == 2 && cp < 0x80) return 1;
+            if (n == 3 && (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF))) return 1;
+            if (n == 4 && (cp < 0x10000 || cp > 0x10FFFF)) return 1;
+            this->pos += n;
+        }
+        return 1;
+    }
+
+    int number(void) {
+        int start = this->pos;
+        int p = this->pos;
+        if (p < this->len && this->p[p] == '-') p++;
+        if (p >= this->len) return 1;
+        if (this->p[p] == '0') p++;
+        else if (this->p[p] >= '1' && this->p[p] <= '9') {
+            p++;
+            while (p < this->len && this->p[p] >= '0' && this->p[p] <= '9') p++;
+        } else return 1;
+        if (p < this->len && this->p[p] == '.') {
+            p++;
+            if (p >= this->len || this->p[p] < '0' || this->p[p] > '9') return 1;
+            while (p < this->len && this->p[p] >= '0' && this->p[p] <= '9') p++;
+        }
+        if (p < this->len && (this->p[p] == 'e' || this->p[p] == 'E')) {
+            p++;
+            if (p < this->len && (this->p[p] == '+' || this->p[p] == '-')) p++;
+            if (p >= this->len || this->p[p] < '0' || this->p[p] > '9') return 1;
+            while (p < this->len && this->p[p] >= '0' && this->p[p] <= '9') p++;
+        }
+        int nlen = p - start;
+        if (nlen > 128) { this->err = 3; return 3; }
+        char tmp[160];
+        memcpy(tmp, this->p + start, (size_t)nlen);
+        tmp[nlen] = 0;
+        errno = 0;
+        char *endp = nullptr;
+        double dv = strtod(tmp, &endp);
+        if (!isfinite(dv) || errno == ERANGE) { this->err = 1; return 1; }
+        this->pos = p;
         return 0;
     }
-    if (c == '"') return jp_string(j);
-    if (c == '-' || (c >= '0' && c <= '9')) return jp_number(j);
-    if (c == 't') return jp_literal(j, "true");
-    if (c == 'f') return jp_literal(j, "false");
-    if (c == 'n') return jp_literal(j, "null");
-    return 1;
-}
 
-/* 0 ok; 1 invalid json; 2 duplicate key; 3 limit exceeded */
+    int literal(const char *lit) {
+        int n = (int)strlen(lit);
+        if (this->pos + n > this->len) return 1;
+        if (memcmp(this->p + this->pos, lit, (size_t)n) != 0) return 1;
+        this->pos += n;
+        return 0;
+    }
+
+    int value(void) {
+        this->ws();
+        if (this->pos >= this->len) return 1;
+        char c = this->p[this->pos];
+        if (c == '{') {
+            this->depth++;
+            if (this->depth > 64) { this->err = 3; return 3; }
+            this->pos++;
+            this->ws();
+            if (this->pos < this->len && this->p[this->pos] == '}') { this->pos++; this->depth--; return 0; }
+            vector<char*, arena> names;
+            int bad = 0;
+            for (;;) {
+                this->ws();
+                if (this->pos >= this->len || this->p[this->pos] != '"') { bad = 1; break; }
+                int ks = this->pos;
+                if (this->string()) { bad = 1; break; }
+                int nlen = 0;
+                char *nm = js_decode_token(this->p + ks, this->pos - ks, &nlen);
+                if (!nm) { bad = 1; break; }
+                int dup = 0;
+                for (int k = 0; k < (int)names.length(); k++) {
+                    if (strcmp(names.at((size_t)k), nm) == 0) { dup = 1; break; }
+                }
+                if (dup) {
+                    free(nm);
+                    for (int q = 0; q < (int)names.length(); q++) free(names.at((size_t)q));
+                    names.drop();
+                    this->depth--;
+                    return 2;
+                }
+                names.push(nm);
+                this->ws();
+                if (this->pos >= this->len || this->p[this->pos] != ':') { bad = 1; break; }
+                this->pos++;
+                int r = this->value();
+                if (r) {
+                    for (int q = 0; q < (int)names.length(); q++) free(names.at((size_t)q));
+                    names.drop();
+                    this->depth--;
+                    return r;
+                }
+                this->ws();
+                if (this->pos < this->len && this->p[this->pos] == ',') { this->pos++; continue; }
+                if (this->pos < this->len && this->p[this->pos] == '}') { this->pos++; break; }
+                bad = 1;
+                break;
+            }
+            for (int q = 0; q < (int)names.length(); q++) free(names.at((size_t)q));
+            names.drop();
+            this->depth--;
+            return bad ? 1 : 0;
+        }
+        if (c == '[') {
+            this->depth++;
+            if (this->depth > 64) { this->err = 3; return 3; }
+            this->pos++;
+            this->ws();
+            if (this->pos < this->len && this->p[this->pos] == ']') { this->pos++; this->depth--; return 0; }
+            for (;;) {
+                int r = this->value();
+                if (r) { this->depth--; return r; }
+                this->ws();
+                if (this->pos < this->len && this->p[this->pos] == ',') { this->pos++; continue; }
+                if (this->pos < this->len && this->p[this->pos] == ']') { this->pos++; break; }
+                this->depth--;
+                return 1;
+            }
+            this->depth--;
+            return 0;
+        }
+        if (c == '"') return this->string();
+        if (c == '-' || (c >= '0' && c <= '9')) return this->number();
+        if (c == 't') return this->literal("true");
+        if (c == 'f') return this->literal("false");
+        if (c == 'n') return this->literal("null");
+        return 1;
+    }
+
+    void split_object(vector<JField, arena> *fields) {
+        this->ws();
+        if (this->pos >= this->len || this->p[this->pos] != '{') return;
+        this->pos++;
+        this->ws();
+        if (this->pos < this->len && this->p[this->pos] == '}') return;
+        for (;;) {
+            this->ws();
+            if (this->pos >= this->len || this->p[this->pos] != '"') return;
+            int ks = this->pos;
+            if (this->string()) return;
+            int nlen = 0;
+            char *nm = js_decode_token(this->p + ks, this->pos - ks, &nlen);
+            if (!nm) return;
+            this->ws();
+            if (this->pos >= this->len || this->p[this->pos] != ':') { free(nm); return; }
+            this->pos++;
+            this->ws();
+            int vs = this->pos;
+            if (this->value()) { free(nm); return; }
+            int ve = this->pos;
+            JField f = JField(nm, this->p + vs, ve - vs);
+            fields->push(f);
+            this->ws();
+            if (this->pos < this->len && this->p[this->pos] == ',') { this->pos++; continue; }
+            if (this->pos < this->len && this->p[this->pos] == '}') break;
+            break;
+        }
+    }
+
+    /* 0 ok; 1 invalid json; 2 duplicate key; 3 limit exceeded */
+    int validate(void) {
+        if (this->len > MAX_DOC) return 3;
+        this->ws();
+        if (this->pos >= this->len || this->p[this->pos] != '{') return 1;
+        int r = this->value();
+        if (r) return r;
+        this->ws();
+        if (this->pos != this->len) return 1;
+        return 0;
+    }
+};
+
 static int js_validate(const char *p, int len) {
-    if (len > MAX_DOC) return 3;
-    Jp j;
-    j.p = p; j.len = len; j.pos = 0; j.err = 0; j.depth = 0;
-    jp_ws(&j);
-    if (j.pos >= j.len || j.p[j.pos] != '{') return 1;
-    int r = jp_value(&j);
-    if (r) return r;
-    jp_ws(&j);
-    if (j.pos != j.len) return 1;
-    return 0;
+    Jp j = Jp(p, len);
+    return j.validate();
 }
 
 static const char *json_err_code(int v) {
@@ -612,38 +870,8 @@ static char *js_decode_token(const char *p, int len, int *outlen) {
 /* split a validated top-level JSON object into fields (decoded name + raw
    value span) in source order */
 static void json_split_object(const char *p, int len, vector<JField, arena> *out) {
-    Jp j;
-    j.p = p; j.len = len; j.pos = 0; j.err = 0; j.depth = 0;
-    jp_ws(&j);
-    if (j.pos >= j.len || j.p[j.pos] != '{') return;
-    j.pos++;
-    jp_ws(&j);
-    if (j.pos < j.len && j.p[j.pos] == '}') return;
-    for (;;) {
-        jp_ws(&j);
-        if (j.pos >= j.len || j.p[j.pos] != '"') return;
-        int ks = j.pos;
-        if (jp_string(&j)) return;
-        int nlen = 0;
-        char *nm = js_decode_token(j.p + ks, j.pos - ks, &nlen);
-        if (!nm) return;
-        jp_ws(&j);
-        if (j.pos >= j.len || j.p[j.pos] != ':') { free(nm); return; }
-        j.pos++;
-        jp_ws(&j);
-        int vs = j.pos;
-        if (jp_value(&j)) { free(nm); return; }
-        int ve = j.pos;
-        JField f;
-        f.name = nm;
-        f.raw = p + vs;
-        f.raw_len = ve - vs;
-        out->push(f);
-        jp_ws(&j);
-        if (j.pos < j.len && j.p[j.pos] == ',') { j.pos++; continue; }
-        if (j.pos < j.len && j.p[j.pos] == '}') break;
-        break;
-    }
+    Jp j = Jp(p, len);
+    j.split_object(out);
 }
 
 static void jfield_get(vector<JField, arena> *v, const char *name, const char **raw, int *raw_len) {
@@ -659,137 +887,203 @@ static void jfield_get(vector<JField, arena> *v, const char *name, const char **
 /* tokenizer (BM25 text search)                                        */
 /* ------------------------------------------------------------------ */
 
-typedef struct Tok { char *w; int n; } Tok;
-typedef struct TokList { Tok *items; int n, cap; } TokList;
-
 static int is_tok_char(unsigned char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 0x80;
 }
 
-static void toklist_add(TokList *l, const char *w, int len) {
-    char *t = (char *)malloc((size_t)len + 16);
-    if (!t) return;
+class TokList {
+    Tok **items;
+    int n;
+    int cap;
+
+    TokList(void) { this->items = nullptr; this->n = 0; this->cap = 0; }
+
+    void drop(void) {
+        if (this->items) {
+            for (int i = 0; i < this->n; i++) {
+                Tok *t = this->items[i];
+                if (t) {
+                    if (t->w) free(t->w);
+                    free(t);
+                }
+            }
+            free(this->items);
+        }
+        this->items = nullptr;
+        this->n = 0;
+        this->cap = 0;
+    }
+    int count(void) { return this->n; }
+    const char *word_at(int i) {
+        Tok *t = this->items[i];
+        return t->w;
+    }
+    void add(const char *w, int len) {
+        char *t = (char *)malloc((size_t)len + 16);
+        if (!t) return;
+        for (int i = 0; i < len; i++) {
+            unsigned char c = (unsigned char)w[i];
+            if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+            t[i] = (char)c;
+        }
+        t[len] = 0;
+        for (int i = 0; i < this->n; i++) {
+            if (strcmp(this->items[i]->w, t) == 0) {
+                this->items[i]->n++;
+                free(t);
+                return;
+            }
+        }
+        if (this->n == this->cap) {
+            int nc = this->cap ? this->cap * 2 : 16;
+            Tok **grown = (Tok **)realloc(this->items, sizeof(Tok *) * (size_t)nc);
+            if (!grown) { free(t); return; }
+            this->items = grown;
+            this->cap = nc;
+        }
+        Tok *tk = (Tok *)malloc(sizeof(Tok));
+        if (!tk) { free(t); return; }
+        *tk = Tok(t, 1);
+        this->items[this->n] = tk;
+        this->n++;
+    }
+    void tokenize(const char *s, int len) {
+        int i = 0;
+        while (i < len) {
+            unsigned char c = (unsigned char)s[i];
+            if (is_tok_char(c)) {
+                int st = i;
+                while (i < len && is_tok_char((unsigned char)s[i])) i++;
+                this->add(s + st, i - st);
+            } else i++;
+        }
+    }
+    int tf(const char *w) {
+        for (int i = 0; i < this->n; i++) {
+            if (strcmp(this->items[i]->w, w) == 0) return this->items[i]->n;
+        }
+        return 0;
+    }
+    int total_tokens(void) {
+        int total = 0;
+        for (int i = 0; i < this->n; i++) total += this->items[i]->n;
+        return total;
+    }
+    void sort(void) {
+        for (int i = 1; i < this->n; i++) {
+            Tok *cur = this->items[i];
+            int j = i - 1;
+            while (j >= 0 && strcmp(this->items[j]->w, cur->w) > 0) {
+                this->items[j + 1] = this->items[j];
+                j--;
+            }
+            this->items[j + 1] = cur;
+        }
+    }
+};
+
+class JW {
+    const char *p;
+    int len;
+    int pos;
+    TokList *out;
+
+    JW(const char *p, int len, TokList *out) {
+        this->p = p;
+        this->len = len;
+        this->pos = 0;
+        this->out = out;
+    }
+    void drop(void) {}
+
+    void ws(void) {
+        while (this->pos < this->len) {
+            char c = this->p[this->pos];
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r') this->pos++;
+            else break;
+        }
+    }
+    void skip_string(void) {
+        if (this->pos >= this->len || this->p[this->pos] != '"') return;
+        this->pos++;
+        while (this->pos < this->len) {
+            char c = this->p[this->pos];
+            if (c == '\\') { this->pos += 2; continue; }
+            if (c == '"') { this->pos++; return; }
+            this->pos++;
+        }
+    }
+    void string_value(void) {
+        int st = this->pos;
+        this->skip_string();
+        int dlen = 0;
+        char *dec = js_decode_token(this->p + st, this->pos - st, &dlen);
+        if (dec) {
+            this->out->tokenize(dec, dlen);
+            free(dec);
+        }
+    }
+    void value(void) {
+        this->ws();
+        if (this->pos >= this->len) return;
+        char c = this->p[this->pos];
+        if (c == '"') { this->string_value(); return; }
+        if (c == '{') {
+            this->pos++;
+            this->ws();
+            if (this->pos < this->len && this->p[this->pos] == '}') { this->pos++; return; }
+            for (;;) {
+                this->ws();
+                if (this->pos >= this->len || this->p[this->pos] != '"') return;
+                this->skip_string();
+                this->ws();
+                if (this->pos >= this->len || this->p[this->pos] != ':') return;
+                this->pos++;
+                this->value();
+                this->ws();
+                if (this->pos < this->len && this->p[this->pos] == ',') { this->pos++; continue; }
+                if (this->pos < this->len && this->p[this->pos] == '}') { this->pos++; return; }
+                return;
+            }
+        }
+        if (c == '[') {
+            this->pos++;
+            this->ws();
+            if (this->pos < this->len && this->p[this->pos] == ']') { this->pos++; return; }
+            for (;;) {
+                this->value();
+                this->ws();
+                if (this->pos < this->len && this->p[this->pos] == ',') { this->pos++; continue; }
+                if (this->pos < this->len && this->p[this->pos] == ']') { this->pos++; return; }
+                return;
+            }
+        }
+        while (this->pos < this->len) {
+            char d = this->p[this->pos];
+            if (d == ',' || d == '}' || d == ']' || d == ' ' || d == '\t' || d == '\n' || d == '\r') break;
+            this->pos++;
+        }
+    }
+    void run(void) { this->value(); }
+};
+
+static void hash_hex(const char *data, int len, char out[SHA_LEN + 1]) {
+    unsigned long long h = 1469598103934665603ull;
     for (int i = 0; i < len; i++) {
-        unsigned char c = (unsigned char)w[i];
-        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
-        t[i] = (char)c;
+        h ^= (unsigned char)data[i];
+        h *= 1099511628211ull;
     }
-    t[len] = 0;
-    for (int i = 0; i < l->n; i++) {
-        if (strcmp(l->items[i].w, t) == 0) { l->items[i].n++; free(t); return; }
-    }
-    if (l->n == l->cap) {
-        int ncap = l->cap ? l->cap * 2 : 16;
-        Tok *grown = (Tok *)realloc(l->items, sizeof(Tok) * (size_t)ncap);
-        if (!grown) { free(t); return; }
-        l->items = grown;
-        l->cap = ncap;
-    }
-    l->items[l->n].w = t;
-    l->items[l->n].n = 1;
-    l->n++;
+    static const char *hex = "0123456789abcdef";
+    for (int i = 0; i < SHA_LEN; i++) out[i] = hex[(h >> (60 - i * 4)) & 15];
+    out[SHA_LEN] = 0;
 }
 
-static void tokenize_bytes(TokList *l, const char *s, int len) {
-    int i = 0;
-    while (i < len) {
-        unsigned char c = (unsigned char)s[i];
-        if (is_tok_char(c)) {
-            int st = i;
-            while (i < len && is_tok_char((unsigned char)s[i])) i++;
-            toklist_add(l, s + st, i - st);
-        } else i++;
-    }
-}
-
-static void toklist_free(TokList *l) {
-    for (int i = 0; i < l->n; i++) free(l->items[i].w);
-    free(l->items);
-    l->items = (Tok *)0;
-    l->n = 0;
-    l->cap = 0;
-}
-
-typedef struct JW { const char *p; int len; int pos; TokList *out; } JW;
-
-static void jw_ws(JW *j) {
-    while (j->pos < j->len) {
-        char c = j->p[j->pos];
-        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') j->pos++;
-        else break;
-    }
-}
-
-static void jw_skip_string(JW *j) {
-    if (j->pos >= j->len || j->p[j->pos] != '"') return;
-    j->pos++;
-    while (j->pos < j->len) {
-        char c = j->p[j->pos];
-        if (c == '\\') { j->pos += 2; continue; }
-        if (c == '"') { j->pos++; return; }
-        j->pos++;
-    }
-}
-
-static void jw_value(JW *j);
-
-static void jw_string_value(JW *j) {
-    int st = j->pos;
-    jw_skip_string(j);
-    int dlen = 0;
-    char *dec = js_decode_token(j->p + st, j->pos - st, &dlen);
-    if (dec) {
-        tokenize_bytes(j->out, dec, dlen);
-        free(dec);
-    }
-}
-
-static void jw_value(JW *j) {
-    jw_ws(j);
-    if (j->pos >= j->len) return;
-    char c = j->p[j->pos];
-    if (c == '"') { jw_string_value(j); return; }
-    if (c == '{') {
-        j->pos++;
-        jw_ws(j);
-        if (j->pos < j->len && j->p[j->pos] == '}') { j->pos++; return; }
-        for (;;) {
-            jw_ws(j);
-            if (j->pos >= j->len || j->p[j->pos] != '"') return;
-            jw_skip_string(j);
-            jw_ws(j);
-            if (j->pos >= j->len || j->p[j->pos] != ':') return;
-            j->pos++;
-            jw_value(j);
-            jw_ws(j);
-            if (j->pos < j->len && j->p[j->pos] == ',') { j->pos++; continue; }
-            if (j->pos < j->len && j->p[j->pos] == '}') { j->pos++; return; }
-            return;
-        }
-    }
-    if (c == '[') {
-        j->pos++;
-        jw_ws(j);
-        if (j->pos < j->len && j->p[j->pos] == ']') { j->pos++; return; }
-        for (;;) {
-            jw_value(j);
-            jw_ws(j);
-            if (j->pos < j->len && j->p[j->pos] == ',') { j->pos++; continue; }
-            if (j->pos < j->len && j->p[j->pos] == ']') { j->pos++; return; }
-            return;
-        }
-    }
-    while (j->pos < j->len) {
-        char d = j->p[j->pos];
-        if (d == ',' || d == '}' || d == ']' || d == ' ' || d == '\t' || d == '\n' || d == '\r') break;
-        j->pos++;
-    }
-}
-
-static void json_string_tokens(const char *p, int len, TokList *out) {
-    JW j;
-    j.p = p; j.len = len; j.pos = 0; j.out = out;
-    jw_value(&j);
+static void blob_hash(char kind, const char *data, int len, char out[SHA_LEN + 1]) {
+    string<arena> tmp = "";
+    tmp.push(kind);
+    sb_addn(&tmp, data, len);
+    hash_hex(tmp.c_str(), (int)tmp.length(), out);
+    tmp.drop();
 }
 
 /* ------------------------------------------------------------------ */
@@ -869,7 +1163,181 @@ class Db {
     void set_latest(long g) { this->latest_rev = g; }
     void set_floor(long g) { this->floor = g; }
 
+    int blob_find(const char *sha) {
+        for (int i = 0; i < this->nblobs(); i++) {
+            Blob *b = this->blob_at(i);
+            if (strcmp(b->sha, sha) == 0) return i;
+        }
+        return -1;
+    }
+    Blob *blob_add(const char *sha, char kind, const char *data, int len) {
+        Blob *b = (Blob *)this->alloc(sizeof(Blob));
+        *b = Blob(sha, kind, this->dupn(data, len), len);
+        this->blobs.push(b);
+        return b;
+    }
+    const char *blob_intern(char kind, const char *data, int len, char out[SHA_LEN + 1]) {
+        blob_hash(kind, data, len, out);
+        int idx = this->blob_find(out);
+        if (idx >= 0) return this->blob_at(idx)->sha;
+        Blob *b = this->blob_add(out, kind, data, len);
+        return b->sha;
+    }
+    Blob *blob_by_sha(const char *sha) {
+        int i = this->blob_find(sha);
+        return i >= 0 ? this->blob_at(i) : nullptr;
+    }
+    Rev *rev_by_num(long num) {
+        for (int i = 0; i < this->nrevs(); i++) {
+            Rev *r = this->rev_at(i);
+            if (r->rev == num) return r;
+        }
+        return nullptr;
+    }
+    Commit *commit_by_gen(long gen) {
+        if (gen == 0) return nullptr;
+        for (int i = 0; i < this->ncommits(); i++) {
+            Commit *c = this->commit_at(i);
+            if (c->gen == gen) return c;
+        }
+        return nullptr;
+    }
+    Ref *ref_find(char type, const char *name) {
+        for (int i = 0; i < this->nrefs(); i++) {
+            Ref *r = this->ref_at(i);
+            if (r->type == type && strcmp(r->name, name) == 0) return r;
+        }
+        return nullptr;
+    }
+    void ref_set(char type, const char *name, long gen) {
+        Ref *r = this->ref_find(type, name);
+        if (!r) {
+            r = (Ref *)this->alloc(sizeof(Ref));
+            *r = Ref(type, this->dup(name), gen);
+            this->refs.push(r);
+            return;
+        }
+        r->gen = gen;
+    }
+    void ref_remove(char type, const char *name) {
+        for (int i = 0; i < this->nrefs(); i++) {
+            Ref *r = this->ref_at(i);
+            if (r->type == type && strcmp(r->name, name) == 0) {
+                this->refs.erase((size_t)i);
+                return;
+            }
+        }
+    }
+    Rev *tree_get(Commit *c, const char *key) {
+        if (!c) return nullptr;
+        int i = c->find_entry(key);
+        if (i < 0) return nullptr;
+        return this->rev_by_num(c->entry_rev(i));
+    }
+    void tree_put(Commit *c, const char *key, long rev) {
+        int i = c->find_entry(key);
+        if (i >= 0) { c->set_entry_rev(i, rev); return; }
+        c->set_entry(this->dup(key), rev);
+    }
+    void tree_del(Commit *c, const char *key) { c->del_entry(key); }
+    void chg_add(Commit *c, long rev) { c->add_change(rev); }
+    Commit *commit_alloc(void) {
+        Commit *c = (Commit *)this->alloc(sizeof(Commit));
+        *c = Commit();
+        return c;
+    }
+    Pend *pend_new(const char *id, char kind, const char *blob) {
+        Pend *p = (Pend *)this->alloc(sizeof(Pend));
+        *p = Pend(this->dup(id), kind, blob);
+        return p;
+    }
+    char *str_unhex_n(const char *p, int len, int *outlen) {
+        string<arena> out = "";
+        for (int i = 0; i < len; i++) {
+            if (p[i] == '%' && i + 2 < len) {
+                int hi = hexval(p[i + 1]), lo = hexval(p[i + 2]);
+                if (hi >= 0 && lo >= 0) { sb_addc(&out, (char)(hi * 16 + lo)); i += 2; continue; }
+            }
+            sb_addc(&out, p[i]);
+        }
+        int n = (int)out.length();
+        char *r = this->dupn(out.c_str(), n);
+        out.drop();
+        if (outlen) *outlen = n;
+        return r;
+    }
+    char *str_unhex(const char *p, int len) { return this->str_unhex_n(p, len, nullptr); }
+    void append_bytes(const char *p, int len) {
+        FILE *fp = fopen(this->get_path(), "ab");
+        if (!fp) { fprintf(stderr, "cplusdb: cannot open %s for append\n", this->get_path()); exit(1); }
+        write_all(fp, p, (size_t)len);
+        fclose(fp);
+    }
+    void log_line(string<arena> *out) {
+        sb_addc(out, '\n');
+        this->append_bytes(out->c_str(), (int)out->length());
+        out->drop();
+    }
+    long branch_head_gen(const char *name) {
+        Ref *r = this->ref_find('b', name);
+        if (r) return r->gen;
+        if (strcmp(name, "main") == 0) return 0;
+        return -1;
+    }
+    Commit *branch_head(const char *name) {
+        long g = this->branch_head_gen(name);
+        if (g <= 0) return nullptr;
+        return this->commit_by_gen(g);
+    }
+    long snapshot_head_gen(const char *name) {
+        Ref *r = this->ref_find('s', name);
+        if (!r) return -1;
+        return r->gen;
+    }
+    void meta_tx(void) {
+        long g = this->get_gen() + 1;
+        this->set_gen(g);
+        string<arena> r = "";
+        sb_adds(&r, "gen ");
+        sb_addint(&r, g);
+        this->log_line(&r);
+    }
+    void log_ref_set(char type, const char *name, long gen) {
+        string<arena> r = "";
+        sb_adds(&r, "ref ");
+        sb_addc(&r, type);
+        sb_addc(&r, ' ');
+        sb_add_escs(&r, name);
+        sb_addc(&r, ' ');
+        sb_addint(&r, gen);
+        this->log_line(&r);
+        this->ref_set(type, name, gen);
+    }
+    void log_ref_remove(char type, const char *name) {
+        string<arena> r = "";
+        sb_adds(&r, "unref ");
+        sb_addc(&r, type);
+        sb_addc(&r, ' ');
+        sb_add_escs(&r, name);
+        this->log_line(&r);
+        this->ref_remove(type, name);
+    }
+    void log_blob(const char *sha, char kind, const char *data, int len) {
+        string<arena> r = "";
+        sb_adds(&r, "blob ");
+        sb_adds(&r, sha);
+        sb_addc(&r, ' ');
+        sb_addc(&r, kind);
+        sb_addc(&r, ' ');
+        sb_add_esc(&r, data, len);
+        this->log_line(&r);
+    }
+
     void drop(void) {
+        for (int i = 0; i < this->ncommits(); i++) {
+            Commit *c = this->commit_at(i);
+            c->drop();
+        }
         this->blobs.drop();
         this->revs.drop();
         this->commits.drop();
@@ -884,144 +1352,6 @@ class Db {
 /* hashing + lookup helpers                                            */
 /* ------------------------------------------------------------------ */
 
-static void hash_hex(const char *data, int len, char out[SHA_LEN + 1]) {
-    unsigned long long h = 1469598103934665603ull;
-    for (int i = 0; i < len; i++) {
-        h ^= (unsigned char)data[i];
-        h *= 1099511628211ull;
-    }
-    static const char *hex = "0123456789abcdef";
-    for (int i = 0; i < SHA_LEN; i++) out[i] = hex[(h >> (60 - i * 4)) & 15];
-    out[SHA_LEN] = 0;
-}
-
-static int blob_find(Db *db, const char *sha) {
-    for (int i = 0; i < db->nblobs(); i++) {
-        Blob *b = db->blob_at(i);
-        if (strcmp(b->sha, sha) == 0) return i;
-    }
-    return -1;
-}
-
-static Blob *blob_add(Db *db, const char *sha, char kind, const char *data, int len) {
-    Blob *b = (Blob *)db->alloc(sizeof(Blob));
-    memset(b, 0, sizeof(Blob));
-    memcpy(b->sha, sha, SHA_LEN + 1);
-    b->kind = kind;
-    b->data = db->dupn(data, len);
-    b->len = len;
-    db->blobs.push(b);
-    return b;
-}
-
-static const char *blob_intern(Db *db, char kind, const char *data, int len, char out[SHA_LEN + 1]) {
-    char *tmp = (char *)malloc((size_t)len + 8);
-    int n = len + 1;
-    tmp[0] = kind;
-    if (len) memcpy(tmp + 1, data, (size_t)len);
-    hash_hex(tmp, n, out);
-    free(tmp);
-    int idx = blob_find(db, out);
-    if (idx >= 0) return db->blob_at(idx)->sha;
-    Blob *b = blob_add(db, out, kind, data, len);
-    return b->sha;
-}
-
-static Blob *blob_by_sha(Db *db, const char *sha) {
-    int i = blob_find(db, sha);
-    return i >= 0 ? db->blob_at(i) : nullptr;
-}
-
-static Rev *rev_by_num(Db *db, long num) {
-    for (int i = 0; i < db->nrevs(); i++) {
-        Rev *r = db->rev_at(i);
-        if (r->rev == num) return r;
-    }
-    return nullptr;
-}
-
-static Commit *commit_by_gen(Db *db, long gen) {
-    if (gen == 0) return nullptr;
-    for (int i = 0; i < db->ncommits(); i++) {
-        Commit *c = db->commit_at(i);
-        if (c->gen == gen) return c;
-    }
-    return nullptr;
-}
-
-static Ref *ref_find(Db *db, char type, const char *name) {
-    for (int i = 0; i < db->nrefs(); i++) {
-        Ref *r = db->ref_at(i);
-        if (r->type == type && strcmp(r->name, name) == 0) return r;
-    }
-    return nullptr;
-}
-
-static void ref_set(Db *db, char type, const char *name, long gen) {
-    Ref *r = ref_find(db, type, name);
-    if (!r) {
-        r = (Ref *)db->alloc(sizeof(Ref));
-        r->type = type;
-        r->name = db->dup(name);
-        r->gen = gen;
-        db->refs.push(r);
-        return;
-    }
-    r->gen = gen;
-}
-
-static void ref_remove(Db *db, char type, const char *name) {
-    for (int i = 0; i < db->nrefs(); i++) {
-        Ref *r = db->ref_at(i);
-        if (r->type == type && strcmp(r->name, name) == 0) {
-            db->refs.erase((size_t)i);
-            return;
-        }
-    }
-}
-
-static Rev *tree_get(Db *db, Commit *c, const char *key) {
-    (void)db;
-    if (!c) return nullptr;
-    for (int i = 0; i < c->nent; i++)
-        if (strcmp(c->ent[i].key, key) == 0) return rev_by_num(db, c->ent[i].rev);
-    return nullptr;
-}
-
-static void tree_put(Db *db, Commit *c, const char *key, long rev) {
-    for (int i = 0; i < c->nent; i++) {
-        if (strcmp(c->ent[i].key, key) == 0) { c->ent[i].rev = rev; return; }
-    }
-    if (c->nent == c->cent) {
-        int nc = c->cent ? c->cent * 2 : 8;
-        Entry *ne = (Entry *)db->alloc((size_t)nc * sizeof(Entry));
-        if (c->nent) memcpy(ne, c->ent, (size_t)c->nent * sizeof(Entry));
-        c->ent = ne;
-        c->cent = nc;
-    }
-    c->ent[c->nent].key = db->dup(key);
-    c->ent[c->nent].rev = rev;
-    c->nent++;
-}
-
-static void tree_del(Commit *c, const char *key) {
-    for (int i = 0; i < c->nent; i++) {
-        if (strcmp(c->ent[i].key, key) == 0) {
-            for (int k = i + 1; k < c->nent; k++) c->ent[k - 1] = c->ent[k];
-            c->nent--;
-            return;
-        }
-    }
-}
-
-static int cmp_entry(const void *a, const void *b) {
-    return strcmp(((const Entry *)a)->key, ((const Entry *)b)->key);
-}
-
-static int cmp_cstr(const void *a, const void *b) {
-    return strcmp(*(const char *const *)a, *(const char *const *)b);
-}
-
 static void sort_keys(vector<char*, arena> *v) {
     int n = (int)v->length();
     for (int i = 1; i < n; i++) {
@@ -1035,47 +1365,12 @@ static void sort_keys(vector<char*, arena> *v) {
     }
 }
 
-static void chg_add(Db *db, Commit *c, long rev) {
-    if (c->nchg == c->cchg) {
-        int nc = c->cchg ? c->cchg * 2 : 8;
-        long *nc_arr = (long *)db->alloc((size_t)nc * sizeof(long));
-        if (c->nchg) memcpy(nc_arr, c->chg, (size_t)c->nchg * sizeof(long));
-        c->chg = nc_arr;
-        c->cchg = nc;
-    }
-    c->chg[c->nchg++] = rev;
-}
-
 /* ------------------------------------------------------------------ */
 /* file log: load + append                                             */
 /* ------------------------------------------------------------------ */
 
-static char *str_unhex_n(Db *db, const char *p, int len, int *outlen) {
-    string<arena> out = "";
-    for (int i = 0; i < len; i++) {
-        if (p[i] == '%' && i + 2 < len) {
-            int hi = hexval(p[i + 1]), lo = hexval(p[i + 2]);
-            if (hi >= 0 && lo >= 0) { sb_addc(&out, (char)(hi * 16 + lo)); i += 2; continue; }
-        }
-        sb_addc(&out, p[i]);
-    }
-    int n = (int)out.length();
-    char *r = db->dupn(out.c_str(), n);
-    out.drop();
-    if (outlen) *outlen = n;
-    return r;
-}
 
-static char *str_unhex(Db *db, const char *p, int len) {
-    return str_unhex_n(db, p, len, nullptr);
-}
 
-static void append_bytes(Db *db, const char *p, int len) {
-    FILE *fp = fopen(db->get_path(), "ab");
-    if (!fp) { fprintf(stderr, "cplusdb: cannot open %s for append\n", db->get_path()); exit(1); }
-    write_all(fp, p, (size_t)len);
-    fclose(fp);
-}
 
 static void write_all(FILE *fp, const void *p, size_t n) {
     if (n && fwrite(p, 1, n, fp) != n) {
@@ -1111,11 +1406,6 @@ static int split_fields_n(Db *db, const char *line, int len, char **out, int *le
     return n;
 }
 
-static Commit *commit_alloc(Db *db) {
-    Commit *c = (Commit *)db->alloc(sizeof(Commit));
-    memset(c, 0, sizeof(Commit));
-    return c;
-}
 
 static int load_db(Db *db, const char *path) {
     FILE *fp = fopen(path, "rb");
@@ -1158,48 +1448,45 @@ static int load_db(Db *db, const char *path) {
             char kind = 'j';
             if (fl[2] > 0) kind = f[2][0];
             int dl = 0;
-            char *data = str_unhex_n(db, nf >= 4 ? f[3] : "", nf >= 4 ? fl[3] : 0, &dl);
-            if (blob_find(db, f[1]) < 0) blob_add(db, f[1], kind, data, dl);
+            char *data = db->str_unhex_n(nf >= 4 ? f[3] : "", nf >= 4 ? fl[3] : 0, &dl);
+            if (db->blob_find(f[1]) < 0) db->blob_add(f[1], kind, data, dl);
         } else if (strcmp(f[0], "rev") == 0 && nf >= 5) {
+            long rv = atol(f[1]);
             Rev *r = (Rev *)db->alloc(sizeof(Rev));
-            memset(r, 0, sizeof(Rev));
-            r->rev = atol(f[1]);
-            r->kind = f[2][0];
-            if (strcmp(f[3], "-") != 0) memcpy(r->blob, f[3], SHA_LEN + 1);
-            r->id = str_unhex(db, f[4], fl[4]);
+            *r = Rev(rv, db->str_unhex(f[4], fl[4]), f[2][0], strcmp(f[3], "-") != 0 ? f[3] : nullptr);
             db->revs.push(r);
-            if (r->rev > db->get_latest()) db->set_latest(r->rev);
+            if (rv > db->get_latest()) db->set_latest(rv);
         } else if (strcmp(f[0], "commit") == 0 && nf >= 9) {
-            Commit *c = commit_alloc(db);
+            Commit *c = db->commit_alloc();
             c->gen = atol(f[1]);
             c->p1 = atol(f[2]);
             c->p2 = atol(f[3]);
             c->ts = atol(f[4]);
-            c->branch = str_unhex(db, f[5], fl[5]);
-            c->msg = str_unhex(db, f[6], fl[6]);
+            c->branch = db->str_unhex(f[5], fl[5]);
+            c->msg = db->str_unhex(f[6], fl[6]);
             c->latest = atol(f[7]);
             c->nchanges = atol(f[8]);
             db->commits.push(c);
             if (c->gen > db->get_gen()) db->set_gen(c->gen);
         } else if (strcmp(f[0], "entry") == 0 && nf >= 4) {
-            Commit *c = commit_by_gen(db, atol(f[1]));
+            Commit *c = db->commit_by_gen(atol(f[1]));
             if (c) {
-                char *key = str_unhex(db, f[2], fl[2]);
-                tree_put(db, c, key, atol(f[3]));
+                char *key = db->str_unhex(f[2], fl[2]);
+                db->tree_put(c, key, atol(f[3]));
             }
         } else if (strcmp(f[0], "crev") == 0 && nf >= 3) {
-            Commit *c = commit_by_gen(db, atol(f[1]));
-            if (c) chg_add(db, c, atol(f[2]));
+            Commit *c = db->commit_by_gen(atol(f[1]));
+            if (c) c->add_change(atol(f[2]));
         } else if (strcmp(f[0], "ref") == 0 && nf >= 4) {
             char type = f[1][0];
-            char *name = str_unhex(db, f[2], fl[2]);
-            ref_set(db, type, name, atol(f[3]));
+            char *name = db->str_unhex(f[2], fl[2]);
+            db->ref_set(type, name, atol(f[3]));
         } else if (strcmp(f[0], "unref") == 0 && nf >= 3) {
             char type = f[1][0];
-            char *name = str_unhex(db, f[2], fl[2]);
-            ref_remove(db, type, name);
+            char *name = db->str_unhex(f[2], fl[2]);
+            db->ref_remove(type, name);
         } else if (strcmp(f[0], "active") == 0 && nf >= 2) {
-            char *name = str_unhex(db, f[1], fl[1]);
+            char *name = db->str_unhex(f[1], fl[1]);
             db->set_active(name);
         } else if (strcmp(f[0], "gen") == 0 && nf >= 2) {
             long g = atol(f[1]);
@@ -1212,85 +1499,19 @@ static int load_db(Db *db, const char *path) {
     return 1;
 }
 
-static void log_line(Db *db, string<arena> *out) {
-    sb_addc(out, '\n');
-    append_bytes(db, out->c_str(), (int)out->length());
-    out->drop();
-}
 
 /* ------------------------------------------------------------------ */
 /* views, revisions, commits                                           */
 /* ------------------------------------------------------------------ */
 
 /* returns -1 for an unknown branch name (main always exists at gen 0) */
-static long branch_head_gen(Db *db, const char *name) {
-    Ref *r = ref_find(db, 'b', name);
-    if (r) return r->gen;
-    if (strcmp(name, "main") == 0) return 0;
-    return -1;
-}
 
-static Commit *branch_head(Db *db, const char *name) {
-    long g = branch_head_gen(db, name);
-    if (g <= 0) return nullptr;
-    return commit_by_gen(db, g);
-}
 
-static long snapshot_head_gen(Db *db, const char *name) {
-    Ref *r = ref_find(db, 's', name);
-    if (!r) return -1;
-    return r->gen;
-}
 
-static void meta_tx(Db *db) {
-    long g = db->get_gen() + 1;
-    db->set_gen(g);
-    string<arena> r = "";
-    sb_adds(&r, "gen ");
-    sb_addint(&r, g);
-    log_line(db, &r);
-}
 
-static void log_ref_set(Db *db, char type, const char *name, long gen) {
-    string<arena> r = "";
-    sb_adds(&r, "ref ");
-    sb_addc(&r, type);
-    sb_addc(&r, ' ');
-    sb_add_escs(&r, name);
-    sb_addc(&r, ' ');
-    sb_addint(&r, gen);
-    log_line(db, &r);
-    ref_set(db, type, name, gen);
-}
 
-static void log_ref_remove(Db *db, char type, const char *name) {
-    string<arena> r = "";
-    sb_adds(&r, "unref ");
-    sb_addc(&r, type);
-    sb_addc(&r, ' ');
-    sb_add_escs(&r, name);
-    log_line(db, &r);
-    ref_remove(db, type, name);
-}
 
-static void log_blob(Db *db, const char *sha, char kind, const char *data, int len) {
-    string<arena> r = "";
-    sb_adds(&r, "blob ");
-    sb_adds(&r, sha);
-    sb_addc(&r, ' ');
-    sb_addc(&r, kind);
-    sb_addc(&r, ' ');
-    sb_add_esc(&r, data, len);
-    log_line(db, &r);
-}
 
-static Pend *pend_new(Db *db, const char *id, char kind, const char *blob) {
-    Pend *p = (Pend *)db->alloc(sizeof(Pend));
-    p->id = db->dup(id);
-    p->kind = kind;
-    if (blob) memcpy(p->blob, blob, SHA_LEN + 1); else p->blob[0] = 0;
-    return p;
-}
 
 /* publish one committed transaction (edit or merge) with pending changes.
    returns the new commit in *out_commit (may be nullptr on error). */
@@ -1299,27 +1520,21 @@ static int publish(Db *db, const char *branch, const char *msg, long p1, long p2
     long newgen = db->get_gen() + 1;
     db->set_gen(newgen);
     string<arena> out = "";
-    Commit *base = commit_by_gen(db, p1);
-    Commit tmp;
-    memset(&tmp, 0, sizeof(tmp));
-    Commit *tree = commit_alloc(db);
+    Commit *base = db->commit_by_gen(p1);
+    Commit *tree = db->commit_alloc();
     if (base) {
-        for (int i = 0; i < base->nent; i++) tree_put(db, tree, base->ent[i].key, base->ent[i].rev);
+        for (int i = 0; i < base->nent(); i++) db->tree_put(tree, base->entry_key(i), base->entry_rev(i));
     }
-    long *newrevs = (long *)db->alloc(sizeof(long) * (size_t)(pends->length() + 1));
+    vector<long, arena> newrevs;
     int nrevs = (int)pends->length();
     for (int i = 0; i < nrevs; i++) {
         Pend *p = pends->at((size_t)i);
         long nrev = db->get_latest() + 1;
         db->set_latest(nrev);
         Rev *r = (Rev *)db->alloc(sizeof(Rev));
-        memset(r, 0, sizeof(Rev));
-        r->rev = nrev;
-        r->id = db->dup(p->id);
-        r->kind = p->kind;
-        if (p->kind != 'd') memcpy(r->blob, p->blob, SHA_LEN + 1);
+        *r = Rev(nrev, db->dup(p->id), p->kind, p->kind != 'd' ? p->blob : nullptr);
         db->revs.push(r);
-        newrevs[i] = nrev;
+        newrevs.push(nrev);
 
         string<arena> rl = "";
         sb_adds(&rl, "rev ");
@@ -1334,10 +1549,10 @@ static int publish(Db *db, const char *branch, const char *msg, long p1, long p2
         sb_addc(&out, '\n');
         rl.drop();
 
-        if (p->kind == 'd') tree_del(tree, p->id);
-        else tree_put(db, tree, p->id, nrev);
+        if (p->kind == 'd') tree->del_entry(p->id);
+        else db->tree_put(tree, p->id, nrev);
     }
-    qsort(tree->ent, (size_t)tree->nent, sizeof(Entry), cmp_entry);
+    tree->sort_entries();
     long ts = (long)time(nullptr);
     /* commit header */
     {
@@ -1367,19 +1582,19 @@ static int publish(Db *db, const char *branch, const char *msg, long p1, long p2
         sb_adds(&cl, "crev ");
         sb_addint(&cl, newgen);
         sb_addc(&cl, ' ');
-        sb_addint(&cl, newrevs[i]);
+        sb_addint(&cl, newrevs.at((size_t)i));
         sb_addn(&out, cl.c_str(), (int)cl.length());
         sb_addc(&out, '\n');
         cl.drop();
     }
-    for (int i = 0; i < tree->nent; i++) {
+    for (int i = 0; i < tree->nent(); i++) {
         string<arena> el = "";
         sb_adds(&el, "entry ");
         sb_addint(&el, newgen);
         sb_addc(&el, ' ');
-        sb_add_escs(&el, tree->ent[i].key);
+        sb_add_escs(&el, tree->entry_key(i));
         sb_addc(&el, ' ');
-        sb_addint(&el, tree->ent[i].rev);
+        sb_addint(&el, tree->entry_rev(i));
         sb_addn(&out, el.c_str(), (int)el.length());
         sb_addc(&out, '\n');
         el.drop();
@@ -1394,10 +1609,10 @@ static int publish(Db *db, const char *branch, const char *msg, long p1, long p2
         sb_addc(&out, '\n');
         rl.drop();
     }
-    append_bytes(db, out.c_str(), (int)out.length());
+    db->append_bytes(out.c_str(), (int)out.length());
     out.drop();
 
-    Commit *nc = commit_alloc(db);
+    Commit *nc = db->commit_alloc();
     nc->gen = newgen;
     nc->p1 = p1;
     nc->p2 = p2;
@@ -1406,14 +1621,10 @@ static int publish(Db *db, const char *branch, const char *msg, long p1, long p2
     nc->nchanges = nrevs;
     nc->branch = db->dup(branch);
     nc->msg = db->dup(msg);
-    nc->nent = tree->nent;
-    nc->ent = tree->ent;
-    nc->cent = tree->cent;
-    nc->chg = newrevs;
-    nc->nchg = nrevs;
-    nc->cchg = nrevs;
+    for (int i = 0; i < tree->nent(); i++) nc->set_entry(db->dup(tree->entry_key(i)), tree->entry_rev(i));
+    for (int i = 0; i < nrevs; i++) nc->add_change(newrevs.at((size_t)i));
     db->commits.push(nc);
-    ref_set(db, 'b', branch, newgen);
+    db->ref_set('b', branch, newgen);
     if (out_commit) *out_commit = nc;
     return 0;
 }
@@ -1421,9 +1632,9 @@ static int publish(Db *db, const char *branch, const char *msg, long p1, long p2
 /* single mutation helper (put/delete/restore) */
 static int publish_one(Db *db, const char *branch, char kind, const char *id, const char *blob, long *out_rev) {
     vector<Pend*, arena> pends;
-    pends.push(pend_new(db, id, kind, blob));
+    pends.push(db->pend_new(id, kind, blob));
     Commit *nc = nullptr;
-    publish(db, branch, "edit", branch_head_gen(db, branch), 0, &pends, &nc);
+    publish(db, branch, "edit", db->branch_head_gen(branch), 0, &pends, &nc);
     pends.drop();
     if (out_rev) *out_rev = db->get_latest();
     return 0;
@@ -1435,7 +1646,7 @@ static void first_parent_chain(Db *db, Commit *head, vector<Commit*, arena> *out
     int guard = 0;
     while (c && guard++ < 100000) {
         out->push(c);
-        c = commit_by_gen(db, c->p1);
+        c = db->commit_by_gen(c->p1);
     }
     int n = (int)out->length();
     for (int i = 0; i < n / 2; i++) {
@@ -1453,8 +1664,8 @@ static Rev *resolve_at(Db *db, Commit *head, const char *id, long ceiling) {
     Rev *found = nullptr;
     for (int i = 0; i < (int)chain.length(); i++) {
         Commit *c = chain.at((size_t)i);
-        for (int k = 0; k < c->nchg; k++) {
-            Rev *r = rev_by_num(db, c->chg[k]);
+        for (int k = 0; k < c->nchg(); k++) {
+            Rev *r = db->rev_by_num(c->chg_at(k));
             if (!r) continue;
             if (strcmp(r->id, id) != 0) continue;
             if (ceiling > 0 && r->rev > ceiling) continue;
@@ -1473,8 +1684,8 @@ static Rev *history_at(Db *db, Commit *head, const char *id, long ceiling) {
     Rev *found = nullptr;
     for (int i = 0; i < (int)chain.length(); i++) {
         Commit *c = chain.at((size_t)i);
-        for (int k = 0; k < c->nchg; k++) {
-            Rev *r = rev_by_num(db, c->chg[k]);
+        for (int k = 0; k < c->nchg(); k++) {
+            Rev *r = db->rev_by_num(c->chg_at(k));
             if (!r) continue;
             if (strcmp(r->id, id) != 0) continue;
             if (ceiling > 0 && r->rev > ceiling) continue;
@@ -1530,17 +1741,17 @@ static void emit_row(string<arena> *b, Db *db, Rev *r, int include_id, int opera
     if (r->kind == 'd') {
         sb_adds(b, ",\"doc\":null");
     } else if (r->kind == 'j') {
-        Blob *bl = blob_by_sha(db, r->blob);
+        Blob *bl = db->blob_by_sha(r->blob);
         sb_adds(b, ",\"doc\":");
         if (bl) emit_doc_raw(b, bl->data, bl->len, single_line);
         else sb_adds(b, "null");
     } else if (r->kind == 't') {
-        Blob *bl = blob_by_sha(db, r->blob);
+        Blob *bl = db->blob_by_sha(r->blob);
         sb_adds(b, ",\"text\":");
         if (bl) sb_json_quote(b, bl->data, bl->len);
         else sb_adds(b, "\"\"");
     } else if (r->kind == 'b') {
-        Blob *bl = blob_by_sha(db, r->blob);
+        Blob *bl = db->blob_by_sha(r->blob);
         sb_adds(b, ",\"base64\":\"");
         if (bl) sb_base64(b, bl->data, bl->len);
         sb_addc(b, '"');
@@ -1548,28 +1759,15 @@ static void emit_row(string<arena> *b, Db *db, Rev *r, int include_id, int opera
     sb_addc(b, '}');
 }
 
-static char *read_stream(FILE *fp, long maxbytes, int *out_len) {
-    size_t cap = 8192;
-    size_t len = 0;
-    char *storage = (char *)malloc(cap);
-    if (!storage) return nullptr;
+static int read_stream(FILE *fp, long maxbytes, string<arena> *out) {
     char chunk[65536];
     for (;;) {
         size_t got = fread(chunk, 1, sizeof(chunk), fp);
         if (got == 0) break;
-        if (maxbytes > 0 && (long)(len + got) > maxbytes) { *out_len = -1; storage[0] = 0; return storage; }
-        if (len + got + 2 > cap) {
-            while (len + got + 2 > cap) cap *= 2;
-            char *nb = (char *)realloc(storage, cap);
-            if (!nb) { *out_len = -1; storage[0] = 0; return storage; }
-            storage = nb;
-        }
-        memcpy(storage + len, chunk, got);
-        len += got;
+        if (maxbytes > 0 && (long)(out->length() + got) > maxbytes) return -1;
+        for (size_t i = 0; i < got; i++) out->push(chunk[i]);
     }
-    storage[len] = 0;
-    *out_len = (int)len;
-    return storage;
+    return (int)out->length();
 }
 
 static int resolve_selector(Db *db, const char *flag, const char *arg, Commit **out) {
@@ -1577,25 +1775,25 @@ static int resolve_selector(Db *db, const char *flag, const char *arg, Commit **
         long g = 0;
         if (!parse_u64_strict(arg, &g, 1)) return set_err("ERR_INVALID_ARG");
         if (g == 0) { *out = nullptr; return 0; }
-        Commit *c = commit_by_gen(db, g);
+        Commit *c = db->commit_by_gen(g);
         if (!c) return set_err("ERR_NOT_FOUND");
         *out = c;
         return 0;
     }
     if (strcmp(flag, "--branch") == 0) {
-        long g = branch_head_gen(db, arg);
+        long g = db->branch_head_gen(arg);
         if (g < 0) return set_err("ERR_NOT_FOUND");
         if (g == 0) { *out = nullptr; return 0; }
-        Commit *c = commit_by_gen(db, g);
+        Commit *c = db->commit_by_gen(g);
         if (!c) return set_err("ERR_CORRUPT");
         *out = c;
         return 0;
     }
     if (strcmp(flag, "--snapshot") == 0) {
-        long g = snapshot_head_gen(db, arg);
+        long g = db->snapshot_head_gen(arg);
         if (g < 0) return set_err("ERR_NOT_FOUND");
         if (g == 0) { *out = nullptr; return 0; }
-        Commit *c = commit_by_gen(db, g);
+        Commit *c = db->commit_by_gen(g);
         if (!c) return set_err("ERR_CORRUPT");
         *out = c;
         return 0;
@@ -1624,7 +1822,7 @@ static int cmd_init(Db *db) {
 }
 
 static int cmd_status(Db *db) {
-    Commit *head = branch_head(db, db->get_active());
+    Commit *head = db->branch_head(db->get_active());
     string<arena> r = "";
     sb_adds(&r, "{\"format\":2,\"memory\":false,\"required_features\":[],\"branch\":");
     sb_json_quote_cstr(&r, db->get_active());
@@ -1666,36 +1864,32 @@ static int cmd_put(Db *db, int argc, char **argv, int start) {
         }
     }
     if (check_id(id)) return -1;
-    char *data = nullptr;
+    string<arena> data = "";
     int dlen = 0;
     if (npos == 1 && strcmp(pos_args[0], "--stdin") == 0) {
-        data = read_stream(stdin, MAX_DOC, &dlen);
-        if (dlen == -1) { set_err("ERR_LIMIT_EXCEEDED"); return -1; }
-        if (!data) return set_err("ERR_IO");
+        dlen = read_stream(stdin, MAX_DOC, &data);
+        if (dlen < 0) { data.drop(); set_err("ERR_LIMIT_EXCEEDED"); return -1; }
     } else if (npos == 2 && strcmp(pos_args[0], "--file") == 0) {
         FILE *fp = fopen(pos_args[1], "rb");
         if (!fp) return set_err("ERR_IO");
-        data = read_stream(fp, MAX_DOC, &dlen);
+        dlen = read_stream(fp, MAX_DOC, &data);
         fclose(fp);
-        if (dlen == -1) { set_err("ERR_LIMIT_EXCEEDED"); return -1; }
-        if (!data) return set_err("ERR_IO");
+        if (dlen < 0) { data.drop(); set_err("ERR_LIMIT_EXCEEDED"); return -1; }
     } else if (npos == 1) {
-        size_t sl = strlen(pos_args[0]);
-        data = (char *)malloc(sl + 1);
-        memcpy(data, pos_args[0], sl + 1);
-        dlen = (int)sl;
+        data.append(pos_args[0]);
+        dlen = (int)data.length();
     } else return set_err("ERR_INVALID_ARG");
 
     if (kind == 'j') {
-        int v = js_validate(data, dlen);
-        if (v) { free(data); set_err(json_err_code(v)); return -1; }
+        int v = js_validate(data.c_str(), dlen);
+        if (v) { data.drop(); set_err(json_err_code(v)); return -1; }
     } else if (kind == 't') {
-        if (!utf8_valid(data, dlen)) { free(data); return set_err("ERR_INVALID_TEXT"); }
+        if (!utf8_valid(data.c_str(), dlen)) { data.drop(); return set_err("ERR_INVALID_TEXT"); }
     }
     char sha[SHA_LEN + 1];
-    blob_intern(db, kind, data, dlen, sha);
-    log_blob(db, sha, kind, data, dlen);
-    free(data);
+    db->blob_intern(kind, data.c_str(), dlen, sha);
+    db->log_blob(sha, kind, data.c_str(), dlen);
+    data.drop();
     const char *branch = db->get_write_branch();
     long rev = 0;
     publish_one(db, branch, kind, id, sha, &rev);
@@ -1718,7 +1912,7 @@ static int cmd_get(Db *db, int argc, char **argv) {
     int have_rev = 0;
     int raw = 0;
     int selected = 0;
-    Commit *view = branch_head(db, db->get_active());
+    Commit *view = db->branch_head(db->get_active());
     for (int i = 3; i < argc; i++) {
         if (strcmp(argv[i], "--raw") == 0 && !raw) { raw = 1; continue; }
         if (i + 1 >= argc) return set_err("ERR_INVALID_ARG");
@@ -1740,9 +1934,9 @@ static int cmd_get(Db *db, int argc, char **argv) {
     }
     Rev *r = nullptr;
     if (have_rev) r = resolve_at(db, view, id, target);
-    else r = view ? tree_get(db, view, id) : nullptr;
+    else r = view ? db->tree_get(view, id) : nullptr;
     if (!r) return set_err("ERR_NOT_FOUND");
-    Blob *bl = blob_by_sha(db, r->blob);
+    Blob *bl = db->blob_by_sha(r->blob);
     if (!bl) return set_err("ERR_CORRUPT");
     if (raw) {
         write_all(stdout, bl->data, (size_t)bl->len);
@@ -1762,8 +1956,8 @@ static int cmd_delete(Db *db, int argc, char **argv) {
     if (check_id(id)) return -1;
     for (int i = 3; i < argc; i++) return set_err("ERR_INVALID_ARG");
     const char *branch = db->get_write_branch();
-    Commit *head = branch_head(db, branch);
-    Rev *cur = head ? tree_get(db, head, id) : nullptr;
+    Commit *head = db->branch_head(branch);
+    Rev *cur = head ? db->tree_get(head, id) : nullptr;
     if (!cur) return set_err("ERR_NOT_FOUND");
     long rev = 0;
     publish_one(db, branch, 'd', id, nullptr, &rev);
@@ -1788,7 +1982,7 @@ static int cmd_restore(Db *db, int argc, char **argv) {
     if (target > db->get_latest()) return set_err("ERR_REV_OUT_OF_RANGE");
     if (target < db->get_floor()) return set_err("ERR_HISTORY_PRUNED");
     const char *branch = db->get_write_branch();
-    Commit *head = branch_head(db, branch);
+    Commit *head = db->branch_head(branch);
     Rev *old = resolve_at(db, head, id, target);
     if (!old) return set_err("ERR_NOT_FOUND");
     long rev = 0;
@@ -1811,7 +2005,7 @@ static int cmd_history(Db *db, int argc, char **argv) {
     const char *id = argv[2];
     if (check_id(id)) return -1;
     int selected = 0;
-    Commit *view = branch_head(db, db->get_active());
+    Commit *view = db->branch_head(db->get_active());
     for (int i = 3; i < argc; i += 2) {
         if (i + 1 >= argc) return set_err("ERR_INVALID_ARG");
         if (!selected && (strcmp(argv[i], "--branch") == 0 || strcmp(argv[i], "--snapshot") == 0 ||
@@ -1825,8 +2019,8 @@ static int cmd_history(Db *db, int argc, char **argv) {
     vector<Rev*, arena> rows;
     for (int i = 0; i < (int)chain.length(); i++) {
         Commit *c = chain.at((size_t)i);
-        for (int k = 0; k < c->nchg; k++) {
-            Rev *r = rev_by_num(db, c->chg[k]);
+        for (int k = 0; k < c->nchg(); k++) {
+            Rev *r = db->rev_by_num(c->chg_at(k));
             if (r && strcmp(r->id, id) == 0) rows.push(r);
         }
     }
@@ -1872,15 +2066,15 @@ static int cmd_branch_snapshot_use(Db *db, int argc, char **argv) {
     const char *op = argv[0];
     if (strcmp(op, "use") == 0) {
         if (argc != 3) return set_err("ERR_INVALID_ARG");
-        long g = branch_head_gen(db, argv[2]);
+        long g = db->branch_head_gen(argv[2]);
         if (g < 0) return set_err("ERR_NOT_FOUND");
-        meta_tx(db);
+        db->meta_tx();
         db->set_active(argv[2]);
         string<arena> r = "";
         sb_adds(&r, "active ");
         sb_add_escs(&r, argv[2]);
-        log_line(db, &r);
-        Commit *head = g > 0 ? commit_by_gen(db, g) : nullptr;
+        db->log_line(&r);
+        Commit *head = g > 0 ? db->commit_by_gen(g) : nullptr;
         emit_ref_result(db, 'b', argv[2], view_gen(head), head ? head->latest : 0, head);
         return 0;
     }
@@ -1894,7 +2088,7 @@ static int cmd_branch_snapshot_use(Db *db, int argc, char **argv) {
         int first = 1;
         if (is_branch) {
             /* main is implicit; list it first */
-            Commit *h = branch_head(db, "main");
+            Commit *h = db->branch_head("main");
             sb_adds(&r, "{\"name\":\"main\",\"commit\":");
             sb_addint(&r, view_gen(h));
             sb_adds(&r, ",\"rev\":");
@@ -1907,7 +2101,7 @@ static int cmd_branch_snapshot_use(Db *db, int argc, char **argv) {
             Ref *ref = db->ref_at(i);
             if (ref->type != rtype) continue;
             if (is_branch && strcmp(ref->name, "main") == 0) continue;
-            Commit *h = ref->gen > 0 ? commit_by_gen(db, ref->gen) : nullptr;
+            Commit *h = ref->gen > 0 ? db->commit_by_gen(ref->gen) : nullptr;
             if (!first) sb_addc(&r, ',');
             first = 0;
             sb_adds(&r, "{\"name\":");
@@ -1927,21 +2121,21 @@ static int cmd_branch_snapshot_use(Db *db, int argc, char **argv) {
     if (argc == 4 && strcmp(argv[2], "create") == 0) {
         const char *name = argv[3];
         if (!valid_name(name)) return set_err("ERR_INVALID_ARG");
-        if (ref_find(db, rtype, name)) return set_err("ERR_ALREADY_EXISTS");
+        if (db->ref_find(rtype, name)) return set_err("ERR_ALREADY_EXISTS");
         if (is_branch && strcmp(name, "main") == 0) return set_err("ERR_ALREADY_EXISTS");
         long src = 0;
         long src_rev = 0;
         if (is_snap) {
-            Commit *h = branch_head(db, db->get_active());
+            Commit *h = db->branch_head(db->get_active());
             src = view_gen(h);
             src_rev = h ? h->latest : 0;
         } else {
-            Commit *h = branch_head(db, db->get_active());
+            Commit *h = db->branch_head(db->get_active());
             src = view_gen(h);
             src_rev = h ? h->latest : 0;
         }
-        meta_tx(db);
-        log_ref_set(db, rtype, name, src);
+        db->meta_tx();
+        db->log_ref_set(rtype, name, src);
         emit_ref_result(db, rtype, name, src, src_rev, nullptr);
         return 0;
     }
@@ -1949,21 +2143,21 @@ static int cmd_branch_snapshot_use(Db *db, int argc, char **argv) {
         (strcmp(argv[4], "--snapshot") == 0 || strcmp(argv[4], "--from") == 0)) {
         const char *name = argv[3];
         if (!valid_name(name) || !valid_name(argv[5])) return set_err("ERR_INVALID_ARG");
-        if (ref_find(db, 'b', name) || strcmp(name, "main") == 0) return set_err("ERR_ALREADY_EXISTS");
+        if (db->ref_find('b', name) || strcmp(name, "main") == 0) return set_err("ERR_ALREADY_EXISTS");
         long src = 0;
         Commit *h = nullptr;
         if (strcmp(argv[4], "--snapshot") == 0) {
-            src = snapshot_head_gen(db, argv[5]);
+            src = db->snapshot_head_gen(argv[5]);
             if (src < 0) return set_err("ERR_NOT_FOUND");
-            h = src > 0 ? commit_by_gen(db, src) : nullptr;
+            h = src > 0 ? db->commit_by_gen(src) : nullptr;
         } else {
-            long g = branch_head_gen(db, argv[5]);
+            long g = db->branch_head_gen(argv[5]);
             if (g < 0) return set_err("ERR_NOT_FOUND");
             src = g;
-            h = src > 0 ? commit_by_gen(db, src) : nullptr;
+            h = src > 0 ? db->commit_by_gen(src) : nullptr;
         }
-        meta_tx(db);
-        log_ref_set(db, 'b', name, src);
+        db->meta_tx();
+        db->log_ref_set('b', name, src);
         emit_ref_result(db, 'b', name, src, h ? h->latest : 0, h);
         return 0;
     }
@@ -1972,10 +2166,10 @@ static int cmd_branch_snapshot_use(Db *db, int argc, char **argv) {
         if (!valid_name(name)) return set_err("ERR_INVALID_ARG");
         if (is_branch && strcmp(name, db->get_active()) == 0) return set_err("ERR_INVALID_ARG");
         if (is_branch && strcmp(name, "main") == 0) return set_err("ERR_INVALID_ARG");
-        if (!ref_find(db, rtype, name)) return set_err("ERR_NOT_FOUND");
-        meta_tx(db);
-        log_ref_remove(db, rtype, name);
-        Commit *h = branch_head(db, db->get_active());
+        if (!db->ref_find(rtype, name)) return set_err("ERR_NOT_FOUND");
+        db->meta_tx();
+        db->log_ref_remove(rtype, name);
+        Commit *h = db->branch_head(db->get_active());
         emit_ref_result(db, rtype, name, view_gen(h), h ? h->latest : 0, h);
         return 0;
     }
@@ -1985,7 +2179,7 @@ static int cmd_branch_snapshot_use(Db *db, int argc, char **argv) {
 static int cmd_log(Db *db, int argc, char **argv) {
     long max = -1;
     int selected = 0;
-    Commit *view = branch_head(db, db->get_active());
+    Commit *view = db->branch_head(db->get_active());
     for (int i = 2; i < argc; i += 2) {
         if (i + 1 >= argc) return set_err("ERR_INVALID_ARG");
         if (strcmp(argv[i], "--limit") == 0 && max < 0) {
@@ -2007,8 +2201,8 @@ static int cmd_log(Db *db, int argc, char **argv) {
         for (int i = 0; i < (int)seen.length(); i++) if (seen.at((size_t)i) == c) { dup = 1; break; }
         if (dup) continue;
         seen.push(c);
-        Commit *p1 = commit_by_gen(db, c->p1);
-        Commit *p2 = commit_by_gen(db, c->p2);
+        Commit *p1 = db->commit_by_gen(c->p1);
+        Commit *p2 = db->commit_by_gen(c->p2);
         if (p1) stack.push(p1);
         if (p2) stack.push(p2);
     }
@@ -2053,8 +2247,8 @@ static int cmd_log(Db *db, int argc, char **argv) {
 static void collect_live_keys(Db *db, Commit *view, const char *prefix, vector<char*, arena> *keys) {
     if (!view) return;
     int plen = (int)strlen(prefix);
-    for (int i = 0; i < view->nent; i++) {
-        const char *k = view->ent[i].key;
+    for (int i = 0; i < view->nent(); i++) {
+        const char *k = view->entry_key(i);
         if (plen && strncmp(k, prefix, (size_t)plen) != 0) continue;
         keys->push(db->dup(k));
     }
@@ -2064,7 +2258,7 @@ static void collect_live_keys(Db *db, Commit *view, const char *prefix, vector<c
 
 static int cmd_scan_export(Db *db, int argc, char **argv, int is_export) {
     int selected = 0;
-    Commit *view = branch_head(db, db->get_active());
+    Commit *view = db->branch_head(db->get_active());
     const char *prefix = "";
     int keys_only = 0;
     int all_rev = 0;
@@ -2091,8 +2285,8 @@ static int cmd_scan_export(Db *db, int argc, char **argv, int is_export) {
         first_parent_chain(db, view, &chain);
         for (int i = 0; i < (int)chain.length(); i++) {
             Commit *c = chain.at((size_t)i);
-            for (int k = 0; k < c->nchg; k++) {
-                Rev *r = rev_by_num(db, c->chg[k]);
+            for (int k = 0; k < c->nchg(); k++) {
+                Rev *r = db->rev_by_num(c->chg_at(k));
                 if (!r) continue;
                 if (plen && strncmp(r->id, prefix, (size_t)plen) != 0) continue;
                 emit_row(&out, db, r, 1, 1, 0, 1);
@@ -2105,7 +2299,7 @@ static int cmd_scan_export(Db *db, int argc, char **argv, int is_export) {
         vector<char*, arena> keys;
         collect_live_keys(db, view, prefix, &keys);
         for (int i = 0; i < (int)keys.length(); i++) {
-            Rev *r = tree_get(db, view, keys.at((size_t)i));
+            Rev *r = db->tree_get(view, keys.at((size_t)i));
             if (!r) continue;
             if (keys_only) {
                 sb_adds(&out, "{\"id\":");
@@ -2131,7 +2325,7 @@ static int cmd_scan_export(Db *db, int argc, char **argv, int is_export) {
 /* resolve a diff endpoint: branch name, branch:NAME, snapshot:NAME, commit:N, @ */
 static int resolve_endpoint(Db *db, const char *spec, Commit **out) {
     if (strcmp(spec, "@") == 0) {
-        *out = branch_head(db, db->get_active());
+        *out = db->branch_head(db->get_active());
         return 0;
     }
     if (strncmp(spec, "snapshot:", 9) == 0) return resolve_selector(db, "--snapshot", spec + 9, out);
@@ -2166,7 +2360,7 @@ static int cmd_diff(Db *db, int argc, char **argv) {
     Commit *from = nullptr;
     Commit *to = nullptr;
     if (nnames == 1) {
-        from = branch_head(db, db->get_active());
+        from = db->branch_head(db->get_active());
         if (resolve_endpoint(db, names[0], &to)) return -1;
     } else {
         if (resolve_endpoint(db, names[0], &from)) return -1;
@@ -2175,13 +2369,13 @@ static int cmd_diff(Db *db, int argc, char **argv) {
     int plen = (int)strlen(prefix);
     /* candidate keys = union of both trees */
     vector<char*, arena> keys;
-    if (from) for (int i = 0; i < from->nent; i++) {
-        const char *k = from->ent[i].key;
+    if (from) for (int i = 0; i < from->nent(); i++) {
+        const char *k = from->entry_key(i);
         if (plen && strncmp(k, prefix, (size_t)plen) != 0) continue;
         keys.push(db->dup(k));
     }
-    if (to) for (int i = 0; i < to->nent; i++) {
-        const char *k = to->ent[i].key;
+    if (to) for (int i = 0; i < to->nent(); i++) {
+        const char *k = to->entry_key(i);
         if (plen && strncmp(k, prefix, (size_t)plen) != 0) continue;
         int found = 0;
         for (int j = 0; j < (int)keys.length(); j++) if (strcmp(keys.at((size_t)j), k) == 0) { found = 1; break; }
@@ -2197,14 +2391,14 @@ static int cmd_diff(Db *db, int argc, char **argv) {
     long count = 0;
     for (int i = 0; i < (int)keys.length(); i++) {
         const char *k = keys.at((size_t)i);
-        Rev *a = from ? tree_get(db, from, k) : nullptr;
-        Rev *b = to ? tree_get(db, to, k) : nullptr;
+        Rev *a = from ? db->tree_get(from, k) : nullptr;
+        Rev *b = to ? db->tree_get(to, k) : nullptr;
         int equal = 0;
         if (!a && !b) equal = 1;
         else if (a && b) {
             if (a->kind == b->kind) {
-                Blob *ba = blob_by_sha(db, a->blob);
-                Blob *bb = blob_by_sha(db, b->blob);
+                Blob *ba = db->blob_by_sha(a->blob);
+                Blob *bb = db->blob_by_sha(b->blob);
                 if (ba && bb && ba->len == bb->len && memcmp(ba->data, bb->data, (size_t)ba->len) == 0) equal = 1;
             }
         }
@@ -2243,8 +2437,8 @@ static int same_cell(Db *db, Rev *a, Rev *b) {
     if (!a || !b) return 0;
     if (a->kind != b->kind) return 0;
     if (a->kind == 'd') return 1;
-    Blob *ba = blob_by_sha(db, a->blob);
-    Blob *bb = blob_by_sha(db, b->blob);
+    Blob *ba = db->blob_by_sha(a->blob);
+    Blob *bb = db->blob_by_sha(b->blob);
     if (!ba || !bb) return 0;
     return ba->len == bb->len && memcmp(ba->data, bb->data, (size_t)ba->len) == 0;
 }
@@ -2258,7 +2452,7 @@ static int is_ancestor_gen(Db *db, long anc, long desc) {
     int guard = 0;
     while (sp > 0 && guard++ < 200000) {
         long g = stack[--sp];
-        Commit *c = commit_by_gen(db, g);
+        Commit *c = db->commit_by_gen(g);
         if (!c) continue;
         if (c->p1 == anc || c->p2 == anc) return 1;
         if (c->p1 && sp < 4096) stack[sp++] = c->p1;
@@ -2286,7 +2480,7 @@ static void collect_ancestors(Db *db, long start, vector<long*, arena> *out) {
         if (dup) continue;
         add_unique_gen(db, out, g);
         if (g == 0) continue;
-        Commit *c = commit_by_gen(db, g);
+        Commit *c = db->commit_by_gen(g);
         if (!c) continue;
         if (sp < 4094) stack[sp++] = c->p1;
         if (sp < 4094) stack[sp++] = c->p2;
@@ -2412,14 +2606,13 @@ static int cmd_merge(Db *db, int argc, char **argv) {
                 if (strcmp(choices.at((size_t)k)->key, key) == 0) return set_err("ERR_INVALID_ARG");
             }
             Choice *ch = (Choice *)db->alloc(sizeof(Choice));
-            ch->key = db->dup(key);
-            ch->choice = db->dup(choice);
+            *ch = Choice(db->dup(key), db->dup(choice));
             choices.push(ch);
             i += 2; continue;
         }
         return set_err("ERR_INVALID_ARG");
     }
-    long src_gen = branch_head_gen(db, source);
+    long src_gen = db->branch_head_gen(source);
     if (src_gen < 0) return set_err("ERR_NOT_FOUND");
     if (source_head >= 0) {
         if (source_head != src_gen) {
@@ -2428,9 +2621,9 @@ static int cmd_merge(Db *db, int argc, char **argv) {
             return set_err_details("ERR_HEAD_CHANGED", det);
         }
     }
-    long our_gen = branch_head_gen(db, branch);
-    Commit *ours = our_gen > 0 ? commit_by_gen(db, our_gen) : nullptr;
-    Commit *theirs = src_gen > 0 ? commit_by_gen(db, src_gen) : nullptr;
+    long our_gen = db->branch_head_gen(branch);
+    Commit *ours = our_gen > 0 ? db->commit_by_gen(our_gen) : nullptr;
+    Commit *theirs = src_gen > 0 ? db->commit_by_gen(src_gen) : nullptr;
 
     vector<long*, arena> bases;
     find_merge_bases(db, our_gen, src_gen, &bases);
@@ -2454,7 +2647,7 @@ static int cmd_merge(Db *db, int argc, char **argv) {
         return set_err_details("ERR_AMBIGUOUS_BASE", d2);
     }
     bases.drop();
-    Commit *base = chosen_base > 0 ? commit_by_gen(db, chosen_base) : nullptr;
+    Commit *base = chosen_base > 0 ? db->commit_by_gen(chosen_base) : nullptr;
 
     /* candidate keys */
     vector<char*, arena> keys;
@@ -2464,8 +2657,8 @@ static int cmd_merge(Db *db, int argc, char **argv) {
         for (int s = 0; s < 3; s++) {
             Commit *cc = srcs[s];
             if (!cc) continue;
-            for (int i = 0; i < cc->nent; i++) {
-                const char *k = cc->ent[i].key;
+            for (int i = 0; i < cc->nent(); i++) {
+                const char *k = cc->entry_key(i);
                 int f = 0;
                 for (int j = 0; j < (int)keys.length(); j++) if (strcmp(keys.at((size_t)j), k) == 0) { f = 1; break; }
                 if (!f) keys.push(db->dup(k));
@@ -2480,28 +2673,28 @@ static int cmd_merge(Db *db, int argc, char **argv) {
     long resolved = 0;
     for (int i = 0; i < (int)keys.length(); i++) {
         const char *k = keys.at((size_t)i);
-        Rev *old = base ? tree_get(db, base, k) : nullptr;
-        Rev *o = ours ? tree_get(db, ours, k) : nullptr;
-        Rev *t = theirs ? tree_get(db, theirs, k) : nullptr;
+        Rev *old = base ? db->tree_get(base, k) : nullptr;
+        Rev *o = ours ? db->tree_get(ours, k) : nullptr;
+        Rev *t = theirs ? db->tree_get(theirs, k) : nullptr;
         if (same_cell(db, old, t)) continue;
         if (same_cell(db, o, t)) continue;
         if (same_cell(db, o, old)) {
-            if (t) pends.push(pend_new(db, k, t->kind, t->blob));
-            else pends.push(pend_new(db, k, 'd', nullptr));
+            if (t) pends.push(db->pend_new(k, t->kind, t->blob));
+            else pends.push(db->pend_new(k, 'd', nullptr));
             continue;
         }
         int merged_ok = 0;
         if (fields && old && o && t && old->kind == 'j' && o->kind == 'j' && t->kind == 'j') {
-            Blob *bo = blob_by_sha(db, old->blob);
-            Blob *boo = blob_by_sha(db, o->blob);
-            Blob *bt = blob_by_sha(db, t->blob);
+            Blob *bo = db->blob_by_sha(old->blob);
+            Blob *boo = db->blob_by_sha(o->blob);
+            Blob *bt = db->blob_by_sha(t->blob);
             if (bo && boo && bt) {
                 string<arena> merged = "";
                 if (combine_fields(db, bo->data, bo->len, boo->data, boo->len, bt->data, bt->len, &merged)) {
                     char sha[SHA_LEN + 1];
-                    blob_intern(db, 'j', merged.c_str(), (int)merged.length(), sha);
-                    log_blob(db, sha, 'j', merged.c_str(), (int)merged.length());
-                    pends.push(pend_new(db, k, 'j', sha));
+                    db->blob_intern('j', merged.c_str(), (int)merged.length(), sha);
+                    db->log_blob(sha, 'j', merged.c_str(), (int)merged.length());
+                    pends.push(db->pend_new(k, 'j', sha));
                     merged_ok = 1;
                     resolved++;
                 } else if (g_code && strcmp(g_code, "ERR_LIMIT_EXCEEDED") == 0) {
@@ -2529,8 +2722,8 @@ static int cmd_merge(Db *db, int argc, char **argv) {
         if (choice[0] == 0) choice = policy;
         if (strcmp(choice, "ours") == 0) { resolved++; continue; }
         if (strcmp(choice, "theirs") == 0) {
-            if (t) pends.push(pend_new(db, k, t->kind, t->blob));
-            else pends.push(pend_new(db, k, 'd', nullptr));
+            if (t) pends.push(db->pend_new(k, t->kind, t->blob));
+            else pends.push(db->pend_new(k, 'd', nullptr));
             resolved++;
             continue;
         }
@@ -2671,7 +2864,7 @@ static int cmd_get_many(Db *db, int argc, char **argv) {
     if (has_branches) {
         for (int i = 0; i < (int)branches.length(); i++) {
             const char *nm = branches.at((size_t)i);
-            if (branch_head_gen(db, nm) < 0) { branches.drop(); keys.drop(); return set_err("ERR_NOT_FOUND"); }
+            if (db->branch_head_gen(nm) < 0) { branches.drop(); keys.drop(); return set_err("ERR_NOT_FOUND"); }
             names.push(db->dup(nm));
         }
     } else {
@@ -2692,11 +2885,11 @@ static int cmd_get_many(Db *db, int argc, char **argv) {
     int total = 0;
     for (int b = 0; b < (int)names.length() && remaining > 0; b++) {
         const char *nm = names.at((size_t)b);
-        long g = branch_head_gen(db, nm);
-        Commit *view = g > 0 ? commit_by_gen(db, g) : nullptr;
+        long g = db->branch_head_gen(nm);
+        Commit *view = g > 0 ? db->commit_by_gen(g) : nullptr;
         for (int k = 0; k < (int)keys.length() && remaining > 0; k++) {
             const char *key = keys.at((size_t)k);
-            Rev *r = view ? tree_get(db, view, key) : nullptr;
+            Rev *r = view ? db->tree_get(view, key) : nullptr;
             sb_adds(&out, "{\"branch\":");
             sb_json_quote_cstr(&out, nm);
             sb_adds(&out, ",\"commit\":");
@@ -2709,17 +2902,17 @@ static int cmd_get_many(Db *db, int argc, char **argv) {
                 sb_adds(&out, ",\"kind\":");
                 sb_json_quote_cstr(&out, kind_name(r->kind));
                 if (r->kind == 'j') {
-                    Blob *bl = blob_by_sha(db, r->blob);
+                    Blob *bl = db->blob_by_sha(r->blob);
                     sb_adds(&out, ",\"doc\":");
                     if (bl) emit_doc_raw(&out, bl->data, bl->len, 1);
                     else sb_adds(&out, "null");
                 } else if (r->kind == 't') {
-                    Blob *bl = blob_by_sha(db, r->blob);
+                    Blob *bl = db->blob_by_sha(r->blob);
                     sb_adds(&out, ",\"text\":");
                     if (bl) sb_json_quote(&out, bl->data, bl->len);
                     else sb_adds(&out, "\"\"");
                 } else if (r->kind == 'b') {
-                    Blob *bl = blob_by_sha(db, r->blob);
+                    Blob *bl = db->blob_by_sha(r->blob);
                     sb_adds(&out, ",\"base64\":\"");
                     if (bl) sb_base64(&out, bl->data, bl->len);
                     sb_addc(&out, '"');
@@ -2742,29 +2935,25 @@ static int cmd_get_many(Db *db, int argc, char **argv) {
     return 0;
 }
 
-typedef struct SDoc {
+class SDoc {
     char *id;
     TokList toks;
     int dl;
     double score;
-} SDoc;
 
-static int tok_tf(TokList *l, const char *w) {
-    for (int i = 0; i < l->n; i++) if (strcmp(l->items[i].w, w) == 0) return l->items[i].n;
-    return 0;
-}
-
-static int cmp_tok(const void *a, const void *b) {
-    return strcmp(((const Tok *)a)->w, ((const Tok *)b)->w);
-}
-
-static int cmp_sdoc(const void *a, const void *b) {
-    const SDoc *x = (const SDoc *)a;
-    const SDoc *y = (const SDoc *)b;
-    if (x->score > y->score) return -1;
-    if (x->score < y->score) return 1;
-    return strcmp(x->id, y->id);
-}
+    SDoc(const char *k) {
+        this->id = (char *)malloc(strlen(k) + 1);
+        strcpy(this->id, k);
+        this->toks = TokList();
+        this->dl = 0;
+        this->score = 0.0;
+    }
+    void drop(void) {
+        if (this->id) free(this->id);
+        this->id = nullptr;
+        this->toks.drop();
+    }
+};
 
 static int cmd_search(Db *db, int argc, char **argv) {
     const char *text = nullptr;
@@ -2773,7 +2962,7 @@ static int cmd_search(Db *db, int argc, char **argv) {
     int have_limit = 0;
     int selected = 0;
     long at = -1;
-    Commit *view = branch_head(db, db->get_active());
+    Commit *view = db->branch_head(db->get_active());
     for (int i = 2; i < argc; i += 2) {
         if (i + 1 >= argc) return set_err("ERR_INVALID_ARG");
         const char *a = argv[i];
@@ -2794,12 +2983,11 @@ static int cmd_search(Db *db, int argc, char **argv) {
         } else return set_err("ERR_INVALID_ARG");
     }
     if (!text) return set_err("ERR_INVALID_ARG");
-    TokList qt;
-    memset(&qt, 0, sizeof(qt));
-    tokenize_bytes(&qt, text, (int)strlen(text));
-    if (qt.n == 0) { toklist_free(&qt); return set_err("ERR_INVALID_ARG"); }
-    if (qt.n > 256) { toklist_free(&qt); return set_err("ERR_LIMIT_EXCEEDED"); }
-    qsort(qt.items, (size_t)qt.n, sizeof(Tok), cmp_tok);
+    TokList qt = TokList();
+    qt.tokenize(text, (int)strlen(text));
+    if (qt.count() == 0) { qt.drop(); return set_err("ERR_INVALID_ARG"); }
+    if (qt.count() > 256) { qt.drop(); return set_err("ERR_LIMIT_EXCEEDED"); }
+    qt.sort();
 
     int plen = (int)strlen(prefix);
     vector<char*, arena> keys;
@@ -2810,8 +2998,8 @@ static int cmd_search(Db *db, int argc, char **argv) {
         first_parent_chain(db, view, &chain);
         for (int i = 0; i < (int)chain.length(); i++) {
             Commit *c = chain.at((size_t)i);
-            for (int k = 0; k < c->nchg; k++) {
-                Rev *r = rev_by_num(db, c->chg[k]);
+            for (int k = 0; k < c->nchg(); k++) {
+                Rev *r = db->rev_by_num(c->chg_at(k));
                 if (!r || r->rev > at) continue;
                 if (plen && strncmp(r->id, prefix, (size_t)plen) != 0) continue;
                 int dup = 0;
@@ -2822,67 +3010,77 @@ static int cmd_search(Db *db, int argc, char **argv) {
         chain.drop();
         sort_keys(&keys);
     }
-    int ndocs = 0, cap = 16;
-    SDoc *docs = (SDoc *)calloc((size_t)cap, sizeof(SDoc));
-    if (!docs) return set_err("ERR_INTERNAL");
+    vector<SDoc*, arena> docs;
     long total_tokens = 0;
     for (int i = 0; i < (int)keys.length(); i++) {
         const char *k = keys.at((size_t)i);
         if (k == nullptr) continue;
-        Rev *r = at < 0 ? (view ? tree_get(db, view, k) : nullptr) : resolve_at(db, view, k, at);
+        Rev *r = at < 0 ? (view ? db->tree_get(view, k) : nullptr) : resolve_at(db, view, k, at);
         if (!r) continue;
         if (r->kind != 'j' && r->kind != 't') continue;
-        Blob *bl = blob_by_sha(db, r->blob);
+        Blob *bl = db->blob_by_sha(r->blob);
         if (!bl) continue;
-        if (ndocs == cap) {
-            int ncap = cap * 2;
-            SDoc *grown = (SDoc *)realloc(docs, sizeof(SDoc) * (size_t)ncap);
-            if (!grown) return set_err("ERR_INTERNAL");
-            docs = grown;
-            cap = ncap;
-        }
-        SDoc *d = &docs[ndocs++];
-        memset(d, 0, sizeof(SDoc));
-        d->id = (char *)malloc(strlen(k) + 1);
-        strcpy(d->id, k);
-        if (r->kind == 'j') json_string_tokens(bl->data, bl->len, &d->toks);
-        else tokenize_bytes(&d->toks, bl->data, bl->len);
-        for (int t = 0; t < d->toks.n; t++) d->dl += d->toks.items[t].n;
+        SDoc *d = (SDoc *)db->alloc(sizeof(SDoc));
+        *d = SDoc(k);
+        if (r->kind == 'j') {
+            JW jw = JW(bl->data, bl->len, &d->toks);
+            jw.run();
+        } else d->toks.tokenize(bl->data, bl->len);
+        d->dl = d->toks.total_tokens();
         total_tokens += d->dl;
+        docs.push(d);
     }
     keys.drop();
+    int ndocs = (int)docs.length();
     double avgdl = ndocs > 0 ? (double)total_tokens / (double)ndocs : 0.0;
-    for (int i = 0; i < ndocs; i++) docs[i].score = 0.0;
-    for (int q = 0; q < qt.n; q++) {
-        const char *term = qt.items[q].w;
+    for (int i = 0; i < ndocs; i++) docs.at((size_t)i)->score = 0.0;
+    for (int q = 0; q < qt.count(); q++) {
+        const char *term = qt.word_at(q);
         int df = 0;
-        for (int i = 0; i < ndocs; i++) if (tok_tf(&docs[i].toks, term) > 0) df++;
+        for (int i = 0; i < ndocs; i++) {
+            SDoc *dx = docs.at((size_t)i);
+            if (dx->toks.tf(term) > 0) df++;
+        }
         if (df == 0) continue;
         double idf = log(1.0 + ((double)ndocs - (double)df + 0.5) / ((double)df + 0.5));
         for (int i = 0; i < ndocs; i++) {
-            int tf = tok_tf(&docs[i].toks, term);
+            SDoc *dx = docs.at((size_t)i);
+            int tf = dx->toks.tf(term);
             if (tf == 0) continue;
-            double norm = 1.2 * (0.25 + 0.75 * ((double)docs[i].dl / avgdl));
-            docs[i].score += idf * ((double)tf * 2.2) / ((double)tf + norm);
+            double norm = 1.2 * (0.25 + 0.75 * ((double)dx->dl / avgdl));
+            dx->score += idf * ((double)tf * 2.2) / ((double)tf + norm);
         }
     }
-    qsort(docs, (size_t)ndocs, sizeof(SDoc), cmp_sdoc);
+    for (int i = 1; i < ndocs; i++) {
+        SDoc *cur = docs.at((size_t)i);
+        int j = i - 1;
+        while (j >= 0) {
+            SDoc *prev = docs.at((size_t)j);
+            int after = (prev->score < cur->score) ||
+                        (prev->score == cur->score && strcmp(prev->id, cur->id) > 0);
+            if (!after) break;
+            docs.set((size_t)(j + 1), prev);
+            j--;
+        }
+        docs.set((size_t)(j + 1), cur);
+    }
     string<arena> out = "";
     sb_adds(&out, "{\"commit\":");
     sb_addint(&out, view_gen(view));
     sb_adds(&out, ",\"hits\":[");
     long emitted = 0;
     for (int i = 0; i < ndocs && emitted < limit; i++) {
-        if (docs[i].score <= 0.0) continue;
+        SDoc *d = docs.at((size_t)i);
+        if (d->score <= 0.0) continue;
         if (emitted > 0) sb_addc(&out, ',');
         sb_adds(&out, "{\"id\":");
-        sb_json_quote_cstr(&out, docs[i].id);
+        sb_json_quote_cstr(&out, d->id);
         sb_adds(&out, ",\"score\":");
-        sb_add_double(&out, docs[i].score);
+        sb_add_double(&out, d->score);
         sb_adds(&out, ",\"text_rank\":");
         sb_addint(&out, emitted + 1);
         sb_adds(&out, ",\"text_score\":");
-        sb_add_double(&out, docs[i].score);
+        sb_add_double(&out, d->score);
         sb_adds(&out, ",\"vector_rank\":null,\"vector_score\":null}");
         emitted++;
         if (out.length() > 60000) { sb_out(&out); out.drop(); }
@@ -2890,9 +3088,12 @@ static int cmd_search(Db *db, int argc, char **argv) {
     sb_adds(&out, "]}\n");
     sb_out(&out);
     out.drop();
-    for (int i = 0; i < ndocs; i++) { free(docs[i].id); toklist_free(&docs[i].toks); }
-    free(docs);
-    toklist_free(&qt);
+    for (int i = 0; i < ndocs; i++) {
+        SDoc *dx = docs.at((size_t)i);
+        dx->drop();
+    }
+    docs.drop();
+    qt.drop();
     return 0;
 }
 
@@ -2900,7 +3101,7 @@ static int cmd_search(Db *db, int argc, char **argv) {
 /* commands: batch                                                     */
 /* ------------------------------------------------------------------ */
 
-typedef struct BReq {
+class BReq {
     char *op;
     char *id;
     char kind;
@@ -2910,106 +3111,116 @@ typedef struct BReq {
     int datalen;
     long rev;
     int has_rev;
-} BReq;
+
+    BReq(void) {
+        this->op = nullptr;
+        this->id = nullptr;
+        this->kind = 'j';
+        this->doc = nullptr;
+        this->doclen = 0;
+        this->data = nullptr;
+        this->datalen = 0;
+        this->rev = 0;
+        this->has_rev = 0;
+    }
+    void clear(void) {
+        if (this->op) free(this->op);
+        if (this->id) free(this->id);
+        if (this->data) free(this->data);
+        this->op = nullptr;
+        this->id = nullptr;
+        this->data = nullptr;
+    }
+    void drop(void) { this->clear(); }
+
+    /* parse one JSONL request line; returns 0 ok, -1 error set */
+    int parse(const char *line, int len) {
+        int v = js_validate(line, len);
+        if (v) { set_err(json_err_code(v)); return -1; }
+        vector<JField, arena> fs;
+        json_split_object(line, len, &fs);
+        JField fop = JField();
+        JField fid = JField();
+        JField fdoc = JField();
+        JField ftext = JField();
+        JField fb64 = JField();
+        JField frev = JField();
+        int has_op = 0, has_id = 0, has_doc = 0, has_text = 0, has_b64 = 0, has_rev = 0;
+        for (int i = 0; i < (int)fs.length(); i++) {
+            JField f = fs.at((size_t)i);
+            if (strcmp(f.name, "op") == 0) { fop = JField(f.name, f.raw, f.raw_len); has_op = 1; }
+            else if (strcmp(f.name, "id") == 0) { fid = JField(f.name, f.raw, f.raw_len); has_id = 1; }
+            else if (strcmp(f.name, "doc") == 0) { fdoc = JField(f.name, f.raw, f.raw_len); has_doc = 1; }
+            else if (strcmp(f.name, "text") == 0) { ftext = JField(f.name, f.raw, f.raw_len); has_text = 1; }
+            else if (strcmp(f.name, "base64") == 0) { fb64 = JField(f.name, f.raw, f.raw_len); has_b64 = 1; }
+            else if (strcmp(f.name, "rev") == 0) { frev = JField(f.name, f.raw, f.raw_len); has_rev = 1; }
+            else { fs.drop(); set_err("ERR_INVALID_ARG"); return -1; }
+        }
+        if (!has_op || !has_id) { fs.drop(); set_err("ERR_INVALID_ARG"); return -1; }
+        this->op = js_decode_token(fop.raw, fop.raw_len, nullptr);
+        this->id = js_decode_token(fid.raw, fid.raw_len, nullptr);
+        if (!this->op || !this->id) { fs.drop(); this->clear(); set_err("ERR_INVALID_JSON"); return -1; }
+        if (check_id(this->id)) { fs.drop(); this->clear(); return -1; }
+        const char *op = this->op;
+        int is_put = strcmp(op, "put") == 0;
+        int is_get = strcmp(op, "get") == 0;
+        int is_hist = strcmp(op, "history") == 0;
+        int is_del = strcmp(op, "delete") == 0;
+        int is_res = strcmp(op, "restore") == 0;
+        if (!is_put && !is_get && !is_hist && !is_del && !is_res) {
+            fs.drop(); this->clear(); set_err("ERR_INVALID_ARG"); return -1;
+        }
+        if (has_rev) {
+            long rv = 0;
+            char rbuf[32];
+            if (frev.raw_len < 1 || frev.raw_len > 18) { fs.drop(); this->clear(); set_err("ERR_INVALID_ARG"); return -1; }
+            memcpy(rbuf, frev.raw, (size_t)frev.raw_len);
+            rbuf[frev.raw_len] = 0;
+            if (!parse_u64_strict(rbuf, &rv, is_get)) { fs.drop(); this->clear(); set_err("ERR_INVALID_ARG"); return -1; }
+            this->rev = rv;
+            this->has_rev = 1;
+        }
+        if (is_put) {
+            int n = (has_doc ? 1 : 0) + (has_text ? 1 : 0) + (has_b64 ? 1 : 0);
+            if (n != 1) { fs.drop(); this->clear(); set_err("ERR_INVALID_ARG"); return -1; }
+            if (has_doc) {
+                if (fdoc.raw_len < 1 || fdoc.raw[0] != '{') { fs.drop(); this->clear(); set_err("ERR_INVALID_JSON"); return -1; }
+                int vv = js_validate(fdoc.raw, fdoc.raw_len);
+                if (vv) { fs.drop(); this->clear(); set_err(json_err_code(vv)); return -1; }
+                this->kind = 'j';
+                this->doc = fdoc.raw;
+                this->doclen = fdoc.raw_len;
+            } else if (has_text) {
+                int dl = 0;
+                char *dec = js_decode_token(ftext.raw, ftext.raw_len, &dl);
+                if (!dec) { fs.drop(); this->clear(); set_err("ERR_INVALID_JSON"); return -1; }
+                if (!utf8_valid(dec, dl)) { free(dec); fs.drop(); this->clear(); set_err("ERR_INVALID_TEXT"); return -1; }
+                this->kind = 't';
+                this->data = dec;
+                this->datalen = dl;
+            } else {
+                int dl = 0;
+                char *dec = js_decode_token(fb64.raw, fb64.raw_len, &dl);
+                if (!dec) { fs.drop(); this->clear(); set_err("ERR_INVALID_JSON"); return -1; }
+                char *raw = nullptr;
+                int rawlen = 0;
+                if (!base64_decode(dec, dl, &raw, &rawlen)) { free(dec); fs.drop(); this->clear(); set_err("ERR_INVALID_ARG"); return -1; }
+                free(dec);
+                this->kind = 'b';
+                this->data = raw;
+                this->datalen = rawlen;
+            }
+        } else {
+            if (has_doc || has_text || has_b64) { fs.drop(); this->clear(); set_err("ERR_INVALID_ARG"); return -1; }
+            if (is_get && has_rev && this->rev == 0) { fs.drop(); this->clear(); set_err("ERR_INVALID_ARG"); return -1; }
+            if (is_res && !has_rev) { fs.drop(); this->clear(); set_err("ERR_INVALID_ARG"); return -1; }
+        }
+        fs.drop();
+        return 0;
+    }
+};
 
 static long g_err_line = 0;
-
-static void free_breq(BReq *r) {
-    if (r->op) free(r->op);
-    if (r->id) free(r->id);
-    if (r->data) free(r->data);
-    r->op = nullptr;
-    r->id = nullptr;
-    r->data = nullptr;
-}
-
-/* parse one JSONL request line; returns 0 ok, -1 error set */
-static int parse_breq(Db *db, const char *line, int len, BReq *out) {
-    memset(out, 0, sizeof(BReq));
-    out->kind = 'j';
-    int v = js_validate(line, len);
-    if (v) { set_err(json_err_code(v)); return -1; }
-    vector<JField, arena> fs;
-    json_split_object(line, len, &fs);
-    JField fop; memset(&fop, 0, sizeof(fop));
-    JField fid; memset(&fid, 0, sizeof(fid));
-    JField fdoc; memset(&fdoc, 0, sizeof(fdoc));
-    JField ftext; memset(&ftext, 0, sizeof(ftext));
-    JField fb64; memset(&fb64, 0, sizeof(fb64));
-    JField frev; memset(&frev, 0, sizeof(frev));
-    int has_op = 0, has_id = 0, has_doc = 0, has_text = 0, has_b64 = 0, has_rev = 0;
-    for (int i = 0; i < (int)fs.length(); i++) {
-        JField f = fs.at((size_t)i);
-        if (strcmp(f.name, "op") == 0) { fop = f; has_op = 1; }
-        else if (strcmp(f.name, "id") == 0) { fid = f; has_id = 1; }
-        else if (strcmp(f.name, "doc") == 0) { fdoc = f; has_doc = 1; }
-        else if (strcmp(f.name, "text") == 0) { ftext = f; has_text = 1; }
-        else if (strcmp(f.name, "base64") == 0) { fb64 = f; has_b64 = 1; }
-        else if (strcmp(f.name, "rev") == 0) { frev = f; has_rev = 1; }
-        else { fs.drop(); set_err("ERR_INVALID_ARG"); return -1; }
-    }
-    if (!has_op || !has_id) { fs.drop(); set_err("ERR_INVALID_ARG"); return -1; }
-    out->op = js_decode_token(fop.raw, fop.raw_len, nullptr);
-    out->id = js_decode_token(fid.raw, fid.raw_len, nullptr);
-    if (!out->op || !out->id) { fs.drop(); free_breq(out); set_err("ERR_INVALID_JSON"); return -1; }
-    if (check_id(out->id)) { fs.drop(); free_breq(out); return -1; }
-    const char *op = out->op;
-    int is_put = strcmp(op, "put") == 0;
-    int is_get = strcmp(op, "get") == 0;
-    int is_hist = strcmp(op, "history") == 0;
-    int is_del = strcmp(op, "delete") == 0;
-    int is_res = strcmp(op, "restore") == 0;
-    if (!is_put && !is_get && !is_hist && !is_del && !is_res) {
-        fs.drop(); free_breq(out); set_err("ERR_INVALID_ARG"); return -1;
-    }
-    if (has_rev) {
-        long rv = 0;
-        char rbuf[32];
-        if (frev.raw_len < 1 || frev.raw_len > 18) { fs.drop(); free_breq(out); set_err("ERR_INVALID_ARG"); return -1; }
-        memcpy(rbuf, frev.raw, (size_t)frev.raw_len);
-        rbuf[frev.raw_len] = 0;
-        if (!parse_u64_strict(rbuf, &rv, is_get)) { fs.drop(); free_breq(out); set_err("ERR_INVALID_ARG"); return -1; }
-        out->rev = rv;
-        out->has_rev = 1;
-    }
-    if (is_put) {
-        int n = (has_doc ? 1 : 0) + (has_text ? 1 : 0) + (has_b64 ? 1 : 0);
-        if (n != 1) { fs.drop(); free_breq(out); set_err("ERR_INVALID_ARG"); return -1; }
-        if (has_doc) {
-            if (fdoc.raw_len < 1 || fdoc.raw[0] != '{') { fs.drop(); free_breq(out); set_err("ERR_INVALID_JSON"); return -1; }
-            int vv = js_validate(fdoc.raw, fdoc.raw_len);
-            if (vv) { fs.drop(); free_breq(out); set_err(json_err_code(vv)); return -1; }
-            out->kind = 'j';
-            out->doc = fdoc.raw;
-            out->doclen = fdoc.raw_len;
-        } else if (has_text) {
-            int dl = 0;
-            char *dec = js_decode_token(ftext.raw, ftext.raw_len, &dl);
-            if (!dec) { fs.drop(); free_breq(out); set_err("ERR_INVALID_JSON"); return -1; }
-            if (!utf8_valid(dec, dl)) { free(dec); fs.drop(); free_breq(out); set_err("ERR_INVALID_TEXT"); return -1; }
-            out->kind = 't';
-            out->data = dec;
-            out->datalen = dl;
-        } else {
-            int dl = 0;
-            char *dec = js_decode_token(fb64.raw, fb64.raw_len, &dl);
-            if (!dec) { fs.drop(); free_breq(out); set_err("ERR_INVALID_JSON"); return -1; }
-            char *raw = nullptr;
-            int rawlen = 0;
-            if (!base64_decode(dec, dl, &raw, &rawlen)) { free(dec); fs.drop(); free_breq(out); set_err("ERR_INVALID_ARG"); return -1; }
-            free(dec);
-            out->kind = 'b';
-            out->data = raw;
-            out->datalen = rawlen;
-        }
-    } else {
-        if (has_doc || has_text || has_b64) { fs.drop(); free_breq(out); set_err("ERR_INVALID_ARG"); return -1; }
-        if (is_get && has_rev && out->rev == 0) { fs.drop(); free_breq(out); set_err("ERR_INVALID_ARG"); return -1; }
-        if (is_res && !has_rev) { fs.drop(); free_breq(out); set_err("ERR_INVALID_ARG"); return -1; }
-    }
-    fs.drop();
-    return 0;
-}
 
 static void emit_history_buf(Db *db, Commit *view, const char *id, int single_line, string<arena> *out) {
     vector<Commit*, arena> chain;
@@ -3017,8 +3228,8 @@ static void emit_history_buf(Db *db, Commit *view, const char *id, int single_li
     vector<Rev*, arena> rows;
     for (int i = 0; i < (int)chain.length(); i++) {
         Commit *c = chain.at((size_t)i);
-        for (int k = 0; k < c->nchg; k++) {
-            Rev *r = rev_by_num(db, c->chg[k]);
+        for (int k = 0; k < c->nchg(); k++) {
+            Rev *r = db->rev_by_num(c->chg_at(k));
             if (r && strcmp(r->id, id) == 0) rows.push(r);
         }
     }
@@ -3055,13 +3266,13 @@ static void emit_put_out(string<arena> *out, const char *id, long rev) {
 
 static int batch_run_one(Db *db, BReq *r, string<arena> *ans) {
     const char *branch = db->get_write_branch();
-    Commit *head = branch_head(db, branch);
+    Commit *head = db->branch_head(branch);
     if (strcmp(r->op, "put") == 0) {
         const char *data = r->kind == 'j' ? r->doc : r->data;
         int dlen = r->kind == 'j' ? r->doclen : r->datalen;
         char sha[SHA_LEN + 1];
-        blob_intern(db, r->kind, data, dlen, sha);
-        log_blob(db, sha, r->kind, data, dlen);
+        db->blob_intern(r->kind, data, dlen, sha);
+        db->log_blob(sha, r->kind, data, dlen);
         long rev = 0;
         publish_one(db, branch, r->kind, r->id, sha, &rev);
         emit_put_out(ans, r->id, rev);
@@ -3073,7 +3284,7 @@ static int batch_run_one(Db *db, BReq *r, string<arena> *ans) {
             if (r->rev > db->get_latest()) return set_err("ERR_REV_OUT_OF_RANGE");
             if (r->rev < db->get_floor()) return set_err("ERR_HISTORY_PRUNED");
             rv = resolve_at(db, head, r->id, r->rev);
-        } else rv = head ? tree_get(db, head, r->id) : nullptr;
+        } else rv = head ? db->tree_get(head, r->id) : nullptr;
         if (!rv) return set_err("ERR_NOT_FOUND");
         emit_row(ans, db, rv, 1, 0, r->has_rev ? r->rev : 0, 1);
         sb_addc(ans, '\n');
@@ -3085,7 +3296,7 @@ static int batch_run_one(Db *db, BReq *r, string<arena> *ans) {
         return 0;
     }
     if (strcmp(r->op, "delete") == 0) {
-        Rev *cur = head ? tree_get(db, head, r->id) : nullptr;
+        Rev *cur = head ? db->tree_get(head, r->id) : nullptr;
         if (!cur) return set_err("ERR_NOT_FOUND");
         long rev = 0;
         publish_one(db, branch, 'd', r->id, nullptr, &rev);
@@ -3113,7 +3324,18 @@ static int batch_run_one(Db *db, BReq *r, string<arena> *ans) {
     return 0;
 }
 
-typedef struct PCell { int present; char kind; char blob[SHA_LEN + 1]; } PCell;
+class PCell {
+    int present;
+    char kind;
+    char blob[SHA_LEN + 1];
+
+    PCell(void) {
+        this->present = 0;
+        this->kind = 0;
+        this->blob[0] = 0;
+    }
+    void drop(void) {}
+};
 
 static void pending_lookup(Db *db, Commit *head, vector<Pend*, arena> *pends, const char *id, PCell *out) {
     out->present = 0;
@@ -3127,7 +3349,7 @@ static void pending_lookup(Db *db, Commit *head, vector<Pend*, arena> *pends, co
             return;
         }
     }
-    Rev *r = head ? tree_get(db, head, id) : nullptr;
+    Rev *r = head ? db->tree_get(head, id) : nullptr;
     if (r) {
         out->present = 1;
         out->kind = r->kind;
@@ -3141,11 +3363,12 @@ static int cmd_batch(Db *db, int argc, char **argv) {
         if (strcmp(argv[i], "--atomic") == 0 && !atomic) atomic = 1;
         else return set_err("ERR_INVALID_ARG");
     }
-    int len = 0;
-    char *batchbuf = read_stream(stdin, (long)512 * 1024 * 1024, &len);
-    if (!batchbuf || len < 0) { free(batchbuf); return set_err("ERR_IO"); }
+    string<arena> batch = "";
+    int len = read_stream(stdin, (long)512 * 1024 * 1024, &batch);
+    if (len < 0) { batch.drop(); return set_err("ERR_IO"); }
+    const char *batchbuf = batch.c_str();
     const char *branch = db->get_write_branch();
-    Commit *head = branch_head(db, branch);
+    Commit *head = db->branch_head(branch);
     vector<Pend*, arena> pends;
     vector<char*, arena> answers;
     vector<char*, arena> staged_blobs;
@@ -3163,8 +3386,8 @@ static int cmd_batch(Db *db, int argc, char **argv) {
         int blank = 1;
         for (int k = 0; k < ll; k++) if (line[k] != ' ' && line[k] != '\t' && line[k] != '\r') { blank = 0; break; }
         if (blank) continue;
-        BReq req;
-        if (parse_breq(db, line, ll, &req)) {
+        BReq req = BReq();
+        if (req.parse(line, ll)) {
             if (atomic) { g_err_line = line_no; rc = -1; break; }
             const char *code = g_code ? g_code : "ERR_INVALID_ARG";
             int cls = exit_for_code(code);
@@ -3176,22 +3399,22 @@ static int cmd_batch(Db *db, int argc, char **argv) {
                 const char *data = req.kind == 'j' ? req.doc : req.data;
                 int dlen = req.kind == 'j' ? req.doclen : req.datalen;
                 char sha[SHA_LEN + 1];
-                blob_intern(db, req.kind, data, dlen, sha);
+                db->blob_intern(req.kind, data, dlen, sha);
                 int already = 0;
                 for (int sb = 0; sb < (int)staged_blobs.length(); sb++) {
                     if (strcmp(staged_blobs.at((size_t)sb), sha) == 0) { already = 1; break; }
                 }
                 if (!already) staged_blobs.push(db->dup(sha));
-                pends.push(pend_new(db, req.id, req.kind, sha));
+                pends.push(db->pend_new(req.id, req.kind, sha));
                 string<arena> a = "";
                 emit_put_out(&a, req.id, db->get_latest() + (long)pends.length());
                 answers.push(db->dup(a.c_str()));
                 a.drop();
             } else if (strcmp(req.op, "delete") == 0) {
-                PCell cell;
+                PCell cell = PCell();
                 pending_lookup(db, head, &pends, req.id, &cell);
-                if (!cell.present) { g_err_line = line_no; free_breq(&req); set_err("ERR_NOT_FOUND"); rc = -1; break; }
-                pends.push(pend_new(db, req.id, 'd', nullptr));
+                if (!cell.present) { g_err_line = line_no; req.clear(); set_err("ERR_NOT_FOUND"); rc = -1; break; }
+                pends.push(db->pend_new(req.id, 'd', nullptr));
                 string<arena> a = "";
                 sb_adds(&a, "{\"id\":");
                 sb_json_quote_cstr(&a, req.id);
@@ -3201,11 +3424,11 @@ static int cmd_batch(Db *db, int argc, char **argv) {
                 answers.push(db->dup(a.c_str()));
                 a.drop();
             } else if (strcmp(req.op, "restore") == 0) {
-                if (req.rev > db->get_latest()) { g_err_line = line_no; free_breq(&req); set_err("ERR_REV_OUT_OF_RANGE"); rc = -1; break; }
-                if (req.rev < db->get_floor()) { g_err_line = line_no; free_breq(&req); set_err("ERR_HISTORY_PRUNED"); rc = -1; break; }
+                if (req.rev > db->get_latest()) { g_err_line = line_no; req.clear(); set_err("ERR_REV_OUT_OF_RANGE"); rc = -1; break; }
+                if (req.rev < db->get_floor()) { g_err_line = line_no; req.clear(); set_err("ERR_HISTORY_PRUNED"); rc = -1; break; }
                 Rev *old = resolve_at(db, head, req.id, req.rev);
-                if (!old) { g_err_line = line_no; free_breq(&req); set_err("ERR_NOT_FOUND"); rc = -1; break; }
-                pends.push(pend_new(db, req.id, old->kind, old->blob));
+                if (!old) { g_err_line = line_no; req.clear(); set_err("ERR_NOT_FOUND"); rc = -1; break; }
+                pends.push(db->pend_new(req.id, old->kind, old->blob));
                 string<arena> a = "";
                 sb_adds(&a, "{\"id\":");
                 sb_json_quote_cstr(&a, req.id);
@@ -3218,17 +3441,17 @@ static int cmd_batch(Db *db, int argc, char **argv) {
                 a.drop();
             } else {
                 g_err_line = line_no;
-                free_breq(&req);
+                req.clear();
                 set_err("ERR_INVALID_ARG");
                 rc = -1;
                 break;
             }
-            free_breq(&req);
+            req.clear();
             continue;
         }
         string<arena> a = "";
         int r = batch_run_one(db, &req, &a);
-        free_breq(&req);
+        req.clear();
         if (r) {
             const char *code = g_code ? g_code : "ERR_INTERNAL";
             int cls = exit_for_code(code);
@@ -3246,12 +3469,12 @@ static int cmd_batch(Db *db, int argc, char **argv) {
     }
     if (atomic && rc == 0) {
         for (int sb = 0; sb < (int)staged_blobs.length(); sb++) {
-            Blob *bl = blob_by_sha(db, staged_blobs.at((size_t)sb));
-            if (bl) log_blob(db, bl->sha, bl->kind, bl->data, bl->len);
+            Blob *bl = db->blob_by_sha(staged_blobs.at((size_t)sb));
+            if (bl) db->log_blob(bl->sha, bl->kind, bl->data, bl->len);
         }
         if (pends.length() > 0) {
             Commit *nc = nullptr;
-            publish(db, branch, "atomic batch", branch_head_gen(db, branch), 0, &pends, &nc);
+            publish(db, branch, "atomic batch", db->branch_head_gen(branch), 0, &pends, &nc);
         }
         for (int i = 0; i < (int)answers.length(); i++) {
             const char *s = answers.at((size_t)i);
@@ -3261,7 +3484,7 @@ static int cmd_batch(Db *db, int argc, char **argv) {
     pends.drop();
     answers.drop();
     staged_blobs.drop();
-    free(batchbuf);
+    batch.drop();
     if (rc != 0) return -1;
     return 0;
 }
@@ -3274,27 +3497,23 @@ static int verify_db(Db *db) {
     for (int i = 0; i < db->nblobs(); i++) {
         Blob *b = db->blob_at(i);
         char sha[SHA_LEN + 1];
-        char *tmp = (char *)malloc((size_t)b->len + 8);
-        tmp[0] = b->kind;
-        if (b->len) memcpy(tmp + 1, b->data, (size_t)b->len);
-        hash_hex(tmp, b->len + 1, sha);
-        free(tmp);
+        blob_hash(b->kind, b->data, b->len, sha);
         if (strcmp(sha, b->sha) != 0) return 1;
     }
     for (int i = 0; i < db->nrevs(); i++) {
         Rev *r = db->rev_at(i);
-        if (r->kind != 'd' && !blob_by_sha(db, r->blob)) return 1;
+        if (r->kind != 'd' && !db->blob_by_sha(r->blob)) return 1;
     }
     for (int i = 0; i < db->ncommits(); i++) {
         Commit *c = db->commit_at(i);
-        if (c->p1 != 0 && !commit_by_gen(db, c->p1)) return 1;
-        if (c->p2 != 0 && !commit_by_gen(db, c->p2)) return 1;
-        for (int k = 0; k < c->nent; k++) if (!rev_by_num(db, c->ent[k].rev)) return 1;
-        for (int k = 0; k < c->nchg; k++) if (!rev_by_num(db, c->chg[k])) return 1;
+        if (c->p1 != 0 && !db->commit_by_gen(c->p1)) return 1;
+        if (c->p2 != 0 && !db->commit_by_gen(c->p2)) return 1;
+        for (int k = 0; k < c->nent(); k++) if (!db->rev_by_num(c->entry_rev(k))) return 1;
+        for (int k = 0; k < c->nchg(); k++) if (!db->rev_by_num(c->chg_at(k))) return 1;
     }
     for (int i = 0; i < db->nrefs(); i++) {
         Ref *r = db->ref_at(i);
-        if (r->gen != 0 && !commit_by_gen(db, r->gen)) return 1;
+        if (r->gen != 0 && !db->commit_by_gen(r->gen)) return 1;
     }
     return 0;
 }
@@ -3332,10 +3551,10 @@ static void build_state_records(Db *db, int trim, long keep, string<arena> *out,
             Rev *r = db->rev_at(i);
             if (r->rev >= floor) kept.push(r);
         }
-        Commit *active_head = branch_head(db, db->get_active());
+        Commit *active_head = db->branch_head(db->get_active());
         if (active_head) {
-            for (int i = 0; i < active_head->nent; i++) {
-                Rev *r = rev_by_num(db, active_head->ent[i].rev);
+            for (int i = 0; i < active_head->nent(); i++) {
+                Rev *r = db->rev_by_num(active_head->entry_rev(i));
                 if (r && r->rev < floor) {
                     int f = 0;
                     for (int j = 0; j < (int)kept.length(); j++) if (kept.at((size_t)j) == r) { f = 1; break; }
@@ -3358,7 +3577,7 @@ static void build_state_records(Db *db, int trim, long keep, string<arena> *out,
     for (int i = 0; i < (int)kept.length(); i++) {
         Rev *r = kept.at((size_t)i);
         if (r->kind == 'd') continue;
-        Blob *b = blob_by_sha(db, r->blob);
+        Blob *b = db->blob_by_sha(r->blob);
         if (!b) continue;
         int dup = 0;
         for (int j = 0; j < i; j++) {
@@ -3393,7 +3612,7 @@ static void build_state_records(Db *db, int trim, long keep, string<arena> *out,
     }
     *kept_rows = (long)kept.length();
     if (trimmed) {
-        Commit *active_head = branch_head(db, db->get_active());
+        Commit *active_head = db->branch_head(db->get_active());
         long latest = db->get_latest();
         sb_adds(out, "commit 1 0 0 ");
         sb_addint(out, (long)time(nullptr));
@@ -3408,11 +3627,11 @@ static void build_state_records(Db *db, int trim, long keep, string<arena> *out,
             sb_addc(out, '\n');
         }
         if (active_head) {
-            for (int i = 0; i < active_head->nent; i++) {
+            for (int i = 0; i < active_head->nent(); i++) {
                 sb_adds(out, "entry 1 ");
-                sb_add_escs(out, active_head->ent[i].key);
+                sb_add_escs(out, active_head->entry_key(i));
                 sb_addc(out, ' ');
-                sb_addint(out, active_head->ent[i].rev);
+                sb_addint(out, active_head->entry_rev(i));
                 sb_addc(out, '\n');
             }
         }
@@ -3442,20 +3661,20 @@ static void build_state_records(Db *db, int trim, long keep, string<arena> *out,
             sb_addc(out, ' ');
             sb_addint(out, c->nchanges);
             sb_addc(out, '\n');
-            for (int k = 0; k < c->nchg; k++) {
+            for (int k = 0; k < c->nchg(); k++) {
                 sb_adds(out, "crev ");
                 sb_addint(out, c->gen);
                 sb_addc(out, ' ');
-                sb_addint(out, c->chg[k]);
+                sb_addint(out, c->chg_at(k));
                 sb_addc(out, '\n');
             }
-            for (int k = 0; k < c->nent; k++) {
+            for (int k = 0; k < c->nent(); k++) {
                 sb_adds(out, "entry ");
                 sb_addint(out, c->gen);
                 sb_addc(out, ' ');
-                sb_add_escs(out, c->ent[k].key);
+                sb_add_escs(out, c->entry_key(k));
                 sb_addc(out, ' ');
-                sb_addint(out, c->ent[k].rev);
+                sb_addint(out, c->entry_rev(k));
                 sb_addc(out, '\n');
             }
         }
@@ -3546,12 +3765,13 @@ static int cmd_import(Db *db, int argc, char **argv) {
     const char *field = argv[4];
     FILE *fp = fopen(path, "rb");
     if (!fp) return set_err("ERR_IO");
-    int len = 0;
-    char *impbuf = read_stream(fp, (long)512 * 1024 * 1024, &len);
+    string<arena> imp = "";
+    int len = read_stream(fp, (long)512 * 1024 * 1024, &imp);
     fclose(fp);
-    if (!impbuf || len < 0) { free(impbuf); return set_err("ERR_IO"); }
+    if (len < 0) { imp.drop(); return set_err("ERR_IO"); }
+    const char *impbuf = imp.c_str();
     const char *branch = db->get_write_branch();
-    Commit *head = branch_head(db, branch);
+    Commit *head = db->branch_head(branch);
     long before = db->get_latest();
     vector<Pend*, arena> pends;
     long pending_bytes = 0;
@@ -3573,11 +3793,11 @@ static int cmd_import(Db *db, int argc, char **argv) {
         if (v) { set_err_details(json_err_code(v), ""); rc = -1; break; }
         vector<JField, arena> fs;
         json_split_object(lnptr, ll, &fs);
-        JField ff; memset(&ff, 0, sizeof(ff));
+        JField ff = JField();
         int has_ff = 0;
         for (int i = 0; i < (int)fs.length(); i++) {
             JField f = fs.at((size_t)i);
-            if (strcmp(f.name, field) == 0) { ff = f; has_ff = 1; break; }
+            if (strcmp(f.name, field) == 0) { ff = JField(f.name, f.raw, f.raw_len); has_ff = 1; break; }
         }
         if (!has_ff || ff.raw_len < 2 || ff.raw[0] != '"') {
             fs.drop();
@@ -3592,26 +3812,26 @@ static int cmd_import(Db *db, int argc, char **argv) {
         int id_ok = check_id(id) == 0;
         if (!id_ok) { free(id); rc = -1; break; }
         char sha[SHA_LEN + 1];
-        blob_intern(db, 'j', lnptr, ll, sha);
-        log_blob(db, sha, 'j', lnptr, ll);
-        pends.push(pend_new(db, id, 'j', sha));
+        db->blob_intern('j', lnptr, ll, sha);
+        db->log_blob(sha, 'j', lnptr, ll);
+        pends.push(db->pend_new(id, 'j', sha));
         pending_bytes += ll;
         free(id);
         if (pends.length() >= 16384 || pending_bytes >= 8 * 1024 * 1024) {
             Commit *nc = nullptr;
-            publish(db, branch, "import", branch_head_gen(db, branch), 0, &pends, &nc);
+            publish(db, branch, "import", db->branch_head_gen(branch), 0, &pends, &nc);
             pends.clear();
             pending_bytes = 0;
         }
     }
     if ((rc == 0 || exit_for_code(g_code ? g_code : "ERR_INTERNAL") == 2) && pends.length() > 0) {
         Commit *nc = nullptr;
-        publish(db, branch, "import", branch_head_gen(db, branch), 0, &pends, &nc);
+        publish(db, branch, "import", db->branch_head_gen(branch), 0, &pends, &nc);
     }
     long imported = db->get_latest() - before;
     long ln = line_no;
     pends.drop();
-    free(impbuf);
+    imp.drop();
     if (rc != 0) {
         char det[128];
         snprintf(det, sizeof(det), ",\"line\":%ld,\"imported\":%ld", ln, imported);
@@ -3682,7 +3902,7 @@ static int execute(Db *db, int argc, char **argv) {
         for (int i = 0; i < argc; i++) {
             if (i >= first && i + 1 < argc && strcmp(argv[i], "--branch") == 0 && !named_branch) {
                 if (!valid_name(argv[i + 1])) { kept.drop(); return set_err("ERR_INVALID_ARG"); }
-                if (branch_head_gen(db, argv[i + 1]) < 0) { kept.drop(); return set_err("ERR_NOT_FOUND"); }
+                if (db->branch_head_gen(argv[i + 1]) < 0) { kept.drop(); return set_err("ERR_NOT_FOUND"); }
                 named_branch = argv[i + 1];
                 i++;
                 continue;
@@ -3701,7 +3921,7 @@ static int execute(Db *db, int argc, char **argv) {
     if (named_branch) db->set_write_branch(named_branch);
     else db->set_write_branch(db->get_active());
     if (have_if) {
-        long actual = branch_head_gen(db, db->get_write_branch());
+        long actual = db->branch_head_gen(db->get_write_branch());
         if (actual < 0) actual = 0;
         if (actual != if_head) {
             char det[128];

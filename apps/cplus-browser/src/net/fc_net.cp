@@ -50,6 +50,11 @@
 #include "../include/fc_net.hp"
 #include "fc_net_ext.hp"
 
+static void *fc_net_mem_alloc(size_t n) { return malloc(n); }
+static void *fc_net_mem_calloc(size_t n, size_t size) { return calloc(n, size); }
+static void *fc_net_mem_realloc(void *p, size_t n) { return realloc(p, n); }
+static void fc_net_mem_free(void *p) { free(p); }
+
 /* One-shot request override used by fc_net_fetch_method (form POST). */
 static const char * CPLUS_NULLABLE g_fc_req_method = NULL;
 static const unsigned char * CPLUS_NULLABLE g_fc_req_body = NULL;
@@ -152,78 +157,96 @@ static int has_token(const char *value, const char *token) {
 /* Growable byte buffer                                                */
 /* ------------------------------------------------------------------ */
 
-typedef struct cbuf {
+class FCNetBuf {
     unsigned char *data;
     size_t n;
     size_t cap;
-} cbuf;
 
-static void cbuf_init(cbuf *b) { b->data = NULL; b->n = 0; b->cap = 0; }
-
-static int cbuf_reserve(cbuf *b, size_t extra) {
-    size_t need, ncap;
-    unsigned char *nd;
-    if (extra > (size_t)-1 - b->n - 2) return -1;
-    need = b->n + extra + 1;
-    if (need <= b->cap) return 0;
-    ncap = b->cap ? b->cap : 256;
-    while (ncap < need) {
-        if (ncap > ((size_t)-1) / 2) { ncap = need; break; }
-        ncap *= 2;
+    FCNetBuf(void) {
+        this->data = NULL;
+        this->n = 0;
+        this->cap = 0;
     }
-    nd = (unsigned char *)realloc(b->data, ncap);
-    if (!nd) return -1;
-    b->data = nd;
-    b->cap = ncap;
-    return 0;
-}
 
-static int cbuf_append(cbuf *b, const void *p, size_t n) {
-    if (cbuf_reserve(b, n) != 0) return -1;
-    if (n) memcpy(b->data + b->n, p, n);
-    b->n += n;
-    b->data[b->n] = '\0';
-    return 0;
-}
+    void init(void) {
+        this->data = NULL;
+        this->n = 0;
+        this->cap = 0;
+    }
 
-static int cbuf_puts(cbuf *b, const char *s) { return cbuf_append(b, s, strlen(s)); }
-
-static int cbuf_putc(cbuf *b, int ch) {
-    unsigned char c = (unsigned char)ch;
-    return cbuf_append(b, &c, 1);
-}
-
-static int cbuf_printf(cbuf *b, const char *fmt, ...) {
-    char tmp[512];
-    va_list ap;
-    int n;
-    va_start(ap, fmt);
-    n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
-    va_end(ap);
-    if (n < 0) return -1;
-    if ((size_t)n >= sizeof(tmp)) {
-        char *big = (char *)malloc((size_t)n + 1);
-        if (!big) return -1;
-        va_start(ap, fmt);
-        vsnprintf(big, (size_t)n + 1, fmt, ap);
-        va_end(ap);
-        {
-            int rc = cbuf_append(b, big, (size_t)n);
-            free(big);
-            return rc;
+    int reserve(size_t extra) {
+        size_t need, ncap;
+        unsigned char *nd;
+        if (extra > (size_t)-1 - this->n - 2) return -1;
+        need = this->n + extra + 1;
+        if (need <= this->cap) return 0;
+        ncap = this->cap ? this->cap : 256;
+        while (ncap < need) {
+            if (ncap > ((size_t)-1) / 2) { ncap = need; break; }
+            ncap *= 2;
         }
+        nd = (unsigned char *)fc_net_mem_realloc(this->data, ncap);
+        if (!nd) return -1;
+        this->data = nd;
+        this->cap = ncap;
+        return 0;
     }
-    return cbuf_append(b, tmp, (size_t)n);
-}
 
-static void cbuf_reset(cbuf *b) { b->n = 0; if (b->data) b->data[0] = '\0'; }
+    int append(const void *p, size_t n) {
+        if (this->reserve(n) != 0) return -1;
+        if (n) memcpy(this->data + this->n, p, n);
+        this->n += n;
+        this->data[this->n] = '\0';
+        return 0;
+    }
 
-static void cbuf_free(cbuf *b) {
-    free(b->data);
-    b->data = NULL;
-    b->n = 0;
-    b->cap = 0;
-}
+    int puts(const char *s) { return this->append(s, strlen(s)); }
+
+    int putc(int ch) {
+        unsigned char c = (unsigned char)ch;
+        return this->append(&c, 1);
+    }
+
+    int printf(const char *fmt, ...) {
+        char tmp[512];
+        va_list ap;
+        int n;
+        va_start(ap, fmt);
+        n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+        va_end(ap);
+        if (n < 0) return -1;
+        if ((size_t)n >= sizeof(tmp)) {
+            char *big = (char *)fc_net_mem_alloc((size_t)n + 1);
+            if (!big) return -1;
+            va_start(ap, fmt);
+            vsnprintf(big, (size_t)n + 1, fmt, ap);
+            va_end(ap);
+            {
+                int rc = this->append(big, (size_t)n);
+                fc_net_mem_free(big);
+                return rc;
+            }
+        }
+        return this->append(tmp, (size_t)n);
+    }
+
+    void reset(void) { this->n = 0; if (this->data) this->data[0] = '\0'; }
+
+    void drop(void) {
+        fc_net_mem_free(this->data);
+        this->data = NULL;
+        this->n = 0;
+        this->cap = 0;
+    }
+
+    unsigned char *detach(void) {
+        unsigned char *p = this->data;
+        this->data = NULL;
+        this->n = 0;
+        this->cap = 0;
+        return p;
+    }
+};
 
 /* ------------------------------------------------------------------ */
 /* URL parsing and RFC 3986 reference resolution                       */
@@ -641,7 +664,7 @@ int fc_net_is_url(const char *s) {
 
 int fc_net_read_file(const char *path, unsigned char **out, uint32_t *out_len) {
     FILE *f;
-    cbuf b;
+    FCNetBuf b;
     unsigned char tmp[8192];
     size_t n;
     int fail = 0;
@@ -651,22 +674,26 @@ int fc_net_read_file(const char *path, unsigned char **out, uint32_t *out_len) {
     if (!path || !*path) return FC_NET_ERR_ARG;
     f = fopen(path, "rb");
     if (!f) return FC_NET_ERR_FILE;
-    cbuf_init(&b);
+    b.init();
     for (;;) {
         n = fread(tmp, 1, sizeof(tmp), f);
-        if (n > 0 && cbuf_append(&b, tmp, n) != 0) { fail = 1; break; }
+        if (n > 0 && b.append( tmp, n) != 0) { fail = 1; break; }
         if (n == 0) break;
     }
     if (ferror(f)) fail = 1;
     fclose(f);
-    if (fail) { cbuf_free(&b); return FC_NET_ERR_FILE; }
-    if (b.n > 0xFFFFFFFFu) { cbuf_free(&b); return FC_NET_ERR_ARG; }
-    if (!b.data) {
-        b.data = (unsigned char *)calloc(1, 1);
-        if (!b.data) return FC_NET_ERR_ARG;
+    if (fail) { b.drop(); return FC_NET_ERR_FILE; }
+    if (b.n > 0xFFFFFFFFu) { b.drop(); return FC_NET_ERR_ARG; }
+    {
+        uint32_t nread = (uint32_t)b.n;
+        unsigned char *p = b.detach();
+        if (!p) {
+            p = (unsigned char *)calloc(1, 1);
+            if (!p) return FC_NET_ERR_ARG;
+        }
+        *out = p;
+        *out_len = nread;
     }
-    *out = b.data;
-    *out_len = (uint32_t)b.n;
     return FC_NET_OK;
 }
 
@@ -718,11 +745,11 @@ static const char * CPLUS_NULLABLE content_type_for_path(const char *path) {
 static int inflate_with(const unsigned char *src, size_t len, int wbits,
                         unsigned char **out, uint32_t *out_len) {
     z_stream zs;
-    cbuf b;
+    FCNetBuf b;
     int rc;
     memset(&zs, 0, sizeof(zs));
     if (inflateInit2(&zs, wbits) != Z_OK) return -1;
-    cbuf_init(&b);
+    b.init();
     zs.next_in = (Bytef *)src;
     zs.avail_in = (uInt)len;
     for (;;) {
@@ -732,23 +759,27 @@ static int inflate_with(const unsigned char *src, size_t len, int wbits,
         zs.avail_out = (uInt)sizeof(tmp);
         rc = inflate(&zs, Z_NO_FLUSH);
         have = sizeof(tmp) - zs.avail_out;
-        if (have && cbuf_append(&b, tmp, have) != 0) { rc = Z_MEM_ERROR; break; }
+        if (have && b.append( tmp, have) != 0) { rc = Z_MEM_ERROR; break; }
         if (rc == Z_STREAM_END) break;
         if (rc != Z_OK) break;
         if (zs.avail_in == 0 && have == 0) break;
     }
     inflateEnd(&zs);
     if (rc != Z_STREAM_END) {
-        cbuf_free(&b);
+        b.drop();
         return -1;
     }
-    if (b.n > 0xFFFFFFFFu) { cbuf_free(&b); return -1; }
-    if (!b.data) {
-        b.data = (unsigned char *)calloc(1, 1);
-        if (!b.data) return -1;
+    if (b.n > 0xFFFFFFFFu) { b.drop(); return -1; }
+    {
+        uint32_t n = (uint32_t)b.n;
+        unsigned char *p = b.detach();
+        if (!p) {
+            p = (unsigned char *)calloc(1, 1);
+            if (!p) return -1;
+        }
+        *out = p;
+        *out_len = n;
     }
-    *out = b.data;
-    *out_len = (uint32_t)b.n;
     return 0;
 }
 
@@ -774,14 +805,14 @@ int fc_net_inflate_brotli(const unsigned char *in, uint32_t in_len,
     BrotliDecoderState *st;
     const uint8_t *next_in;
     size_t avail_in;
-    cbuf b;
+    FCNetBuf b;
     BrotliDecoderResult r;
     if (!in || !out || !out_len) return -1;
     *out = NULL;
     *out_len = 0;
     st = BrotliDecoderCreateInstance(NULL, NULL, NULL);
     if (!st) return -1;
-    cbuf_init(&b);
+    b.init();
     next_in = (const uint8_t *)in;
     avail_in = (size_t)in_len;
     for (;;) {
@@ -793,7 +824,7 @@ int fc_net_inflate_brotli(const unsigned char *in, uint32_t in_len,
                                           &next_out, &total_out);
         {
             size_t have = sizeof(tmp) - avail_out;
-            if (have && cbuf_append(&b, tmp, have) != 0) { r = BROTLI_DECODER_RESULT_ERROR; break; }
+            if (have && b.append( tmp, have) != 0) { r = BROTLI_DECODER_RESULT_ERROR; break; }
         }
         if (r == BROTLI_DECODER_RESULT_SUCCESS) break;
         if (r == BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT && avail_in == 0) break;
@@ -802,16 +833,20 @@ int fc_net_inflate_brotli(const unsigned char *in, uint32_t in_len,
     }
     BrotliDecoderDestroyInstance(st);
     if (r != BROTLI_DECODER_RESULT_SUCCESS) {
-        cbuf_free(&b);
+        b.drop();
         return -1;
     }
-    if (b.n > 0xFFFFFFFFu) { cbuf_free(&b); return -1; }
-    if (!b.data) {
-        b.data = (unsigned char *)calloc(1, 1);
-        if (!b.data) return -1;
+    if (b.n > 0xFFFFFFFFu) { b.drop(); return -1; }
+    {
+        uint32_t n = (uint32_t)b.n;
+        unsigned char *p = b.detach();
+        if (!p) {
+            p = (unsigned char *)calloc(1, 1);
+            if (!p) return -1;
+        }
+        *out = p;
+        *out_len = n;
     }
-    *out = b.data;
-    *out_len = (uint32_t)b.n;
     return 0;
 }
 
@@ -1170,7 +1205,7 @@ int fc_cookie_jar_header(fc_cookie_jar *jar, const char *url, char *out,
     uint32_t *idx = NULL;
     uint32_t n = 0;
     int64_t now = (int64_t)time(NULL);
-    cbuf b;
+    FCNetBuf b;
     if (!out || cap == 0) return -1;
     out[0] = '\0';
     if (!jar || jar->count == 0) return 0;
@@ -1201,21 +1236,21 @@ int fc_cookie_jar_header(fc_cookie_jar *jar, const char *url, char *out,
         }
         idx[j] = v;
     }
-    cbuf_init(&b);
+    b.init();
     for (uint32_t i = 0; i < n; i++) {
         fc_cookie_entry *e = &jar->items[idx[i]];
-        if (i > 0) cbuf_puts(&b, "; ");
-        cbuf_puts(&b, e->name);
-        cbuf_putc(&b, '=');
-        cbuf_puts(&b, e->value);
+        if (i > 0) b.puts( "; ");
+        b.puts( e->name);
+        b.putc( '=');
+        b.puts( e->value);
     }
     free(idx);
-    if (b.n + 1 > cap) { cbuf_free(&b); return -1; }
+    if (b.n + 1 > cap) { b.drop(); return -1; }
     if (b.n) memcpy(out, b.data, b.n);
     out[b.n] = '\0';
     {
         int rc = (int)b.n;
-        cbuf_free(&b);
+        b.drop();
         return rc;
     }
 }
@@ -1235,10 +1270,10 @@ static int b64_value(int c) {
 
 static int base64_decode(const char *in, size_t in_len, unsigned char **out,
                          uint32_t *out_len) {
-    cbuf b;
+    FCNetBuf b;
     int vals[4];
     int nv = 0;
-    cbuf_init(&b);
+    b.init();
     for (size_t i = 0; i < in_len; i++) {
         int c = (unsigned char)in[i];
         int v;
@@ -1247,20 +1282,20 @@ static int base64_decode(const char *in, size_t in_len, unsigned char **out,
             vals[nv++] = -2;
         } else {
             v = b64_value(c);
-            if (v < 0) { cbuf_free(&b); return -1; }
+            if (v < 0) { b.drop(); return -1; }
             vals[nv++] = v;
         }
         if (nv == 4) {
-            if (vals[0] < 0 || vals[1] < 0) { cbuf_free(&b); return -1; }
+            if (vals[0] < 0 || vals[1] < 0) { b.drop(); return -1; }
             {
                 unsigned char o1 = (unsigned char)((vals[0] << 2) | (vals[1] >> 4));
-                cbuf_putc(&b, o1);
+                b.putc( o1);
                 if (vals[2] >= 0) {
                     unsigned char o2 = (unsigned char)(((vals[1] & 15) << 4) | (vals[2] >> 2));
-                    cbuf_putc(&b, o2);
+                    b.putc( o2);
                     if (vals[3] >= 0) {
                         unsigned char o3 = (unsigned char)(((vals[2] & 3) << 6) | vals[3]);
-                        cbuf_putc(&b, o3);
+                        b.putc( o3);
                     }
                 }
             }
@@ -1268,20 +1303,24 @@ static int base64_decode(const char *in, size_t in_len, unsigned char **out,
         }
     }
     if (nv == 2 || nv == 3) {
-        if (vals[0] < 0 || vals[1] < 0) { cbuf_free(&b); return -1; }
-        cbuf_putc(&b, (unsigned char)((vals[0] << 2) | (vals[1] >> 4)));
+        if (vals[0] < 0 || vals[1] < 0) { b.drop(); return -1; }
+        b.putc( (unsigned char)((vals[0] << 2) | (vals[1] >> 4)));
         if (nv == 3 && vals[2] >= 0)
-            cbuf_putc(&b, (unsigned char)(((vals[1] & 15) << 4) | (vals[2] >> 2)));
+            b.putc( (unsigned char)(((vals[1] & 15) << 4) | (vals[2] >> 2)));
     } else if (nv != 0) {
-        cbuf_free(&b);
+        b.drop();
         return -1;
     }
-    if (!b.data) {
-        b.data = (unsigned char *)calloc(1, 1);
-        if (!b.data) return -1;
+    {
+        uint32_t n = (uint32_t)b.n;
+        unsigned char *p = b.detach();
+        if (!p) {
+            p = (unsigned char *)calloc(1, 1);
+            if (!p) return -1;
+        }
+        *out = p;
+        *out_len = n;
     }
-    *out = b.data;
-    *out_len = (uint32_t)b.n;
     return 0;
 }
 
@@ -1319,7 +1358,7 @@ static int fetch_data_url(const char *url, fc_http_response *resp) {
             if (base64_decode(data, dlen, &body, &body_len) != 0)
                 return FC_NET_ERR_URL;
         } else {
-            cbuf b;
+            FCNetBuf b;
             size_t outn = 0;
             char *tmp = (char *)malloc(dlen * 2 + 4);
             if (!tmp) return FC_NET_ERR_ARG;
@@ -1327,11 +1366,11 @@ static int fetch_data_url(const char *url, fc_http_response *resp) {
                 free(tmp);
                 return FC_NET_ERR_URL;
             }
-            cbuf_init(&b);
-            if (cbuf_append(&b, tmp, outn) != 0) { free(tmp); cbuf_free(&b); return FC_NET_ERR_ARG; }
+            b.init();
+            if (b.append( tmp, outn) != 0) { free(tmp); b.drop(); return FC_NET_ERR_ARG; }
             free(tmp);
-            body = b.data;
             body_len = (uint32_t)b.n;
+            body = b.detach();
             if (!body) {
                 body = (unsigned char *)calloc(1, 1);
                 if (!body) return FC_NET_ERR_ARG;
@@ -1624,8 +1663,8 @@ static int conn_fill(fc_conn *c, double deadline) {
     }
 }
 
-static int conn_read_line(fc_conn *c, cbuf *line, double deadline) {
-    cbuf_reset(line);
+static int conn_read_line(fc_conn *c, FCNetBuf *line, double deadline) {
+    line->reset();
     for (;;) {
         int rc;
         if (c->rpos >= c->rlen) {
@@ -1640,7 +1679,7 @@ static int conn_read_line(fc_conn *c, cbuf *line, double deadline) {
                 return 0;
             }
             if (line->n > FC_NET_MAX_HEADER_LINE) return FC_NET_ERR_PROTOCOL;
-            if (cbuf_append(line, &ch, 1) != 0) return FC_NET_ERR_ARG;
+            if (line->append( &ch, 1) != 0) return FC_NET_ERR_ARG;
         }
     }
 }
@@ -1808,7 +1847,7 @@ static int extra_has_header(const char *extra, const char *name) {
     return 0;
 }
 
-static int build_request(cbuf *head, const fc_url_parts *u, const fc_net_opts *o,
+static int build_request(FCNetBuf *head, const fc_url_parts *u, const fc_net_opts *o,
                          fc_cookie_jar * CPLUS_NULLABLE jar, const char *url) {
     char enc_path[12288];
     const char *ua = (o->user_agent && o->user_agent[0]) ? o->user_agent : FC_NET_DEFAULT_UA;
@@ -1822,7 +1861,7 @@ static int build_request(cbuf *head, const fc_url_parts *u, const fc_net_opts *o
 
     if (url_path_encode(u->path, enc_path, sizeof(enc_path)) != 0)
         return FC_NET_ERR_URL;
-    if (cbuf_printf(head, "%s %s HTTP/1.1\r\n", method, enc_path) != 0) return FC_NET_ERR_ARG;
+    if (head->printf( "%s %s HTTP/1.1\r\n", method, enc_path) != 0) return FC_NET_ERR_ARG;
 
     if (u->port == default_port) {
         snprintf(hostport, sizeof(hostport), "%s%s%s", ipv6 ? "[" : "", u->host,
@@ -1832,33 +1871,33 @@ static int build_request(cbuf *head, const fc_url_parts *u, const fc_net_opts *o
                  ipv6 ? "]" : "", u->port);
     }
     if (!extra_has_header(o->extra_headers, "Host")) {
-        if (cbuf_printf(head, "Host: %s\r\n", hostport) != 0) return FC_NET_ERR_ARG;
+        if (head->printf( "Host: %s\r\n", hostport) != 0) return FC_NET_ERR_ARG;
     }
     if (!extra_has_header(o->extra_headers, "User-Agent")) {
-        if (cbuf_printf(head, "User-Agent: %s\r\n", ua) != 0) return FC_NET_ERR_ARG;
+        if (head->printf( "User-Agent: %s\r\n", ua) != 0) return FC_NET_ERR_ARG;
     }
     if (!extra_has_header(o->extra_headers, "Accept")) {
-        if (cbuf_puts(head, "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n") != 0)
+        if (head->puts( "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n") != 0)
             return FC_NET_ERR_ARG;
     }
     if (!extra_has_header(o->extra_headers, "Accept-Language")) {
-        if (cbuf_puts(head, "Accept-Language: en-US,en;q=0.9\r\n") != 0)
+        if (head->puts( "Accept-Language: en-US,en;q=0.9\r\n") != 0)
             return FC_NET_ERR_ARG;
     }
     if (o->decompress && !extra_has_header(o->extra_headers, "Accept-Encoding")) {
-        if (cbuf_puts(head, "Accept-Encoding: gzip, deflate, br\r\n") != 0)
+        if (head->puts( "Accept-Encoding: gzip, deflate, br\r\n") != 0)
             return FC_NET_ERR_ARG;
     }
     if (!extra_has_header(o->extra_headers, "Connection")) {
-        if (cbuf_puts(head, "Connection: close\r\n") != 0) return FC_NET_ERR_ARG;
+        if (head->puts( "Connection: close\r\n") != 0) return FC_NET_ERR_ARG;
     }
     if (!extra_has_header(o->extra_headers, "Cookie")) {
         if (o->cookie && o->cookie[0]) {
-            if (cbuf_printf(head, "Cookie: %s\r\n", o->cookie) != 0) return FC_NET_ERR_ARG;
+            if (head->printf( "Cookie: %s\r\n", o->cookie) != 0) return FC_NET_ERR_ARG;
         } else if (jar) {
             char ck[4096];
             if (fc_cookie_jar_header(jar, url, ck, sizeof(ck)) > 0) {
-                if (cbuf_printf(head, "Cookie: %s\r\n", ck) != 0) return FC_NET_ERR_ARG;
+                if (head->printf( "Cookie: %s\r\n", ck) != 0) return FC_NET_ERR_ARG;
             }
         }
     }
@@ -1868,8 +1907,8 @@ static int build_request(cbuf *head, const fc_url_parts *u, const fc_net_opts *o
             const char *e = p;
             while (*e && *e != '\n' && *e != '\r') e++;
             if (e > p) {
-                if (cbuf_append(head, p, (size_t)(e - p)) != 0) return FC_NET_ERR_ARG;
-                if (cbuf_puts(head, "\r\n") != 0) return FC_NET_ERR_ARG;
+                if (head->append( p, (size_t)(e - p)) != 0) return FC_NET_ERR_ARG;
+                if (head->puts( "\r\n") != 0) return FC_NET_ERR_ARG;
             }
             if (*e == '\r' && e[1] == '\n') p = e + 2;
             else if (*e) p = e + 1;
@@ -1878,15 +1917,15 @@ static int build_request(cbuf *head, const fc_url_parts *u, const fc_net_opts *o
     }
     if (g_fc_req_first && g_fc_req_body != NULL) {
         if (!extra_has_header(o->extra_headers, "Content-Type")) {
-            if (cbuf_puts(head, "Content-Type: application/x-www-form-urlencoded\r\n") != 0)
+            if (head->puts( "Content-Type: application/x-www-form-urlencoded\r\n") != 0)
                 return FC_NET_ERR_ARG;
         }
         if (!extra_has_header(o->extra_headers, "Content-Length")) {
-            if (cbuf_printf(head, "Content-Length: %u\r\n", g_fc_req_body_len) != 0)
+            if (head->printf( "Content-Length: %u\r\n", g_fc_req_body_len) != 0)
                 return FC_NET_ERR_ARG;
         }
     }
-    if (cbuf_puts(head, "\r\n") != 0) return FC_NET_ERR_ARG;
+    if (head->puts( "\r\n") != 0) return FC_NET_ERR_ARG;
     return FC_NET_OK;
 }
 
@@ -1905,16 +1944,18 @@ typedef struct fc_hop {
     char cache_control[128];
     int64_t content_length;
     int chunked;
-    cbuf body;
+    FCNetBuf body;
 } fc_hop;
 
 static void hop_init(fc_hop *h) {
+    FCNetBuf *fc_ref_0 = &h->body;
     memset(h, 0, sizeof(*h));
     h->content_length = -1;
-    cbuf_init(&h->body);
+    fc_ref_0->init();
 }
 
 static void hop_free(fc_hop *h) {
+    FCNetBuf *fc_ref_0 = &h->body;
     if (!h) return;
     for (uint32_t i = 0; i < h->header_count; i++) {
         free(h->headers[i].name);
@@ -1924,7 +1965,7 @@ static void hop_free(fc_hop *h) {
     h->headers = NULL;
     h->header_count = 0;
     h->header_cap = 0;
-    cbuf_free(&h->body);
+    fc_ref_0->drop();
 }
 
 static void hop_clear_headers(fc_hop *h) {
@@ -1994,9 +2035,9 @@ static int split_header(const char *line, char *name, size_t nsz,
 }
 
 static int read_chunked_body(fc_conn *c, fc_hop *h, double deadline) {
-    cbuf line;
+    FCNetBuf line;
     int rc = FC_NET_OK;
-    cbuf_init(&line);
+    line.init();
     for (;;) {
         char * CPLUS_NULLABLE endp = NULL;
         long long sz;
@@ -2016,7 +2057,7 @@ static int read_chunked_body(fc_conn *c, fc_hop *h, double deadline) {
         {
             size_t left = (size_t)sz;
             if (h->body.n + left > FC_NET_MAX_RESPONSE_BODY) { rc = FC_NET_ERR_PROTOCOL; break; }
-            if (cbuf_reserve(&h->body, left + 2) != 0) { rc = FC_NET_ERR_ARG; break; }
+            if (h->body.reserve( left + 2) != 0) { rc = FC_NET_ERR_ARG; break; }
             while (left > 0) {
                 unsigned char tmp[16384];
                 size_t want = left < sizeof(tmp) ? left : sizeof(tmp);
@@ -2024,7 +2065,7 @@ static int read_chunked_body(fc_conn *c, fc_hop *h, double deadline) {
                 rc = conn_read_bytes(c, tmp, want, &got, deadline);
                 if (rc != FC_NET_OK) break;
                 if (got == 0) { rc = FC_NET_ERR_IO; break; }
-                if (cbuf_append(&h->body, tmp, got) != 0) { rc = FC_NET_ERR_ARG; break; }
+                if (h->body.append( tmp, got) != 0) { rc = FC_NET_ERR_ARG; break; }
                 left -= got;
             }
             if (rc != FC_NET_OK) break;
@@ -2040,14 +2081,14 @@ static int read_chunked_body(fc_conn *c, fc_hop *h, double deadline) {
             }
         }
     }
-    cbuf_free(&line);
+    line.drop();
     return rc;
 }
 
 static int read_fixed_body(fc_conn *c, fc_hop *h, size_t length, double deadline) {
     size_t left = length;
     if (left > FC_NET_MAX_RESPONSE_BODY) return FC_NET_ERR_PROTOCOL;
-    if (cbuf_reserve(&h->body, left) != 0) return FC_NET_ERR_ARG;
+    if (h->body.reserve( left) != 0) return FC_NET_ERR_ARG;
     while (left > 0) {
         unsigned char tmp[16384];
         size_t want = left < sizeof(tmp) ? left : sizeof(tmp);
@@ -2055,7 +2096,7 @@ static int read_fixed_body(fc_conn *c, fc_hop *h, size_t length, double deadline
         int rc = conn_read_bytes(c, tmp, want, &got, deadline);
         if (rc != FC_NET_OK) return rc;
         if (got == 0) return FC_NET_ERR_IO;
-        if (cbuf_append(&h->body, tmp, got) != 0) return FC_NET_ERR_ARG;
+        if (h->body.append( tmp, got) != 0) return FC_NET_ERR_ARG;
         left -= got;
     }
     return FC_NET_OK;
@@ -2069,15 +2110,15 @@ static int read_eof_body(fc_conn *c, fc_hop *h, double deadline) {
         if (rc != FC_NET_OK) return rc;
         if (got == 0) break;
         if (h->body.n + got > FC_NET_MAX_RESPONSE_BODY) return FC_NET_ERR_PROTOCOL;
-        if (cbuf_append(&h->body, tmp, got) != 0) return FC_NET_ERR_ARG;
+        if (h->body.append( tmp, got) != 0) return FC_NET_ERR_ARG;
     }
     return FC_NET_OK;
 }
 
 static int read_response(fc_conn *c, fc_hop *h, double deadline) {
-    cbuf line;
+    FCNetBuf line;
     int rc;
-    cbuf_init(&line);
+    line.init();
     for (;;) {
         /* status line (skip stray blank lines) */
         int blanks = 0;
@@ -2144,12 +2185,12 @@ static int read_response(fc_conn *c, fc_hop *h, double deadline) {
         rc = read_eof_body(c, h, deadline);
     }
 out:
-    cbuf_free(&line);
+    line.drop();
     return rc;
 }
 
 /* Decode one encoding layer; replaces body on success, leaves it on error. */
-static int decode_layer(cbuf *body, const char *enc) {
+static int decode_layer(FCNetBuf *body, const char *enc) {
     unsigned char * CPLUS_NULLABLE dec = NULL;
     uint32_t declen = 0;
     int rc;
@@ -2164,7 +2205,7 @@ static int decode_layer(cbuf *body, const char *enc) {
         return -1;
     }
     if (rc != 0 || !dec) { free(dec); return -1; }
-    cbuf_free(body);
+    free(body->data);
     body->data = dec;
     body->n = declen;
     body->cap = (size_t)declen + 1;
@@ -2202,7 +2243,7 @@ static void decode_response_body(fc_hop *h, int decompress) {
         unsigned char * CPLUS_NULLABLE dec = NULL;
         uint32_t declen = 0;
         if (fc_net_inflate_gzip(h->body.data, (uint32_t)h->body.n, &dec, &declen) == 0 && dec) {
-            cbuf_free(&h->body);
+            free(h->body.data);
             h->body.data = dec;
             h->body.n = declen;
             h->body.cap = (size_t)declen + 1;
@@ -2261,21 +2302,21 @@ static int fetch_one_hop(const char *url, const fc_net_opts *o,
                          double deadline) {
     fc_url_parts parts;
     fc_conn conn;
-    cbuf head;
+    FCNetBuf head;
     int rc;
     rc = fc_url_parse(url, &parts);
     if (rc != FC_NET_OK) return rc;
     conn_init(&conn);
     rc = conn_open(&conn, &parts, o->insecure, deadline);
     if (rc != FC_NET_OK) { conn_close(&conn); return rc; }
-    cbuf_init(&head);
+    head.init();
     rc = build_request(&head, &parts, o, jar, url);
     if (rc == FC_NET_OK) rc = conn_write_all(&conn, head.data, head.n, deadline);
     if (rc == FC_NET_OK && g_fc_req_first && g_fc_req_body != NULL && g_fc_req_body_len > 0u)
         rc = conn_write_all(&conn, g_fc_req_body, (size_t)g_fc_req_body_len, deadline);
     if (g_fc_req_first)
         g_fc_req_first = 0;
-    cbuf_free(&head);
+    head.drop();
     if (rc == FC_NET_OK) rc = read_response(&conn, hop, deadline);
     conn_close(&conn);
     if (rc != FC_NET_OK) return rc;
@@ -2331,6 +2372,7 @@ int fc_net_fetch(const char *url, const fc_net_opts * CPLUS_NULLABLE opts_in,
 
     for (;;) {
         fc_hop hop;
+    FCNetBuf *fc_ref_0 = &hop.body;
         double deadline;
         int timeout_ms = o->timeout_ms > 0 ? o->timeout_ms : FC_NET_DEFAULT_TIMEOUT_MS;
 
@@ -2378,7 +2420,7 @@ int fc_net_fetch(const char *url, const fc_net_opts * CPLUS_NULLABLE opts_in,
             hop.body.data = NULL;
             hop.body.n = hop.body.cap = 0;
         } else {
-            cbuf_free(&hop.body);
+            fc_ref_0->drop();
             resp->body = NULL;
         }
         if (hop.content_type[0]) {

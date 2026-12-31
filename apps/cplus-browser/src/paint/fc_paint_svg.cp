@@ -8,66 +8,87 @@
 #include "../include/fc_svg.hp"
 #include "fc_paint_internal.hp"
 
-typedef struct fc_paint_buf {
+static void *fc_paint_mem_alloc(size_t n) { return malloc(n); }
+static void *fc_paint_mem_calloc(size_t n, size_t size) { return calloc(n, size); }
+static void *fc_paint_mem_realloc(void *p, size_t n) { return realloc(p, n); }
+static void fc_paint_mem_free(void *p) { free(p); }
+
+class PaintBuf {
     char *data;
     uint32_t len;
     uint32_t cap;
-} fc_paint_buf;
 
-static int fc_paint_buf_reserve(fc_paint_buf *b, uint32_t extra) {
-    if (b->len + extra + 1u > b->cap) {
-        uint32_t ncap = b->cap == 0u ? 256u : b->cap;
-        char *grown;
-        while (ncap < b->len + extra + 1u) {
-            if (ncap > 0x3FFFFFFFu)
+    PaintBuf(void) {
+        this->data = (char *)0;
+        this->len = 0u;
+        this->cap = 0u;
+    }
+
+    int reserve(uint32_t extra) {
+        if (this->len + extra + 1u > this->cap) {
+            uint32_t ncap = this->cap == 0u ? 256u : this->cap;
+            char *grown;
+            while (ncap < this->len + extra + 1u) {
+                if (ncap > 0x3FFFFFFFu)
+                    return -1;
+                ncap *= 2u;
+            }
+            grown = (char *)fc_paint_mem_realloc(this->data, ncap);
+            if (grown == (char *)0)
                 return -1;
-            ncap *= 2u;
+            this->data = grown;
+            this->cap = ncap;
         }
-        grown = (char *)realloc(b->data, ncap);
-        if (grown == (char *)0)
-            return -1;
-        b->data = grown;
-        b->cap = ncap;
+        return 0;
     }
-    return 0;
-}
 
-static void fc_paint_buf_append(fc_paint_buf *b, const char *s, uint32_t len) {
-    if (len == 0u || s == (const char *)0)
-        return;
-    if (fc_paint_buf_reserve(b, len) != 0)
-        return;
-    memcpy(b->data + b->len, s, len);
-    b->len += len;
-    b->data[b->len] = '\0';
-}
+    void append(const char *s, uint32_t len) {
+        if (len == 0u || s == (const char *)0)
+            return;
+        if (this->reserve( len) != 0)
+            return;
+        memcpy(this->data + this->len, s, len);
+        this->len += len;
+        this->data[this->len] = '\0';
+    }
 
-static void fc_paint_buf_cstr(fc_paint_buf *b, const char *s) {
-    if (s == (const char *)0)
-        return;
-    fc_paint_buf_append(b, s, (uint32_t)strlen(s));
-}
+    void cstr(const char *s) {
+        if (s == (const char *)0)
+            return;
+        this->append( s, (uint32_t)strlen(s));
+    }
 
-static void fc_paint_buf_escaped(fc_paint_buf *b, const char *s, uint32_t len, int attr) {
-    uint32_t i;
-    for (i = 0u; i < len; i++) {
-        char c = s[i];
-        if (c == '&') {
-            fc_paint_buf_cstr(b, "&amp;");
-        } else if (c == '<') {
-            fc_paint_buf_cstr(b, "&lt;");
-        } else if (c == '>') {
-            fc_paint_buf_cstr(b, "&gt;");
-        } else if (c == '"' && attr) {
-            fc_paint_buf_cstr(b, "&quot;");
-        } else {
-            fc_paint_buf_append(b, &c, 1u);
+    void escaped(const char *s, uint32_t len, int attr) {
+        uint32_t i;
+        for (i = 0u; i < len; i++) {
+            char c = s[i];
+            if (c == '&') {
+                this->cstr( "&amp;");
+            } else if (c == '<') {
+                this->cstr( "&lt;");
+            } else if (c == '>') {
+                this->cstr( "&gt;");
+            } else if (c == '"' && attr) {
+                this->cstr( "&quot;");
+            } else {
+                this->append( &c, 1u);
+            }
         }
     }
-}
+
+    void drop(void) {
+        if (this->data != (char *)0)
+            fc_paint_mem_free(this->data);
+        this->data = (char *)0;
+        this->len = 0u;
+        this->cap = 0u;
+    }
+};
 
 static void fc_paint_serialize_node(const fc_document *doc, fc_node_id id,
-                                    fc_paint_buf *b, int is_root, int depth) {
+                                    PaintBuf *b, int is_root, int depth) {
+    FCArena *fc_ref_0 = &doc->attrs;
+    FCIntern *fc_ref_1 = doc->intern;
     const fc_node *n;
     uint32_t i;
     uint32_t child;
@@ -80,11 +101,11 @@ static void fc_paint_serialize_node(const fc_document *doc, fc_node_id id,
         if (vb == (const char *)0)
             vb = fc_dom_get_attr(doc, id, "viewbox");
         if (vb != (const char *)0) {
-            fc_paint_buf_cstr(b, "<svg viewBox=\"");
-            fc_paint_buf_escaped(b, vb, (uint32_t)strlen(vb), 1);
-            fc_paint_buf_cstr(b, "\">");
+            b->cstr( "<svg viewBox=\"");
+            b->escaped( vb, (uint32_t)strlen(vb), 1);
+            b->cstr( "\">");
         } else {
-            fc_paint_buf_cstr(b, "<svg>");
+            b->cstr( "<svg>");
         }
     }
     n = fc_dom_node(doc, id);
@@ -99,17 +120,17 @@ static void fc_paint_serialize_node(const fc_document *doc, fc_node_id id,
             uint32_t tlen = 0u;
             const char *text = fc_dom_text(doc, child, &tlen);
             if (text != (const char *)0 && tlen > 0u)
-                fc_paint_buf_escaped(b, text, tlen, 0);
+                b->escaped( text, tlen, 0);
         } else if (cn->kind == FC_NODE_ELEMENT) {
-            const fc_attr *attrs = (const fc_attr *)fc_arena_ptr(&doc->attrs, cn->attrs_off);
+            const fc_attr *attrs = (const fc_attr *)fc_ref_0->ptr( cn->attrs_off);
             tag = fc_dom_tag(doc, child);
             if (tag == (const char *)0)
                 tag = "g";
-            fc_paint_buf_cstr(b, "<");
-            fc_paint_buf_cstr(b, tag);
+            b->cstr( "<");
+            b->cstr( tag);
             if (attrs != (const fc_attr *)0) {
                 for (i = 0u; i < cn->attr_count; i++) {
-                    const char *aname = fc_intern_str(doc->intern, attrs[i].name_id);
+                    const char *aname = fc_ref_1->str( attrs[i].name_id);
                     if (aname == (const char *)0)
                         continue;
                     if (attrs[i].value_off + attrs[i].value_len > doc->text.len ||
@@ -118,28 +139,28 @@ static void fc_paint_serialize_node(const fc_document *doc, fc_node_id id,
                     if (strcmp(aname, "data-falco-original") == 0 ||
                         strcmp(aname, "data-falco-standalone") == 0)
                         continue;
-                    fc_paint_buf_cstr(b, " ");
-                    fc_paint_buf_cstr(b, aname);
-                    fc_paint_buf_cstr(b, "=\"");
-                    fc_paint_buf_escaped(b, (const char *)(doc->text.data + attrs[i].value_off),
+                    b->cstr( " ");
+                    b->cstr( aname);
+                    b->cstr( "=\"");
+                    b->escaped( (const char *)(doc->text.data + attrs[i].value_off),
                                          attrs[i].value_len, 1);
-                    fc_paint_buf_cstr(b, "\"");
+                    b->cstr( "\"");
                 }
             }
             if (cn->first_child == FC_NONE_ID) {
-                fc_paint_buf_cstr(b, "/>");
+                b->cstr( "/>");
             } else {
-                fc_paint_buf_cstr(b, ">");
+                b->cstr( ">");
                 fc_paint_serialize_node(doc, child, b, 0, depth + 1);
-                fc_paint_buf_cstr(b, "</");
-                fc_paint_buf_cstr(b, tag);
-                fc_paint_buf_cstr(b, ">");
+                b->cstr( "</");
+                b->cstr( tag);
+                b->cstr( ">");
             }
         }
         child = cn->next_sibling;
     }
     if (is_root)
-        fc_paint_buf_cstr(b, "</svg>");
+        b->cstr( "</svg>");
 }
 
 void fc_paint_svg_document(fc_paint_ctx *ctx, const char *svg_xml, uint32_t len,
@@ -201,7 +222,7 @@ static void fc_paint_unescape(char *s, const char *needle, char repl) {
 
 void fc_paint_inline_svg(fc_paint_ctx *ctx, fc_node_id node, const fc_rect *r) {
     const char *original;
-    fc_paint_buf buf;
+    PaintBuf buf;
     if (ctx == (fc_paint_ctx *)0 || ctx->doc == (const fc_document *)0 || r == (const fc_rect *)0)
         return;
     if (node == FC_NONE_ID)
@@ -224,6 +245,5 @@ void fc_paint_inline_svg(fc_paint_ctx *ctx, fc_node_id node, const fc_rect *r) {
     fc_paint_serialize_node(ctx->doc, node, &buf, 1, 0);
     if (buf.data != (char *)0 && buf.len > 0u)
         fc_paint_svg_document(ctx, buf.data, buf.len, r);
-    if (buf.data != (char *)0)
-        free(buf.data);
+    buf.drop();
 }

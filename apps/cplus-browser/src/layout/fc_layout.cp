@@ -28,6 +28,11 @@
 #include "../style/fc_style_ext.hp"
 #include "fc_layout_extra.hp"
 
+static void *fc_layout_mem_alloc(size_t n) { return malloc(n); }
+static void *fc_layout_mem_calloc(size_t n, size_t size) { return calloc(n, size); }
+static void *fc_layout_mem_realloc(void *p, size_t n) { return realloc(p, n); }
+static void fc_layout_mem_free(void *p) { free(p); }
+
 #define FC_EDGE_T 0
 #define FC_EDGE_R 1
 #define FC_EDGE_B 2
@@ -74,67 +79,79 @@ int fc_layout_standards(void) {
 /* small dynamic vectors                                              */
 /* ------------------------------------------------------------------ */
 
-typedef struct fc_u32vec {
+class FCU32Vec {
     uint32_t *v;
     uint32_t n;
     uint32_t cap;
-} fc_u32vec;
+
+    FCU32Vec(void) {
+        this->v = (uint32_t *)0;
+        this->n = 0u;
+        this->cap = 0u;
+    }
+
+    void push(uint32_t x) {
+        if (this->n >= this->cap) {
+            uint32_t ncap = this->cap == 0 ? 16u : this->cap * 2u;
+            uint32_t *nv = (uint32_t *)fc_layout_mem_realloc(this->v, ncap * sizeof(uint32_t));
+            if (nv == (uint32_t *)0)
+                return;
+            this->v = nv;
+            this->cap = ncap;
+        }
+        this->v[this->n++] = x;
+    }
+
+    void drop(void) {
+        if (this->v != (uint32_t *)0)
+            fc_layout_mem_free(this->v);
+        this->v = (uint32_t *)0;
+        this->n = 0u;
+        this->cap = 0u;
+    }
+};
 
 typedef struct fc_float_rect {
     float x, y, w, h;
     int side; /* 1 left, 2 right */
 } fc_float_rect;
 
-typedef struct fc_float_vec {
+class FCFloatVec {
     fc_float_rect *v;
     uint32_t n;
     uint32_t cap;
-} fc_float_vec;
 
-static void fc_u32_push(fc_u32vec *a, uint32_t x) {
-    if (a->n >= a->cap) {
-        uint32_t ncap = a->cap == 0 ? 16u : a->cap * 2u;
-        uint32_t *nv = (uint32_t *)realloc(a->v, ncap * sizeof(uint32_t));
-        if (nv == (uint32_t *)0)
-            return;
-        a->v = nv;
-        a->cap = ncap;
+    FCFloatVec(void) {
+        this->v = (fc_float_rect *)0;
+        this->n = 0u;
+        this->cap = 0u;
     }
-    a->v[a->n++] = x;
-}
 
-static void fc_u32_free(fc_u32vec *a) {
-    if (a->v != (uint32_t *)0)
-        free(a->v);
-    a->v = (uint32_t *)0;
-    a->n = 0;
-    a->cap = 0;
-}
-
-static void fc_float_push(fc_float_vec *a, float x, float y, float w, float h, int side) {
-    if (a->n >= a->cap) {
-        uint32_t ncap = a->cap == 0 ? 8u : a->cap * 2u;
-        fc_float_rect *nv = (fc_float_rect *)realloc(a->v, ncap * sizeof(fc_float_rect));
-        if (nv == (fc_float_rect *)0)
-            return;
-        a->v = nv;
-        a->cap = ncap;
+    void push(float x, float y, float w, float h, int side) {
+        if (this->n >= this->cap) {
+            uint32_t ncap = this->cap == 0 ? 8u : this->cap * 2u;
+            fc_float_rect *nv = (fc_float_rect *)fc_layout_mem_realloc(this->v, ncap * sizeof(fc_float_rect));
+            if (nv == (fc_float_rect *)0)
+                return;
+            this->v = nv;
+            this->cap = ncap;
+        }
+        this->v[this->n].x = x;
+        this->v[this->n].y = y;
+        this->v[this->n].w = w;
+        this->v[this->n].h = h;
+        this->v[this->n].side = side;
+        this->n++;
     }
-    a->v[a->n].x = x;
-    a->v[a->n].y = y;
-    a->v[a->n].w = w;
-    a->v[a->n].h = h;
-    a->v[a->n].side = side;
-    a->n++;
-}
 
-static void fc_float_free(fc_float_vec *a) {
-    if (a->v != (fc_float_rect *)0)
-        free(a->v);
-    a->v = (fc_float_rect *)0;
-    a->n = 0;
-    a->cap = 0;
-}
+    void drop(void) {
+        if (this->v != (fc_float_rect *)0)
+            fc_layout_mem_free(this->v);
+        this->v = (fc_float_rect *)0;
+        this->n = 0u;
+        this->cap = 0u;
+    }
+};
 
 /* ------------------------------------------------------------------ */
 /* context and accessors                                              */
@@ -149,15 +166,17 @@ typedef struct fc_lay_ctx {
 } fc_lay_ctx;
 
 static fc_box *box_mut(fc_lay_ctx *c, fc_box_id id) {
+    FCArena *fc_ref_0 = &c->lay->boxes;
     if (id == FC_NONE_ID)
         return (fc_box *)0;
-    return (fc_box *)fc_arena_ptr(&c->lay->boxes, id * (uint32_t)sizeof(fc_box));
+    return (fc_box *)fc_ref_0->ptr( id * (uint32_t)sizeof(fc_box));
 }
 
 static const fc_box *box_get(const fc_lay_ctx *c, fc_box_id id) {
+    FCArena *fc_ref_0 = &c->lay->boxes;
     if (id == FC_NONE_ID)
         return (const fc_box *)0;
-    return (const fc_box *)fc_arena_ptr(&c->lay->boxes, id * (uint32_t)sizeof(fc_box));
+    return (const fc_box *)fc_ref_0->ptr( id * (uint32_t)sizeof(fc_box));
 }
 
 static const fc_node *node_get(const fc_lay_ctx *c, fc_node_id id) {
@@ -200,19 +219,19 @@ static const char * CPLUS_NULLABLE node_text_ptr(const fc_lay_ctx *c, const fc_n
     return (const char *)(c->doc->text.data + n->text_off);
 }
 
-static fc_intern *ctx_intern(const fc_lay_ctx *c) {
-    if (c->lay != (fc_layout *)0 && c->lay->intern != (fc_intern *)0)
+static FCIntern *ctx_intern(const fc_lay_ctx *c) {
+    if (c->lay != (fc_layout *)0 && c->lay->intern != (FCIntern *)0)
         return c->lay->intern;
     if (c->doc != (const fc_document *)0)
         return c->doc->intern;
-    return (fc_intern *)0;
+    return (FCIntern *)0;
 }
 
 static const char *node_tag_name(const fc_lay_ctx *c, const fc_node *n) {
-    fc_intern *t = ctx_intern(c);
-    if (n == (const fc_node *)0 || t == (fc_intern *)0)
+    FCIntern *t = ctx_intern(c);
+    if (n == (const fc_node *)0 || t == (FCIntern *)0)
         return "";
-    return fc_intern_str(t, n->tag_id);
+    return t->str( n->tag_id);
 }
 
 static int node_tag_is(const fc_lay_ctx *c, const fc_node *n, const char *tag) {
@@ -231,11 +250,11 @@ static int node_attr(const fc_lay_ctx *c, const fc_node *n, const char *name,
         return 0;
     for (i = 0; i < n->attr_count; i++) {
         const fc_attr *a = (const fc_attr *)(c->doc->attrs.data + n->attrs_off + i * (uint32_t)sizeof(fc_attr));
-        fc_intern *t = ctx_intern(c);
+        FCIntern *t = ctx_intern(c);
         const char *an;
-        if (t == (fc_intern *)0)
+        if (t == (FCIntern *)0)
             continue;
-        an = fc_intern_str(t, a->name_id);
+        an = t->str( a->name_id);
         if (an != (const char *)0 && strcmp(an, name) == 0) {
             if (a->value_off + a->value_len > c->doc->text.len)
                 return 0;
@@ -314,14 +333,15 @@ static float st_line_height_px(const fc_computed *st) {
 /* ------------------------------------------------------------------ */
 
 static fc_box_id fc_box_new(fc_lay_ctx *c, uint32_t kind, uint32_t node, uint32_t parent) {
+    FCArena *fc_ref_0 = &c->lay->boxes;
     uint32_t off;
     uint32_t id;
     fc_box *b;
-    off = fc_arena_alloc(&c->lay->boxes, (uint32_t)sizeof(fc_box));
+    off = fc_ref_0->alloc( (uint32_t)sizeof(fc_box));
     if (off == FC_NONE_ID)
         return FC_NONE_ID;
     id = off / (uint32_t)sizeof(fc_box);
-    b = (fc_box *)fc_arena_ptr(&c->lay->boxes, off);
+    b = (fc_box *)fc_ref_0->ptr( off);
     if (b == (fc_box *)0)
         return FC_NONE_ID;
     b->kind = kind;
@@ -704,6 +724,7 @@ static int node_text_is_blank(const fc_lay_ctx *c, const fc_node *n) {
 }
 
 static fc_box_id build_box(fc_lay_ctx *c, fc_node_id node, uint32_t parent, int depth) {
+    FCArena *fc_ref_0 = &c->lay->text;
     const fc_node *n;
     fc_box_id id;
     if (depth > 512 || node == FC_NONE_ID)
@@ -714,7 +735,7 @@ static fc_box_id build_box(fc_lay_ctx *c, fc_node_id node, uint32_t parent, int 
     if (n->kind == FC_NODE_TEXT) {
         uint32_t len = 0u;
         const char *text = node_text_ptr(c, n, &len);
-        uint32_t off = len > 0u ? fc_arena_copy(&c->lay->text, text, len) : FC_NONE_ID;
+        uint32_t off = len > 0u ? fc_ref_0->copy( text, len) : FC_NONE_ID;
         fc_box *b;
         id = fc_box_new(c, FC_BOX_TEXT, node, parent);
         if (id == FC_NONE_ID)
@@ -744,12 +765,12 @@ static fc_box_id build_box(fc_lay_ctx *c, fc_node_id node, uint32_t parent, int 
         if (n->kind == FC_NODE_ELEMENT && node_tag_is(c, n, "img")) {
             const char *src = "";
             uint32_t slen = 0u;
-            fc_intern *t = ctx_intern(c);
-            if (t != (fc_intern *)0 &&
+            FCIntern *t = ctx_intern(c);
+            if (t != (FCIntern *)0 &&
                 node_attr(c, n, "src", &src, &slen) && slen > 0u) {
                 fc_box *b = box_mut(c, id);
                 if (b != (fc_box *)0)
-                    b->src_url_id = fc_intern_put(t, src, slen);
+                    b->src_url_id = t->put( src, slen);
             }
         }
         if (kind == FC_BOX_REPLACED) {
@@ -890,7 +911,7 @@ static int is_inline_level(const fc_lay_ctx *c, fc_box_id id) {
 /* float helpers                                                      */
 /* ------------------------------------------------------------------ */
 
-static void floats_edges(const fc_float_vec *floats, float base_left, float base_right,
+static void floats_edges(const FCFloatVec *floats, float base_left, float base_right,
                          float y, float height, float *out_left, float *out_right,
                          float *out_y) {
     float left = base_left;
@@ -903,7 +924,7 @@ static void floats_edges(const fc_float_vec *floats, float base_left, float base
         int found = 0;
         left = base_left;
         right = base_right;
-        if (floats == (const fc_float_vec *)0)
+        if (floats == (const FCFloatVec *)0)
             break;
         for (i = 0; i < floats->n; i++) {
             const fc_float_rect *f = &floats->v[i];
@@ -934,10 +955,10 @@ static void floats_edges(const fc_float_vec *floats, float base_left, float base
     *out_y = cur_y;
 }
 
-static float floats_clear_y(const fc_float_vec *floats, uint32_t clear_mode, float y) {
+static float floats_clear_y(const FCFloatVec *floats, uint32_t clear_mode, float y) {
     uint32_t i;
     float out = y;
-    if (floats == (const fc_float_vec *)0 || clear_mode == 0u)
+    if (floats == (const FCFloatVec *)0 || clear_mode == 0u)
         return y;
     for (i = 0; i < floats->n; i++) {
         const fc_float_rect *f = &floats->v[i];
@@ -960,38 +981,38 @@ static float floats_clear_y(const fc_float_vec *floats, uint32_t clear_mode, flo
 
 static void layout_box(fc_lay_ctx *c, fc_box_id id, float origin_x, float origin_y,
                        float avail_w, float force_w, float force_h,
-                       const fc_float_vec * CPLUS_NULLABLE inh_floats,
+                       const FCFloatVec * CPLUS_NULLABLE inh_floats,
                        float cb_x, float cb_y, float cb_w, float cb_h);
 
 static float layout_flow_children(fc_lay_ctx *c, fc_box_id parent,
                                   float cx, float cy, float cw, float def_h,
-                                  const fc_float_vec * CPLUS_NULLABLE inh_floats,
-                                  fc_u32vec *abs_list,
+                                  const FCFloatVec * CPLUS_NULLABLE inh_floats,
+                                  FCU32Vec *abs_list,
                                   float cb_x, float cb_y, float cb_w, float cb_h);
 
 static float layout_flex_children(fc_lay_ctx *c, fc_box_id parent,
                                   float cx, float cy, float cw, float def_h,
-                                  fc_u32vec *abs_list,
+                                  FCU32Vec *abs_list,
                                   float cb_x, float cb_y, float cb_w, float cb_h);
 
 static float layout_grid_children(fc_lay_ctx *c, fc_box_id parent,
                                   float cx, float cy, float cw, float def_h,
-                                  fc_u32vec *abs_list,
+                                  FCU32Vec *abs_list,
                                   float cb_x, float cb_y, float cb_w, float cb_h);
 
 static float layout_table_children(fc_lay_ctx *c, fc_box_id parent,
                                    float cx, float cy, float cw, float def_h,
-                                   fc_u32vec *abs_list,
+                                   FCU32Vec *abs_list,
                                    float cb_x, float cb_y, float cb_w, float cb_h);
 
 /* ------------------------------------------------------------------ */
 /* absolute / fixed positioning                                       */
 /* ------------------------------------------------------------------ */
 
-static void layout_abs_children(fc_lay_ctx *c, fc_box_id parent, fc_u32vec *abs_list,
+static void layout_abs_children(fc_lay_ctx *c, fc_box_id parent, FCU32Vec *abs_list,
                                 float own_cb_x, float own_cb_y, float own_cb_w, float own_cb_h) {
     uint32_t i;
-    if (abs_list == (fc_u32vec *)0)
+    if (abs_list == (FCU32Vec *)0)
         return;
     for (i = 0; i < abs_list->n; i++) {
         fc_box_id child = abs_list->v[i];
@@ -1051,7 +1072,7 @@ static void layout_abs_children(fc_lay_ctx *c, fc_box_id parent, fc_u32vec *abs_
                     force_h = 0.0f;
             }
         }
-        layout_box(c, child, 0.0f, 0.0f, cbw, force_w, force_h, (const fc_float_vec *)0,
+        layout_box(c, child, 0.0f, 0.0f, cbw, force_w, force_h, (const FCFloatVec *)0,
                    cbx, cby, cbw, cbh);
         {
             const fc_box *nb = box_get(c, child);
@@ -1095,37 +1116,44 @@ typedef struct fc_iline {
     uint32_t len;
 } fc_iline;
 
-typedef struct fc_iline_vec {
+class FCIlineVec {
     fc_iline *v;
     uint32_t n;
     uint32_t cap;
-} fc_iline_vec;
 
-static void iline_push(fc_iline_vec *a, uint32_t type, fc_box_id box, const char * CPLUS_NULLABLE text, uint32_t len) {
-    if (a->n >= a->cap) {
-        uint32_t ncap = a->cap == 0 ? 32u : a->cap * 2u;
-        fc_iline *nv = (fc_iline *)realloc(a->v, ncap * sizeof(fc_iline));
-        if (nv == (fc_iline *)0)
-            return;
-        a->v = nv;
-        a->cap = ncap;
+    FCIlineVec(void) {
+        this->v = (fc_iline *)0;
+        this->n = 0u;
+        this->cap = 0u;
     }
-    a->v[a->n].type = type;
-    a->v[a->n].box = box;
-    a->v[a->n].text = text;
-    a->v[a->n].len = len;
-    a->n++;
-}
 
-static void iline_free(fc_iline_vec *a) {
-    if (a->v != (fc_iline *)0)
-        free(a->v);
-    a->v = (fc_iline *)0;
-    a->n = 0;
-    a->cap = 0;
-}
+    void push(uint32_t type, fc_box_id box, const char * CPLUS_NULLABLE text, uint32_t len) {
+        if (this->n >= this->cap) {
+            uint32_t ncap = this->cap == 0 ? 32u : this->cap * 2u;
+            fc_iline *nv = (fc_iline *)fc_layout_mem_realloc(this->v, ncap * sizeof(fc_iline));
+            if (nv == (fc_iline *)0)
+                return;
+            this->v = nv;
+            this->cap = ncap;
+        }
+        this->v[this->n].type = type;
+        this->v[this->n].box = box;
+        this->v[this->n].text = text;
+        this->v[this->n].len = len;
+        this->n++;
+    }
 
-static void collect_inline_box(fc_lay_ctx *c, fc_box_id bid, fc_iline_vec *out, int depth) {
+    void drop(void) {
+        if (this->v != (fc_iline *)0)
+            fc_layout_mem_free(this->v);
+        this->v = (fc_iline *)0;
+        this->n = 0u;
+        this->cap = 0u;
+    }
+};
+
+
+static void collect_inline_box(fc_lay_ctx *c, fc_box_id bid, FCIlineVec *out, int depth) {
     const fc_box *b;
     const fc_node *n;
     uint32_t kind;
@@ -1140,19 +1168,19 @@ static void collect_inline_box(fc_lay_ctx *c, fc_box_id bid, fc_iline_vec *out, 
     if (kind == FC_BOX_TEXT) {
         uint32_t len = 0u;
         const char *text = node_text_ptr(c, n, &len);
-        iline_push(out, FC_IT_TEXT, bid, text, len);
+        out->push( FC_IT_TEXT, bid, text, len);
         return;
     }
     if (kind == FC_BOX_INLINE || kind == FC_BOX_INLINE_BLOCK) {
         if (kind == FC_BOX_INLINE && n != (const fc_node *)0 && node_tag_is(c, n, "br")) {
-            iline_push(out, FC_IT_BREAK, bid, (const char *)0, 0u);
+            out->push( FC_IT_BREAK, bid, (const char *)0, 0u);
             return;
         }
         if (kind == FC_BOX_INLINE_BLOCK) {
-            iline_push(out, FC_IT_ATOM, bid, (const char *)0, 0u);
+            out->push( FC_IT_ATOM, bid, (const char *)0, 0u);
             return;
         }
-        iline_push(out, FC_IT_OPEN, bid, (const char *)0, 0u);
+        out->push( FC_IT_OPEN, bid, (const char *)0, 0u);
         child = b->first_child;
         while (child != FC_NONE_ID) {
             const fc_box *cb = box_get(c, child);
@@ -1163,15 +1191,15 @@ static void collect_inline_box(fc_lay_ctx *c, fc_box_id bid, fc_iline_vec *out, 
             collect_inline_box(c, child, out, depth + 1);
             child = next;
         }
-        iline_push(out, FC_IT_CLOSE, bid, (const char *)0, 0u);
+        out->push( FC_IT_CLOSE, bid, (const char *)0, 0u);
         return;
     }
     if (kind == FC_BOX_REPLACED) {
-        iline_push(out, FC_IT_ATOM, bid, (const char *)0, 0u);
+        out->push( FC_IT_ATOM, bid, (const char *)0, 0u);
         return;
     }
     /* block-level box nested in inline content behaves as an atomic item */
-    iline_push(out, FC_IT_ATOM, bid, (const char *)0, 0u);
+    out->push( FC_IT_ATOM, bid, (const char *)0, 0u);
 }
 
 typedef struct fc_inline_open {
@@ -1193,8 +1221,8 @@ typedef struct fc_inline_state {
     int has_content;
     int pending_space;
     uint32_t text_align;
-    const fc_float_vec *floats;
-    fc_u32vec *keep;
+    const FCFloatVec *floats;
+    FCU32Vec *keep;
     float cb_x, cb_y, cb_w, cb_h;
     int stack_n;
     fc_inline_open stack[64];
@@ -1334,7 +1362,7 @@ static void inline_flush_line(fc_inline_state *s) {
             }
         }
     }
-    fc_u32_push(s->keep, s->line);
+    s->keep->push( s->line);
     s->cur_y = s->line_y + s->line_h;
     s->line = FC_NONE_ID;
     s->pending_space = 0;
@@ -1350,6 +1378,7 @@ static void inline_attach_frag(fc_inline_state *s, fc_box_id box,
 }
 
 static void inline_text_run(fc_inline_state *s, fc_box_id orig, const char * CPLUS_NULLABLE text, uint32_t len) {
+    FCArena *fc_ref_0 = &s->c->lay->text;
     const fc_box *ob = box_get(s->c, orig);
     const fc_computed *ts;
     float fs;
@@ -1409,7 +1438,7 @@ static void inline_text_run(fc_inline_state *s, fc_box_id orig, const char * CPL
                 uint32_t off;
                 if (lh_px > s->line_h)
                     s->line_h = lh_px;
-                off = fc_arena_copy(&s->c->lay->text, text + start, i - start);
+                off = fc_ref_0->copy( text + start, i - start);
                 fid = fc_box_new(s->c, FC_BOX_TEXT, node, FC_NONE_ID);
                 if (fid != FC_NONE_ID) {
                     float text_h = fs;
@@ -1495,7 +1524,7 @@ static void inline_atom(fc_inline_state *s, fc_box_id bid) {
     if (avail < 1.0f)
         avail = 1.0f;
     layout_box(s->c, bid, s->cur_x, s->line_y, avail, force_w, -1.0f,
-               (const fc_float_vec *)0, s->cb_x, s->cb_y, s->cb_w, s->cb_h);
+               (const FCFloatVec *)0, s->cb_x, s->cb_y, s->cb_w, s->cb_h);
     {
         const fc_box *nb = box_get(s->c, bid);
         if (nb != (const fc_box *)0) {
@@ -1514,9 +1543,9 @@ static void inline_atom(fc_inline_state *s, fc_box_id bid) {
 static float layout_inline_run(fc_lay_ctx *c, fc_box_id parent,
                                uint32_t *run_ids, uint32_t n,
                                float cx, float cy, float cw,
-                               const fc_float_vec * CPLUS_NULLABLE floats, fc_u32vec *keep,
+                               const FCFloatVec * CPLUS_NULLABLE floats, FCU32Vec *keep,
                                float cb_x, float cb_y, float cb_w, float cb_h) {
-    fc_iline_vec items;
+    FCIlineVec items;
     fc_inline_state s;
     const fc_computed *pst;
     uint32_t i;
@@ -1617,7 +1646,7 @@ static float layout_inline_run(fc_lay_ctx *c, fc_box_id parent,
             ob->next_sibling = FC_NONE_ID;
         }
     }
-    iline_free(&items);
+    items.drop();
     return s.cur_y;
 }
 
@@ -1627,7 +1656,7 @@ static float layout_inline_run(fc_lay_ctx *c, fc_box_id parent,
 
 static void layout_float_child(fc_lay_ctx *c, fc_box_id parent, fc_box_id child,
                                float cx, float cw, float cur_y,
-                               fc_float_vec *floats, fc_u32vec *keep,
+                               FCFloatVec *floats, FCU32Vec *keep,
                                float cb_x, float cb_y, float cb_w, float cb_h,
                                float *left_cursor, float *right_cursor) {
     const fc_box *b = box_get(c, child);
@@ -1674,35 +1703,35 @@ static void layout_float_child(fc_lay_ctx *c, fc_box_id parent, fc_box_id child,
         *right_cursor -= outer_w;
     }
     layout_box(c, child, origin_x, origin_y, cw, inner_w, -1.0f,
-               (const fc_float_vec *)0, cb_x, cb_y, cb_w, cb_h);
+               (const FCFloatVec *)0, cb_x, cb_y, cb_w, cb_h);
     {
         const fc_box *nb = box_get(c, child);
         if (nb != (const fc_box *)0) {
-            fc_float_push(floats, origin_x, origin_y, outer_w, nb->h + mar_t + mar_b, side);
+            floats->push( origin_x, origin_y, outer_w, nb->h + mar_t + mar_b, side);
         }
     }
-    fc_u32_push(keep, child);
+    keep->push( child);
 }
 
 static float layout_flow_compat(fc_lay_ctx *c, fc_box_id parent,
                                 float cx, float cy, float cw, float def_h,
-                                const fc_float_vec * CPLUS_NULLABLE inh_floats,
-                                fc_u32vec *abs_list,
+                                const FCFloatVec * CPLUS_NULLABLE inh_floats,
+                                FCU32Vec *abs_list,
                                 float cb_x, float cb_y, float cb_w, float cb_h) {
     uint32_t *kids;
     uint32_t nkids = 0u;
     uint32_t i;
-    fc_u32vec keep;
-    fc_float_vec floats;
+    FCU32Vec keep;
+    FCFloatVec floats;
     float cur_y = cy;
     float left_cursor = cx;
     float right_cursor = cx + cw;
     (void)def_h;
     memset(&keep, 0, sizeof(keep));
     memset(&floats, 0, sizeof(floats));
-    if (inh_floats != (const fc_float_vec *)0) {
+    if (inh_floats != (const FCFloatVec *)0) {
         for (i = 0; i < inh_floats->n; i++)
-            fc_float_push(&floats, inh_floats->v[i].x, inh_floats->v[i].y,
+            floats.push( inh_floats->v[i].x, inh_floats->v[i].y,
                           inh_floats->v[i].w, inh_floats->v[i].h, inh_floats->v[i].side);
     }
     kids = snapshot_children(c, parent, &nkids);
@@ -1715,8 +1744,8 @@ static float layout_flow_compat(fc_lay_ctx *c, fc_box_id parent,
             continue;
         st = style_at(c, b->node);
         if (st != (const fc_computed *)0 && is_abs_position(st)) {
-            if (abs_list != (fc_u32vec *)0)
-                fc_u32_push(abs_list, child);
+            if (abs_list != (FCU32Vec *)0)
+                abs_list->push( child);
             continue;
         }
         if (b->kind == FC_BOX_FLOAT || (st != (const fc_computed *)0 && st->float_mode != 0u)) {
@@ -1731,28 +1760,28 @@ static float layout_flow_compat(fc_lay_ctx *c, fc_box_id parent,
             if (nb != (const fc_box *)0)
                 cur_y = nb->y + nb->h + nb->margin[FC_EDGE_B];
         }
-        fc_u32_push(&keep, child);
+        keep.push( child);
     }
     box_reset_children(c, parent);
     for (i = 0; i < keep.n; i++)
         box_append(c, parent, keep.v[i]);
     if (kids != (uint32_t *)0)
         free(kids);
-    fc_u32_free(&keep);
-    fc_float_free(&floats);
+    keep.drop();
+    floats.drop();
     return cur_y - cy;
 }
 
 static float layout_flow_children(fc_lay_ctx *c, fc_box_id parent,
                                   float cx, float cy, float cw, float def_h,
-                                  const fc_float_vec * CPLUS_NULLABLE inh_floats,
-                                  fc_u32vec *abs_list,
+                                  const FCFloatVec * CPLUS_NULLABLE inh_floats,
+                                  FCU32Vec *abs_list,
                                   float cb_x, float cb_y, float cb_w, float cb_h) {
     uint32_t *kids;
     uint32_t nkids = 0u;
     uint32_t i = 0u;
-    fc_u32vec keep;
-    fc_float_vec floats;
+    FCU32Vec keep;
+    FCFloatVec floats;
     float cur_y = cy;
     float left_cursor = cx;
     float right_cursor = cx + cw;
@@ -1766,10 +1795,10 @@ static float layout_flow_children(fc_lay_ctx *c, fc_box_id parent,
     }
     memset(&keep, 0, sizeof(keep));
     memset(&floats, 0, sizeof(floats));
-    if (inh_floats != (const fc_float_vec *)0) {
+    if (inh_floats != (const FCFloatVec *)0) {
         uint32_t fi;
         for (fi = 0; fi < inh_floats->n; fi++)
-            fc_float_push(&floats, inh_floats->v[fi].x, inh_floats->v[fi].y,
+            floats.push( inh_floats->v[fi].x, inh_floats->v[fi].y,
                           inh_floats->v[fi].w, inh_floats->v[fi].h, inh_floats->v[fi].side);
     }
     kids = snapshot_children(c, parent, &nkids);
@@ -1784,8 +1813,8 @@ static float layout_flow_children(fc_lay_ctx *c, fc_box_id parent,
         }
         st = style_at(c, b->node);
         if (st != (const fc_computed *)0 && is_abs_position(st)) {
-            if (abs_list != (fc_u32vec *)0)
-                fc_u32_push(abs_list, child);
+            if (abs_list != (FCU32Vec *)0)
+                abs_list->push( child);
             i++;
             continue;
         }
@@ -1839,7 +1868,7 @@ static float layout_flow_children(fc_lay_ctx *c, fc_box_id parent,
             if (nb != (const fc_box *)0)
                 cur_y = nb->y + nb->h + nb->margin[FC_EDGE_B];
         }
-        fc_u32_push(&keep, child);
+        keep.push( child);
         left_cursor = cx;
         right_cursor = cx + cw;
         i++;
@@ -1853,8 +1882,8 @@ static float layout_flow_children(fc_lay_ctx *c, fc_box_id parent,
     }
     if (kids != (uint32_t *)0)
         free(kids);
-    fc_u32_free(&keep);
-    fc_float_free(&floats);
+    keep.drop();
+    floats.drop();
     return cur_y - cy;
 }
 
@@ -1945,13 +1974,13 @@ static float falco_flex_basis(const fc_lay_ctx *c, fc_box_id id, int is_row) {
 
 static float layout_flex_compat(fc_lay_ctx *c, fc_box_id parent,
                                 float cx, float cy, float cw, float def_h,
-                                fc_u32vec *abs_list,
+                                FCU32Vec *abs_list,
                                 float cb_x, float cb_y, float cb_w, float cb_h) {
     const fc_box *pb = box_get(c, parent);
     const fc_computed *pst;
     uint32_t *kids;
     uint32_t nkids = 0u;
-    fc_u32vec items;
+    FCU32Vec items;
     uint32_t n = 0u;
     uint32_t i;
     float *scratch;
@@ -1978,11 +2007,11 @@ static float layout_flex_compat(fc_lay_ctx *c, fc_box_id parent,
         const fc_box *cb = box_get(c, kids[i]);
         const fc_computed *cst = cb == (const fc_box *)0 ? (const fc_computed *)0 : style_at(c, cb->node);
         if (cst != (const fc_computed *)0 && is_abs_position(cst)) {
-            if (abs_list != (fc_u32vec *)0)
-                fc_u32_push(abs_list, kids[i]);
+            if (abs_list != (FCU32Vec *)0)
+                abs_list->push( kids[i]);
             continue;
         }
-        fc_u32_push(&items, kids[i]);
+        items.push( kids[i]);
     }
     n = items.n;
     if (n == 0u) {
@@ -1997,7 +2026,7 @@ static float layout_flex_compat(fc_lay_ctx *c, fc_box_id parent,
     scratch = (float *)malloc(n * 4u * (uint32_t)sizeof(float));
     if (scratch == (float *)0) {
         if (kids != (uint32_t *)0) free(kids);
-        fc_u32_free(&items);
+        items.drop();
         return 0.0f;
     }
     bases = scratch;
@@ -2062,7 +2091,7 @@ static float layout_flex_compat(fc_lay_ctx *c, fc_box_id parent,
     for (i = 0; i < n; i++) {
         fc_box_id cid = items.v[i];
         layout_box(c, cid, cx, cy, is_row ? sizes[i] : cw, -1.0f, -1.0f,
-                   (const fc_float_vec *)0, cb_x, cb_y, cb_w, cb_h);
+                   (const FCFloatVec *)0, cb_x, cb_y, cb_w, cb_h);
         {
             fc_box *mb = box_mut(c, cid);
             if (mb == (fc_box *)0)
@@ -2117,13 +2146,13 @@ static float layout_flex_compat(fc_lay_ctx *c, fc_box_id parent,
     }
     if (kids != (uint32_t *)0) free(kids);
     free(scratch);
-    fc_u32_free(&items);
+    items.drop();
     return max_bottom - cy;
 }
 
 static float layout_flex_children(fc_lay_ctx *c, fc_box_id parent,
                                   float cx, float cy, float cw, float def_h,
-                                  fc_u32vec *abs_list,
+                                  FCU32Vec *abs_list,
                                   float cb_x, float cb_y, float cb_w, float cb_h) {
     const fc_box *pb = box_get(c, parent);
     const fc_computed *pst;
@@ -2167,8 +2196,8 @@ static float layout_flex_children(fc_lay_ctx *c, fc_box_id parent,
             continue;
         cst = style_at(c, cb->node);
         if (cst != (const fc_computed *)0 && is_abs_position(cst)) {
-            if (abs_list != (fc_u32vec *)0)
-                fc_u32_push(abs_list, cid);
+            if (abs_list != (FCU32Vec *)0)
+                abs_list->push( cid);
             continue;
         }
         it = &items[n];
@@ -2345,7 +2374,7 @@ static float layout_flex_children(fc_lay_ctx *c, fc_box_id parent,
                 it->pos = pos;
                 cursor += it->outer_final + spacing;
                 layout_box(c, it->id, cx + pos, line_top, it->inner_final + 0.01f,
-                           it->inner_final, -1.0f, (const fc_float_vec *)0,
+                           it->inner_final, -1.0f, (const FCFloatVec *)0,
                            cb_x, cb_y, cb_w, cb_h);
                 {
                     const fc_box *nb = box_get(c, it->id);
@@ -2413,7 +2442,7 @@ static float layout_flex_children(fc_lay_ctx *c, fc_box_id parent,
                 force_w = resolve_inner_width(c, cst, it->id, cw, force_w);
             }
             layout_box(c, it->id, 0.0f, 0.0f, cw, force_w, -1.0f,
-                       (const fc_float_vec *)0, cb_x, cb_y, cb_w, cb_h);
+                       (const FCFloatVec *)0, cb_x, cb_y, cb_w, cb_h);
             {
                 const fc_box *nb = box_get(c, it->id);
                 float outer_h = nb == (const fc_box *)0 ? 0.0f : nb->h + it->mar_t + it->mar_b;
@@ -2513,33 +2542,40 @@ typedef struct fc_track {
     float value;
 } fc_track;
 
-typedef struct fc_track_vec {
+class FCTrackVec {
     fc_track *v;
     uint32_t n;
     uint32_t cap;
-} fc_track_vec;
 
-static void track_push(fc_track_vec *a, int type, float value) {
-    if (a->n >= a->cap) {
-        uint32_t ncap = a->cap == 0 ? 8u : a->cap * 2u;
-        fc_track *nv = (fc_track *)realloc(a->v, ncap * sizeof(fc_track));
-        if (nv == (fc_track *)0)
-            return;
-        a->v = nv;
-        a->cap = ncap;
+    FCTrackVec(void) {
+        this->v = (fc_track *)0;
+        this->n = 0u;
+        this->cap = 0u;
     }
-    a->v[a->n].type = type;
-    a->v[a->n].value = value;
-    a->n++;
-}
 
-static void track_free(fc_track_vec *a) {
-    if (a->v != (fc_track *)0)
-        free(a->v);
-    a->v = (fc_track *)0;
-    a->n = 0;
-    a->cap = 0;
-}
+    void push(int type, float value) {
+        if (this->n >= this->cap) {
+            uint32_t ncap = this->cap == 0 ? 8u : this->cap * 2u;
+            fc_track *nv = (fc_track *)fc_layout_mem_realloc(this->v, ncap * sizeof(fc_track));
+            if (nv == (fc_track *)0)
+                return;
+            this->v = nv;
+            this->cap = ncap;
+        }
+        this->v[this->n].type = type;
+        this->v[this->n].value = value;
+        this->n++;
+    }
+
+    void drop(void) {
+        if (this->v != (fc_track *)0)
+            fc_layout_mem_free(this->v);
+        this->v = (fc_track *)0;
+        this->n = 0u;
+        this->cap = 0u;
+    }
+};
+
 
 static int parse_single_track(const char *tok, uint32_t len, fc_track *out) {
     char buf[64];
@@ -2592,7 +2628,7 @@ static int parse_single_track(const char *tok, uint32_t len, fc_track *out) {
     return 1;
 }
 
-static void parse_tracks_range(const char *s, uint32_t len, uint32_t *pos, fc_track_vec *out, int depth) {
+static void parse_tracks_range(const char *s, uint32_t len, uint32_t *pos, FCTrackVec *out, int depth) {
     uint32_t i = *pos;
     if (depth > 8)
         return;
@@ -2608,7 +2644,7 @@ static void parse_tracks_range(const char *s, uint32_t len, uint32_t *pos, fc_tr
             uint32_t j = i + 7u;
             int count = 0;
             uint32_t inner_start;
-            fc_track_vec inner;
+            FCTrackVec inner;
             int rep;
             memset(&inner, 0, sizeof(inner));
             while (j < len && (s[j] == ' ' || s[j] == '\t'))
@@ -2633,9 +2669,9 @@ static void parse_tracks_range(const char *s, uint32_t len, uint32_t *pos, fc_tr
             for (rep = 0; rep < count; rep++) {
                 uint32_t k;
                 for (k = 0; k < inner.n; k++)
-                    track_push(out, inner.v[k].type, inner.v[k].value);
+                    out->push( inner.v[k].type, inner.v[k].value);
             }
-            track_free(&inner);
+            inner.drop();
             i = j;
             continue;
         }
@@ -2645,7 +2681,7 @@ static void parse_tracks_range(const char *s, uint32_t len, uint32_t *pos, fc_tr
         if (i > start) {
             fc_track tr;
             if (parse_single_track(s + start, i - start, &tr))
-                track_push(out, tr.type, tr.value);
+                out->push( tr.type, tr.value);
         }
     }
     *pos = i;
@@ -2653,14 +2689,14 @@ static void parse_tracks_range(const char *s, uint32_t len, uint32_t *pos, fc_tr
         *pos = i + 1u;
 }
 
-static void parse_tracks(const char *s, fc_track_vec *out) {
+static void parse_tracks(const char *s, FCTrackVec *out) {
     uint32_t pos = 0u;
     if (s == (const char *)0 || s[0] == '\0')
         return;
     parse_tracks_range(s, (uint32_t)strlen(s), &pos, out, 0);
 }
 
-static int falco_parse_tokens(const char *s, fc_track_vec *out) {
+static int falco_parse_tokens(const char *s, FCTrackVec *out) {
     uint32_t len, i = 0u;
     if (s == (const char *)0 || s[0] == '\0')
         return 0;
@@ -2709,21 +2745,21 @@ static int falco_parse_tokens(const char *s, fc_track_vec *out) {
             }
         }
         (void)j;
-        track_push(out, tr.type, tr.value);
+        out->push( tr.type, tr.value);
     }
     return out->n > 0u;
 }
 
 static float layout_grid_compat(fc_lay_ctx *c, fc_box_id parent,
                                 float cx, float cy, float cw, float def_h,
-                                fc_u32vec *abs_list,
+                                FCU32Vec *abs_list,
                                 float cb_x, float cb_y, float cb_w, float cb_h) {
     const fc_box *pb = box_get(c, parent);
     const fc_computed *pst;
     uint32_t *kids;
     uint32_t nkids = 0u;
-    fc_u32vec items;
-    fc_track_vec cols;
+    FCU32Vec items;
+    FCTrackVec cols;
     uint32_t n = 0u;
     uint32_t i;
     float gap;
@@ -2733,7 +2769,7 @@ static float layout_grid_compat(fc_lay_ctx *c, fc_box_id parent,
     float gap_total, avail_cols, total_fr = 0.0f, fr_space, used = 0.0f;
     uint32_t auto_count = 0u;
     float cur_y;
-    fc_intern *t;
+    FCIntern *t;
     const char *raw;
     (void)def_h; (void)cb_x; (void)cb_y; (void)cb_w; (void)cb_h;
     memset(&items, 0, sizeof(items));
@@ -2750,21 +2786,21 @@ static float layout_grid_compat(fc_lay_ctx *c, fc_box_id parent,
         const fc_box *cb = box_get(c, kids[i]);
         const fc_computed *cst = cb == (const fc_box *)0 ? (const fc_computed *)0 : style_at(c, cb->node);
         if (cst != (const fc_computed *)0 && is_abs_position(cst)) {
-            if (abs_list != (fc_u32vec *)0)
-                fc_u32_push(abs_list, kids[i]);
+            if (abs_list != (FCU32Vec *)0)
+                abs_list->push( kids[i]);
             continue;
         }
-        fc_u32_push(&items, kids[i]);
+        items.push( kids[i]);
     }
     n = items.n;
     t = ctx_intern(c);
-    raw = t == (fc_intern *)0 ? "" : fc_intern_str(t, pst->grid_columns_id);
+    raw = t == (FCIntern *)0 ? "" : t->str( pst->grid_columns_id);
     if (!falco_parse_tokens(raw, &cols)) {
         /* no template columns: stack all items vertically (Falco path) */
         cur_y = cy;
         for (i = 0; i < n; i++) {
             layout_box(c, items.v[i], cx, cur_y, cw, -1.0f, -1.0f,
-                       (const fc_float_vec *)0, cb_x, cb_y, cb_w, cb_h);
+                       (const FCFloatVec *)0, cb_x, cb_y, cb_w, cb_h);
             {
                 const fc_box *nb = box_get(c, items.v[i]);
                 if (nb != (const fc_box *)0)
@@ -2775,8 +2811,8 @@ static float layout_grid_compat(fc_lay_ctx *c, fc_box_id parent,
         if (n > 0u)
             cur_y -= gap;
         if (kids != (uint32_t *)0) free(kids);
-        fc_u32_free(&items);
-        track_free(&cols);
+        items.drop();
+        cols.drop();
         return cur_y - cy;
     }
     ncols = cols.n;
@@ -2787,8 +2823,8 @@ static float layout_grid_compat(fc_lay_ctx *c, fc_box_id parent,
     col_w = (float *)malloc((ncols == 0u ? 1u : ncols) * sizeof(float));
     if (col_w == (float *)0) {
         if (kids != (uint32_t *)0) free(kids);
-        fc_u32_free(&items);
-        track_free(&cols);
+        items.drop();
+        cols.drop();
         return 0.0f;
     }
     for (i = 0; i < ncols; i++)
@@ -2821,8 +2857,8 @@ static float layout_grid_compat(fc_lay_ctx *c, fc_box_id parent,
     if (row_h == (float *)0) {
         free(col_w);
         if (kids != (uint32_t *)0) free(kids);
-        fc_u32_free(&items);
-        track_free(&cols);
+        items.drop();
+        cols.drop();
         return 0.0f;
     }
     for (i = 0; i < nrows; i++)
@@ -2835,7 +2871,7 @@ static float layout_grid_compat(fc_lay_ctx *c, fc_box_id parent,
         for (cc = 0; cc < col; cc++)
             cell_x += col_w[cc] + gap;
         layout_box(c, items.v[i], cell_x, cy, col_w[col], -1.0f, -1.0f,
-                   (const fc_float_vec *)0, cb_x, cb_y, cb_w, cb_h);
+                   (const FCFloatVec *)0, cb_x, cb_y, cb_w, cb_h);
         {
             const fc_box *nb = box_get(c, items.v[i]);
             float hh = nb == (const fc_box *)0 ? 0.0f : nb->h;
@@ -2860,21 +2896,22 @@ static float layout_grid_compat(fc_lay_ctx *c, fc_box_id parent,
     if (kids != (uint32_t *)0) free(kids);
     free(col_w);
     free(row_h);
-    fc_u32_free(&items);
-    track_free(&cols);
+    items.drop();
+    cols.drop();
     return cur_y - cy;
 }
 
 static float layout_grid_children(fc_lay_ctx *c, fc_box_id parent,
                                   float cx, float cy, float cw, float def_h,
-                                  fc_u32vec *abs_list,
+                                  FCU32Vec *abs_list,
                                   float cb_x, float cb_y, float cb_w, float cb_h) {
     const fc_box *pb = box_get(c, parent);
     const fc_computed *pst;
     uint32_t *kids;
     uint32_t nkids = 0u;
-    fc_u32vec items;
-    fc_track_vec cols, rows;
+    FCU32Vec items;
+    FCTrackVec cols;
+    FCTrackVec rows;
     uint32_t n = 0u;
     uint32_t i;
     float gap;
@@ -2902,9 +2939,9 @@ static float layout_grid_children(fc_lay_ctx *c, fc_box_id parent,
         return layout_grid_compat(c, parent, cx, cy, cw, def_h, abs_list, cb_x, cb_y, cb_w, cb_h);
     gap = pst->gap > 0.0f ? pst->gap : 0.0f;
     {
-        fc_intern *t = ctx_intern(c);
-        const char *cs = t == (fc_intern *)0 ? "" : fc_intern_str(t, pst->grid_columns_id);
-        const char *rs = t == (fc_intern *)0 ? "" : fc_intern_str(t, pst->grid_rows_id);
+        FCIntern *t = ctx_intern(c);
+        const char *cs = t == (FCIntern *)0 ? "" : t->str( pst->grid_columns_id);
+        const char *rs = t == (FCIntern *)0 ? "" : t->str( pst->grid_rows_id);
         parse_tracks(cs, &cols);
         parse_tracks(rs, &rows);
     }
@@ -2914,21 +2951,21 @@ static float layout_grid_children(fc_lay_ctx *c, fc_box_id parent,
         const fc_box *cb = box_get(c, kids[i]);
         const fc_computed *cst = cb == (const fc_box *)0 ? (const fc_computed *)0 : style_at(c, cb->node);
         if (cst != (const fc_computed *)0 && is_abs_position(cst)) {
-            if (abs_list != (fc_u32vec *)0)
-                fc_u32_push(abs_list, kids[i]);
+            if (abs_list != (FCU32Vec *)0)
+                abs_list->push( kids[i]);
             continue;
         }
-        fc_u32_push(&items, kids[i]);
+        items.push( kids[i]);
     }
     n = items.n;
     if (cols.n == 0u) {
         /* auto vertical stack */
-        cur_y = layout_flow_children(c, parent, cx, cy, cw, def_h, (const fc_float_vec *)0,
+        cur_y = layout_flow_children(c, parent, cx, cy, cw, def_h, (const FCFloatVec *)0,
                                      abs_list, cb_x, cb_y, cb_w, cb_h);
         if (kids != (uint32_t *)0) free(kids);
-        fc_u32_free(&items);
-        track_free(&cols);
-        track_free(&rows);
+        items.drop();
+        cols.drop();
+        rows.drop();
         return cur_y;
     }
     ncols = cols.n;
@@ -2939,9 +2976,9 @@ static float layout_grid_children(fc_lay_ctx *c, fc_box_id parent,
     col_w = (float *)malloc((ncols == 0u ? 1u : ncols) * sizeof(float));
     if (col_w == (float *)0) {
         if (kids != (uint32_t *)0) free(kids);
-        fc_u32_free(&items);
-        track_free(&cols);
-        track_free(&rows);
+        items.drop();
+        cols.drop();
+        rows.drop();
         return 0.0f;
     }
     for (i = 0; i < ncols; i++) {
@@ -2980,9 +3017,9 @@ static float layout_grid_children(fc_lay_ctx *c, fc_box_id parent,
     if (row_h == (float *)0) {
         free(col_w);
         if (kids != (uint32_t *)0) free(kids);
-        fc_u32_free(&items);
-        track_free(&cols);
-        track_free(&rows);
+        items.drop();
+        cols.drop();
+        rows.drop();
         return 0.0f;
     }
     /* lay out row by row */
@@ -3002,7 +3039,7 @@ static float layout_grid_children(fc_lay_ctx *c, fc_box_id parent,
             for (cc = 0; cc < col && cc < ncols; cc++)
                 cell_x += col_w[cc] + gap;
             layout_box(c, items.v[k], cell_x, cur_y, col_w[col], -1.0f, -1.0f,
-                       (const fc_float_vec *)0, cb_x, cb_y, cb_w, cb_h);
+                       (const FCFloatVec *)0, cb_x, cb_y, cb_w, cb_h);
             {
                 const fc_box *nb = box_get(c, items.v[k]);
                 const fc_computed *cst = nb == (const fc_box *)0 ? (const fc_computed *)0 : style_at(c, nb->node);
@@ -3021,9 +3058,9 @@ static float layout_grid_children(fc_lay_ctx *c, fc_box_id parent,
     if (kids != (uint32_t *)0) free(kids);
     free(col_w);
     free(row_h);
-    fc_u32_free(&items);
-    track_free(&cols);
-    track_free(&rows);
+    items.drop();
+    cols.drop();
+    rows.drop();
     (void)delete_gap;
     return cur_y - cy;
 }
@@ -3197,7 +3234,7 @@ static int row_tag_is(const fc_lay_ctx *c, fc_box_id id) {
     return st != (const fc_computed *)0 && st->display == FC_DISPLAY_TABLE_ROW;
 }
 
-static void table_gather_rows(fc_lay_ctx *c, fc_box_id id, fc_u32vec *rows, int depth) {
+static void table_gather_rows(fc_lay_ctx *c, fc_box_id id, FCU32Vec *rows, int depth) {
     uint32_t *kids;
     uint32_t nkids = 0u;
     uint32_t i;
@@ -3209,7 +3246,7 @@ static void table_gather_rows(fc_lay_ctx *c, fc_box_id id, fc_u32vec *rows, int 
         if (cb == (const fc_box *)0)
             continue;
         if (row_tag_is(c, kids[i]))
-            fc_u32_push(rows, kids[i]);
+            rows->push( kids[i]);
         else
             table_gather_rows(c, kids[i], rows, depth + 1);
     }
@@ -3329,7 +3366,7 @@ static float layout_table_row(fc_lay_ctx *c, fc_box_id row, float cx, float cy,
     uint32_t k;
     float row_h = 0.0f;
     float cell_hs[FC_TABLE_MAX_COLS];
-    fc_u32vec keep;
+    FCU32Vec keep;
     const fc_computed *rst;
     memset(&keep, 0, sizeof(keep));
     kids = snapshot_children(c, row, &nkids);
@@ -3356,14 +3393,14 @@ static float layout_table_row(fc_lay_ctx *c, fc_box_id row, float cx, float cy,
         if (force_w < 0.0f)
             force_w = 0.0f;
         layout_box(c, tc->box, cell_x, cy, cell_w, force_w, -1.0f,
-                   (const fc_float_vec *)0, cb_x, cb_y, cb_w, cb_h);
+                   (const FCFloatVec *)0, cb_x, cb_y, cb_w, cb_h);
         nb = box_get(c, tc->box);
         cell_hs[k] = nb == (const fc_box *)0 ? 0.0f : nb->h;
         if (cell_hs[k] + (cst == (const fc_computed *)0 ? 0.0f : fc_marg(cst, FC_EDGE_T) +
                           fc_marg(cst, FC_EDGE_B)) > row_h)
             row_h = cell_hs[k] + (cst == (const fc_computed *)0 ? 0.0f : fc_marg(cst, FC_EDGE_T) +
                                   fc_marg(cst, FC_EDGE_B));
-        fc_u32_push(&keep, tc->box);
+        keep.push( tc->box);
     }
     rst = style_at(c, box_get(c, row)->node);
     if (rst != (const fc_computed *)0 && rst->height >= 0.0f && rst->height > row_h)
@@ -3423,20 +3460,20 @@ static float layout_table_row(fc_lay_ctx *c, fc_box_id row, float cx, float cy,
     }
     if (kids != (uint32_t *)0)
         free(kids);
-    fc_u32_free(&keep);
+    keep.drop();
     return row_h;
 }
 
 static float layout_table_children(fc_lay_ctx *c, fc_box_id parent,
                                    float cx, float cy, float cw, float def_h,
-                                   fc_u32vec *abs_list,
+                                   FCU32Vec *abs_list,
                                    float cb_x, float cb_y, float cb_w, float cb_h) {
     uint32_t *kids;
     uint32_t nkids = 0u;
     uint32_t i;
     uint32_t k;
     uint32_t r;
-    fc_u32vec rows;
+    FCU32Vec rows;
     fc_trow trows[256];
     uint32_t ntrows = 0u;
     uint32_t ncols = 0u;
@@ -3447,7 +3484,7 @@ static float layout_table_children(fc_lay_ctx *c, fc_box_id parent,
     float sum_min = 0.0f;
     float sum_max = 0.0f;
     float cur_y = cy;
-    fc_u32vec keep;
+    FCU32Vec keep;
     (void)def_h;
     memset(&rows, 0, sizeof(rows));
     memset(&keep, 0, sizeof(keep));
@@ -3467,8 +3504,8 @@ static float layout_table_children(fc_lay_ctx *c, fc_box_id parent,
     if (ncols == 0u) {
         if (kids != (uint32_t *)0)
             free(kids);
-        fc_u32_free(&rows);
-        return layout_flow_children(c, parent, cx, cy, cw, def_h, (const fc_float_vec *)0,
+        rows.drop();
+        return layout_flow_children(c, parent, cx, cy, cw, def_h, (const FCFloatVec *)0,
                                     abs_list, cb_x, cb_y, cb_w, cb_h);
     }
     if (ncols > FC_TABLE_MAX_COLS)
@@ -3535,8 +3572,8 @@ static float layout_table_children(fc_lay_ctx *c, fc_box_id parent,
         if (cb == (const fc_box *)0)
             continue;
         if (cst != (const fc_computed *)0 && is_abs_position(cst)) {
-            if (abs_list != (fc_u32vec *)0)
-                fc_u32_push(abs_list, child);
+            if (abs_list != (FCU32Vec *)0)
+                abs_list->push( child);
             continue;
         }
         if (row_tag_is(c, child)) {
@@ -3550,7 +3587,7 @@ static float layout_table_children(fc_lay_ctx *c, fc_box_id parent,
             if (match != (fc_trow *)0)
                 cur_y += layout_table_row(c, child, cx, cur_y, cw, col_x, col_w, ncols, match,
                                           cb_x, cb_y, cb_w, cb_h);
-            fc_u32_push(&keep, child);
+            keep.push( child);
         } else {
             uint32_t *gk;
             uint32_t gn = 0u;
@@ -3580,7 +3617,7 @@ static float layout_table_children(fc_lay_ctx *c, fc_box_id parent,
                         box_append(c, child, gk[gi]);
                     } else {
                         layout_box(c, gk[gi], cx, cur_y, cw, -1.0f, -1.0f,
-                                   (const fc_float_vec *)0, cb_x, cb_y, cb_w, cb_h);
+                                   (const FCFloatVec *)0, cb_x, cb_y, cb_w, cb_h);
                         {
                             const fc_box *nb = box_get(c, gk[gi]);
                             if (nb != (const fc_box *)0)
@@ -3602,18 +3639,18 @@ static float layout_table_children(fc_lay_ctx *c, fc_box_id parent,
                 }
                 if (gk != (uint32_t *)0)
                     free(gk);
-                fc_u32_push(&keep, child);
+                keep.push( child);
             } else {
                 if (gk != (uint32_t *)0)
                     free(gk);
                 layout_box(c, child, cx, cur_y, cw, -1.0f, -1.0f,
-                           (const fc_float_vec *)0, cb_x, cb_y, cb_w, cb_h);
+                           (const FCFloatVec *)0, cb_x, cb_y, cb_w, cb_h);
                 {
                     const fc_box *nb = box_get(c, child);
                     if (nb != (const fc_box *)0)
                         cur_y = nb->y + nb->h + nb->margin[FC_EDGE_B];
                 }
-                fc_u32_push(&keep, child);
+                keep.push( child);
             }
         }
     }
@@ -3622,8 +3659,8 @@ static float layout_table_children(fc_lay_ctx *c, fc_box_id parent,
         box_append(c, parent, keep.v[i]);
     if (kids != (uint32_t *)0)
         free(kids);
-    fc_u32_free(&rows);
-    fc_u32_free(&keep);
+    rows.drop();
+    keep.drop();
     return cur_y - cy;
 }
 
@@ -3633,7 +3670,7 @@ static float layout_table_children(fc_lay_ctx *c, fc_box_id parent,
 
 static void layout_box(fc_lay_ctx *c, fc_box_id id, float origin_x, float origin_y,
                        float avail_w, float force_w, float force_h,
-                       const fc_float_vec * CPLUS_NULLABLE inh_floats,
+                       const FCFloatVec * CPLUS_NULLABLE inh_floats,
                        float cb_x, float cb_y, float cb_w, float cb_h) {
     const fc_box *b;
     const fc_computed *st;
@@ -3645,7 +3682,7 @@ static void layout_box(fc_lay_ctx *c, fc_box_id id, float origin_x, float origin
     float content_h = 0.0f;
     float content_x, content_y, content_w;
     float border_box_x, border_box_y;
-    fc_u32vec abs_list;
+    FCU32Vec abs_list;
     float child_cb_x = cb_x, child_cb_y = cb_y, child_cb_w = cb_w, child_cb_h = cb_h;
 
     b = box_get(c, id);
@@ -3771,7 +3808,7 @@ static void layout_box(fc_lay_ctx *c, fc_box_id id, float origin_x, float origin
     }
     if (abs_list.n > 0u)
         layout_abs_children(c, id, &abs_list, child_cb_x, child_cb_y, child_cb_w, child_cb_h);
-    fc_u32_free(&abs_list);
+    abs_list.drop();
 }
 
 /* ------------------------------------------------------------------ */
@@ -3813,7 +3850,8 @@ static void apply_relative_rec(fc_lay_ctx *c, fc_box_id id) {
 /* ------------------------------------------------------------------ */
 
 static void order_push(fc_lay_ctx *c, fc_box_id id) {
-    uint32_t off = fc_arena_alloc(&c->lay->order, (uint32_t)sizeof(uint32_t));
+    FCArena *fc_ref_0 = &c->lay->order;
+    uint32_t off = fc_ref_0->alloc( (uint32_t)sizeof(uint32_t));
     if (off == FC_NONE_ID)
         return;
     if (c->lay->order.data != (unsigned char *)0)
@@ -3832,7 +3870,7 @@ static int box_z_index(const fc_lay_ctx *c, fc_box_id id) {
 static void order_collect(fc_lay_ctx *c, fc_box_id id) {
     const fc_box *b = box_get(c, id);
     uint32_t child;
-    fc_u32vec pos;
+    FCU32Vec pos;
     pos.v = (uint32_t *)0;
     pos.n = 0u;
     pos.cap = 0u;
@@ -3849,7 +3887,7 @@ static void order_collect(fc_lay_ctx *c, fc_box_id id) {
         next = cb->next_sibling;
         cst = style_at(c, cb->node);
         if (cst != (const fc_computed *)0 && is_abs_position(cst)) {
-            fc_u32_push(&pos, child);
+            pos.push( child);
         } else {
             order_collect(c, child);
         }
@@ -3873,7 +3911,7 @@ static void order_collect(fc_lay_ctx *c, fc_box_id id) {
         for (child = 0; child < pos.n; child++)
             order_collect(c, pos.v[child]);
     }
-    fc_u32_free(&pos);
+    pos.drop();
 }
 
 /* ------------------------------------------------------------------ */
@@ -3911,22 +3949,25 @@ static fc_node_id find_root_node(const fc_lay_ctx *c) {
 }
 
 int fc_layout_run(fc_layout *out, const fc_document *doc, const fc_style_set *styles,
-                  uint32_t viewport_w, uint32_t viewport_h, fc_intern *intern) {
+                  uint32_t viewport_w, uint32_t viewport_h, FCIntern *intern) {
+    FCArena *fc_ref_0 = &out->boxes;
+    FCArena *fc_ref_1 = &out->text;
+    FCArena *fc_ref_2 = &out->order;
     fc_lay_ctx ctx;
     fc_node_id root_node;
     fc_box_id root_box;
     memset(out, 0, sizeof(*out));
     if (out == (fc_layout *)0 || doc == (const fc_document *)0 || styles == (const fc_style_set *)0)
         return -1;
-    if (fc_arena_init(&out->boxes, (uint32_t)sizeof(fc_box) * 16u) != 0)
+    if (fc_ref_0->init( (uint32_t)sizeof(fc_box) * 16u) != 0)
         return -1;
-    if (fc_arena_init(&out->text, 256u) != 0) {
-        fc_arena_drop(&out->boxes);
+    if (fc_ref_1->init( 256u) != 0) {
+        fc_ref_0->drop();
         return -1;
     }
-    if (fc_arena_init(&out->order, (uint32_t)sizeof(uint32_t) * 16u) != 0) {
-        fc_arena_drop(&out->boxes);
-        fc_arena_drop(&out->text);
+    if (fc_ref_2->init( (uint32_t)sizeof(uint32_t) * 16u) != 0) {
+        fc_ref_0->drop();
+        fc_ref_1->drop();
         return -1;
     }
     out->root = FC_NONE_ID;
@@ -3949,7 +3990,7 @@ int fc_layout_run(fc_layout *out, const fc_document *doc, const fc_style_set *st
             float bottom, right;
             out->root = root_box;
             layout_box(&ctx, root_box, 0.0f, 0.0f, (float)viewport_w, -1.0f, -1.0f,
-                       (const fc_float_vec *)0, 0.0f, 0.0f, (float)viewport_w, (float)viewport_h);
+                       (const FCFloatVec *)0, 0.0f, 0.0f, (float)viewport_w, (float)viewport_h);
             apply_relative_rec(&ctx, root_box);
             {
                 const fc_box *rb = box_get(&ctx, root_box);
@@ -3971,18 +4012,22 @@ int fc_layout_run(fc_layout *out, const fc_document *doc, const fc_style_set *st
 }
 
 void fc_layout_drop(fc_layout *out) {
+    FCArena *fc_ref_0 = &out->boxes;
+    FCArena *fc_ref_1 = &out->text;
+    FCArena *fc_ref_2 = &out->order;
     if (out == (fc_layout *)0)
         return;
-    fc_arena_drop(&out->boxes);
-    fc_arena_drop(&out->text);
-    fc_arena_drop(&out->order);
+    fc_ref_0->drop();
+    fc_ref_1->drop();
+    fc_ref_2->drop();
     memset(out, 0, sizeof(*out));
 }
 
 const fc_box *fc_layout_box(const fc_layout *lay, fc_box_id id) {
+    FCArena *fc_ref_0 = &lay->boxes;
     if (lay == (const fc_layout *)0 || id == FC_NONE_ID)
         return (const fc_box *)0;
-    return (const fc_box *)fc_arena_ptr(&lay->boxes, id * (uint32_t)sizeof(fc_box));
+    return (const fc_box *)fc_ref_0->ptr( id * (uint32_t)sizeof(fc_box));
 }
 
 uint32_t fc_layout_paint_order(const fc_layout *lay, fc_box_id **out_ids) {
@@ -4085,49 +4130,62 @@ static void st_init(fc_computed *st, uint32_t display) {
 typedef struct st_fixture {
     fc_document doc;
     fc_style_set styles;
-    fc_intern intern;
+    FCIntern intern;
     uint32_t node_count;
 } st_fixture;
 
 static void st_fix_init(st_fixture *f) {
+    FCIntern *fc_ref_0 = &f->intern;
+    FCArena *fc_ref_1 = &f->doc.nodes;
+    FCArena *fc_ref_2 = &f->doc.attrs;
+    FCArena *fc_ref_3 = &f->doc.text;
+    FCArena *fc_ref_4 = &f->styles.computed;
     memset(f, 0, sizeof(*f));
-    fc_intern_init(&f->intern);
+    fc_ref_0->init();
     memset(&f->doc, 0, (uint32_t)sizeof(fc_document));
     f->doc.intern = &f->intern;
     f->doc.root = FC_NONE_ID;
-    fc_arena_init(&f->doc.nodes, (uint32_t)sizeof(fc_node) * 16u);
-    fc_arena_init(&f->doc.attrs, 64u);
-    fc_arena_init(&f->doc.text, 256u);
-    fc_arena_init(&f->styles.computed, (uint32_t)sizeof(fc_computed) * 16u);
+    fc_ref_1->init( (uint32_t)sizeof(fc_node) * 16u);
+    fc_ref_2->init( 64u);
+    fc_ref_3->init( 256u);
+    fc_ref_4->init( (uint32_t)sizeof(fc_computed) * 16u);
     f->styles.node_count = 0u;
 }
 
 static void st_fix_drop(st_fixture *f) {
-    fc_arena_drop(&f->doc.nodes);
-    fc_arena_drop(&f->doc.attrs);
-    fc_arena_drop(&f->doc.text);
-    fc_arena_drop(&f->styles.computed);
-    fc_intern_drop(&f->intern);
+    FCArena *fc_ref_0 = &f->doc.nodes;
+    FCArena *fc_ref_1 = &f->doc.attrs;
+    FCArena *fc_ref_2 = &f->doc.text;
+    FCArena *fc_ref_3 = &f->styles.computed;
+    FCIntern *fc_ref_4 = &f->intern;
+    fc_ref_0->drop();
+    fc_ref_1->drop();
+    fc_ref_2->drop();
+    fc_ref_3->drop();
+    fc_ref_4->drop();
 }
 
 static uint32_t st_add_node(st_fixture *f, uint32_t kind, const char *tag, uint32_t parent) {
-    uint32_t off = fc_arena_alloc(&f->doc.nodes, (uint32_t)sizeof(fc_node));
+    FCArena *fc_ref_0 = &f->doc.nodes;
+    FCArena *fc_ref_1 = &f->styles.computed;
+    FCIntern *fc_ref_2 = &f->intern;
+    uint32_t off = fc_ref_0->alloc( (uint32_t)sizeof(fc_node));
     uint32_t id = off / (uint32_t)sizeof(fc_node);
-    fc_node *n = (fc_node *)fc_arena_ptr(&f->doc.nodes, off);
+    fc_node *n = (fc_node *)fc_ref_0->ptr( off);
     uint32_t soff;
     if (n == (fc_node *)0)
         return FC_NONE_ID;
     while (f->styles.node_count <= id) {
         uint32_t cidx = f->styles.node_count;
-        uint32_t s_off = fc_arena_alloc(&f->styles.computed, (uint32_t)sizeof(fc_computed));
+        uint32_t s_off = fc_ref_1->alloc( (uint32_t)sizeof(fc_computed));
         if (s_off == FC_NONE_ID)
             return FC_NONE_ID;
-        st_init((fc_computed *)fc_arena_ptr(&f->styles.computed, s_off), FC_DISPLAY_BLOCK);
+        st_init((fc_computed *)fc_ref_1->ptr( s_off), FC_DISPLAY_BLOCK);
         f->styles.node_count++;
         (void)cidx;
     }
     n->kind = kind;
-    n->tag_id = tag == (const char *)0 ? 0u : fc_intern_cstr(&f->intern, tag);
+    n->tag_id = tag == (const char *)0 ? 0u : fc_ref_2->cstr( tag);
     n->parent = parent;
     n->first_child = FC_NONE_ID;
     n->last_child = FC_NONE_ID;
@@ -4139,14 +4197,14 @@ static uint32_t st_add_node(st_fixture *f, uint32_t kind, const char *tag, uint3
     n->text_len = 0u;
     soff = id;
     if (parent != FC_NONE_ID) {
-        fc_node *p = (fc_node *)fc_arena_ptr(&f->doc.nodes, parent * (uint32_t)sizeof(fc_node));
+        fc_node *p = (fc_node *)fc_ref_0->ptr( parent * (uint32_t)sizeof(fc_node));
         if (p != (fc_node *)0) {
             if (p->first_child == FC_NONE_ID) {
                 p->first_child = id;
                 p->last_child = id;
             } else {
                 uint32_t last = p->last_child;
-                fc_node *ln = (fc_node *)fc_arena_ptr(&f->doc.nodes, last * (uint32_t)sizeof(fc_node));
+                fc_node *ln = (fc_node *)fc_ref_0->ptr( last * (uint32_t)sizeof(fc_node));
                 if (ln != (fc_node *)0) {
                     ln->next_sibling = id;
                     n->prev_sibling = last;
@@ -4160,10 +4218,12 @@ static uint32_t st_add_node(st_fixture *f, uint32_t kind, const char *tag, uint3
 }
 
 static uint32_t st_add_text(st_fixture *f, const char *text, uint32_t parent) {
+    FCArena *fc_ref_0 = &f->doc.text;
+    FCArena *fc_ref_1 = &f->doc.nodes;
     uint32_t id = st_add_node(f, FC_NODE_TEXT, (const char *)0, parent);
     uint32_t len = (uint32_t)strlen(text);
-    uint32_t off = fc_arena_copy(&f->doc.text, text, len);
-    fc_node *n = (fc_node *)fc_arena_ptr(&f->doc.nodes, id * (uint32_t)sizeof(fc_node));
+    uint32_t off = fc_ref_0->copy( text, len);
+    fc_node *n = (fc_node *)fc_ref_1->ptr( id * (uint32_t)sizeof(fc_node));
     if (n != (fc_node *)0) {
         n->text_off = off;
         n->text_len = len;
@@ -4172,7 +4232,8 @@ static uint32_t st_add_text(st_fixture *f, const char *text, uint32_t parent) {
 }
 
 static fc_computed *st_style(st_fixture *f, uint32_t node) {
-    return (fc_computed *)fc_arena_ptr(&f->styles.computed, node * (uint32_t)sizeof(fc_computed));
+    FCArena *fc_ref_0 = &f->styles.computed;
+    return (fc_computed *)fc_ref_0->ptr( node * (uint32_t)sizeof(fc_computed));
 }
 
 

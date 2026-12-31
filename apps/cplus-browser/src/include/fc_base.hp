@@ -5,15 +5,17 @@
  * names.  FC_NONE_ID (0xFFFFFFFF) is the "no reference" sentinel; intern id 0
  * is always the empty string.
  *
- * Ownership: arenas own their backing buffer and are freed with
- * fc_arena_drop(); fc_intern owns its string table and is freed with
- * fc_intern_drop().  No module allocates across an arena boundary.
+ * Ownership: FCArena owns its backing buffer and is freed with drop();
+ * FCIntern owns its string table and is freed with drop().  No module
+ * allocates across an arena boundary.
  */
 #ifndef FC_BASE_HP
 #define FC_BASE_HP
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 #include "cplus/cplus.h"
 
 #define FC_VERSION "0.1.0"
@@ -38,19 +40,109 @@ typedef struct fc_color {
     float a;
 } fc_color;
 
-/* Bump arena: flat byte buffer addressed by 4-byte-aligned offsets.  An
- * offset of FC_NONE_ID is a failed allocation. */
-typedef struct fc_arena {
-    unsigned char *data;
-    uint32_t len;
-    uint32_t cap;
-} fc_arena;
-
 typedef struct fc_arena_stats {
     uint32_t live_bytes;
     uint32_t capacity;
     uint32_t allocations;
 } fc_arena_stats;
+
+/* Allocator hooks implemented in fc_base.cp so every heap call in this
+ * header is routed through the module translation unit. */
+void *fc_mem_alloc(size_t n);
+void *fc_mem_calloc(size_t n, size_t size);
+void *fc_mem_realloc(void *p, size_t n);
+void fc_mem_free(void *p);
+
+/* Bump arena: flat byte buffer addressed by 4-byte-aligned offsets.  An
+ * offset of FC_NONE_ID is a failed allocation. */
+class FCArena {
+    unsigned char *data;
+    uint32_t len;
+    uint32_t cap;
+
+    FCArena(void) {
+        this->data = (unsigned char *)0;
+        this->len = 0;
+        this->cap = 0;
+    }
+
+    int init(uint32_t initial_cap) {
+        if (initial_cap < 64u)
+            initial_cap = 64u;
+        this->data = (unsigned char *)fc_mem_alloc(initial_cap);
+        if (this->data == (unsigned char *)0) {
+            this->len = 0;
+            this->cap = 0;
+            return -1;
+        }
+        this->len = 0;
+        this->cap = initial_cap;
+        return 0;
+    }
+
+    void drop(void) {
+        if (this->data != (unsigned char *)0)
+            fc_mem_free(this->data);
+        this->data = (unsigned char *)0;
+        this->len = 0;
+        this->cap = 0;
+    }
+
+    void reset(void) {
+        this->len = 0;
+    }
+
+    uint32_t alloc(uint32_t bytes) {
+        uint32_t aligned;
+        uint32_t off;
+        if (this->data == (unsigned char *)0)
+            return FC_NONE_ID;
+        aligned = (bytes + 3u) & ~3u;
+        if (aligned > this->cap || this->len > this->cap - aligned) {
+            uint32_t ncap = this->cap == 0 ? 64u : this->cap;
+            unsigned char *grown;
+            while (ncap < this->len + aligned) {
+                if (ncap > 0x7FFFFFFFu)
+                    return FC_NONE_ID;
+                ncap *= 2u;
+            }
+            grown = (unsigned char *)fc_mem_realloc(this->data, ncap);
+            if (grown == (unsigned char *)0)
+                return FC_NONE_ID;
+            this->data = grown;
+            this->cap = ncap;
+        }
+        off = this->len;
+        this->len += aligned;
+        memset(this->data + off, 0, aligned);
+        return off;
+    }
+
+    void * CPLUS_NULLABLE ptr(uint32_t off) const {
+        if (this->data == (unsigned char *)0 || off == FC_NONE_ID)
+            return (void *)0;
+        if (off >= this->len)
+            return (void *)0;
+        return (void *)(this->data + off);
+    }
+
+    uint32_t copy(const void *src, uint32_t n) {
+        uint32_t off = this->alloc(n);
+        if (off == FC_NONE_ID)
+            return FC_NONE_ID;
+        if (n > 0 && src != (const void *)0)
+            memcpy(this->data + off, src, n);
+        return off;
+    }
+
+    void stats_of(fc_arena_stats *out) const {
+        if (out == (fc_arena_stats *)0)
+            return;
+        out->live_bytes = this->len;
+        out->capacity = this->cap;
+        out->allocations = this->len / 4u;
+    }
+};
 
 /* Interned string table: byte buffer + open-addressed index; ids are stable
  * for the lifetime of the table. */
@@ -61,7 +153,19 @@ typedef struct fc_intern_entry {
     uint32_t next;
 } fc_intern_entry;
 
-typedef struct fc_intern {
+static uint32_t fc_intern_hash_bytes(const char *s, uint32_t len) {
+    uint32_t h = 2166136261u;
+    uint32_t i;
+    for (i = 0; i < len; i++) {
+        h ^= (unsigned char)s[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static const char fc_empty_string[1] = {'\0'};
+
+class FCIntern {
     char *bytes;
     uint32_t bytes_len;
     uint32_t bytes_cap;
@@ -70,29 +174,181 @@ typedef struct fc_intern {
     uint32_t entry_cap;
     uint32_t *buckets;
     uint32_t bucket_cap;
-} fc_intern;
+
+    FCIntern(void) {
+        this->bytes = (char *)0;
+        this->bytes_len = 0;
+        this->bytes_cap = 0;
+        this->entries = (fc_intern_entry *)0;
+        this->entry_count = 0;
+        this->entry_cap = 0;
+        this->buckets = (uint32_t *)0;
+        this->bucket_cap = 0;
+    }
+
+    int init(void) {
+        this->bytes_len = 0u;
+        this->entry_count = 0;
+        this->bytes_cap = 256u;
+        this->bytes = (char *)fc_mem_alloc(this->bytes_cap);
+        this->entry_cap = 64u;
+        this->entries = (fc_intern_entry *)fc_mem_alloc(this->entry_cap * sizeof(fc_intern_entry));
+        this->bucket_cap = 128u;
+        this->buckets = (uint32_t *)fc_mem_alloc(this->bucket_cap * sizeof(uint32_t));
+        if (this->bytes == (char *)0 || this->entries == (fc_intern_entry *)0 ||
+            this->buckets == (uint32_t *)0) {
+            this->drop();
+            return -1;
+        }
+        {
+            uint32_t i;
+            for (i = 0; i < this->bucket_cap; i++)
+                this->buckets[i] = FC_NONE_ID;
+        }
+        /* id 0 is the empty string */
+        this->put("", 0u);
+        return 0;
+    }
+
+    void drop(void) {
+        if (this->bytes != (char *)0)
+            fc_mem_free(this->bytes);
+        if (this->entries != (fc_intern_entry *)0)
+            fc_mem_free(this->entries);
+        if (this->buckets != (uint32_t *)0)
+            fc_mem_free(this->buckets);
+        this->bytes = (char *)0;
+        this->bytes_len = 0;
+        this->bytes_cap = 0;
+        this->entries = (fc_intern_entry *)0;
+        this->entry_count = 0;
+        this->entry_cap = 0;
+        this->buckets = (uint32_t *)0;
+        this->bucket_cap = 0;
+    }
+
+    int rehash(void) {
+        uint32_t ncap = this->bucket_cap * 2u;
+        uint32_t *nb = (uint32_t *)fc_mem_alloc(ncap * sizeof(uint32_t));
+        uint32_t i;
+        if (nb == (uint32_t *)0)
+            return -1;
+        for (i = 0; i < ncap; i++)
+            nb[i] = FC_NONE_ID;
+        for (i = 0; i < this->entry_count; i++) {
+            uint32_t slot = this->entries[i].hash & (ncap - 1u);
+            while (nb[slot] != FC_NONE_ID)
+                slot = (slot + 1u) & (ncap - 1u);
+            nb[slot] = i;
+        }
+        fc_mem_free(this->buckets);
+        this->buckets = nb;
+        this->bucket_cap = ncap;
+        return 0;
+    }
+
+    uint32_t id(const char *s, uint32_t n) const {
+        uint32_t h;
+        uint32_t slot;
+        if (this->buckets == (uint32_t *)0 || s == (const char *)0)
+            return FC_NONE_ID;
+        h = fc_intern_hash_bytes(s, n);
+        slot = h & (this->bucket_cap - 1u);
+        while (this->buckets[slot] != FC_NONE_ID) {
+            uint32_t eid = this->buckets[slot];
+            const fc_intern_entry *e = &this->entries[eid];
+            if (e->hash == h && e->len == n &&
+                (n == 0 || memcmp(this->bytes + e->off, s, n) == 0))
+                return eid;
+            slot = (slot + 1u) & (this->bucket_cap - 1u);
+        }
+        return FC_NONE_ID;
+    }
+
+    uint32_t put(const char *s, uint32_t n) {
+        uint32_t h;
+        uint32_t slot;
+        uint32_t eid;
+        uint32_t off;
+        if (s == (const char *)0)
+            return FC_NONE_ID;
+        if (this->entry_count > 0) {
+            eid = this->id(s, n);
+            if (eid != FC_NONE_ID)
+                return eid;
+        }
+        if (this->entry_count * 10u >= this->bucket_cap * 7u) {
+            if (this->rehash() != 0)
+                return FC_NONE_ID;
+        }
+        if (this->entry_count >= this->entry_cap) {
+            uint32_t ncap = this->entry_cap * 2u;
+            fc_intern_entry *grown =
+                (fc_intern_entry *)fc_mem_realloc(this->entries, ncap * sizeof(fc_intern_entry));
+            if (grown == (fc_intern_entry *)0)
+                return FC_NONE_ID;
+            this->entries = grown;
+            this->entry_cap = ncap;
+        }
+        if (this->bytes_len + n + 1u > this->bytes_cap) {
+            uint32_t ncap = this->bytes_cap;
+            char *grown;
+            while (ncap < this->bytes_len + n + 1u) {
+                if (ncap > 0x7FFFFFFFu)
+                    return FC_NONE_ID;
+                ncap *= 2u;
+            }
+            grown = (char *)fc_mem_realloc(this->bytes, ncap);
+            if (grown == (char *)0)
+                return FC_NONE_ID;
+            this->bytes = grown;
+            this->bytes_cap = ncap;
+        }
+        off = this->bytes_len;
+        if (n > 0)
+            memcpy(this->bytes + off, s, n);
+        this->bytes[off + n] = '\0';
+        this->bytes_len += n + 1u;
+        h = fc_intern_hash_bytes(s, n);
+        eid = this->entry_count;
+        this->entries[eid].off = off;
+        this->entries[eid].len = n;
+        this->entries[eid].hash = h;
+        this->entries[eid].next = FC_NONE_ID;
+        this->entry_count++;
+        slot = h & (this->bucket_cap - 1u);
+        while (this->buckets[slot] != FC_NONE_ID)
+            slot = (slot + 1u) & (this->bucket_cap - 1u);
+        this->buckets[slot] = eid;
+        return eid;
+    }
+
+    uint32_t cstr(const char *s) {
+        if (s == (const char *)0)
+            return FC_NONE_ID;
+        return this->put(s, (uint32_t)strlen(s));
+    }
+
+    const char *str(uint32_t eid) const {
+        if (eid >= this->entry_count)
+            return fc_empty_string;
+        return this->bytes + this->entries[eid].off;
+    }
+
+    uint32_t length_of(uint32_t eid) const {
+        uint32_t result = 0u;
+        if (eid < this->entry_count)
+            result = this->entries[eid].len;
+        return result;
+    }
+
+    uint32_t count(void) const {
+        return this->entry_count;
+    }
+};
 
 /* ---- version / diagnostics ---- */
 const char *fc_version(void);
-
-/* ---- arena ---- */
-int fc_arena_init(fc_arena *a, uint32_t initial_cap);
-void fc_arena_drop(fc_arena *a);
-void fc_arena_reset(fc_arena *a);
-uint32_t fc_arena_alloc(fc_arena *a, uint32_t bytes);
-void * CPLUS_NULLABLE fc_arena_ptr(const fc_arena *a, uint32_t off);
-uint32_t fc_arena_copy(fc_arena *a, const void *src, uint32_t len);
-void fc_arena_stats_of(const fc_arena *a, fc_arena_stats *out);
-
-/* ---- interned strings (id 0 == "") ---- */
-int fc_intern_init(fc_intern *t);
-void fc_intern_drop(fc_intern *t);
-uint32_t fc_intern_put(fc_intern *t, const char *s, uint32_t len);
-uint32_t fc_intern_cstr(fc_intern *t, const char *s);
-uint32_t fc_intern_id(const fc_intern *t, const char *s, uint32_t len);
-const char *fc_intern_str(const fc_intern *t, uint32_t id);
-uint32_t fc_intern_len(const fc_intern *t, uint32_t id);
-uint32_t fc_intern_count(const fc_intern *t);
 
 /* ---- colours: "#rgb", "#rrggbb", "#rrggbbaa", "rgb(r,g,b)",
  *      "rgba(r,g,b,a)", "transparent", basic CSS named colours ---- */
@@ -107,5 +363,26 @@ int fc_rect_contains(const fc_rect *a, float x, float y);
 
 /* ---- Wave 0 self-test: prints one line per check, returns 0 on success ---- */
 int fc_base_selftest(void);
+
+/* ---- frozen free-function API over the classes ---- */
+typedef FCArena fc_arena;
+typedef FCIntern fc_intern;
+
+static inline int fc_arena_init(FCArena *a, uint32_t initial_cap) { return a->init(initial_cap); }
+static inline void fc_arena_drop(FCArena *a) { a->drop(); }
+static inline void fc_arena_reset(FCArena *a) { a->reset(); }
+static inline uint32_t fc_arena_alloc(FCArena *a, uint32_t bytes) { return a->alloc(bytes); }
+static inline void * CPLUS_NULLABLE fc_arena_ptr(const FCArena *a, uint32_t off) { return a->ptr(off); }
+static inline uint32_t fc_arena_copy(FCArena *a, const void *src, uint32_t len) { return a->copy(src, len); }
+static inline void fc_arena_stats_of(const FCArena *a, fc_arena_stats *out) { a->stats_of(out); }
+
+static inline int fc_intern_init(FCIntern *t) { return t->init(); }
+static inline void fc_intern_drop(FCIntern *t) { t->drop(); }
+static inline uint32_t fc_intern_put(FCIntern *t, const char *s, uint32_t len) { return t->put(s, len); }
+static inline uint32_t fc_intern_cstr(FCIntern *t, const char *s) { return t->cstr(s); }
+static inline uint32_t fc_intern_id(const FCIntern *t, const char *s, uint32_t len) { return t->id(s, len); }
+static inline const char *fc_intern_str(const FCIntern *t, uint32_t id) { return t->str(id); }
+static inline uint32_t fc_intern_len(const FCIntern *t, uint32_t id) { return t->length_of(id); }
+static inline uint32_t fc_intern_count(const FCIntern *t) { return t->count(); }
 
 #endif /* FC_BASE_HP */

@@ -10,267 +10,12 @@
 #include <stdint.h>
 #include "../include/fc_base.hp"
 
+void *fc_mem_alloc(size_t n) { return malloc(n); }
+void *fc_mem_calloc(size_t n, size_t size) { return calloc(n, size); }
+void *fc_mem_realloc(void *p, size_t n) { return realloc(p, n); }
+void fc_mem_free(void *p) { free(p); }
+
 const char *fc_version(void) { return FC_VERSION; }
-
-/* ------------------------------------------------------------------ */
-/* arena                                                              */
-/* ------------------------------------------------------------------ */
-
-int fc_arena_init(fc_arena *a, uint32_t initial_cap) {
-    if (initial_cap < 64u)
-        initial_cap = 64u;
-    a->data = (unsigned char *)malloc(initial_cap);
-    if (a->data == (unsigned char *)0) {
-        a->len = 0;
-        a->cap = 0;
-        return -1;
-    }
-    a->len = 0;
-    a->cap = initial_cap;
-    return 0;
-}
-
-void fc_arena_drop(fc_arena *a) {
-    if (a == (fc_arena *)0)
-        return;
-    if (a->data != (unsigned char *)0)
-        free(a->data);
-    a->data = (unsigned char *)0;
-    a->len = 0;
-    a->cap = 0;
-}
-
-void fc_arena_reset(fc_arena *a) {
-    if (a != (fc_arena *)0)
-        a->len = 0;
-}
-
-uint32_t fc_arena_alloc(fc_arena *a, uint32_t bytes) {
-    uint32_t aligned;
-    uint32_t off;
-    if (a == (fc_arena *)0 || a->data == (unsigned char *)0)
-        return FC_NONE_ID;
-    aligned = (bytes + 3u) & ~3u;
-    if (aligned > a->cap || a->len > a->cap - aligned) {
-        uint32_t ncap = a->cap == 0 ? 64u : a->cap;
-        unsigned char *grown;
-        while (ncap < a->len + aligned) {
-            if (ncap > 0x7FFFFFFFu)
-                return FC_NONE_ID;
-            ncap *= 2u;
-        }
-        grown = (unsigned char *)realloc(a->data, ncap);
-        if (grown == (unsigned char *)0)
-            return FC_NONE_ID;
-        a->data = grown;
-        a->cap = ncap;
-    }
-    off = a->len;
-    a->len += aligned;
-    memset(a->data + off, 0, aligned);
-    return off;
-}
-
-void * CPLUS_NULLABLE fc_arena_ptr(const fc_arena *a, uint32_t off) {
-    if (a == (fc_arena *)0 || a->data == (unsigned char *)0 || off == FC_NONE_ID)
-        return (void *)0;
-    if (off >= a->len)
-        return (void *)0;
-    return (void *)(a->data + off);
-}
-
-uint32_t fc_arena_copy(fc_arena *a, const void *src, uint32_t len) {
-    uint32_t off = fc_arena_alloc(a, len);
-    if (off == FC_NONE_ID)
-        return FC_NONE_ID;
-    if (len > 0 && src != (const void *)0)
-        memcpy(a->data + off, src, len);
-    return off;
-}
-
-void fc_arena_stats_of(const fc_arena *a, fc_arena_stats *out) {
-    if (out == (fc_arena_stats *)0)
-        return;
-    if (a == (fc_arena *)0) {
-        out->live_bytes = 0;
-        out->capacity = 0;
-        out->allocations = 0;
-        return;
-    }
-    out->live_bytes = a->len;
-    out->capacity = a->cap;
-    out->allocations = a->len / 4u;
-}
-
-/* ------------------------------------------------------------------ */
-/* interned strings                                                   */
-/* ------------------------------------------------------------------ */
-
-static uint32_t fc_hash_bytes(const char *s, uint32_t len) {
-    uint32_t h = 2166136261u;
-    uint32_t i;
-    for (i = 0; i < len; i++) {
-        h ^= (unsigned char)s[i];
-        h *= 16777619u;
-    }
-    return h;
-}
-
-int fc_intern_init(fc_intern *t) {
-    memset(t, 0, sizeof(*t));
-    t->bytes_cap = 256u;
-    t->bytes = (char *)malloc(t->bytes_cap);
-    t->entry_cap = 64u;
-    t->entries = (fc_intern_entry *)malloc(t->entry_cap * sizeof(fc_intern_entry));
-    t->bucket_cap = 128u;
-    t->buckets = (uint32_t *)malloc(t->bucket_cap * sizeof(uint32_t));
-    if (t->bytes == (char *)0 || t->entries == (fc_intern_entry *)0 || t->buckets == (uint32_t *)0) {
-        fc_intern_drop(t);
-        return -1;
-    }
-    {
-        uint32_t i;
-        for (i = 0; i < t->bucket_cap; i++)
-            t->buckets[i] = FC_NONE_ID;
-    }
-    /* id 0 is the empty string */
-    fc_intern_put(t, "", 0u);
-    return 0;
-}
-
-void fc_intern_drop(fc_intern *t) {
-    if (t == (fc_intern *)0)
-        return;
-    if (t->bytes != (char *)0)
-        free(t->bytes);
-    if (t->entries != (fc_intern_entry *)0)
-        free(t->entries);
-    if (t->buckets != (uint32_t *)0)
-        free(t->buckets);
-    memset(t, 0, sizeof(*t));
-}
-
-static int fc_intern_rehash(fc_intern *t) {
-    uint32_t ncap = t->bucket_cap * 2u;
-    uint32_t *nb = (uint32_t *)malloc(ncap * sizeof(uint32_t));
-    uint32_t i;
-    if (nb == (uint32_t *)0)
-        return -1;
-    for (i = 0; i < ncap; i++)
-        nb[i] = FC_NONE_ID;
-    for (i = 0; i < t->entry_count; i++) {
-        uint32_t slot = t->entries[i].hash & (ncap - 1u);
-        while (nb[slot] != FC_NONE_ID)
-            slot = (slot + 1u) & (ncap - 1u);
-        nb[slot] = i;
-    }
-    free(t->buckets);
-    t->buckets = nb;
-    t->bucket_cap = ncap;
-    return 0;
-}
-
-uint32_t fc_intern_id(const fc_intern *t, const char *s, uint32_t len) {
-    uint32_t h;
-    uint32_t slot;
-    if (t == (fc_intern *)0 || t->buckets == (uint32_t *)0 || s == (const char *)0)
-        return FC_NONE_ID;
-    h = fc_hash_bytes(s, len);
-    slot = h & (t->bucket_cap - 1u);
-    while (t->buckets[slot] != FC_NONE_ID) {
-        uint32_t id = t->buckets[slot];
-        const fc_intern_entry *e = &t->entries[id];
-        if (e->hash == h && e->len == len && (len == 0 || memcmp(t->bytes + e->off, s, len) == 0))
-            return id;
-        slot = (slot + 1u) & (t->bucket_cap - 1u);
-    }
-    return FC_NONE_ID;
-}
-
-uint32_t fc_intern_put(fc_intern *t, const char *s, uint32_t len) {
-    uint32_t h;
-    uint32_t slot;
-    uint32_t id;
-    uint32_t off;
-    if (t == (fc_intern *)0 || s == (const char *)0)
-        return FC_NONE_ID;
-    if (t->entry_count > 0) {
-        id = fc_intern_id(t, s, len);
-        if (id != FC_NONE_ID)
-            return id;
-    }
-    if (t->entry_count * 10u >= t->bucket_cap * 7u) {
-        if (fc_intern_rehash(t) != 0)
-            return FC_NONE_ID;
-    }
-    if (t->entry_count >= t->entry_cap) {
-        uint32_t ncap = t->entry_cap * 2u;
-        fc_intern_entry *grown = (fc_intern_entry *)realloc(t->entries, ncap * sizeof(fc_intern_entry));
-        if (grown == (fc_intern_entry *)0)
-            return FC_NONE_ID;
-        t->entries = grown;
-        t->entry_cap = ncap;
-    }
-    if (t->bytes_len + len + 1u > t->bytes_cap) {
-        uint32_t ncap = t->bytes_cap;
-        char *grown;
-        while (ncap < t->bytes_len + len + 1u) {
-            if (ncap > 0x7FFFFFFFu)
-                return FC_NONE_ID;
-            ncap *= 2u;
-        }
-        grown = (char *)realloc(t->bytes, ncap);
-        if (grown == (char *)0)
-            return FC_NONE_ID;
-        t->bytes = grown;
-        t->bytes_cap = ncap;
-    }
-    off = t->bytes_len;
-    if (len > 0)
-        memcpy(t->bytes + off, s, len);
-    t->bytes[off + len] = '\0';
-    t->bytes_len += len + 1u;
-    h = fc_hash_bytes(s, len);
-    id = t->entry_count;
-    t->entries[id].off = off;
-    t->entries[id].len = len;
-    t->entries[id].hash = h;
-    t->entries[id].next = FC_NONE_ID;
-    t->entry_count++;
-    slot = h & (t->bucket_cap - 1u);
-    while (t->buckets[slot] != FC_NONE_ID)
-        slot = (slot + 1u) & (t->bucket_cap - 1u);
-    t->buckets[slot] = id;
-    return id;
-}
-
-uint32_t fc_intern_cstr(fc_intern *t, const char *s) {
-    if (s == (const char *)0)
-        return FC_NONE_ID;
-    return fc_intern_put(t, s, (uint32_t)strlen(s));
-}
-
-static const char fc_empty_string[1] = {'\0'};
-
-const char *fc_intern_str(const fc_intern *t, uint32_t id) {
-    if (t == (fc_intern *)0 || id >= t->entry_count)
-        return fc_empty_string;
-    return t->bytes + t->entries[id].off;
-}
-
-uint32_t fc_intern_len(const fc_intern *t, uint32_t id) {
-    uint32_t result = 0u;
-    if (t != (fc_intern *)0 && id < t->entry_count)
-        result = t->entries[id].len;
-    return result;
-}
-
-uint32_t fc_intern_count(const fc_intern *t) {
-    uint32_t result = 0u;
-    if (t != (fc_intern *)0)
-        result = t->entry_count;
-    return result;
-}
 
 /* ------------------------------------------------------------------ */
 /* colours                                                            */
@@ -494,40 +239,37 @@ static int fc_base_check(const char *name, int ok) {
 
 int fc_base_selftest(void) {
     int fails = 0;
-    fc_arena a;
-    fc_intern t;
+    FCArena a;
+    FCIntern t;
     fc_color c;
     fc_rect r1, r2, out;
     fc_arena_stats st;
     char *p;
     uint32_t id1, id2, idoff;
 
-    memset(&a, 0, sizeof(a));
-    memset(&t, 0, sizeof(t));
-
-    fails += fc_base_check("arena init", fc_arena_init(&a, 64u) == 0);
-    idoff = fc_arena_alloc(&a, 16u);
-    p = (char *)fc_arena_ptr(&a, idoff);
+    fails += fc_base_check("arena init", a.init(64u) == 0);
+    idoff = a.alloc(16u);
+    p = (char *)a.ptr(idoff);
     fails += fc_base_check("arena alloc 4-byte aligned", idoff != FC_NONE_ID && (idoff & 3u) == 0u && p != (char *)0);
     if (p != (char *)0) {
         memcpy(p, "falco", 6u);
         fails += fc_base_check("arena write/read", strcmp(p, "falco") == 0);
     }
-    fc_arena_reset(&a);
+    a.reset();
     fails += fc_base_check("arena reset", a.len == 0u);
-    fc_arena_stats_of(&a, &st);
+    a.stats_of(&st);
     fails += fc_base_check("arena stats capacity", st.capacity >= 64u);
-    fc_arena_drop(&a);
+    a.drop();
 
-    fails += fc_base_check("intern init", fc_intern_init(&t) == 0);
-    fails += fc_base_check("intern empty is id 0", fc_intern_count(&t) == 1u && strcmp(fc_intern_str(&t, 0u), "") == 0);
-    id1 = fc_intern_cstr(&t, "div");
-    id2 = fc_intern_cstr(&t, "div");
-    fails += fc_base_check("intern dedupe", id1 != FC_NONE_ID && id1 == id2 && fc_intern_len(&t, id1) == 3u);
-    fails += fc_base_check("intern lookup", fc_intern_id(&t, "div", 3u) == id1 && strcmp(fc_intern_str(&t, id1), "div") == 0);
-    fails += fc_base_check("intern distinct", fc_intern_cstr(&t, "span") != id1);
-    fails += fc_base_check("intern missing", fc_intern_id(&t, "nope", 4u) == FC_NONE_ID);
-    fc_intern_drop(&t);
+    fails += fc_base_check("intern init", t.init() == 0);
+    fails += fc_base_check("intern empty is id 0", t.count() == 1u && strcmp(t.str(0u), "") == 0);
+    id1 = t.cstr("div");
+    id2 = t.cstr("div");
+    fails += fc_base_check("intern dedupe", id1 != FC_NONE_ID && id1 == id2 && t.length_of(id1) == 3u);
+    fails += fc_base_check("intern lookup", t.id("div", 3u) == id1 && strcmp(t.str(id1), "div") == 0);
+    fails += fc_base_check("intern distinct", t.cstr("span") != id1);
+    fails += fc_base_check("intern missing", t.id("nope", 4u) == FC_NONE_ID);
+    t.drop();
 
     fails += fc_base_check("color #rgb", fc_color_parse("#f08", &c) == 0 && fc_color_pack_rgba8(&c) == 0xFF0088FFu);
     fails += fc_base_check("color #rrggbb", fc_color_parse("#0969da", &c) == 0 && fc_color_pack_rgba8(&c) == 0x0969daffu);

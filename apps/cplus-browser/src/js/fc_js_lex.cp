@@ -12,6 +12,11 @@
 #include <stdint.h>
 #include "fc_js_internal.hp"
 
+static void *fc_lex_mem_alloc(size_t n) { return malloc(n); }
+static void *fc_lex_mem_calloc(size_t n, size_t size) { return calloc(n, size); }
+static void *fc_lex_mem_realloc(void *p, size_t n) { return realloc(p, n); }
+static void fc_lex_mem_free(void *p) { free(p); }
+
 typedef struct fcjs_lexer {
     const char *src;
     uint32_t len;
@@ -112,32 +117,46 @@ static int hex_val(unsigned char c) {
     return -1;
 }
 
-typedef struct lexbuf {
+class LexBuf {
     char *data;
     uint32_t len;
     uint32_t cap;
-} lexbuf;
 
-static void lb_put(lexbuf *b, char c) {
-    if (b->len + 2u > b->cap) {
-        uint32_t ncap = b->cap == 0u ? 32u : b->cap * 2u;
-        char *nd = (char *)realloc(b->data, (size_t)ncap);
-        if (nd == (char *)0)
-            return;
-        b->data = nd;
-        b->cap = ncap;
+    LexBuf(void) {
+        this->data = (char *)0;
+        this->len = 0u;
+        this->cap = 0u;
     }
-    b->data[b->len++] = c;
-    b->data[b->len] = '\0';
-}
 
-static void lb_put_utf8(lexbuf *b, uint32_t cp) {
-    char tmp[4];
-    uint32_t n = fcjs_utf8_encode(cp, tmp);
-    uint32_t i;
-    for (i = 0; i < n; i++)
-        lb_put(b, tmp[i]);
-}
+    void drop(void) {
+        if (this->data != (char *)0)
+            fc_lex_mem_free(this->data);
+        this->data = (char *)0;
+        this->len = 0u;
+        this->cap = 0u;
+    }
+
+    void put(char c) {
+        if (this->len + 2u > this->cap) {
+            uint32_t ncap = this->cap == 0u ? 32u : this->cap * 2u;
+            char *nd = (char *)fc_lex_mem_realloc(this->data, (size_t)ncap);
+            if (nd == (char *)0)
+                return;
+            this->data = nd;
+            this->cap = ncap;
+        }
+        this->data[this->len++] = c;
+        this->data[this->len] = '\0';
+    }
+
+    void put_utf8(uint32_t cp) {
+        char tmp[4];
+        uint32_t n = fcjs_utf8_encode(cp, tmp);
+        uint32_t i;
+        for (i = 0; i < n; i++)
+            this->put(tmp[i]);
+    }
+};
 
 static void skip_space(fcjs_lexer *lx) {
     while (lx->pos < lx->len) {
@@ -187,7 +206,7 @@ static void skip_space(fcjs_lexer *lx) {
     }
 }
 
-static int lex_escape(fcjs_lexer *lx, lexbuf *b, int in_template) {
+static int lex_escape(fcjs_lexer *lx, LexBuf *b, int in_template) {
     /* lx->pos points at the backslash */
     unsigned char c;
     if (lx->pos >= lx->len) {
@@ -196,18 +215,18 @@ static int lex_escape(fcjs_lexer *lx, lexbuf *b, int in_template) {
     }
     c = (unsigned char)lx->src[lx->pos++];
     switch (c) {
-    case 'n': lb_put(b, '\n'); return 0;
-    case 't': lb_put(b, '\t'); return 0;
-    case 'r': lb_put(b, '\r'); return 0;
-    case 'b': lb_put(b, '\b'); return 0;
-    case 'f': lb_put(b, '\f'); return 0;
-    case 'v': lb_put(b, '\v'); return 0;
-    case '0': lb_put(b, '\0'); return 0;
-    case '\\': lb_put(b, '\\'); return 0;
-    case '\'': lb_put(b, '\''); return 0;
-    case '"': lb_put(b, '"'); return 0;
-    case '`': lb_put(b, '`'); return 0;
-    case '$': lb_put(b, '$'); return 0;
+    case 'n': b->put( '\n'); return 0;
+    case 't': b->put( '\t'); return 0;
+    case 'r': b->put( '\r'); return 0;
+    case 'b': b->put( '\b'); return 0;
+    case 'f': b->put( '\f'); return 0;
+    case 'v': b->put( '\v'); return 0;
+    case '0': b->put( '\0'); return 0;
+    case '\\': b->put( '\\'); return 0;
+    case '\'': b->put( '\''); return 0;
+    case '"': b->put( '"'); return 0;
+    case '`': b->put( '`'); return 0;
+    case '$': b->put( '$'); return 0;
     case '\n': lx->line++; return 0;
     case 'x': {
         int h1, h2;
@@ -216,7 +235,7 @@ static int lex_escape(fcjs_lexer *lx, lexbuf *b, int in_template) {
         h2 = hex_val((unsigned char)lx->src[lx->pos + 1u]);
         if (h1 < 0 || h2 < 0) { lex_error(lx, "bad \\x escape"); return -1; }
         lx->pos += 2u;
-        lb_put(b, (char)(unsigned char)((h1 << 4) | h2));
+        b->put( (char)(unsigned char)((h1 << 4) | h2));
         return 0;
     }
     case 'u': {
@@ -230,7 +249,7 @@ static int lex_escape(fcjs_lexer *lx, lexbuf *b, int in_template) {
                 cp = cp * 16u + (uint32_t)h;
             }
             if (lx->pos < lx->len) lx->pos++;
-            lb_put_utf8(b, cp);
+            b->put_utf8( cp);
             return 0;
         }
         if (lx->pos + 3u >= lx->len) { lex_error(lx, "bad \\u escape"); return -1; }
@@ -240,7 +259,7 @@ static int lex_escape(fcjs_lexer *lx, lexbuf *b, int in_template) {
             cp = cp * 16u + (uint32_t)h;
         }
         lx->pos += 4u;
-        lb_put_utf8(b, cp);
+        b->put_utf8( cp);
         return 0;
     }
     default:
@@ -249,14 +268,14 @@ static int lex_escape(fcjs_lexer *lx, lexbuf *b, int in_template) {
                 lx->pos++;
             return 0;
         }
-        lb_put(b, (char)c);
+        b->put( (char)c);
         return 0;
     }
 }
 
 static void lex_string(fcjs_lexer *lx, int nl, int line) {
     char quote = lx->src[lx->pos++];
-    lexbuf b;
+    LexBuf b;
     b.data = (char *)malloc(32u);
     b.len = 0u;
     b.cap = 32u;
@@ -280,15 +299,14 @@ static void lex_string(fcjs_lexer *lx, int nl, int line) {
         }
         lx->pos++;
         if (b.data != (char *)0)
-            lb_put(&b, (char)c);
+            b.put( (char)c);
     }
     lex_push(lx, TK_STR, b.data != (char *)0 ? b.data : "", b.len, 0.0, 0, line, nl);
-    if (b.data != (char *)0)
-        free(b.data);
+    b.drop();
 }
 
 static void lex_regex(fcjs_lexer *lx, int nl, int line) {
-    lexbuf b;
+    LexBuf b;
     int in_class = 0;
     int flags = 0;
     b.data = (char *)malloc(32u);
@@ -305,9 +323,9 @@ static void lex_regex(fcjs_lexer *lx, int nl, int line) {
         }
         if (c == '\\') {
             lx->pos++;
-            if (b.data != (char *)0) lb_put(&b, '\\');
+            if (b.data != (char *)0) b.put( '\\');
             if (lx->pos < lx->len) {
-                if (b.data != (char *)0) lb_put(&b, lx->src[lx->pos]);
+                if (b.data != (char *)0) b.put( lx->src[lx->pos]);
                 lx->pos++;
             }
             continue;
@@ -319,7 +337,7 @@ static void lex_regex(fcjs_lexer *lx, int nl, int line) {
             break;
         }
         lx->pos++;
-        if (b.data != (char *)0) lb_put(&b, (char)c);
+        if (b.data != (char *)0) b.put( (char)c);
     }
     while (lx->pos < lx->len) {
         unsigned char c = (unsigned char)lx->src[lx->pos];
@@ -334,13 +352,13 @@ static void lex_regex(fcjs_lexer *lx, int nl, int line) {
         lx->pos++;
     }
     lex_push(lx, TK_REGEX, b.data != (char *)0 ? b.data : "", b.len, 0.0, flags, line, nl);
-    if (b.data != (char *)0) free(b.data);
+    b.drop();
 }
 
 /* Scan a template chunk starting at lx->pos.  Emits a TK_TSTR token:
  * tflag 0 = complete `...`, 1 = head/middle ending with ${, 2 = tail ending with `. */
 static void lex_template_part(fcjs_lexer *lx, int nl, int line, int is_first) {
-    lexbuf b;
+    LexBuf b;
     b.data = (char *)malloc(32u);
     b.len = 0u;
     b.cap = 32u;
@@ -352,7 +370,7 @@ static void lex_template_part(fcjs_lexer *lx, int nl, int line, int is_first) {
             lx->pos++;
             lex_push(lx, TK_TSTR, b.data != (char *)0 ? b.data : "", b.len, 0.0,
                      is_first ? 0 : 2, line, nl);
-            if (b.data != (char *)0) free(b.data);
+            b.drop();
             return;
         }
         if (c == '$' && lx->pos + 1u < lx->len && lx->src[lx->pos + 1u] == '{') {
@@ -361,7 +379,7 @@ static void lex_template_part(fcjs_lexer *lx, int nl, int line, int is_first) {
                 lx->tstack[lx->ttop++] = 0;
             lex_push(lx, TK_TSTR, b.data != (char *)0 ? b.data : "", b.len, 0.0,
                      1, line, nl);
-            if (b.data != (char *)0) free(b.data);
+            b.drop();
             return;
         }
         if (c == '\\') {
@@ -373,15 +391,15 @@ static void lex_template_part(fcjs_lexer *lx, int nl, int line, int is_first) {
         if (c == '\n') {
             lx->line++;
             lx->pos++;
-            if (b.data != (char *)0) lb_put(&b, '\n');
+            if (b.data != (char *)0) b.put( '\n');
             continue;
         }
         lx->pos++;
-        if (b.data != (char *)0) lb_put(&b, (char)c);
+        if (b.data != (char *)0) b.put( (char)c);
     }
     lex_error(lx, "unterminated template literal");
     lex_push(lx, TK_TSTR, b.data != (char *)0 ? b.data : "", b.len, 0.0, 0, line, nl);
-    if (b.data != (char *)0) free(b.data);
+    b.drop();
 }
 
 static void lex_number(fcjs_lexer *lx, int nl, int line) {

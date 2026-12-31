@@ -29,14 +29,21 @@
 #define SRC_ARENA_BYTES ((size_t)4u * 1024u * 1024u)
 
 /* borrowed view over source bytes (ptr + len; no copy, no owner) */
-typedef struct Slice { const char *p; int len; } Slice;
+class Slice {
+    const char *p;
+    int len;
 
-static Slice slice(const char *p, int len) { Slice s = { p, len }; return s; }
-static Slice slice_cstr(const char *p) { Slice s = { p, (int)strlen(p) }; return s; }
-static int slice_eq(Slice s, const char *lit) {
-    int n = (int)strlen(lit);
-    return s.len == n && memcmp(s.p, lit, (size_t)n) == 0;
-}
+    Slice(void) { this->p = nullptr; this->len = 0; }
+    Slice(const char *ptr, int n) { this->p = ptr; this->len = n; }
+
+    int eq(const char *lit) {
+        int n = (int)strlen(lit);
+        if (this->len != n) return 0;
+        return memcmp(this->p, lit, (size_t)n) == 0 ? 1 : 0;
+    }
+};
+
+static Slice slice_cstr(const char *p) { return Slice(p, (int)strlen(p)); }
 
 /* bump arena over the stdlib arena: every AST node and lookup array lives here */
 class AstArena {
@@ -50,6 +57,8 @@ class AstArena {
     }
 
     int is_ready(void) { return this->ready; }
+
+    char *read_all(FILE *fp, int *out_len);
 
     void *alloc(size_t n) {
         error e = error();
@@ -116,21 +125,63 @@ typedef enum {
     T_NEWLINE, T_INDENT, T_DEDENT
 } TokKind;
 
-typedef struct { TokKind kind; Slice text; int line, col; } Token;
+class Token {
+    TokKind kind;
+    Slice text;
+    int line;
+    int col;
 
-typedef struct { Token *v; int n, cap; } TokVec;
-
-static void tv_push(TokVec *tv, TokKind k, Slice s, int line, int col) {
-    if (tv->n == tv->cap) {
-        int nc = tv->cap ? tv->cap * 2 : 256;
-        Token *nv = (Token *)arena_alloc(sizeof(Token) * (size_t)nc);
-        if (tv->n) memcpy(nv, tv->v, sizeof(Token) * (size_t)tv->n);
-        tv->v = nv;
-        tv->cap = nc;
+    Token(void) {
+        this->kind = T_EOF;
+        this->line = 0;
+        this->col = 0;
     }
-    Token *t = &tv->v[tv->n++];
-    t->kind = k; t->text = s; t->line = line; t->col = col;
-}
+
+    Token(TokKind k, Slice s, int l, int c) {
+        this->kind = k;
+        this->text = s;
+        this->line = l;
+        this->col = c;
+    }
+
+    void text_pos(int offset, int *out_line, int *out_col);
+};
+
+class TokVec {
+    Token *v;
+    int n;
+    int cap;
+
+    TokVec(void) {
+        this->v = nullptr;
+        this->n = 0;
+        this->cap = 0;
+    }
+
+    void drop(void) { }
+
+    int size(void) { return this->n; }
+
+    Token at(int i) { return this->v[i]; }
+
+    Token *ptr(int i) { return &this->v[i]; }
+
+    Token *data(void) { return this->v; }
+
+    void push(TokKind k, Slice s, int line, int col) {
+        if (this->n == this->cap) {
+            int nc = this->cap ? this->cap * 2 : 256;
+            Token *nv = (Token *)arena_alloc(sizeof(Token) * (size_t)nc);
+            for (int i = 0; i < this->n; i++) nv[i] = this->v[i];
+            this->v = nv;
+            this->cap = nc;
+        }
+        Token *t = &this->v[this->n++];
+        t->kind = k; t->text = s; t->line = line; t->col = col;
+    }
+
+    void print(void);
+};
 
 static const char *const KEYWORDS[] = {
     "False", "None", "True", "and", "as", "assert", "async", "await", "break",
@@ -141,7 +192,7 @@ static const char *const KEYWORDS[] = {
 
 static int is_keyword(Slice s) {
     for (int i = 0; KEYWORDS[i]; i++)
-        if (slice_eq(s, KEYWORDS[i])) return 1;
+        if (s.eq(KEYWORDS[i])) return 1;
     return 0;
 }
 
@@ -152,7 +203,7 @@ static const char *const OPS2[] = {
 };
 static const char *const OPS1 = "()[]{}:,.;=+-*/%|&^~<>@";
 
-typedef struct {
+class Lex {
     const char *src;
     int len, pos;
     int line, line_start;
@@ -160,7 +211,24 @@ typedef struct {
     int indents[1024];
     int depth;       /* bracket nesting; newlines inside brackets are ignored */
     int at_bol;      /* next token starts a logical line */
-} Lex;
+
+    Lex(const char *src, int len) {
+        this->src = src;
+        this->len = len;
+        this->pos = 0;
+        this->line = 1;
+        this->line_start = 0;
+        this->nindent = 0;
+        this->depth = 0;
+        this->at_bol = 1;
+    }
+
+    void drop(void) { }
+
+    int lex_string(int line, int col, int start);
+    int lex_number(int line, int col);
+    void run(TokVec *tv);
+};
 
 static int is_ident_start(unsigned char c) { return isalpha(c) || c == '_' || c >= 0x80; }
 static int is_ident_cont(unsigned char c) { return isalnum(c) || c == '_' || c >= 0x80; }
@@ -263,9 +331,9 @@ static int scan_fexpr(const char *src, int n, int i) {
     return -1;
 }
 
-static int lex_string(Lex *lx, int line, int col, int start) {
-    const char *src = lx->src;
-    int n = lx->len;
+int Lex::lex_string(int line, int col, int start) {
+    const char *src = this->src;
+    int n = this->len;
     int p = start;
     while (p < n && src[p] != '\'' && src[p] != '"') p++;
     if (p >= n) syntax_die(line, col, "unterminated string literal");
@@ -275,15 +343,15 @@ static int lex_string(Lex *lx, int line, int col, int start) {
         if (c == 'f' || c == 't') is_fmt = 1;
     }
     if (is_fmt) {
-        int l = lx->line;
+        int l = this->line;
         int end = scan_string(src, n, p, 1, &l);
         if (end < 0) syntax_die(line, col, "unterminated string literal");
         /* re-scan the prefix up to p for newlines (never any, but keep exact) */
-        lx->line = l;
+        this->line = l;
         int ls = end - 1;
         while (ls > p && src[ls] != '\n') ls--;
-        lx->line_start = (src[ls] == '\n') ? ls + 1 : lx->line_start;
-        lx->pos = end;
+        this->line_start = (src[ls] == '\n') ? ls + 1 : this->line_start;
+        this->pos = end;
         return end - start;
     }
     char q = src[p];
@@ -293,19 +361,19 @@ static int lex_string(Lex *lx, int line, int col, int start) {
     while (i < n) {
         char c = src[i];
         if (c == '\\') {
-            if (i + 1 < n && src[i + 1] == '\n') { lx->line++; lx->line_start = i + 2; }
+            if (i + 1 < n && src[i + 1] == '\n') { this->line++; this->line_start = i + 2; }
             i += 2;
             continue;
         }
         if (c == q) {
-            if (!triple) { i++; lx->pos = i; return i - start; }
-            if (i + 2 < n && src[i + 1] == q && src[i + 2] == q) { i += 3; lx->pos = i; return i - start; }
+            if (!triple) { i++; this->pos = i; return i - start; }
+            if (i + 2 < n && src[i + 1] == q && src[i + 2] == q) { i += 3; this->pos = i; return i - start; }
             i++;
             continue;
         }
         if (c == '\n') {
             if (!triple) syntax_die(line, col, "unterminated string literal");
-            lx->line++; lx->line_start = i + 1;
+            this->line++; this->line_start = i + 1;
             i++;
             continue;
         }
@@ -315,9 +383,9 @@ static int lex_string(Lex *lx, int line, int col, int start) {
     return 0;
 }
 
-static int lex_number(Lex *lx, int line, int col) {
-    const char *src = lx->src;
-    int n = lx->len, s = lx->pos, i = s;
+int Lex::lex_number(int line, int col) {
+    const char *src = this->src;
+    int n = this->len, s = this->pos, i = s;
     if (src[i] == '0' && i + 1 < n &&
         (src[i + 1] == 'x' || src[i + 1] == 'X' || src[i + 1] == 'b' ||
          src[i + 1] == 'B' || src[i + 1] == 'o' || src[i + 1] == 'O')) {
@@ -346,154 +414,154 @@ static int lex_number(Lex *lx, int line, int col) {
         if (i < n && (src[i] == 'j' || src[i] == 'J')) i++;
     }
     if (i < n && (is_ident_start((unsigned char)src[i]))) syntax_die(line, col, "invalid number literal");
-    lx->pos = i;
+    this->pos = i;
     return i - s;
 }
 
-static void lex_run(Lex *lx, TokVec *tv) {
-    const char *src = lx->src;
-    int n = lx->len;
-    lx->indents[0] = 0;
-    lx->nindent = 1;
-    lx->at_bol = 1;
+void Lex::run(TokVec *tv) {
+    const char *src = this->src;
+    int n = this->len;
+    this->indents[0] = 0;
+    this->nindent = 1;
+    this->at_bol = 1;
 
     for (;;) {
-        if (lx->at_bol) {
-            int col = 0, p = lx->pos;
+        if (this->at_bol) {
+            int col = 0, p = this->pos;
             while (p < n) {
                 if (src[p] == ' ') { col++; p++; }
                 else if (src[p] == '\t') { col = (col / 8 + 1) * 8; p++; }
                 else if (src[p] == '\f') { col = 0; p++; }
                 else break;
             }
-            if (p >= n) { lx->pos = p; break; }
+            if (p >= n) { this->pos = p; break; }
             if (src[p] == '\n' || src[p] == '\r') {
                 p++; if (p < n && src[p - 1] == '\r' && src[p] == '\n') p++;
-                lx->pos = p; lx->line++; lx->line_start = p;
+                this->pos = p; this->line++; this->line_start = p;
                 continue;
             }
             if (src[p] == '#') {
                 while (p < n && src[p] != '\n' && src[p] != '\r') p++;
                 if (p < n) { if (src[p] == '\r' && p + 1 < n && src[p + 1] == '\n') p++; p++; }
-                lx->pos = p; lx->line++; lx->line_start = p;
+                this->pos = p; this->line++; this->line_start = p;
                 continue;
             }
-            int top = lx->indents[lx->nindent - 1];
+            int top = this->indents[this->nindent - 1];
             if (col > top) {
-                lx->indents[lx->nindent++] = col;
-                tv_push(tv, T_INDENT, slice(src + p, 0), lx->line, p - lx->line_start + 1);
+                this->indents[this->nindent++] = col;
+                tv->push(T_INDENT, Slice(src + p, 0), this->line, p - this->line_start + 1);
             } else if (col < top) {
-                while (lx->nindent > 1 && lx->indents[lx->nindent - 1] > col) {
-                    lx->nindent--;
-                    tv_push(tv, T_DEDENT, slice(src + p, 0), lx->line, p - lx->line_start + 1);
+                while (this->nindent > 1 && this->indents[this->nindent - 1] > col) {
+                    this->nindent--;
+                    tv->push(T_DEDENT, Slice(src + p, 0), this->line, p - this->line_start + 1);
                 }
-                if (lx->indents[lx->nindent - 1] != col)
-                    syntax_die(lx->line, p - lx->line_start + 1,
+                if (this->indents[this->nindent - 1] != col)
+                    syntax_die(this->line, p - this->line_start + 1,
                                "unindent does not match any outer indentation level");
             }
-            lx->pos = p;
-            lx->at_bol = 0;
+            this->pos = p;
+            this->at_bol = 0;
         }
 
         /* skip blanks */
-        while (lx->pos < n && (src[lx->pos] == ' ' || src[lx->pos] == '\t' || src[lx->pos] == '\f'))
-            lx->pos++;
-        if (lx->pos >= n) break;
+        while (this->pos < n && (src[this->pos] == ' ' || src[this->pos] == '\t' || src[this->pos] == '\f'))
+            this->pos++;
+        if (this->pos >= n) break;
 
-        char c = src[lx->pos];
-        int line = lx->line;
-        int col = lx->pos - lx->line_start + 1;
+        char c = src[this->pos];
+        int line = this->line;
+        int col = this->pos - this->line_start + 1;
 
         if (c == '#') {
-            while (lx->pos < n && src[lx->pos] != '\n' && src[lx->pos] != '\r') lx->pos++;
+            while (this->pos < n && src[this->pos] != '\n' && src[this->pos] != '\r') this->pos++;
             continue;
         }
         if (c == '\\') {
-            int q = lx->pos + 1;
+            int q = this->pos + 1;
             if (q < n && src[q] == '\r') q++;
             if (q < n && src[q] == '\n') {
-                lx->pos = q + 1;
-                lx->line++;
-                lx->line_start = lx->pos;
+                this->pos = q + 1;
+                this->line++;
+                this->line_start = this->pos;
                 continue;
             }
             syntax_die(line, col, "unexpected character after line continuation character");
         }
         if (c == '\n' || c == '\r') {
-            int p = lx->pos;
+            int p = this->pos;
             if (c == '\r' && p + 1 < n && src[p + 1] == '\n') p += 2; else p++;
-            lx->pos = p;
-            lx->line++;
-            lx->line_start = p;
-            if (lx->depth == 0) {
-                if (tv->n > 0) {
-                    TokKind lk = tv->v[tv->n - 1].kind;
+            this->pos = p;
+            this->line++;
+            this->line_start = p;
+            if (this->depth == 0) {
+                if (tv->size() > 0) {
+                    TokKind lk = tv->at(tv->size() - 1).kind;
                     if (lk != T_NEWLINE && lk != T_INDENT && lk != T_DEDENT)
-                        tv_push(tv, T_NEWLINE, slice(src + (p - 1), 1), line, col);
+                        tv->push(T_NEWLINE, Slice(src + (p - 1), 1), line, col);
                 }
-                lx->at_bol = 1;
+                this->at_bol = 1;
             }
             continue;
         }
 
         /* string with prefix, or identifier */
-        int pref = string_prefix_len(src, lx->pos, n);
+        int pref = string_prefix_len(src, this->pos, n);
         if (pref >= 0) {
-            int start = lx->pos;
-            int len = lex_string(lx, line, col, lx->pos);
-            tv_push(tv, T_STRING, slice(src + start, len), line, col);
+            int start = this->pos;
+            int len = this->lex_string(line, col, this->pos);
+            tv->push(T_STRING, Slice(src + start, len), line, col);
             continue;
         }
         if (is_ident_start((unsigned char)c)) {
-            int start = lx->pos, i = lx->pos;
+            int start = this->pos, i = this->pos;
             while (i < n && is_ident_cont((unsigned char)src[i])) i++;
-            Slice s = slice(src + start, i - start);
-            lx->pos = i;
-            tv_push(tv, is_keyword(s) ? T_KEYWORD : T_NAME, s, line, col);
+            Slice s = Slice(src + start, i - start);
+            this->pos = i;
+            tv->push(is_keyword(s) ? T_KEYWORD : T_NAME, s, line, col);
             continue;
         }
-        if (isdigit((unsigned char)c) || (c == '.' && lx->pos + 1 < n && isdigit((unsigned char)src[lx->pos + 1]))) {
-            int start = lx->pos;
-            int len = lex_number(lx, line, col);
-            tv_push(tv, T_NUMBER, slice(src + start, len), line, col);
+        if (isdigit((unsigned char)c) || (c == '.' && this->pos + 1 < n && isdigit((unsigned char)src[this->pos + 1]))) {
+            int start = this->pos;
+            int len = this->lex_number(line, col);
+            tv->push(T_NUMBER, Slice(src + start, len), line, col);
             continue;
         }
 
         /* operators */
         int matched = 0;
         for (int k = 0; OPS3[k] && !matched; k++) {
-            if (lx->pos + 3 <= n && memcmp(src + lx->pos, OPS3[k], 3) == 0) {
-                tv_push(tv, T_OP, slice(src + lx->pos, 3), line, col);
-                lx->pos += 3; matched = 1;
+            if (this->pos + 3 <= n && memcmp(src + this->pos, OPS3[k], 3) == 0) {
+                tv->push(T_OP, Slice(src + this->pos, 3), line, col);
+                this->pos += 3; matched = 1;
             }
         }
         for (int k = 0; OPS2[k] && !matched; k++) {
-            if (lx->pos + 2 <= n && memcmp(src + lx->pos, OPS2[k], 2) == 0) {
-                tv_push(tv, T_OP, slice(src + lx->pos, 2), line, col);
-                lx->pos += 2; matched = 1;
+            if (this->pos + 2 <= n && memcmp(src + this->pos, OPS2[k], 2) == 0) {
+                tv->push(T_OP, Slice(src + this->pos, 2), line, col);
+                this->pos += 2; matched = 1;
             }
         }
         if (!matched && strchr(OPS1, c)) {
-            tv_push(tv, T_OP, slice(src + lx->pos, 1), line, col);
-            lx->pos += 1;
-            if (c == '(' || c == '[' || c == '{') lx->depth++;
-            else if (c == ')' || c == ']' || c == '}') { if (lx->depth > 0) lx->depth--; }
+            tv->push(T_OP, Slice(src + this->pos, 1), line, col);
+            this->pos += 1;
+            if (c == '(' || c == '[' || c == '{') this->depth++;
+            else if (c == ')' || c == ']' || c == '}') { if (this->depth > 0) this->depth--; }
             matched = 1;
         }
         if (!matched) syntax_die(line, col, "invalid character '%c' (0x%02x)", c, (unsigned char)c);
     }
 
     /* end of input */
-    if (tv->n > 0) {
-        TokKind lk = tv->v[tv->n - 1].kind;
+    if (tv->size() > 0) {
+        TokKind lk = tv->at(tv->size() - 1).kind;
         if (lk != T_NEWLINE && lk != T_INDENT && lk != T_DEDENT)
-            tv_push(tv, T_NEWLINE, slice(src + n, 0), lx->line, 1);
+            tv->push(T_NEWLINE, Slice(src + n, 0), this->line, 1);
     }
-    while (lx->nindent > 1) {
-        lx->nindent--;
-        tv_push(tv, T_DEDENT, slice(src + n, 0), lx->line, 1);
+    while (this->nindent > 1) {
+        this->nindent--;
+        tv->push(T_DEDENT, Slice(src + n, 0), this->line, 1);
     }
-    tv_push(tv, T_EOF, slice(src + n, 0), lx->line, 1);
+    tv->push(T_EOF, Slice(src + n, 0), this->line, 1);
 }
 
 /* ------------------------------------------------------------------ */
@@ -502,7 +570,7 @@ static void lex_run(Lex *lx, TokVec *tv) {
 
 typedef struct Node Node;
 
-typedef struct {
+class Field {
     const char *key;
     int kind;            /* 0 str, 1 node, 2 list, 3 bool, 4 list of strings */
     Slice str;
@@ -512,16 +580,33 @@ typedef struct {
     int b;
     Slice *strs;
     int sn, scap;
-} Field;
 
-struct Node {
+    void add_str(Slice s);
+    void add_node(Node *child);
+};
+
+class Node {
     const char *type;
     int line, col;
     int nf;
     Field f[10];
+
+    Field *fget(const char *key, int kind);
+    void set_str(const char *key, Slice s);
+    void set_cstr(const char *key, const char *s);
+    void set_bool(const char *key, int v);
+    void add_str(const char *key, Slice s);
+    void set_node(const char *key, Node *child);
+    void add_node(const char *key, Node *child);
+    int is_assignable(void);
+    void shift_positions(int base_line, int base_col);
+    void fs_add_const(Slice lit);
+    void count_nodes(int *total, int *depth, int d);
+    void emit_json(string<arena> *b);
+    void emit_sexp(string<arena> *b);
 };
 
-static Node *nd(const char *type, int line, int col) {
+static CPLUS_NULLABLE Node *nd(const char *type, int line, int col) {
     Node *n = (Node *)arena_alloc(sizeof(Node));
     memset(n, 0, sizeof(Node));
     n->type = type;
@@ -530,70 +615,166 @@ static Node *nd(const char *type, int line, int col) {
     return n;
 }
 
-static Field *fget(Node *n, const char *key, int kind) {
-    for (int i = 0; i < n->nf; i++)
-        if (strcmp(n->f[i].key, key) == 0) return &n->f[i];
-    if (n->nf >= 10) { fprintf(stderr, "cpython: too many fields on %s\n", n->type); exit(2); }
-    Field *f = &n->f[n->nf++];
+Field * Node::fget(const char *key, int kind) {
+    for (int i = 0; i < this->nf; i++)
+        if (strcmp(this->f[i].key, key) == 0) return &this->f[i];
+    if (this->nf >= 10) { fprintf(stderr, "cpython: too many fields on %s\n", this->type); exit(2); }
+    Field *f = &this->f[this->nf++];
     memset(f, 0, sizeof(*f));
     f->key = key;
     f->kind = kind;
     return f;
 }
 
-static void set_str(Node *n, const char *key, Slice s) { fget(n, key, 0)->str = s; }
-static void set_cstr(Node *n, const char *key, const char *s) { fget(n, key, 0)->str = slice_cstr(s); }
-static void set_bool(Node *n, const char *key, int v) { fget(n, key, 3)->b = v; }
-static void add_str(Node *n, const char *key, Slice s) {
-    Field *f = fget(n, key, 4);
-    if (f->sn == f->scap) {
-        int nc = f->scap ? f->scap * 2 : 8;
+void Node::set_str(const char *key, Slice s) { this->fget(key, 0)->str = s; }
+void Node::set_cstr(const char *key, const char *s) { this->fget(key, 0)->str = slice_cstr(s); }
+void Node::set_bool(const char *key, int v) { this->fget(key, 3)->b = v; }
+void Field::add_str(Slice s) {
+    if (this->sn == this->scap) {
+        int nc = this->scap ? this->scap * 2 : 8;
         Slice *ns = (Slice *)arena_alloc(sizeof(Slice) * (size_t)nc);
-        if (f->sn) memcpy(ns, f->strs, sizeof(Slice) * (size_t)f->sn);
-        f->strs = ns;
-        f->scap = nc;
+        if (this->sn) memcpy(ns, this->strs, sizeof(Slice) * (size_t)this->sn);
+        this->strs = ns;
+        this->scap = nc;
     }
-    f->strs[f->sn++] = s;
+    this->strs[this->sn++] = s;
 }
-static void set_node(Node *n, const char *key, Node *child) { fget(n, key, 1)->node = child; }
-static void add_node(Node *n, const char *key, Node *child) {
-    Field *f = fget(n, key, 2);
-    if (child == nullptr) return;
-    if (f->n == f->cap) {
-        int nc = f->cap ? f->cap * 2 : 8;
+void Node::add_str(const char *key, Slice s) {
+    Field *f = this->fget(key, 4);
+    f->add_str(s);
+}
+void Node::set_node(const char *key, Node *child) { this->fget(key, 1)->node = child; }
+void Field::add_node(Node *child) {
+    if (this->n == this->cap) {
+        int nc = this->cap ? this->cap * 2 : 8;
         Node **ni = (Node **)arena_alloc(sizeof(Node *) * (size_t)nc);
-        if (f->n) memcpy(ni, f->items, sizeof(Node *) * (size_t)f->n);
-        f->items = ni;
-        f->cap = nc;
+        if (this->n) memcpy(ni, this->items, sizeof(Node *) * (size_t)this->n);
+        this->items = ni;
+        this->cap = nc;
     }
-    f->items[f->n++] = child;
+    this->items[this->n++] = child;
+}
+void Node::add_node(const char *key, Node *child) {
+    Field *f = this->fget(key, 2);
+    if (child == nullptr) return;
+    f->add_node(child);
 }
 
 /* ------------------------------------------------------------------ */
 /* parser                                                              */
 /* ------------------------------------------------------------------ */
 
-typedef struct { Token *t; int n; int i; } Parser;
+class Parser {
+    Token *t;
+    int n;
+    int i;
 
-static Token *cur(Parser *p) { return &p->t[p->i]; }
-static Token *peek(Parser *p, int k) { int j = p->i + k; if (j >= p->n) j = p->n - 1; return &p->t[j]; }
-static void advance(Parser *p) { if (p->t[p->i].kind != T_EOF) p->i++; }
+    Parser(TokVec *tokens) {
+        this->t = tokens->data();
+        this->n = tokens->size();
+        this->i = 0;
+    }
 
-static int is_op(Parser *p, const char *s) {
-    Token *t = cur(p);
-    return t->kind == T_OP && slice_eq(t->text, s);
+    Token *cur(void);
+    Token *peek(int k);
+    void advance(void);
+    int is_op(const char *s);
+    int is_kw(const char *s);
+    int peek_kw(int k, const char *s);
+    void parse_die(const char *fmt, ...);
+    Token *expect_op(const char *s);
+    void expect_kw(const char *s);
+    Token *expect_name(void);
+    int is_augassign(void);
+    Node * parse_expr(void);
+    Node * parse_namedexpr(void);
+    Node * parse_or(void);
+    Node * parse_and(void);
+    Node * parse_not(void);
+    int comp_op_at(const char **out);
+    Node * parse_comparison(void);
+    Node * binop(const char *type, Node *left, Node *right, Slice op);
+    Node * parse_bitor(void);
+    Node * parse_bitxor(void);
+    Node * parse_bitand(void);
+    Node * parse_shift(void);
+    Node * parse_arith(void);
+    Node * parse_term(void);
+    Node * parse_factor(void);
+    Node * parse_power(void);
+    Node * parse_await_primary(void);
+    int at_keyword_arg(void);
+    Node * parse_call_args(Node *call);
+    Node * make_slice_item(void);
+    void parse_comprehensions(Node *owner);
+    Node * parse_primary(void);
+    Node * parse_star_item(int allow_star);
+    Node * parse_exprlist(int allow_star);
+    Node * parse_star_item_target(void);
+    Node * parse_star_targets(int allow_comma);
+    Node * parse_yield(void);
+    Node * parse_sub_expr(const char *text, int len, int base_line, int base_col);
+    void parse_fstring_field(Node *joined, const char *s, int fs, int fe, Token *t, int is_raw, int is_template);
+    void parse_fstring_body(Node *joined, const char *s, int start, int end, Token *t, int is_raw, int is_template);
+    void parse_fstring_token(Node *joined, Token *t, int kind);
+    Node * parse_atom(void);
+    Node * parse_param(void);
+    void parse_params(Node *args);
+    Node * parse_lambda(void);
+    void parse_suite(Node *owner, const char *field);
+    Node * parse_if(void);
+    Node * parse_if_from_elif(void);
+    void parse_type_params_into(Node *owner);
+    Node * parse_funcdef(int is_async);
+    Node * parse_classdef(void);
+    Node * parse_for(int is_async);
+    Node * parse_while(void);
+    int with_paren_items(void);
+    Node * parse_with(int is_async);
+    Node * parse_try(void);
+    void parse_dotted_name(string<arena> *b);
+    Node * parse_import(void);
+    Node * parse_import_from(void);
+    Node * parse_small(void);
+    void parse_decorated(Node *owner, const char *field);
+    Node * parse_pattern_literal(void);
+    Node * pat_maybe_star(void);
+    Node * pat_closed(void);
+    Node * parse_pattern_or(void);
+    Node * parse_pattern_as(void);
+    Node * parse_pattern(void);
+    Node * parse_match(void);
+    int at_match_stmt(void);
+    void parse_stmt(Node *owner, const char *field);
+    void parse_simple_line(Node *owner, const char *field);
+    Node * parse_module(void);
+};
+
+Token * Parser::cur(void) { return &this->t[this->i]; }
+Token * Parser::peek(int k) {
+    int j = this->i + k;
+    if (j >= this->n) j = this->n - 1;
+    return &this->t[j];
 }
-static int is_kw(Parser *p, const char *s) {
-    Token *t = cur(p);
-    return t->kind == T_KEYWORD && slice_eq(t->text, s);
-}
-static int peek_kw(Parser *p, int k, const char *s) {
-    Token *t = peek(p, k);
-    return t->kind == T_KEYWORD && slice_eq(t->text, s);
+void Parser::advance(void) {
+    if (this->t[this->i].kind != T_EOF) this->i++;
 }
 
-static void parse_die(Parser *p, const char *fmt, ...) {
-    Token *t = cur(p);
+int Parser::is_op(const char *s) {
+    Token *t = this->cur();
+    return t->kind == T_OP && t->text.eq(s);
+}
+int Parser::is_kw(const char *s) {
+    Token *t = this->cur();
+    return t->kind == T_KEYWORD && t->text.eq(s);
+}
+int Parser::peek_kw(int k, const char *s) {
+    Token *t = this->peek(k);
+    return t->kind == T_KEYWORD && t->text.eq(s);
+}
+
+void Parser::parse_die(const char *fmt, ...) {
+    Token *t = this->cur();
     char msg[512];
     va_list ap;
     va_start(ap, fmt);
@@ -604,475 +785,475 @@ static void parse_die(Parser *p, const char *fmt, ...) {
     syntax_die(t->line, t->col, "invalid syntax (%s: '%.*s')", msg, t->text.len, t->text.p);
 }
 
-static Token *expect_op(Parser *p, const char *s) {
-    if (!is_op(p, s)) parse_die(p, "expected '%s'", s);
-    Token *t = cur(p);
-    advance(p);
+Token * Parser::expect_op(const char *s) {
+    if (!this->is_op(s)) this->parse_die("expected '%s'", s);
+    Token *t = this->cur();
+    this->advance();
     return t;
 }
-static void expect_kw(Parser *p, const char *s) {
-    if (!is_kw(p, s)) parse_die(p, "expected '%s'", s);
-    advance(p);
+void Parser::expect_kw(const char *s) {
+    if (!this->is_kw(s)) this->parse_die("expected '%s'", s);
+    this->advance();
 }
-static Token *expect_name(Parser *p) {
-    if (cur(p)->kind != T_NAME) parse_die(p, "expected a name");
-    Token *t = cur(p);
-    advance(p);
+Token * Parser::expect_name(void) {
+    if (this->cur()->kind != T_NAME) this->parse_die("expected a name");
+    Token *t = this->cur();
+    this->advance();
     return t;
 }
 
-static Node *parse_expr(Parser *p);
-static Node *parse_exprlist(Parser *p, int allow_star);
-static Node *parse_namedexpr(Parser *p);
-static Node *parse_or(Parser *p);
-static Node *parse_and(Parser *p);
-static Node *parse_not(Parser *p);
-static Node *parse_comparison(Parser *p);
-static Node *parse_bitor(Parser *p);
-static Node *parse_bitxor(Parser *p);
-static Node *parse_bitand(Parser *p);
-static Node *parse_shift(Parser *p);
-static Node *parse_arith(Parser *p);
-static Node *parse_term(Parser *p);
-static Node *parse_factor(Parser *p);
-static Node *parse_power(Parser *p);
-static Node *parse_await_primary(Parser *p);
-static Node *parse_atom(Parser *p);
-static Node *parse_primary(Parser *p);
-static Node *parse_yield(Parser *p);
-static Node *parse_lambda(Parser *p);
-static Node *parse_star_targets(Parser *p, int allow_comma);
-static void parse_comprehensions(Parser *p, Node *owner);
-static Node *parse_if_from_elif(Parser *p);
 
-static int is_augassign(Parser *p) {
-    Token *t = cur(p);
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+int Parser::is_augassign(void) {
+    Token *t = this->cur();
     if (t->kind != T_OP) return 0;
     static const char *const ops[] = { "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
                                        "**=", "//=", "<<=", ">>=", "@=", nullptr };
-    for (int i = 0; ops[i]; i++) if (slice_eq(t->text, ops[i])) return 1;
+    for (int i = 0; ops[i]; i++) if (t->text.eq(ops[i])) return 1;
     return 0;
 }
 
-static int is_assignable(Node *n) {
-    if (!n) return 0;
-    if (strcmp(n->type, "Name") == 0 || strcmp(n->type, "Attribute") == 0 ||
-        strcmp(n->type, "Subscript") == 0) return 1;
-    if (strcmp(n->type, "Tuple") == 0 || strcmp(n->type, "List") == 0) {
-        Node *elts = n;
-        for (int i = 0; i < elts->nf; i++) {
-            if (strcmp(elts->f[i].key, "elts") != 0) continue;
-            for (int k = 0; k < elts->f[i].n; k++)
-                if (!is_assignable(elts->f[i].items[k])) return 0;
+int Node::is_assignable(void) {
+    if (strcmp(this->type, "Name") == 0 || strcmp(this->type, "Attribute") == 0 ||
+        strcmp(this->type, "Subscript") == 0) return 1;
+    if (strcmp(this->type, "Tuple") == 0 || strcmp(this->type, "List") == 0) {
+        for (int i = 0; i < this->nf; i++) {
+            if (strcmp(this->f[i].key, "elts") != 0) continue;
+            for (int k = 0; k < this->f[i].n; k++)
+                if (this->f[i].items[k] == nullptr || !this->f[i].items[k]->is_assignable()) return 0;
         }
         return 1;
     }
-    if (strcmp(n->type, "Starred") == 0) {
-        for (int i = 0; i < n->nf; i++)
-            if (strcmp(n->f[i].key, "value") == 0) return is_assignable(n->f[i].node);
+    if (strcmp(this->type, "Starred") == 0) {
+        for (int i = 0; i < this->nf; i++)
+            if (strcmp(this->f[i].key, "value") == 0)
+                return this->f[i].node != nullptr && this->f[i].node->is_assignable();
     }
     return 0;
 }
 
 /* -------- expressions -------- */
 
-static Node *parse_lambda(Parser *p);
 
-static Node *parse_expr(Parser *p) {
-    if (is_kw(p, "lambda")) return parse_lambda(p);
-    Node *body = parse_or(p);
-    if (is_kw(p, "if")) {
-        advance(p);
-        Node *test = parse_or(p);
-        expect_kw(p, "else");
-        Node *orelse = parse_expr(p);
+
+Node * Parser::parse_expr(void) {
+    if (this->is_kw("lambda")) return this->parse_lambda();
+    Node *body = this->parse_or();
+    if (this->is_kw("if")) {
+        this->advance();
+        Node *test = this->parse_or();
+        this->expect_kw("else");
+        Node *orelse = this->parse_expr();
         Node *n = nd("IfExp", body->line, body->col);
-        set_node(n, "test", test);
-        set_node(n, "body", body);
-        set_node(n, "orelse", orelse);
+        n->set_node("test", test);
+        n->set_node("body", body);
+        n->set_node("orelse", orelse);
         return n;
     }
     return body;
 }
 
-static Node *parse_namedexpr(Parser *p) {
-    Node *t = parse_expr(p);
-    if (is_op(p, ":=")) {
-        advance(p);
-        Node *v = parse_expr(p);
+Node * Parser::parse_namedexpr(void) {
+    Node *t = this->parse_expr();
+    if (this->is_op(":=")) {
+        this->advance();
+        Node *v = this->parse_expr();
         Node *n = nd("NamedExpr", t->line, t->col);
-        set_node(n, "target", t);
-        set_node(n, "value", v);
+        n->set_node("target", t);
+        n->set_node("value", v);
         return n;
     }
     return t;
 }
 
-static Node *parse_or(Parser *p) {
-    Node *first = parse_and(p);
-    if (!is_kw(p, "or")) return first;
+Node * Parser::parse_or(void) {
+    Node *first = this->parse_and();
+    if (!this->is_kw("or")) return first;
     Node *n = nd("BoolOp", first->line, first->col);
-    set_cstr(n, "op", "or");
-    add_node(n, "values", first);
-    while (is_kw(p, "or")) { advance(p); add_node(n, "values", parse_and(p)); }
+    n->set_cstr("op", "or");
+    n->add_node("values", first);
+    while (this->is_kw("or")) { this->advance(); n->add_node("values", this->parse_and()); }
     return n;
 }
 
-static Node *parse_and(Parser *p) {
-    Node *first = parse_not(p);
-    if (!is_kw(p, "and")) return first;
+Node * Parser::parse_and(void) {
+    Node *first = this->parse_not();
+    if (!this->is_kw("and")) return first;
     Node *n = nd("BoolOp", first->line, first->col);
-    set_cstr(n, "op", "and");
-    add_node(n, "values", first);
-    while (is_kw(p, "and")) { advance(p); add_node(n, "values", parse_not(p)); }
+    n->set_cstr("op", "and");
+    n->add_node("values", first);
+    while (this->is_kw("and")) { this->advance(); n->add_node("values", this->parse_not()); }
     return n;
 }
 
-static Node *parse_not(Parser *p) {
-    if (is_kw(p, "not")) {
-        Token *t = cur(p);
-        advance(p);
+Node * Parser::parse_not(void) {
+    if (this->is_kw("not")) {
+        Token *t = this->cur();
+        this->advance();
         Node *n = nd("UnaryOp", t->line, t->col);
-        set_cstr(n, "op", "not");
-        set_node(n, "operand", parse_not(p));
+        n->set_cstr("op", "not");
+        n->set_node("operand", this->parse_not());
         return n;
     }
-    return parse_comparison(p);
+    return this->parse_comparison();
 }
 
-static int comp_op_at(Parser *p, const char **out) {
-    Token *t = cur(p);
+int Parser::comp_op_at(const char **out) {
+    Token *t = this->cur();
     if (t->kind == T_OP) {
         static const char *const ops[] = { "==", "!=", "<=", ">=", "<", ">", nullptr };
-        for (int i = 0; ops[i]; i++) if (slice_eq(t->text, ops[i])) { *out = ops[i]; return 1; }
+        for (int i = 0; ops[i]; i++) if (t->text.eq(ops[i])) { *out = ops[i]; return 1; }
         return 0;
     }
     if (t->kind == T_KEYWORD) {
-        if (slice_eq(t->text, "in")) { *out = "in"; return 1; }
-        if (slice_eq(t->text, "is")) {
-            if (peek_kw(p, 1, "not")) { *out = "is not"; return 2; }
+        if (t->text.eq("in")) { *out = "in"; return 1; }
+        if (t->text.eq("is")) {
+            if (this->peek_kw(1, "not")) { *out = "is not"; return 2; }
             *out = "is"; return 1;
         }
-        if (slice_eq(t->text, "not") && peek_kw(p, 1, "in")) { *out = "not in"; return 2; }
+        if (t->text.eq("not") && this->peek_kw(1, "in")) { *out = "not in"; return 2; }
     }
     return 0;
 }
 
-static Node *parse_comparison(Parser *p) {
-    Node *left = parse_bitor(p);
+Node * Parser::parse_comparison(void) {
+    Node *left = this->parse_bitor();
     const char *op = "";
-    int k = comp_op_at(p, &op);
+    int k = this->comp_op_at(&op);
     if (!k) return left;
     /* chained comparisons are one Compare node: ops[i] compares comparators[i-1]
        with comparators[i] (CPython ast shape: left, ops, comparators). */
     Node *n = nd("Compare", left->line, left->col);
-    set_node(n, "left", left);
-    fget(n, "ops", 4);
-    fget(n, "comparators", 2);
+    n->set_node("left", left);
+    n->fget("ops", 4);
+    n->fget("comparators", 2);
     while (k) {
-        advance(p);
-        if (k == 2) advance(p);
+        this->advance();
+        if (k == 2) this->advance();
         Slice os;
         os.p = op;
         os.len = (int)strlen(op);
-        add_str(n, "ops", os);
-        add_node(n, "comparators", parse_bitor(p));
-        k = comp_op_at(p, &op);
+        n->add_str("ops", os);
+        n->add_node("comparators", this->parse_bitor());
+        k = this->comp_op_at(&op);
     }
     return n;
 }
 
-static Node *binop(const char *type, Node *left, Node *right, Slice op) {
+Node * Parser::binop(const char *type, Node *left, Node *right, Slice op) {
     Node *n = nd(type, left->line, left->col);
-    set_node(n, "left", left);
-    set_str(n, "op", op);
-    set_node(n, "right", right);
+    n->set_node("left", left);
+    n->set_str("op", op);
+    n->set_node("right", right);
     return n;
 }
 
-static Node *parse_bitor(Parser *p) {
-    Node *left = parse_bitxor(p);
-    while (is_op(p, "|")) {
-        Token *t = cur(p);
-        advance(p);
-        left = binop("BinOp", left, parse_bitxor(p), t->text);
+Node * Parser::parse_bitor(void) {
+    Node *left = this->parse_bitxor();
+    while (this->is_op("|")) {
+        Token *t = this->cur();
+        this->advance();
+        left = this->binop("BinOp", left, this->parse_bitxor(), t->text);
     }
     return left;
 }
-static Node *parse_bitxor(Parser *p) {
-    Node *left = parse_bitand(p);
-    while (is_op(p, "^")) {
-        Token *t = cur(p);
-        advance(p);
-        left = binop("BinOp", left, parse_bitand(p), t->text);
+Node * Parser::parse_bitxor(void) {
+    Node *left = this->parse_bitand();
+    while (this->is_op("^")) {
+        Token *t = this->cur();
+        this->advance();
+        left = this->binop("BinOp", left, this->parse_bitand(), t->text);
     }
     return left;
 }
-static Node *parse_bitand(Parser *p) {
-    Node *left = parse_shift(p);
-    while (is_op(p, "&")) {
-        Token *t = cur(p);
-        advance(p);
-        left = binop("BinOp", left, parse_shift(p), t->text);
+Node * Parser::parse_bitand(void) {
+    Node *left = this->parse_shift();
+    while (this->is_op("&")) {
+        Token *t = this->cur();
+        this->advance();
+        left = this->binop("BinOp", left, this->parse_shift(), t->text);
     }
     return left;
 }
-static Node *parse_shift(Parser *p) {
-    Node *left = parse_arith(p);
-    while (is_op(p, "<<") || is_op(p, ">>")) {
-        Token *t = cur(p);
-        advance(p);
-        left = binop("BinOp", left, parse_arith(p), t->text);
+Node * Parser::parse_shift(void) {
+    Node *left = this->parse_arith();
+    while (this->is_op("<<") || this->is_op(">>")) {
+        Token *t = this->cur();
+        this->advance();
+        left = this->binop("BinOp", left, this->parse_arith(), t->text);
     }
     return left;
 }
-static Node *parse_arith(Parser *p) {
-    Node *left = parse_term(p);
-    while (is_op(p, "+") || is_op(p, "-")) {
-        Token *t = cur(p);
-        advance(p);
-        left = binop("BinOp", left, parse_term(p), t->text);
+Node * Parser::parse_arith(void) {
+    Node *left = this->parse_term();
+    while (this->is_op("+") || this->is_op("-")) {
+        Token *t = this->cur();
+        this->advance();
+        left = this->binop("BinOp", left, this->parse_term(), t->text);
     }
     return left;
 }
-static Node *parse_term(Parser *p) {
-    Node *left = parse_factor(p);
-    while (is_op(p, "*") || is_op(p, "/") || is_op(p, "//") || is_op(p, "%") || is_op(p, "@")) {
-        Token *t = cur(p);
-        advance(p);
-        left = binop("BinOp", left, parse_factor(p), t->text);
+Node * Parser::parse_term(void) {
+    Node *left = this->parse_factor();
+    while (this->is_op("*") || this->is_op("/") || this->is_op("//") || this->is_op("%") || this->is_op("@")) {
+        Token *t = this->cur();
+        this->advance();
+        left = this->binop("BinOp", left, this->parse_factor(), t->text);
     }
     return left;
 }
-static Node *parse_factor(Parser *p) {
-    if (is_op(p, "+") || is_op(p, "-") || is_op(p, "~")) {
-        Token *t = cur(p);
-        advance(p);
+Node * Parser::parse_factor(void) {
+    if (this->is_op("+") || this->is_op("-") || this->is_op("~")) {
+        Token *t = this->cur();
+        this->advance();
         Node *n = nd("UnaryOp", t->line, t->col);
-        set_str(n, "op", t->text);
-        set_node(n, "operand", parse_factor(p));
+        n->set_str("op", t->text);
+        n->set_node("operand", this->parse_factor());
         return n;
     }
-    return parse_power(p);
+    return this->parse_power();
 }
-static Node *parse_power(Parser *p) {
-    Node *left = parse_await_primary(p);
-    if (is_op(p, "**")) {
-        Token *t = cur(p);
-        advance(p);
-        return binop("BinOp", left, parse_factor(p), t->text);
+Node * Parser::parse_power(void) {
+    Node *left = this->parse_await_primary();
+    if (this->is_op("**")) {
+        Token *t = this->cur();
+        this->advance();
+        return this->binop("BinOp", left, this->parse_factor(), t->text);
     }
     return left;
 }
-static Node *parse_await_primary(Parser *p) {
-    if (is_kw(p, "await")) {
-        Token *t = cur(p);
-        advance(p);
+Node * Parser::parse_await_primary(void) {
+    if (this->is_kw("await")) {
+        Token *t = this->cur();
+        this->advance();
         Node *n = nd("Await", t->line, t->col);
-        set_node(n, "value", parse_await_primary(p));
+        n->set_node("value", this->parse_await_primary());
         return n;
     }
-    return parse_primary(p);
+    return this->parse_primary();
 }
 
 /* is current token a NAME followed by '=' (but not '==')? */
-static int at_keyword_arg(Parser *p) {
-    if (cur(p)->kind != T_NAME) return 0;
-    Token *t = peek(p, 1);
-    return t->kind == T_OP && slice_eq(t->text, "=");
+int Parser::at_keyword_arg(void) {
+    if (this->cur()->kind != T_NAME) return 0;
+    Token *t = this->peek(1);
+    return t->kind == T_OP && t->text.eq("=");
 }
 
-static Node *parse_call_args(Parser *p, Node *call) {
-    expect_op(p, "(");
-    if (is_op(p, ")")) { advance(p); return call; }
+Node * Parser::parse_call_args(Node *call) {
+    this->expect_op("(");
+    if (this->is_op(")")) { this->advance(); return call; }
     while (1) {
-        if (is_op(p, "*")) {
-            Token *t = cur(p);
-            advance(p);
+        if (this->is_op("*")) {
+            Token *t = this->cur();
+            this->advance();
             Node *s = nd("Starred", t->line, t->col);
-            set_node(s, "value", parse_expr(p));
-            add_node(call, "args", s);
-        } else if (is_op(p, "**")) {
-            Token *t = cur(p);
-            advance(p);
+            s->set_node("value", this->parse_expr());
+            call->add_node("args", s);
+        } else if (this->is_op("**")) {
+            Token *t = this->cur();
+            this->advance();
             Node *kw = nd("keyword", t->line, t->col);
-            set_node(kw, "arg", nullptr);
-            set_node(kw, "value", parse_expr(p));
-            add_node(call, "keywords", kw);
-        } else if (at_keyword_arg(p)) {
-            Token *name = cur(p);
-            advance(p);
-            advance(p); /* '=' */
+            kw->set_node("arg", nullptr);
+            kw->set_node("value", this->parse_expr());
+            call->add_node("keywords", kw);
+        } else if (this->at_keyword_arg()) {
+            Token *name = this->cur();
+            this->advance();
+            this->advance(); /* '=' */
             Node *kw = nd("keyword", name->line, name->col);
-            set_str(kw, "arg", name->text);
-            set_node(kw, "value", parse_expr(p));
-            add_node(call, "keywords", kw);
+            kw->set_str("arg", name->text);
+            kw->set_node("value", this->parse_expr());
+            call->add_node("keywords", kw);
         } else {
-            Node *e = parse_namedexpr(p);
-            if (is_kw(p, "for") || (is_kw(p, "async") && peek_kw(p, 1, "for"))) {
+            Node *e = this->parse_namedexpr();
+            if (this->is_kw("for") || (this->is_kw("async") && this->peek_kw(1, "for"))) {
                 Node *g = nd("GeneratorExp", e->line, e->col);
-                set_node(g, "elt", e);
-                parse_comprehensions(p, g);
+                g->set_node("elt", e);
+                this->parse_comprehensions(g);
                 e = g;
             }
-            add_node(call, "args", e);
+            call->add_node("args", e);
         }
-        if (is_op(p, ",")) { advance(p); if (is_op(p, ")")) break; continue; }
+        if (this->is_op(",")) { this->advance(); if (this->is_op(")")) break; continue; }
         break;
     }
-    expect_op(p, ")");
+    this->expect_op(")");
     return call;
 }
 
-static Node *make_slice_item(Parser *p) {
+Node * Parser::make_slice_item(void) {
     Node *lower = nullptr, *upper = nullptr, *step = nullptr;
-    Token *t = cur(p);
+    Token *t = this->cur();
     int had_colon = 0;
-    if (!is_op(p, ":")) lower = parse_namedexpr(p);
-    if (is_op(p, ":")) {
+    if (!this->is_op(":")) lower = this->parse_namedexpr();
+    if (this->is_op(":")) {
         had_colon = 1;
-        advance(p);
-        if (!is_op(p, ":") && !is_op(p, "]") && !is_op(p, ",")) upper = parse_expr(p);
-        if (is_op(p, ":")) {
-            advance(p);
-            if (!is_op(p, "]") && !is_op(p, ",")) step = parse_expr(p);
+        this->advance();
+        if (!this->is_op(":") && !this->is_op("]") && !this->is_op(",")) upper = this->parse_expr();
+        if (this->is_op(":")) {
+            this->advance();
+            if (!this->is_op("]") && !this->is_op(",")) step = this->parse_expr();
         }
     }
     if (!had_colon) return lower;
     Node *n = nd("Slice", t->line, t->col);
-    set_node(n, "lower", lower);
-    set_node(n, "upper", upper);
-    set_node(n, "step", step);
+    n->set_node("lower", lower);
+    n->set_node("upper", upper);
+    n->set_node("step", step);
     return n;
 }
 
-static void parse_comprehensions(Parser *p, Node *owner) {
-    while (is_kw(p, "for") || (is_kw(p, "async") && peek_kw(p, 1, "for"))) {
-        Node *gen = nd("comprehension", cur(p)->line, cur(p)->col);
-        if (is_kw(p, "async")) { advance(p); set_bool(gen, "is_async", 1); }
-        expect_kw(p, "for");
-        set_node(gen, "target", parse_star_targets(p, 1));
-        expect_kw(p, "in");
-        set_node(gen, "iter", parse_or(p));
-        while (is_kw(p, "if")) {
-            advance(p);
-            add_node(gen, "ifs", parse_or(p));
+void Parser::parse_comprehensions(Node *owner) {
+    while (this->is_kw("for") || (this->is_kw("async") && this->peek_kw(1, "for"))) {
+        Node *gen = nd("comprehension", this->cur()->line, this->cur()->col);
+        if (this->is_kw("async")) { this->advance(); gen->set_bool("is_async", 1); }
+        this->expect_kw("for");
+        gen->set_node("target", this->parse_star_targets(1));
+        this->expect_kw("in");
+        gen->set_node("iter", this->parse_or());
+        while (this->is_kw("if")) {
+            this->advance();
+            gen->add_node("ifs", this->parse_or());
         }
-        add_node(owner, "generators", gen);
+        owner->add_node("generators", gen);
     }
 }
 
-static Node *parse_primary(Parser *p) {
-    Node *n = parse_atom(p);
+Node * Parser::parse_primary(void) {
+    Node *n = this->parse_atom();
     for (;;) {
-        if (is_op(p, ".")) {
-            advance(p);
-            Token *name = expect_name(p);
+        if (this->is_op(".")) {
+            this->advance();
+            Token *name = this->expect_name();
             Node *a = nd("Attribute", n->line, n->col);
-            set_node(a, "value", n);
-            set_str(a, "attr", name->text);
+            a->set_node("value", n);
+            a->set_str("attr", name->text);
             n = a;
-        } else if (is_op(p, "(")) {
+        } else if (this->is_op("(")) {
             Node *c = nd("Call", n->line, n->col);
-            set_node(c, "func", n);
-            parse_call_args(p, c);
+            c->set_node("func", n);
+            this->parse_call_args(c);
             n = c;
-        } else if (is_op(p, "[")) {
-            advance(p);
+        } else if (this->is_op("[")) {
+            this->advance();
             Node *s = nd("Subscript", n->line, n->col);
-            set_node(s, "value", n);
+            s->set_node("value", n);
             int count = 0;
-            Node *first = nullptr, *tup = nullptr;
+            Node *first = nullptr;
+            Node *tup = nullptr;
             for (;;) {
-                Node *item = make_slice_item(p);
+                Node *item = this->make_slice_item();
                 if (count == 0) { first = item; count = 1; }
                 else {
                     if (!tup) {
                         tup = nd("Tuple", first->line, first->col);
-                        add_node(tup, "elts", first);
+                        tup->add_node("elts", first);
                     }
-                    add_node(tup, "elts", item);
+                    tup->add_node("elts", item);
                 }
-                if (is_op(p, ",")) { advance(p); if (is_op(p, "]")) break; continue; }
+                if (this->is_op(",")) { this->advance(); if (this->is_op("]")) break; continue; }
                 break;
             }
-            expect_op(p, "]");
-            set_node(s, "slice", tup ? tup : first);
+            this->expect_op("]");
+            s->set_node("slice", tup ? tup : first);
             n = s;
         } else break;
     }
     return n;
 }
 
-static Node *parse_star_item(Parser *p, int allow_star) {
-    if (allow_star && is_op(p, "*")) {
-        Token *t = cur(p);
-        advance(p);
+Node * Parser::parse_star_item(int allow_star) {
+    if (allow_star && this->is_op("*")) {
+        Token *t = this->cur();
+        this->advance();
         Node *s = nd("Starred", t->line, t->col);
-        set_node(s, "value", parse_expr(p));
+        s->set_node("value", this->parse_expr());
         return s;
     }
-    return parse_namedexpr(p);
+    return this->parse_namedexpr();
 }
 
 /* comma-separated expressions; returns Tuple if more than one (or trailing comma) */
-static Node *parse_exprlist(Parser *p, int allow_star) {
-    Node *first = parse_star_item(p, allow_star);
-    if (!is_op(p, ",")) return first;
+Node * Parser::parse_exprlist(int allow_star) {
+    Node *first = this->parse_star_item(allow_star);
+    if (!this->is_op(",")) return first;
     Node *tup = nd("Tuple", first->line, first->col);
-    add_node(tup, "elts", first);
-    while (is_op(p, ",")) {
-        advance(p);
-        if (is_op(p, "=") || is_op(p, ":") || is_op(p, ")") || is_op(p, "]") ||
-            is_op(p, "}") || cur(p)->kind == T_NEWLINE || cur(p)->kind == T_EOF ||
-            is_op(p, ";")) break;
-        add_node(tup, "elts", parse_star_item(p, allow_star));
+    tup->add_node("elts", first);
+    while (this->is_op(",")) {
+        this->advance();
+        if (this->is_op("=") || this->is_op(":") || this->is_op(")") || this->is_op("]") ||
+            this->is_op("}") || this->cur()->kind == T_NEWLINE || this->cur()->kind == T_EOF ||
+            this->is_op(";")) break;
+        tup->add_node("elts", this->parse_star_item(allow_star));
     }
     return tup;
 }
 
 /* assignment targets: bitwise-or level (no comparisons, so 'in' stays a keyword) */
-static Node *parse_star_item_target(Parser *p) {
-    if (is_op(p, "*")) {
-        Token *t = cur(p);
-        advance(p);
+Node * Parser::parse_star_item_target(void) {
+    if (this->is_op("*")) {
+        Token *t = this->cur();
+        this->advance();
         Node *s = nd("Starred", t->line, t->col);
-        set_node(s, "value", parse_star_item_target(p));
+        s->set_node("value", this->parse_star_item_target());
         return s;
     }
-    return parse_bitor(p);
+    return this->parse_bitor();
 }
 
-static Node *parse_star_targets(Parser *p, int allow_comma) {
-    Node *first = parse_star_item_target(p);
-    if (!allow_comma || !is_op(p, ",")) return first;
+Node * Parser::parse_star_targets(int allow_comma) {
+    Node *first = this->parse_star_item_target();
+    if (!allow_comma || !this->is_op(",")) return first;
     Node *tup = nd("Tuple", first->line, first->col);
-    add_node(tup, "elts", first);
-    while (is_op(p, ",")) {
-        advance(p);
-        if (is_kw(p, "in") || is_op(p, "=") || is_op(p, ":") || cur(p)->kind == T_NEWLINE ||
-            cur(p)->kind == T_EOF || is_op(p, ")"))
+    tup->add_node("elts", first);
+    while (this->is_op(",")) {
+        this->advance();
+        if (this->is_kw("in") || this->is_op("=") || this->is_op(":") || this->cur()->kind == T_NEWLINE ||
+            this->cur()->kind == T_EOF || this->is_op(")"))
             break;
-        add_node(tup, "elts", parse_star_item_target(p));
+        tup->add_node("elts", this->parse_star_item_target());
     }
     return tup;
 }
 
-static Node *parse_yield(Parser *p) {
-    Token *t = cur(p);
-    expect_kw(p, "yield");
-    if (is_kw(p, "from")) {
-        advance(p);
+Node * Parser::parse_yield(void) {
+    Token *t = this->cur();
+    this->expect_kw("yield");
+    if (this->is_kw("from")) {
+        this->advance();
         Node *n = nd("YieldFrom", t->line, t->col);
-        set_node(n, "value", parse_expr(p));
+        n->set_node("value", this->parse_expr());
         return n;
     }
     Node *n = nd("Yield", t->line, t->col);
-    if (cur(p)->kind == T_NEWLINE || is_op(p, ")") || is_op(p, "]") || is_op(p, "}") ||
-        is_op(p, ";") || is_op(p, ",") || cur(p)->kind == T_EOF) {
-        set_node(n, "value", nullptr);
+    if (this->cur()->kind == T_NEWLINE || this->is_op(")") || this->is_op("]") || this->is_op("}") ||
+        this->is_op(";") || this->is_op(",") || this->cur()->kind == T_EOF) {
+        n->set_node("value", nullptr);
     } else {
-        set_node(n, "value", parse_exprlist(p, 1));
+        n->set_node("value", this->parse_exprlist(1));
     }
     return n;
 }
@@ -1171,20 +1352,22 @@ static Slice decode_py_escapes(const char *src, int n, int is_raw) {
     return res;
 }
 
-static void shift_positions(Node *n, int base_line, int base_col) {
-    if (!n) return;
-    if (n->line == 1) { n->col += base_col - 1; n->line = base_line; }
-    else n->line += base_line - 1;
-    for (int i = 0; i < n->nf; i++) {
-        Field *f = &n->f[i];
-        if (f->kind == 1) shift_positions(f->node, base_line, base_col);
-        else if (f->kind == 2)
-            for (int k = 0; k < f->n; k++) shift_positions(f->items[k], base_line, base_col);
+void Node::shift_positions(int base_line, int base_col) {
+    if (this->line == 1) { this->col += base_col - 1; this->line = base_line; }
+    else this->line += base_line - 1;
+    for (int i = 0; i < this->nf; i++) {
+        Field *f = &this->f[i];
+        if (f->kind == 1) {
+            if (f->node != nullptr) f->node->shift_positions(base_line, base_col);
+        } else if (f->kind == 2) {
+            for (int k = 0; k < f->n; k++)
+                if (f->items[k] != nullptr) f->items[k]->shift_positions(base_line, base_col);
+        }
     }
 }
 
 /* Parse one replacement-field expression (a fresh sub-lex over a copy). */
-static Node *parse_sub_expr(const char *text, int len, int base_line, int base_col) {
+Node * Parser::parse_sub_expr(const char *text, int len, int base_line, int base_col) {
     while (len > 0 && (text[0] == ' ' || text[0] == '\t' || text[0] == '\n' || text[0] == '\r')) {
         text++; len--; base_col++;
     }
@@ -1197,45 +1380,36 @@ static Node *parse_sub_expr(const char *text, int len, int base_line, int base_c
     char *copy = (char *)arena_alloc((size_t)len + 1);
     memcpy(copy, text, (size_t)len);
     copy[len] = 0;
-    TokVec tv;
-    memset(&tv, 0, sizeof(tv));
-    Lex lx;
-    memset(&lx, 0, sizeof(lx));
-    lx.src = copy;
-    lx.len = len;
-    lx.line = 1;
-    lx.line_start = 0;
-    lex_run(&lx, &tv);
-    Parser sub;
-    sub.t = tv.v;
-    sub.n = tv.n;
-    sub.i = 0;
+    TokVec tv = TokVec();
+    Lex lx = Lex(copy, len);
+    lx.run(&tv);
+    Parser sub = Parser(&tv);
     int sl = g_line_shift, sc = g_col_shift;
     g_line_shift = base_line - 1;
     g_col_shift = base_col - 1;
-    Node *e = parse_exprlist(&sub, 1);
+    Node *e = sub.parse_exprlist(1);
     g_line_shift = sl;
     g_col_shift = sc;
-    shift_positions(e, base_line, base_col);
+    e->shift_positions(base_line, base_col);
     return e;
 }
 
 /* Position of byte `offset` inside a token text, as file line/col. */
-static void text_pos(Token *t, int offset, int *out_line, int *out_col) {
-    int line = t->line, col = t->col, last = 0;
-    for (int i = 0; i < offset && i < t->text.len; i++) {
-        if (t->text.p[i] == '\n') { line++; last = i + 1; }
+void Token::text_pos(int offset, int *out_line, int *out_col) {
+    int line = this->line, col = this->col, last = 0;
+    for (int i = 0; i < offset && i < this->text.len; i++) {
+        if (this->text.p[i] == '\n') { line++; last = i + 1; }
     }
     *out_line = line;
     *out_col = (last > 0) ? (offset - last + 1) : (col + offset);
 }
 
-static void fs_add_const(Node *joined, Slice lit) {
-    Field *f = fget(joined, "values", 2);
+void Node::fs_add_const(Slice lit) {
+    Field *f = this->fget("values", 2);
     if (f->n > 0) {
         Node *last = f->items[f->n - 1];
         if (strcmp(last->type, "Constant") == 0) {
-            Slice prev = fget(last, "value", 0)->str;
+            Slice prev = last->fget("value", 0)->str;
             int mlen = prev.len + lit.len;
             char *mbuf = (char *)arena_alloc((size_t)mlen + 1);
             memcpy(mbuf, prev.p, (size_t)prev.len);
@@ -1244,21 +1418,19 @@ static void fs_add_const(Node *joined, Slice lit) {
             Slice mv;
             mv.p = mbuf;
             mv.len = mlen;
-            set_str(last, "value", mv);
+            last->set_str("value", mv);
             return;
         }
     }
-    Node *c = nd("Constant", joined->line, joined->col);
-    set_cstr(c, "kind", "str");
-    set_str(c, "value", lit);
-    add_node(joined, "values", c);
+    Node *c = nd("Constant", this->line, this->col);
+    c->set_cstr("kind", "str");
+    c->set_str("value", lit);
+    this->add_node("values", c);
 }
 
-static void parse_fstring_body(Node *joined, const char *s, int start, int end,
-                               Token *t, int is_raw, int is_template);
 
-static void parse_fstring_field(Node *joined, const char *s, int fs, int fe,
-                                Token *t, int is_raw, int is_template) {
+
+void Parser::parse_fstring_field(Node *joined, const char *s, int fs, int fe, Token *t, int is_raw, int is_template) {
     int depth = 0, colon = -1, bang = -1, i = fs;
     while (i < fe) {
         char c = s[i];
@@ -1315,16 +1487,16 @@ static void parse_fstring_field(Node *joined, const char *s, int fs, int fe,
         }
     }
     int eline = 0, ecol = 0;
-    text_pos(t, (debug ? fs : fs), &eline, &ecol);
+    t->text_pos((debug ? fs : fs), &eline, &ecol);
     if (debug) {
         Slice ds = decode_py_escapes(&s[fs], expr_end - fs, is_raw);
-        fs_add_const(joined, ds);
+        joined->fs_add_const(ds);
     }
     int expr_stop = debug ? eq_pos : expr_end;
-    Node *expr = parse_sub_expr(&s[fs], expr_stop - fs, eline, ecol);
+    Node *expr = this->parse_sub_expr(&s[fs], expr_stop - fs, eline, ecol);
 
     Node *fv = nd(is_template ? "Interpolation" : "FormattedValue", eline, ecol);
-    set_node(fv, "value", expr);
+    fv->set_node("value", expr);
     if (is_template) {
         int tlen = expr_stop - fs;
         while (tlen > 0 && (s[fs + tlen - 1] == ' ' || s[fs + tlen - 1] == '\t')) tlen--;
@@ -1333,24 +1505,23 @@ static void parse_fstring_field(Node *joined, const char *s, int fs, int fe,
         Slice src_expr;
         src_expr.p = &s[fs + tstart];
         src_expr.len = tlen - tstart;
-        set_str(fv, "str", src_expr);
+        fv->set_str("str", src_expr);
     }
     char *cb = (char *)arena_alloc(8);
     snprintf(cb, 8, "%d", conv);
-    set_str(fv, "conversion", slice_cstr(cb));
+    fv->set_str("conversion", slice_cstr(cb));
     if (colon >= 0) {
         Node *spec = nd("JoinedStr", eline, ecol);
-        fget(spec, "values", 2);
-        parse_fstring_body(spec, s, colon + 1, fe, t, is_raw, is_template);
-        set_node(fv, "format_spec", spec);
+        spec->fget("values", 2);
+        this->parse_fstring_body(spec, s, colon + 1, fe, t, is_raw, is_template);
+        fv->set_node("format_spec", spec);
     } else {
-        fget(fv, "format_spec", 1)->node = nullptr;
+        fv->fget("format_spec", 1)->node = nullptr;
     }
-    add_node(joined, "values", fv);
+    joined->add_node("values", fv);
 }
 
-static void parse_fstring_body(Node *joined, const char *s, int start, int end,
-                               Token *t, int is_raw, int is_template) {
+void Parser::parse_fstring_body(Node *joined, const char *s, int start, int end, Token *t, int is_raw, int is_template) {
     int chunk = start;
     int i = start;
     while (i < end) {
@@ -1359,23 +1530,23 @@ static void parse_fstring_body(Node *joined, const char *s, int start, int end,
             if (i + 1 < end && s[i + 1] == '{') {
                 if (i > chunk) {
                     Slice ls = decode_py_escapes(&s[chunk], i - chunk, is_raw);
-                    if (ls.len) fs_add_const(joined, ls);
+                    if (ls.len) joined->fs_add_const(ls);
                 }
                 Slice one;
                 one.p = "{";
                 one.len = 1;
-                fs_add_const(joined, one);
+                joined->fs_add_const(one);
                 i += 2;
                 chunk = i;
                 continue;
             }
             if (i > chunk) {
                 Slice ls = decode_py_escapes(&s[chunk], i - chunk, is_raw);
-                if (ls.len) fs_add_const(joined, ls);
+                if (ls.len) joined->fs_add_const(ls);
             }
             int fend = scan_fexpr(s, end, i + 1);
             if (fend < 0) syntax_die(t->line, t->col, "f-string: expecting '}'");
-            parse_fstring_field(joined, s, i + 1, fend - 1, t, is_raw, is_template);
+            this->parse_fstring_field(joined, s, i + 1, fend - 1, t, is_raw, is_template);
             i = fend;
             chunk = i;
             continue;
@@ -1383,12 +1554,12 @@ static void parse_fstring_body(Node *joined, const char *s, int start, int end,
         if (c == '}' && i + 1 < end && s[i + 1] == '}') {
             if (i > chunk) {
                 Slice ls = decode_py_escapes(&s[chunk], i - chunk, is_raw);
-                if (ls.len) fs_add_const(joined, ls);
+                if (ls.len) joined->fs_add_const(ls);
             }
             Slice one;
             one.p = "}";
             one.len = 1;
-            fs_add_const(joined, one);
+            joined->fs_add_const(one);
             i += 2;
             chunk = i;
             continue;
@@ -1398,37 +1569,40 @@ static void parse_fstring_body(Node *joined, const char *s, int start, int end,
     }
     if (end > chunk) {
         Slice ls = decode_py_escapes(&s[chunk], end - chunk, is_raw);
-        if (ls.len) fs_add_const(joined, ls);
+        if (ls.len) joined->fs_add_const(ls);
     }
 }
 
-typedef struct { int kind; int plen; int is_raw; } StrPrefix;
+class StrPrefix {
+    int kind;
+    int plen;
+    int is_raw;
 
-static StrPrefix string_prefix_flags(Slice text) {
-    StrPrefix r;
-    r.kind = 0;
-    r.plen = 0;
-    r.is_raw = 0;
-    const char *tp = text.p;
-    if (tp == nullptr) return r;
-    int p = 0;
-    while (p < text.len && tp[p] != '\'' && tp[p] != '"') {
-        char c = (char)tolower((unsigned char)tp[p]);
-        if (c == 'r') r.is_raw = 1;
-        p++;
+    StrPrefix(Slice text) {
+        this->kind = 0;
+        this->plen = 0;
+        this->is_raw = 0;
+        const char *tp = text.p;
+        if (tp != nullptr) {
+            int p = 0;
+            while (p < text.len && tp[p] != '\'' && tp[p] != '"') {
+                char c = (char)tolower((unsigned char)tp[p]);
+                if (c == 'r') this->is_raw = 1;
+                p++;
+            }
+            this->plen = p;
+            for (int k = 0; k < p; k++) {
+                char c = (char)tolower((unsigned char)tp[k]);
+                if (c == 'f' && this->kind == 0) this->kind = 1;
+                if (c == 't') this->kind = 2;
+            }
+        }
     }
-    r.plen = p;
-    for (int k = 0; k < p; k++) {
-        char c = (char)tolower((unsigned char)tp[k]);
-        if (c == 'f' && r.kind == 0) r.kind = 1;
-        if (c == 't') r.kind = 2;
-    }
-    return r;
-}
+};
 
-static void parse_fstring_token(Node *joined, Token *t, int kind) {
+void Parser::parse_fstring_token(Node *joined, Token *t, int kind) {
     Slice text = t->text;
-    StrPrefix pf = string_prefix_flags(text);
+    StrPrefix pf = StrPrefix(text);
     int plen = pf.plen;
     int is_raw = pf.is_raw;
     if (plen >= text.len) syntax_die(t->line, t->col, "unterminated string literal");
@@ -1436,47 +1610,47 @@ static void parse_fstring_token(Node *joined, Token *t, int kind) {
     int triple = (plen + 2 < text.len && text.p[plen + 1] == q && text.p[plen + 2] == q);
     int start = plen + (triple ? 3 : 1);
     int end = text.len - (triple ? 3 : 1);
-    parse_fstring_body(joined, text.p, start, end, t, is_raw, kind == 2);
+    this->parse_fstring_body(joined, text.p, start, end, t, is_raw, kind == 2);
 }
 
-static Node *parse_atom(Parser *p) {
-    Token *t = cur(p);
+Node * Parser::parse_atom(void) {
+    Token *t = this->cur();
     if (t->kind == T_NAME) {
-        advance(p);
+        this->advance();
         Node *n = nd("Name", t->line, t->col);
-        set_str(n, "id", t->text);
+        n->set_str("id", t->text);
         return n;
     }
     if (t->kind == T_NUMBER) {
-        advance(p);
+        this->advance();
         Node *n = nd("Constant", t->line, t->col);
-        set_cstr(n, "kind", "number");
-        set_str(n, "value", t->text);
+        n->set_cstr("kind", "number");
+        n->set_str("value", t->text);
         return n;
     }
     if (t->kind == T_STRING) {
         int nstr = 0;
         Token *toks[512];
         int has_f = 0, has_t = 0;
-        while (cur(p)->kind == T_STRING && nstr < 512) {
-            Token *tk = cur(p);
+        while (this->cur()->kind == T_STRING && nstr < 512) {
+            Token *tk = this->cur();
             toks[nstr++] = tk;
-            StrPrefix pf = string_prefix_flags(tk->text);
+            StrPrefix pf = StrPrefix(tk->text);
             if (pf.kind == 1) has_f = 1;
             if (pf.kind == 2) has_t = 1;
-            advance(p);
+            this->advance();
         }
         if (has_f || has_t) {
             Node *joined = nd(has_t && !has_f ? "TemplateStr" : "JoinedStr", t->line, t->col);
-            fget(joined, "values", 2);
+            joined->fget("values", 2);
             for (int k = 0; k < nstr; k++) {
                 Token *tk = toks[k];
-                StrPrefix pf = string_prefix_flags(tk->text);
+                StrPrefix pf = StrPrefix(tk->text);
                 int plen = pf.plen;
                 int is_raw = pf.is_raw;
                 int kind = pf.kind;
                 if (kind == 1 || kind == 2) {
-                    parse_fstring_token(joined, tk, kind);
+                    this->parse_fstring_token(joined, tk, kind);
                 } else {
                     char q = tk->text.p[plen];
                     int triple = (plen + 2 < tk->text.len && tk->text.p[plen + 1] == q && tk->text.p[plen + 2] == q);
@@ -1484,225 +1658,225 @@ static Node *parse_atom(Parser *p) {
                     int end = tk->text.len - (triple ? 3 : 1);
                     if (end < start) end = start;
                     Slice ls = decode_py_escapes(tk->text.p + start, end - start, is_raw);
-                    fs_add_const(joined, ls);
+                    joined->fs_add_const(ls);
                 }
             }
             return joined;
         }
         Node *n = nd("Constant", t->line, t->col);
-        set_cstr(n, "kind", "str");
-        set_str(n, "value", t->text);
-        if (nstr > 1) set_bool(n, "implicit_concat", 1);
+        n->set_cstr("kind", "str");
+        n->set_str("value", t->text);
+        if (nstr > 1) n->set_bool("implicit_concat", 1);
         return n;
     }
     if (t->kind == T_KEYWORD) {
-        if (slice_eq(t->text, "True") || slice_eq(t->text, "False")) {
-            advance(p);
+        if (t->text.eq("True") || t->text.eq("False")) {
+            this->advance();
             Node *n = nd("Constant", t->line, t->col);
-            set_cstr(n, "kind", "bool");
-            set_str(n, "value", t->text);
+            n->set_cstr("kind", "bool");
+            n->set_str("value", t->text);
             return n;
         }
-        if (slice_eq(t->text, "None")) {
-            advance(p);
+        if (t->text.eq("None")) {
+            this->advance();
             Node *n = nd("Constant", t->line, t->col);
-            set_cstr(n, "kind", "none");
-            set_str(n, "value", t->text);
+            n->set_cstr("kind", "none");
+            n->set_str("value", t->text);
             return n;
         }
-        if (slice_eq(t->text, "yield")) return parse_yield(p);
-        if (slice_eq(t->text, "lambda")) return parse_lambda(p);
-        if (slice_eq(t->text, "await")) {
-            advance(p);
+        if (t->text.eq("yield")) return this->parse_yield();
+        if (t->text.eq("lambda")) return this->parse_lambda();
+        if (t->text.eq("await")) {
+            this->advance();
             Node *n = nd("Await", t->line, t->col);
-            set_node(n, "value", parse_await_primary(p));
+            n->set_node("value", this->parse_await_primary());
             return n;
         }
-        parse_die(p, "unexpected keyword");
+        this->parse_die("unexpected keyword");
     }
-    if (is_op(p, "...")) {
-        advance(p);
+    if (this->is_op("...")) {
+        this->advance();
         Node *n = nd("Constant", t->line, t->col);
-        set_cstr(n, "kind", "ellipsis");
-        set_cstr(n, "value", "...");
+        n->set_cstr("kind", "ellipsis");
+        n->set_cstr("value", "...");
         return n;
     }
-    if (is_op(p, "(")) {
-        advance(p);
-        if (is_op(p, ")")) {
-            advance(p);
+    if (this->is_op("(")) {
+        this->advance();
+        if (this->is_op(")")) {
+            this->advance();
             Node *n = nd("Tuple", t->line, t->col);
-            fget(n, "elts", 2);
+            n->fget("elts", 2);
             return n;
         }
-        if (is_kw(p, "yield")) {
-            Node *y = parse_yield(p);
-            expect_op(p, ")");
+        if (this->is_kw("yield")) {
+            Node *y = this->parse_yield();
+            this->expect_op(")");
             return y;
         }
-        Node *first = parse_star_item(p, 1);
-        if (is_kw(p, "for") || (is_kw(p, "async") && peek_kw(p, 1, "for"))) {
+        Node *first = this->parse_star_item(1);
+        if (this->is_kw("for") || (this->is_kw("async") && this->peek_kw(1, "for"))) {
             Node *g = nd("GeneratorExp", first->line, first->col);
-            set_node(g, "elt", first);
-            parse_comprehensions(p, g);
-            expect_op(p, ")");
+            g->set_node("elt", first);
+            this->parse_comprehensions(g);
+            this->expect_op(")");
             return g;
         }
-        if (is_op(p, ",")) {
+        if (this->is_op(",")) {
             Node *tup = nd("Tuple", first->line, first->col);
-            add_node(tup, "elts", first);
-            while (is_op(p, ",")) {
-                advance(p);
-                if (is_op(p, ")")) break;
-                add_node(tup, "elts", parse_star_item(p, 1));
+            tup->add_node("elts", first);
+            while (this->is_op(",")) {
+                this->advance();
+                if (this->is_op(")")) break;
+                tup->add_node("elts", this->parse_star_item(1));
             }
-            expect_op(p, ")");
+            this->expect_op(")");
             return tup;
         }
-        expect_op(p, ")");
+        this->expect_op(")");
         return first;
     }
-    if (is_op(p, "[")) {
-        advance(p);
-        if (is_op(p, "]")) {
-            advance(p);
+    if (this->is_op("[")) {
+        this->advance();
+        if (this->is_op("]")) {
+            this->advance();
             Node *ln = nd("List", t->line, t->col);
-            fget(ln, "elts", 2);
+            ln->fget("elts", 2);
             return ln;
         }
-        Node *first = parse_star_item(p, 1);
-        if (is_kw(p, "for") || (is_kw(p, "async") && peek_kw(p, 1, "for"))) {
+        Node *first = this->parse_star_item(1);
+        if (this->is_kw("for") || (this->is_kw("async") && this->peek_kw(1, "for"))) {
             Node *c = nd("ListComp", t->line, t->col);
-            set_node(c, "elt", first);
-            parse_comprehensions(p, c);
-            expect_op(p, "]");
+            c->set_node("elt", first);
+            this->parse_comprehensions(c);
+            this->expect_op("]");
             return c;
         }
         Node *lst = nd("List", t->line, t->col);
-        add_node(lst, "elts", first);
-        while (is_op(p, ",")) {
-            advance(p);
-            if (is_op(p, "]")) break;
-            add_node(lst, "elts", parse_star_item(p, 1));
+        lst->add_node("elts", first);
+        while (this->is_op(",")) {
+            this->advance();
+            if (this->is_op("]")) break;
+            lst->add_node("elts", this->parse_star_item(1));
         }
-        expect_op(p, "]");
+        this->expect_op("]");
         return lst;
     }
-    if (is_op(p, "{")) {
-        advance(p);
-        if (is_op(p, "}")) {
-            advance(p);
+    if (this->is_op("{")) {
+        this->advance();
+        if (this->is_op("}")) {
+            this->advance();
             Node *dn = nd("Dict", t->line, t->col);
-            fget(dn, "keys", 2);
-            fget(dn, "values", 2);
+            dn->fget("keys", 2);
+            dn->fget("values", 2);
             return dn;
         }
-        if (is_op(p, "**")) {
+        if (this->is_op("**")) {
             Node *d = nd("Dict", t->line, t->col);
             while (1) {
-                if (is_op(p, "**")) {
-                    advance(p);
-                    Node *u = nd("Unpack", cur(p)->line, cur(p)->col);
-                    add_node(d, "keys", u);
-                    add_node(d, "values", parse_expr(p));
+                if (this->is_op("**")) {
+                    this->advance();
+                    Node *u = nd("Unpack", this->cur()->line, this->cur()->col);
+                    d->add_node("keys", u);
+                    d->add_node("values", this->parse_expr());
                 } else {
-                    Node *k = parse_expr(p);
-                    expect_op(p, ":");
-                    Node *v = parse_expr(p);
-                    add_node(d, "keys", k);
-                    add_node(d, "values", v);
+                    Node *k = this->parse_expr();
+                    this->expect_op(":");
+                    Node *v = this->parse_expr();
+                    d->add_node("keys", k);
+                    d->add_node("values", v);
                 }
-                if (is_op(p, ",")) { advance(p); if (is_op(p, "}")) break; continue; }
+                if (this->is_op(",")) { this->advance(); if (this->is_op("}")) break; continue; }
                 break;
             }
-            expect_op(p, "}");
+            this->expect_op("}");
             return d;
         }
-        Node *first = parse_star_item(p, 1);
-        if (is_op(p, ":")) {
-            advance(p);
-            Node *v = parse_expr(p);
-            if (is_kw(p, "for") || (is_kw(p, "async") && peek_kw(p, 1, "for"))) {
+        Node *first = this->parse_star_item(1);
+        if (this->is_op(":")) {
+            this->advance();
+            Node *v = this->parse_expr();
+            if (this->is_kw("for") || (this->is_kw("async") && this->peek_kw(1, "for"))) {
                 Node *c = nd("DictComp", t->line, t->col);
-                set_node(c, "key", first);
-                set_node(c, "value", v);
-                parse_comprehensions(p, c);
-                expect_op(p, "}");
+                c->set_node("key", first);
+                c->set_node("value", v);
+                this->parse_comprehensions(c);
+                this->expect_op("}");
                 return c;
             }
             Node *d = nd("Dict", t->line, t->col);
-            add_node(d, "keys", first);
-            add_node(d, "values", v);
-            while (is_op(p, ",")) {
-                advance(p);
-                if (is_op(p, "}")) break;
-                if (is_op(p, "**")) {
-                    advance(p);
-                    Node *u = nd("Unpack", cur(p)->line, cur(p)->col);
-                    add_node(d, "keys", u);
-                    add_node(d, "values", parse_expr(p));
+            d->add_node("keys", first);
+            d->add_node("values", v);
+            while (this->is_op(",")) {
+                this->advance();
+                if (this->is_op("}")) break;
+                if (this->is_op("**")) {
+                    this->advance();
+                    Node *u = nd("Unpack", this->cur()->line, this->cur()->col);
+                    d->add_node("keys", u);
+                    d->add_node("values", this->parse_expr());
                     continue;
                 }
-                Node *k = parse_expr(p);
-                expect_op(p, ":");
-                add_node(d, "keys", k);
-                add_node(d, "values", parse_expr(p));
+                Node *k = this->parse_expr();
+                this->expect_op(":");
+                d->add_node("keys", k);
+                d->add_node("values", this->parse_expr());
             }
-            expect_op(p, "}");
+            this->expect_op("}");
             return d;
         }
-        if (is_kw(p, "for") || (is_kw(p, "async") && peek_kw(p, 1, "for"))) {
+        if (this->is_kw("for") || (this->is_kw("async") && this->peek_kw(1, "for"))) {
             Node *c = nd("SetComp", t->line, t->col);
-            set_node(c, "elt", first);
-            parse_comprehensions(p, c);
-            expect_op(p, "}");
+            c->set_node("elt", first);
+            this->parse_comprehensions(c);
+            this->expect_op("}");
             return c;
         }
         Node *s = nd("Set", t->line, t->col);
-        add_node(s, "elts", first);
-        while (is_op(p, ",")) {
-            advance(p);
-            if (is_op(p, "}")) break;
-            add_node(s, "elts", parse_star_item(p, 1));
+        s->add_node("elts", first);
+        while (this->is_op(",")) {
+            this->advance();
+            if (this->is_op("}")) break;
+            s->add_node("elts", this->parse_star_item(1));
         }
-        expect_op(p, "}");
+        this->expect_op("}");
         return s;
     }
-    parse_die(p, "expected an expression");
+    this->parse_die("expected an expression");
     return nullptr;
 }
 
-static Node *parse_param(Parser *p) {
-    Node *a = nd("Arg", cur(p)->line, cur(p)->col);
-    if (is_op(p, "/") || is_op(p, "*")) return nullptr; /* handled by caller */
-    Token *name = expect_name(p);
-    set_str(a, "name", name->text);
-    if (is_op(p, ":")) {
-        advance(p);
-        set_node(a, "annotation", parse_expr(p));
+Node * Parser::parse_param(void) {
+    Node *a = nd("Arg", this->cur()->line, this->cur()->col);
+    if (this->is_op("/") || this->is_op("*")) return nullptr; /* handled by caller */
+    Token *name = this->expect_name();
+    a->set_str("name", name->text);
+    if (this->is_op(":")) {
+        this->advance();
+        a->set_node("annotation", this->parse_expr());
     }
     return a;
 }
 
-static void parse_params(Parser *p, Node *args) {
-    expect_op(p, "(");
-    while (!is_op(p, ")")) {
-        if (is_op(p, "/")) { advance(p); if (is_op(p, ",")) advance(p); continue; }
-        if (is_op(p, "*")) {
-            advance(p);
-            if (cur(p)->kind == T_NAME) {
-                Node *a = parse_param(p);
-                set_node(args, "vararg", a);
+void Parser::parse_params(Node *args) {
+    this->expect_op("(");
+    while (!this->is_op(")")) {
+        if (this->is_op("/")) { this->advance(); if (this->is_op(",")) this->advance(); continue; }
+        if (this->is_op("*")) {
+            this->advance();
+            if (this->cur()->kind == T_NAME) {
+                Node *a = this->parse_param();
+                args->set_node("vararg", a);
             } else {
-                add_node(args, "kwonlyargs", nullptr);
+                args->add_node("kwonlyargs", nullptr);
             }
-            if (is_op(p, ",")) advance(p);
+            if (this->is_op(",")) this->advance();
             continue;
         }
-        if (is_op(p, "**")) {
-            advance(p);
-            set_node(args, "kwarg", parse_param(p));
-            if (is_op(p, ",")) advance(p);
+        if (this->is_op("**")) {
+            this->advance();
+            args->set_node("kwarg", this->parse_param());
+            if (this->is_op(",")) this->advance();
             continue;
         }
         int kwonly = 0;
@@ -1712,292 +1886,292 @@ static void parse_params(Parser *p, Node *args) {
             for (int i = 0; i < args->nf; i++)
                 if (strcmp(args->f[i].key, "vararg") == 0 && args->f[i].node) kwonly = 1;
         }
-        Node *a = parse_param(p);
-        if (is_op(p, "=")) {
-            advance(p);
-            Node *dflt = parse_expr(p);
-            add_node(args, kwonly ? "kw_defaults" : "defaults", dflt);
+        Node *a = this->parse_param();
+        if (this->is_op("=")) {
+            this->advance();
+            Node *dflt = this->parse_expr();
+            args->add_node(kwonly ? "kw_defaults" : "defaults", dflt);
         }
-        add_node(args, kwonly ? "kwonlyargs" : "args", a);
-        if (is_op(p, ",")) { advance(p); continue; }
+        args->add_node(kwonly ? "kwonlyargs" : "args", a);
+        if (this->is_op(",")) { this->advance(); continue; }
         break;
     }
-    expect_op(p, ")");
+    this->expect_op(")");
 }
 
-static Node *parse_lambda(Parser *p) {
-    Token *t = cur(p);
-    expect_kw(p, "lambda");
+Node * Parser::parse_lambda(void) {
+    Token *t = this->cur();
+    this->expect_kw("lambda");
     Node *args = nd("Arguments", t->line, t->col);
-    while (!is_op(p, ":")) {
-        if (is_op(p, "*")) {
-            advance(p);
-            if (cur(p)->kind == T_NAME) {
-                Node *a = nd("Arg", cur(p)->line, cur(p)->col);
-                set_str(a, "name", expect_name(p)->text);
-                set_node(args, "vararg", a);
+    while (!this->is_op(":")) {
+        if (this->is_op("*")) {
+            this->advance();
+            if (this->cur()->kind == T_NAME) {
+                Node *a = nd("Arg", this->cur()->line, this->cur()->col);
+                a->set_str("name", this->expect_name()->text);
+                args->set_node("vararg", a);
             }
-            if (is_op(p, ",")) advance(p);
+            if (this->is_op(",")) this->advance();
             continue;
         }
-        if (is_op(p, "**")) {
-            advance(p);
-            Node *a = nd("Arg", cur(p)->line, cur(p)->col);
-            set_str(a, "name", expect_name(p)->text);
-            set_node(args, "kwarg", a);
-            if (is_op(p, ",")) advance(p);
+        if (this->is_op("**")) {
+            this->advance();
+            Node *a = nd("Arg", this->cur()->line, this->cur()->col);
+            a->set_str("name", this->expect_name()->text);
+            args->set_node("kwarg", a);
+            if (this->is_op(",")) this->advance();
             continue;
         }
-        Node *a = nd("Arg", cur(p)->line, cur(p)->col);
-        set_str(a, "name", expect_name(p)->text);
-        if (is_op(p, "=")) { advance(p); add_node(args, "defaults", parse_expr(p)); }
-        add_node(args, "args", a);
-        if (is_op(p, ",")) { advance(p); continue; }
+        Node *a = nd("Arg", this->cur()->line, this->cur()->col);
+        a->set_str("name", this->expect_name()->text);
+        if (this->is_op("=")) { this->advance(); args->add_node("defaults", this->parse_expr()); }
+        args->add_node("args", a);
+        if (this->is_op(",")) { this->advance(); continue; }
         break;
     }
-    expect_op(p, ":");
+    this->expect_op(":");
     Node *n = nd("Lambda", t->line, t->col);
-    set_node(n, "args", args);
-    set_node(n, "body", parse_expr(p));
+    n->set_node("args", args);
+    n->set_node("body", this->parse_expr());
     return n;
 }
 
 /* -------- statements -------- */
 
-static void parse_stmt(Parser *p, Node *owner, const char *field);
-static void parse_simple_line(Parser *p, Node *owner, const char *field);
 
-static void parse_suite(Parser *p, Node *owner, const char *field) {
-    if (cur(p)->kind == T_NEWLINE) {
-        advance(p);
-        if (cur(p)->kind != T_INDENT) parse_die(p, "expected an indented block");
-        advance(p);
-        while (cur(p)->kind != T_DEDENT && cur(p)->kind != T_EOF) {
-            if (cur(p)->kind == T_NEWLINE) { advance(p); continue; }
-            parse_stmt(p, owner, field);
+
+
+void Parser::parse_suite(Node *owner, const char *field) {
+    if (this->cur()->kind == T_NEWLINE) {
+        this->advance();
+        if (this->cur()->kind != T_INDENT) this->parse_die("expected an indented block");
+        this->advance();
+        while (this->cur()->kind != T_DEDENT && this->cur()->kind != T_EOF) {
+            if (this->cur()->kind == T_NEWLINE) { this->advance(); continue; }
+            this->parse_stmt(owner, field);
         }
-        if (cur(p)->kind == T_DEDENT) advance(p);
+        if (this->cur()->kind == T_DEDENT) this->advance();
     } else {
-        parse_simple_line(p, owner, field);
+        this->parse_simple_line(owner, field);
     }
 }
 
-static Node *parse_if(Parser *p) {
-    Token *t = cur(p);
-    expect_kw(p, "if");
+Node * Parser::parse_if(void) {
+    Token *t = this->cur();
+    this->expect_kw("if");
     Node *n = nd("If", t->line, t->col);
-    set_node(n, "test", parse_namedexpr(p));
-    expect_op(p, ":");
-    parse_suite(p, n, "body");
-    if (is_kw(p, "elif")) {
-        Node *sub = parse_if_from_elif(p);
-        add_node(n, "orelse", sub);
-    } else if (is_kw(p, "else")) {
-        advance(p);
-        expect_op(p, ":");
-        parse_suite(p, n, "orelse");
+    n->set_node("test", this->parse_namedexpr());
+    this->expect_op(":");
+    this->parse_suite(n, "body");
+    if (this->is_kw("elif")) {
+        Node *sub = this->parse_if_from_elif();
+        n->add_node("orelse", sub);
+    } else if (this->is_kw("else")) {
+        this->advance();
+        this->expect_op(":");
+        this->parse_suite(n, "orelse");
     }
     return n;
 }
 
-static Node *parse_if_from_elif(Parser *p) {
-    Token *t = cur(p);
-    expect_kw(p, "elif");
+Node * Parser::parse_if_from_elif(void) {
+    Token *t = this->cur();
+    this->expect_kw("elif");
     Node *n = nd("If", t->line, t->col);
-    set_node(n, "test", parse_namedexpr(p));
-    expect_op(p, ":");
-    parse_suite(p, n, "body");
-    if (is_kw(p, "elif")) add_node(n, "orelse", parse_if_from_elif(p));
-    else if (is_kw(p, "else")) { advance(p); expect_op(p, ":"); parse_suite(p, n, "orelse"); }
+    n->set_node("test", this->parse_namedexpr());
+    this->expect_op(":");
+    this->parse_suite(n, "body");
+    if (this->is_kw("elif")) n->add_node("orelse", this->parse_if_from_elif());
+    else if (this->is_kw("else")) { this->advance(); this->expect_op(":"); this->parse_suite(n, "orelse"); }
     return n;
 }
 
-static void parse_type_params_into(Parser *p, Node *owner) {
-    if (!is_op(p, "[")) return;
-    advance(p);
-    while (!is_op(p, "]") && cur(p)->kind != T_EOF) {
-        Token *t = cur(p);
-        if (is_op(p, "*") || is_op(p, "**")) {
+void Parser::parse_type_params_into(Node *owner) {
+    if (!this->is_op("[")) return;
+    this->advance();
+    while (!this->is_op("]") && this->cur()->kind != T_EOF) {
+        Token *t = this->cur();
+        if (this->is_op("*") || this->is_op("**")) {
             int two = (t->text.len == 2);
-            advance(p);
-            Token *nm = expect_name(p);
+            this->advance();
+            Token *nm = this->expect_name();
             Node *tp = nd(two ? "ParamSpec" : "TypeVarTuple", t->line, t->col);
-            set_str(tp, "name", nm->text);
-            add_node(owner, "type_params", tp);
+            tp->set_str("name", nm->text);
+            owner->add_node("type_params", tp);
         } else {
-            Token *nm = expect_name(p);
+            Token *nm = this->expect_name();
             Node *tp = nd("TypeVar", nm->line, nm->col);
-            set_str(tp, "name", nm->text);
-            if (is_op(p, ":")) { advance(p); set_node(tp, "bound", parse_expr(p)); }
-            if (is_op(p, "=")) { advance(p); set_node(tp, "default_value", parse_expr(p)); }
-            add_node(owner, "type_params", tp);
+            tp->set_str("name", nm->text);
+            if (this->is_op(":")) { this->advance(); tp->set_node("bound", this->parse_expr()); }
+            if (this->is_op("=")) { this->advance(); tp->set_node("default_value", this->parse_expr()); }
+            owner->add_node("type_params", tp);
         }
-        if (is_op(p, ",")) advance(p);
+        if (this->is_op(",")) this->advance();
         else break;
     }
-    expect_op(p, "]");
+    this->expect_op("]");
 }
 
-static Node *parse_funcdef(Parser *p, int is_async) {
-    Token *t = cur(p);
-    expect_kw(p, "def");
-    Token *name = expect_name(p);
+Node * Parser::parse_funcdef(int is_async) {
+    Token *t = this->cur();
+    this->expect_kw("def");
+    Token *name = this->expect_name();
     Node *n = nd("FunctionDef", t->line, t->col);
-    set_str(n, "name", name->text);
-    if (is_async) set_bool(n, "is_async", 1);
-    parse_type_params_into(p, n);
-    Node *args = nd("Arguments", cur(p)->line, cur(p)->col);
-    parse_params(p, args);
-    set_node(n, "args", args);
-    if (is_op(p, "->")) {
-        advance(p);
-        set_node(n, "returns", parse_expr(p));
+    n->set_str("name", name->text);
+    if (is_async) n->set_bool("is_async", 1);
+    this->parse_type_params_into(n);
+    Node *args = nd("Arguments", this->cur()->line, this->cur()->col);
+    this->parse_params(args);
+    n->set_node("args", args);
+    if (this->is_op("->")) {
+        this->advance();
+        n->set_node("returns", this->parse_expr());
     }
-    expect_op(p, ":");
-    parse_suite(p, n, "body");
+    this->expect_op(":");
+    this->parse_suite(n, "body");
     return n;
 }
 
-static Node *parse_classdef(Parser *p) {
-    Token *t = cur(p);
-    expect_kw(p, "class");
-    Token *name = expect_name(p);
+Node * Parser::parse_classdef(void) {
+    Token *t = this->cur();
+    this->expect_kw("class");
+    Token *name = this->expect_name();
     Node *n = nd("ClassDef", t->line, t->col);
-    set_str(n, "name", name->text);
-    parse_type_params_into(p, n);
-    if (is_op(p, "(")) {
-        advance(p);
-        while (!is_op(p, ")")) {
-            if (at_keyword_arg(p)) {
-                Token *kw = cur(p);
-                advance(p); advance(p);
+    n->set_str("name", name->text);
+    this->parse_type_params_into(n);
+    if (this->is_op("(")) {
+        this->advance();
+        while (!this->is_op(")")) {
+            if (this->at_keyword_arg()) {
+                Token *kw = this->cur();
+                this->advance(); this->advance();
                 Node *k = nd("keyword", kw->line, kw->col);
-                set_str(k, "arg", kw->text);
-                set_node(k, "value", parse_expr(p));
-                add_node(n, "keywords", k);
+                k->set_str("arg", kw->text);
+                k->set_node("value", this->parse_expr());
+                n->add_node("keywords", k);
             } else {
-                add_node(n, "bases", parse_expr(p));
+                n->add_node("bases", this->parse_expr());
             }
-            if (is_op(p, ",")) { advance(p); continue; }
+            if (this->is_op(",")) { this->advance(); continue; }
             break;
         }
-        expect_op(p, ")");
+        this->expect_op(")");
     }
-    expect_op(p, ":");
-    parse_suite(p, n, "body");
+    this->expect_op(":");
+    this->parse_suite(n, "body");
     return n;
 }
 
-static Node *parse_for(Parser *p, int is_async) {
-    Token *t = cur(p);
-    expect_kw(p, "for");
+Node * Parser::parse_for(int is_async) {
+    Token *t = this->cur();
+    this->expect_kw("for");
     Node *n = nd("For", t->line, t->col);
-    if (is_async) set_bool(n, "is_async", 1);
-    set_node(n, "target", parse_star_targets(p, 1));
-    expect_kw(p, "in");
-    set_node(n, "iter", parse_exprlist(p, 0));
-    expect_op(p, ":");
-    parse_suite(p, n, "body");
-    if (is_kw(p, "else")) { advance(p); expect_op(p, ":"); parse_suite(p, n, "orelse"); }
+    if (is_async) n->set_bool("is_async", 1);
+    n->set_node("target", this->parse_star_targets(1));
+    this->expect_kw("in");
+    n->set_node("iter", this->parse_exprlist(0));
+    this->expect_op(":");
+    this->parse_suite(n, "body");
+    if (this->is_kw("else")) { this->advance(); this->expect_op(":"); this->parse_suite(n, "orelse"); }
     return n;
 }
 
-static Node *parse_while(Parser *p) {
-    Token *t = cur(p);
-    expect_kw(p, "while");
+Node * Parser::parse_while(void) {
+    Token *t = this->cur();
+    this->expect_kw("while");
     Node *n = nd("While", t->line, t->col);
-    set_node(n, "test", parse_namedexpr(p));
-    expect_op(p, ":");
-    parse_suite(p, n, "body");
-    if (is_kw(p, "else")) { advance(p); expect_op(p, ":"); parse_suite(p, n, "orelse"); }
+    n->set_node("test", this->parse_namedexpr());
+    this->expect_op(":");
+    this->parse_suite(n, "body");
+    if (this->is_kw("else")) { this->advance(); this->expect_op(":"); this->parse_suite(n, "orelse"); }
     return n;
 }
 
-static int with_paren_items(Parser *p) {
+int Parser::with_paren_items(void) {
     /* at '(' after `with`: does a top-level ',' or `as` appear before the
        matching ')'?  If so it is a parenthesized list of with-items. */
     int depth = 0;
     for (int k = 0; k < 256; k++) {
-        Token *tk = peek(p, k);
+        Token *tk = this->peek(k);
         if (tk->kind == T_EOF) return 0;
         if (tk->kind == T_OP) {
-            if (slice_eq(tk->text, "(") || slice_eq(tk->text, "[") || slice_eq(tk->text, "{")) depth++;
-            else if (slice_eq(tk->text, ")") || slice_eq(tk->text, "]") || slice_eq(tk->text, "}")) {
+            if (tk->text.eq("(") || tk->text.eq("[") || tk->text.eq("{")) depth++;
+            else if (tk->text.eq(")") || tk->text.eq("]") || tk->text.eq("}")) {
                 depth--;
                 if (depth == 0) return 0;
-            } else if (depth == 1 && slice_eq(tk->text, ",")) return 1;
+            } else if (depth == 1 && tk->text.eq(",")) return 1;
         }
-        if (depth == 1 && tk->kind == T_KEYWORD && slice_eq(tk->text, "as")) return 1;
+        if (depth == 1 && tk->kind == T_KEYWORD && tk->text.eq("as")) return 1;
     }
     return 0;
 }
 
-static Node *parse_with(Parser *p, int is_async) {
-    Token *t = cur(p);
-    expect_kw(p, "with");
+Node * Parser::parse_with(int is_async) {
+    Token *t = this->cur();
+    this->expect_kw("with");
     Node *n = nd("With", t->line, t->col);
-    if (is_async) set_bool(n, "is_async", 1);
+    if (is_async) n->set_bool("is_async", 1);
     int paren = 0;
-    if (is_op(p, "(") && with_paren_items(p)) {
+    if (this->is_op("(") && this->with_paren_items()) {
         paren = 1;
-        advance(p);
+        this->advance();
     }
     while (1) {
-        if (paren && is_op(p, ")")) break;
-        Node *item = nd("WithItem", cur(p)->line, cur(p)->col);
-        set_node(item, "context_expr", parse_expr(p));
-        if (is_kw(p, "as")) { advance(p); set_node(item, "optional_vars", parse_star_targets(p, 0)); }
-        add_node(n, "items", item);
-        if (is_op(p, ",")) { advance(p); continue; }
+        if (paren && this->is_op(")")) break;
+        Node *item = nd("WithItem", this->cur()->line, this->cur()->col);
+        item->set_node("context_expr", this->parse_expr());
+        if (this->is_kw("as")) { this->advance(); item->set_node("optional_vars", this->parse_star_targets(0)); }
+        n->add_node("items", item);
+        if (this->is_op(",")) { this->advance(); continue; }
         break;
     }
-    if (paren) expect_op(p, ")");
-    expect_op(p, ":");
-    parse_suite(p, n, "body");
+    if (paren) this->expect_op(")");
+    this->expect_op(":");
+    this->parse_suite(n, "body");
     return n;
 }
 
-static Node *parse_try(Parser *p) {
-    Token *t = cur(p);
-    expect_kw(p, "try");
+Node * Parser::parse_try(void) {
+    Token *t = this->cur();
+    this->expect_kw("try");
     Node *n = nd("Try", t->line, t->col);
-    expect_op(p, ":");
-    parse_suite(p, n, "body");
-    while (is_kw(p, "except")) {
-        Token *et = cur(p);
-        advance(p);
+    this->expect_op(":");
+    this->parse_suite(n, "body");
+    while (this->is_kw("except")) {
+        Token *et = this->cur();
+        this->advance();
         Node *h = nd("ExceptHandler", et->line, et->col);
-        if (!is_op(p, ":")) {
-            Node *exc = parse_expr(p);
-            if (is_op(p, ",")) {
+        if (!this->is_op(":")) {
+            Node *exc = this->parse_expr();
+            if (this->is_op(",")) {
                 Node *tup = nd("Tuple", exc->line, exc->col);
-                add_node(tup, "elts", exc);
-                while (is_op(p, ",")) {
-                    advance(p);
-                    if (is_op(p, ":") || is_kw(p, "as")) break;
-                    add_node(tup, "elts", parse_expr(p));
+                tup->add_node("elts", exc);
+                while (this->is_op(",")) {
+                    this->advance();
+                    if (this->is_op(":") || this->is_kw("as")) break;
+                    tup->add_node("elts", this->parse_expr());
                 }
                 exc = tup;
             }
-            set_node(h, "exc_type", exc);
-            if (is_kw(p, "as")) { advance(p); set_str(h, "name", expect_name(p)->text); }
+            h->set_node("exc_type", exc);
+            if (this->is_kw("as")) { this->advance(); h->set_str("name", this->expect_name()->text); }
         }
-        expect_op(p, ":");
-        parse_suite(p, h, "body");
-        add_node(n, "handlers", h);
+        this->expect_op(":");
+        this->parse_suite(h, "body");
+        n->add_node("handlers", h);
     }
-    if (is_kw(p, "else")) { advance(p); expect_op(p, ":"); parse_suite(p, n, "orelse"); }
-    if (is_kw(p, "finally")) { advance(p); expect_op(p, ":"); parse_suite(p, n, "finalbody"); }
+    if (this->is_kw("else")) { this->advance(); this->expect_op(":"); this->parse_suite(n, "orelse"); }
+    if (this->is_kw("finally")) { this->advance(); this->expect_op(":"); this->parse_suite(n, "finalbody"); }
     return n;
 }
 
-static void parse_dotted_name(Parser *p, string<arena> *b) {
-    Token *t = expect_name(p);
+void Parser::parse_dotted_name(string<arena> *b) {
+    Token *t = this->expect_name();
     buf_putn(b, t->text.p, (size_t)t->text.len);
-    while (is_op(p, ".")) {
-        advance(p);
+    while (this->is_op(".")) {
+        this->advance();
         buf_putc(b, '.');
-        Token *x = expect_name(p);
+        Token *x = this->expect_name();
         buf_putn(b, x->text.p, (size_t)x->text.len);
     }
 }
@@ -2012,221 +2186,222 @@ static Slice arena_view(string<arena> *b) {
     return s;
 }
 
-static Node *parse_import(Parser *p) {
-    Token *t = cur(p);
-    expect_kw(p, "import");
+Node * Parser::parse_import(void) {
+    Token *t = this->cur();
+    this->expect_kw("import");
     Node *n = nd("Import", t->line, t->col);
     while (1) {
-        Node *alias = nd("Alias", cur(p)->line, cur(p)->col);
+        Node *alias = nd("Alias", this->cur()->line, this->cur()->col);
         string<arena> b = "";
-        parse_dotted_name(p, &b);
-        set_str(alias, "name", arena_view(&b));
+        this->parse_dotted_name(&b);
+        alias->set_str("name", arena_view(&b));
         b.drop();
-        if (is_kw(p, "as")) { advance(p); set_str(alias, "asname", expect_name(p)->text); }
-        add_node(n, "names", alias);
-        if (is_op(p, ",")) { advance(p); continue; }
+        if (this->is_kw("as")) { this->advance(); alias->set_str("asname", this->expect_name()->text); }
+        n->add_node("names", alias);
+        if (this->is_op(",")) { this->advance(); continue; }
         break;
     }
     return n;
 }
 
-static Node *parse_import_from(Parser *p) {
-    Token *t = cur(p);
-    expect_kw(p, "from");
+Node * Parser::parse_import_from(void) {
+    Token *t = this->cur();
+    this->expect_kw("from");
     Node *n = nd("ImportFrom", t->line, t->col);
     int level = 0;
-    while (is_op(p, ".") || is_op(p, "...")) {
-        level += (int)cur(p)->text.len;
-        advance(p);
+    while (this->is_op(".") || this->is_op("...")) {
+        level += (int)this->cur()->text.len;
+        this->advance();
     }
     string<arena> b = "";
-    if (cur(p)->kind == T_NAME) parse_dotted_name(p, &b);
-    set_str(n, "module", arena_view(&b));
+    if (this->cur()->kind == T_NAME) this->parse_dotted_name(&b);
+    n->set_str("module", arena_view(&b));
     b.drop();
     if (level > 0) {
         char *lv = (char *)arena_alloc(32);
         int k = 0;
         while (level > 0 && k < 30) { lv[k++] = (char)('0' + level % 10); level /= 10; }
         for (int a = 0, z = k - 1; a < z; a++, z--) { char tmp = lv[a]; lv[a] = lv[z]; lv[z] = tmp; }
-        set_str(n, "level", slice(lv, k));
+        n->set_str("level", Slice(lv, k));
     }
-    expect_kw(p, "import");
+    this->expect_kw("import");
     int paren = 0;
-    if (is_op(p, "(")) { paren = 1; advance(p); }
+    if (this->is_op("(")) { paren = 1; this->advance(); }
     while (1) {
-        if (paren && is_op(p, ")")) break;
-        if (is_op(p, "*")) {
-            advance(p);
-            Node *alias = nd("Alias", cur(p)->line, cur(p)->col);
-            set_cstr(alias, "name", "*");
-            add_node(n, "names", alias);
+        if (paren && this->is_op(")")) break;
+        if (this->is_op("*")) {
+            this->advance();
+            Node *alias = nd("Alias", this->cur()->line, this->cur()->col);
+            alias->set_cstr("name", "*");
+            n->add_node("names", alias);
         } else {
-            Node *alias = nd("Alias", cur(p)->line, cur(p)->col);
-            set_str(alias, "name", expect_name(p)->text);
-            if (is_kw(p, "as")) { advance(p); set_str(alias, "asname", expect_name(p)->text); }
-            add_node(n, "names", alias);
+            Node *alias = nd("Alias", this->cur()->line, this->cur()->col);
+            alias->set_str("name", this->expect_name()->text);
+            if (this->is_kw("as")) { this->advance(); alias->set_str("asname", this->expect_name()->text); }
+            n->add_node("names", alias);
         }
-        if (is_op(p, ",")) { advance(p); continue; }
+        if (this->is_op(",")) { this->advance(); continue; }
         break;
     }
-    if (paren) expect_op(p, ")");
+    if (paren) this->expect_op(")");
     return n;
 }
 
-static Node *parse_small(Parser *p) {
-    Token *t = cur(p);
-    if (t->kind == T_NAME && slice_eq(t->text, "type") && peek(p, 1)->kind == T_NAME) {
+Node * Parser::parse_small(void) {
+    Token *t = this->cur();
+    if (t->kind == T_NAME && t->text.eq("type") && this->peek(1)->kind == T_NAME) {
         /* PEP 695 type alias statement: `type X[T] = value` */
-        Token *kw = cur(p);
-        advance(p);
-        Token *nm = expect_name(p);
+        Token *kw = this->cur();
+        this->advance();
+        Token *nm = this->expect_name();
         Node *al = nd("TypeAlias", kw->line, kw->col);
         Node *name_node = nd("Name", nm->line, nm->col);
-        set_str(name_node, "id", nm->text);
-        set_node(al, "name", name_node);
-        parse_type_params_into(p, al);
-        expect_op(p, "=");
-        set_node(al, "value", parse_exprlist(p, 0));
+        name_node->set_str("id", nm->text);
+        al->set_node("name", name_node);
+        this->parse_type_params_into(al);
+        this->expect_op("=");
+        al->set_node("value", this->parse_exprlist(0));
         return al;
     }
-    if (t->kind == T_NAME && slice_eq(t->text, "lazy") && peek(p, 1)->kind == T_KEYWORD &&
-        (slice_eq(peek(p, 1)->text, "import") || slice_eq(peek(p, 1)->text, "from"))) {
-        advance(p);
-        Node *imp = is_kw(p, "import") ? parse_import(p) : parse_import_from(p);
-        set_bool(imp, "is_lazy", 1);
+    Token *pk = this->peek(1);
+    if (t->kind == T_NAME && t->text.eq("lazy") && pk->kind == T_KEYWORD &&
+        (pk->text.eq("import") || pk->text.eq("from"))) {
+        this->advance();
+        Node *imp = this->is_kw("import") ? this->parse_import() : this->parse_import_from();
+        imp->set_bool("is_lazy", 1);
         return imp;
     }
     if (t->kind == T_KEYWORD) {
-        if (slice_eq(t->text, "pass")) { advance(p); return nd("Pass", t->line, t->col); }
-        if (slice_eq(t->text, "break")) { advance(p); return nd("Break", t->line, t->col); }
-        if (slice_eq(t->text, "continue")) { advance(p); return nd("Continue", t->line, t->col); }
-        if (slice_eq(t->text, "return")) {
-            advance(p);
+        if (t->text.eq("pass")) { this->advance(); return nd("Pass", t->line, t->col); }
+        if (t->text.eq("break")) { this->advance(); return nd("Break", t->line, t->col); }
+        if (t->text.eq("continue")) { this->advance(); return nd("Continue", t->line, t->col); }
+        if (t->text.eq("return")) {
+            this->advance();
             Node *n = nd("Return", t->line, t->col);
-            if (!(cur(p)->kind == T_NEWLINE || cur(p)->kind == T_EOF || is_op(p, ";")))
-                set_node(n, "value", parse_exprlist(p, 1));
+            if (!(this->cur()->kind == T_NEWLINE || this->cur()->kind == T_EOF || this->is_op(";")))
+                n->set_node("value", this->parse_exprlist(1));
             return n;
         }
-        if (slice_eq(t->text, "raise")) {
-            advance(p);
+        if (t->text.eq("raise")) {
+            this->advance();
             Node *n = nd("Raise", t->line, t->col);
-            if (!(cur(p)->kind == T_NEWLINE || cur(p)->kind == T_EOF || is_op(p, ";"))) {
-                set_node(n, "exc", parse_expr(p));
-                if (is_kw(p, "from")) { advance(p); set_node(n, "cause", parse_expr(p)); }
+            if (!(this->cur()->kind == T_NEWLINE || this->cur()->kind == T_EOF || this->is_op(";"))) {
+                n->set_node("exc", this->parse_expr());
+                if (this->is_kw("from")) { this->advance(); n->set_node("cause", this->parse_expr()); }
             }
             return n;
         }
-        if (slice_eq(t->text, "del")) {
-            advance(p);
+        if (t->text.eq("del")) {
+            this->advance();
             Node *n = nd("Delete", t->line, t->col);
-            Node *first = parse_star_item(p, 1);
-            add_node(n, "targets", first);
-            while (is_op(p, ",")) {
-                advance(p);
-                if (cur(p)->kind == T_NEWLINE || cur(p)->kind == T_EOF) break;
-                add_node(n, "targets", parse_star_item(p, 1));
+            Node *first = this->parse_star_item(1);
+            n->add_node("targets", first);
+            while (this->is_op(",")) {
+                this->advance();
+                if (this->cur()->kind == T_NEWLINE || this->cur()->kind == T_EOF) break;
+                n->add_node("targets", this->parse_star_item(1));
             }
             return n;
         }
-        if (slice_eq(t->text, "assert")) {
-            advance(p);
+        if (t->text.eq("assert")) {
+            this->advance();
             Node *n = nd("Assert", t->line, t->col);
-            set_node(n, "test", parse_expr(p));
-            if (is_op(p, ",")) { advance(p); set_node(n, "msg", parse_expr(p)); }
+            n->set_node("test", this->parse_expr());
+            if (this->is_op(",")) { this->advance(); n->set_node("msg", this->parse_expr()); }
             return n;
         }
-        if (slice_eq(t->text, "global") || slice_eq(t->text, "nonlocal")) {
-            int is_global = slice_eq(t->text, "global");
-            advance(p);
+        if (t->text.eq("global") || t->text.eq("nonlocal")) {
+            int is_global = t->text.eq("global");
+            this->advance();
             Node *n = nd(is_global ? "Global" : "Nonlocal", t->line, t->col);
             while (1) {
-                set_str(n, "names", expect_name(p)->text);
-                if (is_op(p, ",")) { advance(p); continue; }
+                n->set_str("names", this->expect_name()->text);
+                if (this->is_op(",")) { this->advance(); continue; }
                 break;
             }
             return n;
         }
-        if (slice_eq(t->text, "import")) return parse_import(p);
-        if (slice_eq(t->text, "from")) return parse_import_from(p);
+        if (t->text.eq("import")) return this->parse_import();
+        if (t->text.eq("from")) return this->parse_import_from();
     }
-    if (is_kw(p, "yield")) {
+    if (this->is_kw("yield")) {
         Node *n = nd("Expr", t->line, t->col);
-        set_node(n, "value", parse_yield(p));
+        n->set_node("value", this->parse_yield());
         return n;
     }
 
-    Node *first = parse_exprlist(p, 1);
-    if (is_op(p, ":")) {
-        advance(p);
+    Node *first = this->parse_exprlist(1);
+    if (this->is_op(":")) {
+        this->advance();
         Node *n = nd("AnnAssign", t->line, t->col);
-        if (!is_assignable(first)) parse_die(p, "illegal target for annotation");
-        set_node(n, "target", first);
-        set_node(n, "annotation", parse_expr(p));
-        if (is_op(p, "=")) { advance(p); set_node(n, "value", parse_exprlist(p, 1)); }
+        if (!first->is_assignable()) this->parse_die("illegal target for annotation");
+        n->set_node("target", first);
+        n->set_node("annotation", this->parse_expr());
+        if (this->is_op("=")) { this->advance(); n->set_node("value", this->parse_exprlist(1)); }
         return n;
     }
-    if (is_augassign(p)) {
-        Token *op = cur(p);
-        advance(p);
+    if (this->is_augassign()) {
+        Token *op = this->cur();
+        this->advance();
         Node *n = nd("AugAssign", t->line, t->col);
-        if (!is_assignable(first)) parse_die(p, "illegal expression for augmented assignment");
-        set_node(n, "target", first);
-        set_str(n, "op", op->text);
-        set_node(n, "value", is_kw(p, "yield") ? parse_yield(p) : parse_exprlist(p, 1));
+        if (!first->is_assignable()) this->parse_die("illegal expression for augmented assignment");
+        n->set_node("target", first);
+        n->set_str("op", op->text);
+        n->set_node("value", this->is_kw("yield") ? this->parse_yield() : this->parse_exprlist(1));
         return n;
     }
-    if (is_op(p, "=")) {
+    if (this->is_op("=")) {
         Node *n = nd("Assign", t->line, t->col);
         Node *target = first;
-        while (is_op(p, "=")) {
-            if (!is_assignable(target)) parse_die(p, "cannot assign to this expression");
-            add_node(n, "targets", target);
-            advance(p);
-            Node *rhs = is_kw(p, "yield") ? parse_yield(p) : parse_exprlist(p, 1);
-            if (is_op(p, "=")) { target = rhs; continue; }
-            set_node(n, "value", rhs);
+        while (this->is_op("=")) {
+            if (!target->is_assignable()) this->parse_die("cannot assign to this expression");
+            n->add_node("targets", target);
+            this->advance();
+            Node *rhs = this->is_kw("yield") ? this->parse_yield() : this->parse_exprlist(1);
+            if (this->is_op("=")) { target = rhs; continue; }
+            n->set_node("value", rhs);
             break;
         }
         return n;
     }
     Node *n = nd("Expr", t->line, t->col);
-    set_node(n, "value", first);
+    n->set_node("value", first);
     return n;
 }
 
-static void parse_decorated(Parser *p, Node *owner, const char *field) {
+void Parser::parse_decorated(Node *owner, const char *field) {
     Node *decos = (Node *)arena_alloc(sizeof(Node));
     memset(decos, 0, sizeof(Node));
     decos->type = "__deco__";
     decos->nf = 1;
     decos->f[0].key = "items";
     decos->f[0].kind = 2;
-    while (is_op(p, "@")) {
-        advance(p);
-        Node *d = parse_expr(p);
-        if (cur(p)->kind == T_NEWLINE) advance(p);
-        add_node(decos, "items", d);
+    while (this->is_op("@")) {
+        this->advance();
+        Node *d = this->parse_expr();
+        if (this->cur()->kind == T_NEWLINE) this->advance();
+        decos->add_node("items", d);
     }
     Node *def = nullptr;
-    if (is_kw(p, "def")) def = parse_funcdef(p, 0);
-    else if (is_kw(p, "class")) def = parse_classdef(p);
-    else if (is_kw(p, "async")) { advance(p); def = parse_funcdef(p, 1); }
-    else parse_die(p, "expected a function or class after decorator");
-    for (int k = 0; k < decos->f[0].n; k++) add_node(def, "decorators", decos->f[0].items[k]);
-    add_node(owner, field, def);
+    if (this->is_kw("def")) def = this->parse_funcdef(0);
+    else if (this->is_kw("class")) def = this->parse_classdef();
+    else if (this->is_kw("async")) { this->advance(); def = this->parse_funcdef(1); }
+    else this->parse_die("expected a function or class after decorator");
+    for (int k = 0; k < decos->f[0].n; k++) def->add_node("decorators", decos->f[0].items[k]);
+    owner->add_node(field, def);
 }
 
-static Node *parse_pattern_or(Parser *p);
 
-static Node *parse_pattern_literal(Parser *p) {
-    Token *t = cur(p);
-    if (is_op(p, "-")) {
-        advance(p);
-        Token *n = cur(p);
-        if (n->kind != T_NUMBER) parse_die(p, "invalid pattern literal");
-        advance(p);
+
+Node * Parser::parse_pattern_literal(void) {
+    Token *t = this->cur();
+    if (this->is_op("-")) {
+        this->advance();
+        Token *n = this->cur();
+        if (n->kind != T_NUMBER) this->parse_die("invalid pattern literal");
+        this->advance();
         Node *c = nd("Constant", t->line, t->col);
-        set_cstr(c, "kind", "number");
+        c->set_cstr("kind", "number");
         char *nb = (char *)arena_alloc((size_t)n->text.len + 2);
         nb[0] = '-';
         memcpy(nb + 1, n->text.p, (size_t)n->text.len);
@@ -2234,276 +2409,277 @@ static Node *parse_pattern_literal(Parser *p) {
         Slice sv;
         sv.p = nb;
         sv.len = n->text.len + 1;
-        set_str(c, "value", sv);
+        c->set_str("value", sv);
         return c;
     }
-    if (t->kind == T_NUMBER || t->kind == T_STRING) return parse_atom(p);
-    if (is_kw(p, "None") || is_kw(p, "True") || is_kw(p, "False") || is_op(p, "...")) return parse_atom(p);
-    parse_die(p, "expected a literal pattern");
+    if (t->kind == T_NUMBER || t->kind == T_STRING) return this->parse_atom();
+    if (this->is_kw("None") || this->is_kw("True") || this->is_kw("False") || this->is_op("...")) return this->parse_atom();
+    this->parse_die("expected a literal pattern");
     return nullptr;
 }
 
-static Node *pat_maybe_star(Parser *p) {
-    if (is_op(p, "*")) {
-        Token *t = cur(p);
-        advance(p);
+Node * Parser::pat_maybe_star(void) {
+    if (this->is_op("*")) {
+        Token *t = this->cur();
+        this->advance();
         Node *st = nd("MatchStar", t->line, t->col);
-        Token *nm = expect_name(p);
-        if (!slice_eq(nm->text, "_")) set_str(st, "name", nm->text);
+        Token *nm = this->expect_name();
+        if (!nm->text.eq("_")) st->set_str("name", nm->text);
         return st;
     }
-    return parse_pattern_or(p);
+    return this->parse_pattern_or();
 }
 
-static Node *pat_closed(Parser *p) {
-    Token *t = cur(p);
-    if (is_kw(p, "None") || is_kw(p, "True") || is_kw(p, "False")) {
-        advance(p);
+Node * Parser::pat_closed(void) {
+    Token *t = this->cur();
+    if (this->is_kw("None") || this->is_kw("True") || this->is_kw("False")) {
+        this->advance();
         Node *n = nd("MatchSingleton", t->line, t->col);
-        set_str(n, "value", t->text);
+        n->set_str("value", t->text);
         return n;
     }
-    if (is_op(p, "[")) {
-        advance(p);
+    if (this->is_op("[")) {
+        this->advance();
         Node *seq = nd("MatchSequence", t->line, t->col);
-        fget(seq, "patterns", 2);
-        while (!is_op(p, "]")) {
-            add_node(seq, "patterns", pat_maybe_star(p));
-            if (is_op(p, ",")) advance(p);
+        seq->fget("patterns", 2);
+        while (!this->is_op("]")) {
+            seq->add_node("patterns", this->pat_maybe_star());
+            if (this->is_op(",")) this->advance();
             else break;
         }
-        expect_op(p, "]");
+        this->expect_op("]");
         return seq;
     }
-    if (is_op(p, "(")) {
-        advance(p);
-        if (is_op(p, ")")) {
-            advance(p);
+    if (this->is_op("(")) {
+        this->advance();
+        if (this->is_op(")")) {
+            this->advance();
             Node *seq = nd("MatchSequence", t->line, t->col);
-            fget(seq, "patterns", 2);
+            seq->fget("patterns", 2);
             return seq;
         }
-        Node *first = pat_maybe_star(p);
-        if (is_op(p, ",")) {
+        Node *first = this->pat_maybe_star();
+        if (this->is_op(",")) {
             Node *seq = nd("MatchSequence", t->line, t->col);
-            add_node(seq, "patterns", first);
-            while (is_op(p, ",")) {
-                advance(p);
-                if (is_op(p, ")")) break;
-                add_node(seq, "patterns", pat_maybe_star(p));
+            seq->add_node("patterns", first);
+            while (this->is_op(",")) {
+                this->advance();
+                if (this->is_op(")")) break;
+                seq->add_node("patterns", this->pat_maybe_star());
             }
-            expect_op(p, ")");
+            this->expect_op(")");
             return seq;
         }
-        expect_op(p, ")");
+        this->expect_op(")");
         return first;
     }
-    if (is_op(p, "{")) {
-        advance(p);
+    if (this->is_op("{")) {
+        this->advance();
         Node *m = nd("MatchMapping", t->line, t->col);
-        fget(m, "keys", 2);
-        fget(m, "patterns", 2);
-        while (!is_op(p, "}")) {
-            if (is_op(p, "**")) {
-                advance(p);
-                Token *nm = expect_name(p);
-                if (!slice_eq(nm->text, "_")) set_str(m, "rest", nm->text);
+        m->fget("keys", 2);
+        m->fget("patterns", 2);
+        while (!this->is_op("}")) {
+            if (this->is_op("**")) {
+                this->advance();
+                Token *nm = this->expect_name();
+                if (!nm->text.eq("_")) m->set_str("rest", nm->text);
             } else {
-                Node *key = parse_pattern_literal(p);
-                add_node(m, "keys", key);
-                expect_op(p, ":");
-                add_node(m, "patterns", parse_pattern_or(p));
+                Node *key = this->parse_pattern_literal();
+                m->add_node("keys", key);
+                this->expect_op(":");
+                m->add_node("patterns", this->parse_pattern_or());
             }
-            if (is_op(p, ",")) advance(p);
+            if (this->is_op(",")) this->advance();
             else break;
         }
-        expect_op(p, "}");
+        this->expect_op("}");
         return m;
     }
-    if (t->kind == T_NUMBER || t->kind == T_STRING || is_op(p, "-")) {
-        Node *lit = parse_pattern_literal(p);
+    if (t->kind == T_NUMBER || t->kind == T_STRING || this->is_op("-")) {
+        Node *lit = this->parse_pattern_literal();
         Node *v = nd("MatchValue", t->line, t->col);
-        set_node(v, "value", lit);
+        v->set_node("value", lit);
         return v;
     }
     if (t->kind == T_NAME) {
-        advance(p);
+        this->advance();
         Node *val = nd("Name", t->line, t->col);
-        set_str(val, "id", t->text);
+        val->set_str("id", t->text);
         int dotted = 0;
-        while (is_op(p, ".")) {
-            advance(p);
-            Token *nm = expect_name(p);
+        while (this->is_op(".")) {
+            this->advance();
+            Token *nm = this->expect_name();
             Node *at = nd("Attribute", val->line, val->col);
-            set_node(at, "value", val);
-            set_str(at, "attr", nm->text);
+            at->set_node("value", val);
+            at->set_str("attr", nm->text);
             val = at;
             dotted = 1;
         }
-        if (is_op(p, "(")) {
-            advance(p);
+        if (this->is_op("(")) {
+            this->advance();
             Node *cls = nd("MatchClass", t->line, t->col);
-            set_node(cls, "cls", val);
-            fget(cls, "patterns", 2);
-            fget(cls, "kwd_attrs", 4);
-            fget(cls, "kwd_patterns", 2);
-            while (!is_op(p, ")")) {
-                if (cur(p)->kind == T_NAME && peek(p, 1)->kind == T_OP && slice_eq(peek(p, 1)->text, "=")) {
-                    Token *attr = cur(p);
-                    advance(p);
-                    advance(p);
-                    add_str(cls, "kwd_attrs", attr->text);
-                    add_node(cls, "kwd_patterns", pat_maybe_star(p));
+            cls->set_node("cls", val);
+            cls->fget("patterns", 2);
+            cls->fget("kwd_attrs", 4);
+            cls->fget("kwd_patterns", 2);
+            while (!this->is_op(")")) {
+                Token *pk = this->peek(1);
+                if (this->cur()->kind == T_NAME && pk->kind == T_OP && pk->text.eq("=")) {
+                    Token *attr = this->cur();
+                    this->advance();
+                    this->advance();
+                    cls->add_str("kwd_attrs", attr->text);
+                    cls->add_node("kwd_patterns", this->pat_maybe_star());
                 } else {
-                    add_node(cls, "patterns", pat_maybe_star(p));
+                    cls->add_node("patterns", this->pat_maybe_star());
                 }
-                if (is_op(p, ",")) advance(p);
+                if (this->is_op(",")) this->advance();
                 else break;
             }
-            expect_op(p, ")");
+            this->expect_op(")");
             return cls;
         }
         if (dotted) {
             Node *v = nd("MatchValue", t->line, t->col);
-            set_node(v, "value", val);
+            v->set_node("value", val);
             return v;
         }
-        if (slice_eq(t->text, "_")) {
+        if (t->text.eq("_")) {
             Node *w = nd("MatchAs", t->line, t->col);
             return w;
         }
         Node *cap = nd("MatchAs", t->line, t->col);
-        set_str(cap, "name", t->text);
+        cap->set_str("name", t->text);
         return cap;
     }
-    parse_die(p, "invalid pattern");
+    this->parse_die("invalid pattern");
     return nullptr;
 }
 
-static Node *parse_pattern_or(Parser *p) {
-    Node *first = pat_closed(p);
-    if (!is_op(p, "|")) return first;
+Node * Parser::parse_pattern_or(void) {
+    Node *first = this->pat_closed();
+    if (!this->is_op("|")) return first;
     Node *or_n = nd("MatchOr", first->line, first->col);
-    add_node(or_n, "patterns", first);
-    while (is_op(p, "|")) {
-        advance(p);
-        add_node(or_n, "patterns", pat_closed(p));
+    or_n->add_node("patterns", first);
+    while (this->is_op("|")) {
+        this->advance();
+        or_n->add_node("patterns", this->pat_closed());
     }
     return or_n;
 }
 
-static Node *parse_pattern_as(Parser *p) {
-    Node *first = parse_pattern_or(p);
-    if (is_kw(p, "as")) {
-        advance(p);
-        Token *nm = expect_name(p);
+Node * Parser::parse_pattern_as(void) {
+    Node *first = this->parse_pattern_or();
+    if (this->is_kw("as")) {
+        this->advance();
+        Token *nm = this->expect_name();
         Node *a = nd("MatchAs", first->line, first->col);
-        set_node(a, "pattern", first);
-        set_str(a, "name", nm->text);
+        a->set_node("pattern", first);
+        a->set_str("name", nm->text);
         return a;
     }
     return first;
 }
 
-static Node *parse_pattern(Parser *p) {
-    Node *first = parse_pattern_as(p);
-    if (!is_op(p, ",")) return first;
+Node * Parser::parse_pattern(void) {
+    Node *first = this->parse_pattern_as();
+    if (!this->is_op(",")) return first;
     Node *seq = nd("MatchSequence", first->line, first->col);
-    add_node(seq, "patterns", first);
-    while (is_op(p, ",")) {
-        advance(p);
-        if (is_op(p, ":") || is_kw(p, "if")) break;
-        add_node(seq, "patterns", parse_pattern_as(p));
+    seq->add_node("patterns", first);
+    while (this->is_op(",")) {
+        this->advance();
+        if (this->is_op(":") || this->is_kw("if")) break;
+        seq->add_node("patterns", this->parse_pattern_as());
     }
     return seq;
 }
 
-static Node *parse_match(Parser *p) {
-    Token *t = cur(p);
-    advance(p); /* 'match' */
+Node * Parser::parse_match(void) {
+    Token *t = this->cur();
+    this->advance(); /* 'match' */
     Node *n = nd("Match", t->line, t->col);
-    set_node(n, "subject", parse_exprlist(p, 0));
-    expect_op(p, ":");
-    if (cur(p)->kind == T_NEWLINE) advance(p);
-    if (cur(p)->kind != T_INDENT) parse_die(p, "expected an indented block");
-    advance(p);
-    while (cur(p)->kind != T_DEDENT && cur(p)->kind != T_EOF) {
-        if (cur(p)->kind == T_NEWLINE) { advance(p); continue; }
-        if (!(cur(p)->kind == T_NAME && slice_eq(cur(p)->text, "case"))) parse_die(p, "expected 'case'");
-        Token *ct = cur(p);
-        advance(p);
+    n->set_node("subject", this->parse_exprlist(0));
+    this->expect_op(":");
+    if (this->cur()->kind == T_NEWLINE) this->advance();
+    if (this->cur()->kind != T_INDENT) this->parse_die("expected an indented block");
+    this->advance();
+    while (this->cur()->kind != T_DEDENT && this->cur()->kind != T_EOF) {
+        if (this->cur()->kind == T_NEWLINE) { this->advance(); continue; }
+        Token *ct = this->cur();
+        if (!(ct->kind == T_NAME && ct->text.eq("case"))) this->parse_die("expected 'case'");
+        this->advance();
         Node *c = nd("match_case", ct->line, ct->col);
-        set_node(c, "pattern", parse_pattern(p));
-        if (is_kw(p, "if")) { advance(p); set_node(c, "guard", parse_namedexpr(p)); }
-        expect_op(p, ":");
-        parse_suite(p, c, "body");
-        add_node(n, "cases", c);
+        c->set_node("pattern", this->parse_pattern());
+        if (this->is_kw("if")) { this->advance(); c->set_node("guard", this->parse_namedexpr()); }
+        this->expect_op(":");
+        this->parse_suite(c, "body");
+        n->add_node("cases", c);
     }
-    if (cur(p)->kind == T_DEDENT) advance(p);
+    if (this->cur()->kind == T_DEDENT) this->advance();
     return n;
 }
 
-static int at_match_stmt(Parser *p) {
-    Token *t = cur(p);
-    if (!(t->kind == T_NAME && slice_eq(t->text, "match"))) return 0;
-    Token *nx = peek(p, 1);
+int Parser::at_match_stmt(void) {
+    Token *t = this->cur();
+    if (!(t->kind == T_NAME && t->text.eq("match"))) return 0;
+    Token *nx = this->peek(1);
     if (nx->kind == T_NAME || nx->kind == T_NUMBER || nx->kind == T_STRING) return 1;
-    if (nx->kind == T_KEYWORD && (slice_eq(nx->text, "True") || slice_eq(nx->text, "False") || slice_eq(nx->text, "None"))) return 1;
-    if (nx->kind == T_OP && (slice_eq(nx->text, "{") || slice_eq(nx->text, "["))) return 1;
+    if (nx->kind == T_KEYWORD && (nx->text.eq("True") || nx->text.eq("False") || nx->text.eq("None"))) return 1;
+    if (nx->kind == T_OP && (nx->text.eq("{") || nx->text.eq("["))) return 1;
     return 0;
 }
 
-static void parse_stmt(Parser *p, Node *owner, const char *field) {
-    Token *t = cur(p);
-    if (is_op(p, "@")) {
-        parse_decorated(p, owner, field);
+void Parser::parse_stmt(Node *owner, const char *field) {
+    Token *t = this->cur();
+    if (this->is_op("@")) {
+        this->parse_decorated(owner, field);
         return;
     }
-    if (at_match_stmt(p)) { add_node(owner, field, parse_match(p)); return; }
+    if (this->at_match_stmt()) { owner->add_node(field, this->parse_match()); return; }
     if (t->kind == T_KEYWORD) {
-        if (slice_eq(t->text, "if")) { add_node(owner, field, parse_if(p)); return; }
-        if (slice_eq(t->text, "while")) { add_node(owner, field, parse_while(p)); return; }
-        if (slice_eq(t->text, "for")) { add_node(owner, field, parse_for(p, 0)); return; }
-        if (slice_eq(t->text, "try")) { add_node(owner, field, parse_try(p)); return; }
-        if (slice_eq(t->text, "with")) { add_node(owner, field, parse_with(p, 0)); return; }
-        if (slice_eq(t->text, "def")) { add_node(owner, field, parse_funcdef(p, 0)); return; }
-        if (slice_eq(t->text, "class")) { add_node(owner, field, parse_classdef(p)); return; }
-        if (slice_eq(t->text, "async")) {
-            advance(p);
-            if (is_kw(p, "def")) { add_node(owner, field, parse_funcdef(p, 1)); return; }
-            if (is_kw(p, "for")) { add_node(owner, field, parse_for(p, 1)); return; }
-            if (is_kw(p, "with")) { add_node(owner, field, parse_with(p, 1)); return; }
-            parse_die(p, "expected def/for/with after async");
+        if (t->text.eq("if")) { owner->add_node(field, this->parse_if()); return; }
+        if (t->text.eq("while")) { owner->add_node(field, this->parse_while()); return; }
+        if (t->text.eq("for")) { owner->add_node(field, this->parse_for(0)); return; }
+        if (t->text.eq("try")) { owner->add_node(field, this->parse_try()); return; }
+        if (t->text.eq("with")) { owner->add_node(field, this->parse_with(0)); return; }
+        if (t->text.eq("def")) { owner->add_node(field, this->parse_funcdef(0)); return; }
+        if (t->text.eq("class")) { owner->add_node(field, this->parse_classdef()); return; }
+        if (t->text.eq("async")) {
+            this->advance();
+            if (this->is_kw("def")) { owner->add_node(field, this->parse_funcdef(1)); return; }
+            if (this->is_kw("for")) { owner->add_node(field, this->parse_for(1)); return; }
+            if (this->is_kw("with")) { owner->add_node(field, this->parse_with(1)); return; }
+            this->parse_die("expected def/for/with after async");
         }
-        if (slice_eq(t->text, "elif") || slice_eq(t->text, "else") || slice_eq(t->text, "except") ||
-            slice_eq(t->text, "finally"))
-            parse_die(p, "unexpected clause");
+        if (t->text.eq("elif") || t->text.eq("else") || t->text.eq("except") ||
+            t->text.eq("finally"))
+            this->parse_die("unexpected clause");
     }
-    parse_simple_line(p, owner, field);
+    this->parse_simple_line(owner, field);
 }
 
-static void parse_simple_line(Parser *p, Node *owner, const char *field) {
+void Parser::parse_simple_line(Node *owner, const char *field) {
     for (;;) {
-        add_node(owner, field, parse_small(p));
-        if (is_op(p, ";")) {
-            advance(p);
-            if (cur(p)->kind == T_NEWLINE || cur(p)->kind == T_EOF) break;
+        owner->add_node(field, this->parse_small());
+        if (this->is_op(";")) {
+            this->advance();
+            if (this->cur()->kind == T_NEWLINE || this->cur()->kind == T_EOF) break;
             continue;
         }
         break;
     }
-    if (cur(p)->kind == T_NEWLINE) advance(p);
-    else if (cur(p)->kind == T_EOF) { /* ok: last line */ }
-    else parse_die(p, "expected a newline");
+    if (this->cur()->kind == T_NEWLINE) this->advance();
+    else if (this->cur()->kind == T_EOF) { /* ok: last line */ }
+    else this->parse_die("expected a newline");
 }
 
-static Node *parse_module(Parser *p) {
+Node * Parser::parse_module(void) {
     Node *mod = nd("Module", 1, 1);
-    fget(mod, "body", 2);
-    while (cur(p)->kind != T_EOF) {
-        if (cur(p)->kind == T_NEWLINE) { advance(p); continue; }
-        if (cur(p)->kind == T_DEDENT || cur(p)->kind == T_INDENT) { advance(p); continue; }
-        parse_stmt(p, mod, "body");
+    mod->fget("body", 2);
+    while (this->cur()->kind != T_EOF) {
+        if (this->cur()->kind == T_NEWLINE) { this->advance(); continue; }
+        if (this->cur()->kind == T_DEDENT || this->cur()->kind == T_INDENT) { this->advance(); continue; }
+        this->parse_stmt(mod, "body");
     }
     return mod;
 }
@@ -2535,22 +2711,24 @@ static void json_str(string<arena> *b, Slice s) {
     buf_putc(b, '"');
 }
 
-static void emit_json(Node *n, string<arena> *b) {
-    if (!n) { buf_puts(b, "null"); return; }
+void Node::emit_json(string<arena> *b) {
     buf_puts(b, "{\"type\":\"");
-    buf_puts(b, n->type);
+    buf_puts(b, this->type);
     buf_putc(b, '"');
     buf_puts(b, ",\"line\":");
-    buf_putint(b, n->line);
+    buf_putint(b, this->line);
     buf_puts(b, ",\"col\":");
-    buf_putint(b, n->col);
-    for (int i = 0; i < n->nf; i++) {
-        Field *f = &n->f[i];
+    buf_putint(b, this->col);
+    for (int i = 0; i < this->nf; i++) {
+        Field *f = &this->f[i];
         buf_puts(b, ",\"");
         buf_puts(b, f->key);
         buf_puts(b, "\":");
         if (f->kind == 0) json_str(b, f->str);
-        else if (f->kind == 1) emit_json(f->node, b);
+        else if (f->kind == 1) {
+            if (f->node == nullptr) buf_puts(b, "null");
+            else f->node->emit_json(b);
+        }
         else if (f->kind == 3) buf_puts(b, f->b ? "true" : "false");
         else if (f->kind == 4) {
             buf_putc(b, '[');
@@ -2563,7 +2741,8 @@ static void emit_json(Node *n, string<arena> *b) {
             buf_putc(b, '[');
             for (int k = 0; k < f->n; k++) {
                 if (k) buf_putc(b, ',');
-                emit_json(f->items[k], b);
+                if (f->items[k] == nullptr) buf_puts(b, "null");
+                else f->items[k]->emit_json(b);
             }
             buf_putc(b, ']');
         }
@@ -2594,17 +2773,19 @@ static void sexp_str(string<arena> *b, Slice s) {
     buf_putc(b, '"');
 }
 
-static void emit_sexp(Node *n, string<arena> *b) {
-    if (!n) { buf_puts(b, "nil"); return; }
+void Node::emit_sexp(string<arena> *b) {
     buf_putc(b, '(');
-    buf_puts(b, n->type);
-    for (int i = 0; i < n->nf; i++) {
-        Field *f = &n->f[i];
+    buf_puts(b, this->type);
+    for (int i = 0; i < this->nf; i++) {
+        Field *f = &this->f[i];
         buf_puts(b, " :");
         buf_puts(b, f->key);
         buf_putc(b, ' ');
         if (f->kind == 0) sexp_str(b, f->str);
-        else if (f->kind == 1) emit_sexp(f->node, b);
+        else if (f->kind == 1) {
+            if (f->node == nullptr) buf_puts(b, "nil");
+            else f->node->emit_sexp(b);
+        }
         else if (f->kind == 3) buf_puts(b, f->b ? "#t" : "#f");
         else if (f->kind == 4) {
             buf_putc(b, '(');
@@ -2617,7 +2798,8 @@ static void emit_sexp(Node *n, string<arena> *b) {
             buf_putc(b, '(');
             for (int k = 0; k < f->n; k++) {
                 if (k) buf_putc(b, ' ');
-                emit_sexp(f->items[k], b);
+                if (f->items[k] == nullptr) buf_puts(b, "nil");
+                else f->items[k]->emit_sexp(b);
             }
             buf_putc(b, ')');
         }
@@ -2625,15 +2807,17 @@ static void emit_sexp(Node *n, string<arena> *b) {
     buf_putc(b, ')');
 }
 
-static void count_nodes(Node *n, int *total, int *depth, int d) {
-    if (!n) return;
+void Node::count_nodes(int *total, int *depth, int d) {
     (*total)++;
     if (d > *depth) *depth = d;
-    for (int i = 0; i < n->nf; i++) {
-        Field *f = &n->f[i];
-        if (f->kind == 1) count_nodes(f->node, total, depth, d + 1);
-        else if (f->kind == 2)
-            for (int k = 0; k < f->n; k++) count_nodes(f->items[k], total, depth, d + 1);
+    for (int i = 0; i < this->nf; i++) {
+        Field *f = &this->f[i];
+        if (f->kind == 1) {
+            if (f->node != nullptr) f->node->count_nodes(total, depth, d + 1);
+        } else if (f->kind == 2) {
+            for (int k = 0; k < f->n; k++)
+                if (f->items[k] != nullptr) f->items[k]->count_nodes(total, depth, d + 1);
+        }
     }
 }
 
@@ -2641,7 +2825,7 @@ static void count_nodes(Node *n, int *total, int *depth, int d) {
 /* main                                                                */
 /* ------------------------------------------------------------------ */
 
-static char *read_all(AstArena *src, FILE *fp, int *out_len) {
+char * AstArena::read_all(FILE *fp, int *out_len) {
     string<arena> buf = "";
     char chunk[65536];
     size_t got;
@@ -2649,7 +2833,7 @@ static char *read_all(AstArena *src, FILE *fp, int *out_len) {
         for (size_t i = 0; i < got; i++) buf.push(chunk[i]);
     }
     int len = (int)buf.length();
-    char *out = (char *)src->alloc((size_t)len + 1);
+    char *out = (char *)this->alloc((size_t)len + 1);
     memcpy(out, buf.c_str(), (size_t)len);
     out[len] = 0;
     buf.drop();
@@ -2657,11 +2841,12 @@ static char *read_all(AstArena *src, FILE *fp, int *out_len) {
     return out;
 }
 
-static void print_tokens(TokVec *tv) {
+void TokVec::print(void) {
     static const char *const names[] = { "EOF", "NAME", "NUMBER", "STRING", "OP", "KEYWORD",
                                          "NEWLINE", "INDENT", "DEDENT" };
-    for (int i = 0; i < tv->n; i++) {
-        Token *t = &tv->v[i];
+    int total = this->size();
+    for (int i = 0; i < total; i++) {
+        Token *t = this->ptr(i);
         printf("%4d:%-3d %-8s ", t->line, t->col, names[t->kind]);
         for (int k = 0; k < t->text.len; k++) {
             char c = t->text.p[k];
@@ -2726,11 +2911,11 @@ int main(int argc, char **argv) {
     } else if (path) {
         FILE *fp = fopen(path, "rb");
         if (!fp) { fprintf(stderr, "cpython: cannot open '%s'\n", path != nullptr ? path : "?"); return 2; }
-        src = read_all(&src_mem, fp, &len);
+        src = src_mem.read_all(fp, &len);
         fclose(fp);
         g_file = path;
     } else {
-        src = read_all(&src_mem, stdin, &len);
+        src = src_mem.read_all(stdin, &len);
         g_file = "<stdin>";
     }
 
@@ -2740,19 +2925,15 @@ int main(int argc, char **argv) {
         int nodes = 0, toks = 0;
         for (int k = 0; k < bench; k++) {
             arena_reset();
-            TokVec btv;
-            btv.v = nullptr; btv.n = 0; btv.cap = 0;
-            Lex blx;
-            blx.src = src; blx.len = len; blx.pos = 0; blx.line = 1; blx.line_start = 0;
-            blx.nindent = 0; blx.depth = 0; blx.at_bol = 1;
-            lex_run(&blx, &btv);
-            Parser bps;
-            bps.t = btv.v; bps.n = btv.n; bps.i = 0;
-            Node *bmod = parse_module(&bps);
+            TokVec btv = TokVec();
+            Lex blx = Lex(src, len);
+            blx.run(&btv);
+            Parser bps = Parser(&btv);
+            Node *bmod = bps.parse_module();
             int depth = 0;
             nodes = 0;
-            count_nodes(bmod, &nodes, &depth, 0);
-            toks = btv.n;
+            bmod->count_nodes(&nodes, &depth, 0);
+            toks = btv.size();
         }
         timespec_get(&t1, TIME_UTC);
         double total_ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
@@ -2768,27 +2949,18 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    TokVec tv;
-    memset(&tv, 0, sizeof(tv));
-    Lex lx;
-    memset(&lx, 0, sizeof(lx));
-    lx.src = src;
-    lx.len = len;
-    lx.line = 1;
-    lx.line_start = 0;
-    lex_run(&lx, &tv);
+    TokVec tv = TokVec();
+    Lex lx = Lex(src, len);
+    lx.run(&tv);
 
-    if (mode == 2) { print_tokens(&tv); return 0; }
+    if (mode == 2) { tv.print(); return 0; }
 
-    Parser ps;
-    ps.t = tv.v;
-    ps.n = tv.n;
-    ps.i = 0;
-    Node *mod = parse_module(&ps);
+    Parser ps = Parser(&tv);
+    Node *mod = ps.parse_module();
 
     if (mode == 3) {
         int total = 0, depth = 0;
-        count_nodes(mod, &total, &depth, 0);
+        mod->count_nodes(&total, &depth, 0);
         string<arena> sb = "";
         buf_puts(&sb, "tokens: "); buf_putint(&sb, tv.n);
         buf_puts(&sb, "\nnodes: "); buf_putint(&sb, total);
@@ -2800,8 +2972,8 @@ int main(int argc, char **argv) {
     }
 
     string<arena> out = "";
-    if (mode == 0) { emit_json(mod, &out); buf_putc(&out, '\n'); }
-    else { emit_sexp(mod, &out); buf_putc(&out, '\n'); }
+    if (mode == 0) { mod->emit_json(&out); buf_putc(&out, '\n'); }
+    else { mod->emit_sexp(&out); buf_putc(&out, '\n'); }
     if (out.length() && fwrite(out.c_str(), 1, out.length(), stdout) != out.length()) return 2;
     out.drop();
     return 0;

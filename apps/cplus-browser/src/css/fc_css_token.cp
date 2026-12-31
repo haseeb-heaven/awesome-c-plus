@@ -14,15 +14,15 @@
 /* shared text helpers                                                */
 /* ------------------------------------------------------------------ */
 
-uint32_t fc_css_text_store(fc_arena *text, const char *s, uint32_t len) {
+uint32_t fc_css_text_store(FCArena *text, const char *s, uint32_t len) {
     uint32_t off;
     char *dst;
-    if (text == (fc_arena *)0)
+    if (text == (FCArena *)0)
         return FC_NONE_ID;
-    off = fc_arena_alloc(text, len + 1u);
+    off = text->alloc( len + 1u);
     if (off == FC_NONE_ID)
         return FC_NONE_ID;
-    dst = (char *)fc_arena_ptr(text, off);
+    dst = (char *)text->ptr( off);
     if (dst == (char *)0)
         return FC_NONE_ID;
     if (len > 0u && s != (const char *)0)
