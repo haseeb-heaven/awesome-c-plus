@@ -261,7 +261,6 @@ static void job_collect_doc_css(const CbDom *dom, uint32_t node, CbStylesheet *s
             if (css.length() > 0) {
                 cb_css_parse(sheet, css.data_ptr(), css.length());
             }
-            css.drop();
         }
     }
     child = n->first_child;
@@ -345,7 +344,6 @@ static void job_parse_dom(CbDom *dom, const CbBuf *bytes, const char *base_url) 
     hopts.scripting = 0;
     hopts.base_url = base_url;
     cb_html_parse(dom, utf8.cstr(), utf8.length(), &hopts);
-    utf8.drop();
 #else
     (void)dom;
     (void)bytes;
@@ -361,7 +359,6 @@ static void job_extract_title(const CbDom *dom, char *dst, size_t dst_cap) {
         t.init();
         dom->text_content(title_node, &t);
         snprintf(dst, dst_cap, "%s", t.cstr());
-        t.drop();
         return;
     }
 #else
@@ -399,8 +396,6 @@ static void job_run(const CbCliOptions *opts, const char *url_in, CbCookieJar *j
                  "'%s' is not implemented yet (Wave 1 module missing from this build: %s; see "
                  "docs/plans/blood-browser-port.md)",
                  cb_cli_command_name(opts->command), cli_command_needs(opts->command));
-        raw.drop();
-        envbuf.drop();
         return;
     }
 
@@ -438,8 +433,6 @@ static void job_run(const CbCliOptions *opts, const char *url_in, CbCookieJar *j
             snprintf(msg, sizeof(msg), "%s", err[0] ? err : "fetch failed");
             job_fail(out, cli_net_error_exit(netrc), cli_net_error_code(netrc), "%s", msg);
             cb_http_response_drop(&resp);
-            raw.drop();
-            envbuf.drop();
             return;
         }
         if (resp.body_len > 0 && resp.body) raw.append((const char *)resp.body, resp.body_len);
@@ -462,8 +455,6 @@ static void job_run(const CbCliOptions *opts, const char *url_in, CbCookieJar *j
         int root_failed = 0;
         if (dom.init() != 0) {
             job_fail(out, CB_EXIT_LOAD, "internal", "out of memory parsing document");
-            raw.drop();
-            envbuf.drop();
             return;
         }
         job_parse_dom(&dom, &raw, final_url);
@@ -629,7 +620,6 @@ static void job_run(const CbCliOptions *opts, const char *url_in, CbCookieJar *j
             }
 #endif
         }
-        dom.drop();
     }
 #else
     job_fail(out, 1, "wave1_pending",
@@ -639,8 +629,6 @@ static void job_run(const CbCliOptions *opts, const char *url_in, CbCookieJar *j
 #endif
 
     job_timing(out, "total", cli_now_us() - t0);
-    raw.drop();
-    envbuf.drop();
 }
 
 int cb_cli_run_jobs(const CbCliOptions *opts) {
@@ -747,7 +735,6 @@ int cb_cli_run_jobs(const CbCliOptions *opts) {
         if (code > max_exit) max_exit = code;
         job_drop(&out);
     }
-    env.drop();
 
     if (opts->cookie_jar && opts->url_count <= 1 && max_exit == CB_EXIT_OK) {
         if (cb_cookie_jar_save_file(&jar, opts->cookie_jar, 1) != CB_NET_OK) {

@@ -557,7 +557,6 @@ static CbNetError build_request(const CbUrl *u, const CbHttpOpts *opts, const ch
             req->puts(cookie.cstr());
             req->puts("\r\n");
         }
-        cookie.drop();
     }
 
     for (i = 0; i < opts->header_count; i++) {
@@ -590,27 +589,22 @@ static CbNetError read_headers(NetConn *c, CbHttpResponse *resp, int *out_status
         const char *s;
         int status;
         if (rc == 1) {
-            line.drop();
             return CB_NET_ERR_HTTP;
         }
         if (rc != 0) {
-            line.drop();
             return (CbNetError)rc;
         }
         s = line.cstr();
         if (strncmp(s, "HTTP/", 5) != 0) {
-            line.drop();
             return CB_NET_ERR_HTTP;
         }
         {
             const char *sp = strchr(s, ' ');
             if (!sp) {
-                line.drop();
                 return CB_NET_ERR_HTTP;
             }
             status = atoi(sp + 1);
             if (status < 100 || status > 999) {
-                line.drop();
                 return CB_NET_ERR_HTTP;
             }
         }
@@ -618,7 +612,6 @@ static CbNetError read_headers(NetConn *c, CbHttpResponse *resp, int *out_status
         for (;;) {
             int rc2 = conn_read_line(c, &line, deadline);
             if (rc2 != 0) {
-                line.drop();
                 return rc2 == 1 ? CB_NET_ERR_HTTP : (CbNetError)rc2;
             }
             if (line.length() == 0) break;
@@ -637,7 +630,6 @@ static CbNetError read_headers(NetConn *c, CbHttpResponse *resp, int *out_status
                     }
                     while (vlen > 0 && (vs[vlen - 1] == ' ' || vs[vlen - 1] == '\t')) vlen--;
                     if (resp_add_header(resp, ns, nlen, vs, vlen) != 0) {
-                        line.drop();
                         return CB_NET_ERR_OOM;
                     }
                 }
@@ -649,7 +641,6 @@ static CbNetError read_headers(NetConn *c, CbHttpResponse *resp, int *out_status
             continue;
         }
         *out_status = status;
-        line.drop();
         return CB_NET_OK;
     }
 }
@@ -662,12 +653,10 @@ static CbNetError read_chunked_body(NetConn *c, CbBuf *body, double deadline) {
         char * CPLUS_NULLABLE endp = NULL;
         unsigned long long size;
         if (rc != 0) {
-            line.drop();
             return rc == 1 ? CB_NET_ERR_RECV : (CbNetError)rc;
         }
         size = strtoull(line.cstr(), &endp, 16);
         if (endp == line.cstr()) {
-            line.drop();
             return CB_NET_ERR_HTTP;
         }
         if (size == 0) {
@@ -680,24 +669,20 @@ static CbNetError read_chunked_body(NetConn *c, CbBuf *body, double deadline) {
             break;
         }
         if (size > (unsigned long long)0x7fffffff) {
-            line.drop();
             return CB_NET_ERR_HTTP;
         }
         {
             CbNetError rr = conn_read_append(c, body, (size_t)size, deadline);
             if (rr != CB_NET_OK) {
-                line.drop();
                 return rr;
             }
         }
         /* trailing CRLF after the chunk payload */
         rc = conn_read_line(c, &line, deadline);
         if (rc != 0) {
-            line.drop();
             return rc == 1 ? CB_NET_OK : (CbNetError)rc;
         }
     }
-    line.drop();
     return CB_NET_OK;
 }
 
@@ -861,7 +846,6 @@ static CbNetError net_fetch_file(const char *path, const char *orig_url, CbHttpR
     buf.init();
     rc = cb_net_read_file(path, &buf);
     if (rc != CB_NET_OK) {
-        buf.drop();
         net_set_err(err, err_len, "could not read local file");
         return rc;
     }
@@ -871,13 +855,11 @@ static CbNetError net_fetch_file(const char *path, const char *orig_url, CbHttpR
     resp->body_len = buf.length();
     resp->body = (unsigned char *)malloc(resp->body_len ? resp->body_len : 1);
     if (!resp->body || !resp->final_url || !resp->content_type) {
-        buf.drop();
         cb_http_response_drop(resp);
         return CB_NET_ERR_OOM;
     }
     if (resp->body_len > 0) memcpy(resp->body, buf.cstr(), resp->body_len);
     resp_add_header(resp, "Content-Type", 12, resp->content_type, strlen(resp->content_type));
-    buf.drop();
     return CB_NET_OK;
 }
 
@@ -933,11 +915,6 @@ CbNetError cb_http_fetch(const char *url, const CbHttpOpts *opts, CbCookieJar *j
 
     if (net_local_path(url, &file_path)) {
         rc = net_fetch_file(file_path.cstr(), url, resp, err, err_len);
-        cur_url.drop();
-        file_path.drop();
-        req.drop();
-        raw_body.drop();
-        decoded.drop();
         return rc;
     }
 
@@ -1014,7 +991,6 @@ CbNetError cb_http_fetch(const char *url, const CbHttpOpts *opts, CbCookieJar *j
                 CbBuf next_url;
                 next_url.init();
                 if (redirects >= max_redirects) {
-                    next_url.drop();
                     net_set_err(err, err_len, "too many redirects");
                     conn_close(&conn);
                     cb_url_drop(&u);
@@ -1023,7 +999,6 @@ CbNetError cb_http_fetch(const char *url, const CbHttpOpts *opts, CbCookieJar *j
                 }
                 rc = cb_url_resolve(&u, loc, &next_url);
                 if (rc != CB_NET_OK || next_url.length() == 0) {
-                    next_url.drop();
                     net_set_err(err, err_len, "invalid redirect location");
                     conn_close(&conn);
                     cb_url_drop(&u);
@@ -1037,7 +1012,6 @@ CbNetError cb_http_fetch(const char *url, const CbHttpOpts *opts, CbCookieJar *j
                 }
                 cur_url.clear();
                 cur_url.append(next_url.cstr(), next_url.length());
-                next_url.drop();
                 redirects++;
                 conn_close(&conn);
                 cb_url_drop(&u);
@@ -1102,11 +1076,6 @@ CbNetError cb_http_fetch(const char *url, const CbHttpOpts *opts, CbCookieJar *j
 
 cleanup:
     conn_close(&conn);
-    cur_url.drop();
-    file_path.drop();
-    req.drop();
-    raw_body.drop();
-    decoded.drop();
     if (rc != CB_NET_OK) {
         cb_http_response_drop(resp);
     }

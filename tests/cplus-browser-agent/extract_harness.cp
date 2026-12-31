@@ -25,9 +25,10 @@
 /* ------------------------------------------------------------------ */
 
 int cb_dom_init(CbDom *dom) {
+    CbIntern *in = &dom->intern;
     if (!dom) return -1;
     memset(dom, 0, sizeof(*dom));
-    if (dom->intern.init(4096) != 0) return -1;
+    if (in->init(4096) != 0) return -1;
     dom->node_capacity = 64;
     dom->nodes = (CbNode *)calloc(dom->node_capacity, sizeof(CbNode));
     dom->attr_capacity = 64;
@@ -35,7 +36,7 @@ int cb_dom_init(CbDom *dom) {
     if (!dom->nodes || !dom->attrs) {
         free(dom->nodes);
         free(dom->attrs);
-        dom->intern.drop();
+        in->drop();
         memset(dom, 0, sizeof(*dom));
         return -1;
     }
@@ -45,6 +46,7 @@ int cb_dom_init(CbDom *dom) {
 }
 
 void cb_dom_clear(CbDom *dom) {
+    CbIntern *in = &dom->intern;
     uint32_t keep;
     if (!dom) return;
     free(dom->nodes);
@@ -55,16 +57,17 @@ void cb_dom_clear(CbDom *dom) {
     dom->node_capacity = 0;
     dom->attr_count = 0;
     dom->attr_capacity = 0;
-    dom->intern.clear();
+    in->clear();
     keep = dom->new_node(CB_NT_DOCUMENT);
     dom->root = keep;
 }
 
 void cb_dom_drop(CbDom *dom) {
+    CbIntern *in = &dom->intern;
     if (!dom) return;
     free(dom->nodes);
     free(dom->attrs);
-    dom->intern.drop();
+    in->drop();
     memset(dom, 0, sizeof(*dom));
 }
 
@@ -116,6 +119,7 @@ static void ascii_lower_copy(char *dst, const char *src) {
 }
 
 uint32_t cb_dom_new_element(CbDom *dom, const char *tag) {
+    CbIntern *in = &dom->intern;
     uint32_t id;
     char low[256];
     size_t n;
@@ -130,35 +134,38 @@ uint32_t cb_dom_new_element(CbDom *dom, const char *tag) {
     }
     id = dom->new_node(CB_NT_ELEMENT);
     if (id == CB_NODE_NONE) return id;
-    dom->nodes[id].tag = dom->intern.get(low);
+    dom->nodes[id].tag = in->get(low);
     dom->nodes[id].flags = CB_NF_IN_HTML;
     return id;
 }
 
 uint32_t cb_dom_new_text(CbDom *dom, const char *utf8, size_t len) {
+    CbIntern *in = &dom->intern;
     uint32_t id;
     if (!dom) return CB_NODE_NONE;
     id = dom->new_node(CB_NT_TEXT);
     if (id == CB_NODE_NONE) return id;
-    dom->nodes[id].text = dom->intern.getn(utf8 ? utf8 : "", len);
+    dom->nodes[id].text = in->getn(utf8 ? utf8 : "", len);
     return id;
 }
 
 uint32_t cb_dom_new_comment(CbDom *dom, const char *utf8, size_t len) {
+    CbIntern *in = &dom->intern;
     uint32_t id;
     if (!dom) return CB_NODE_NONE;
     id = dom->new_node(CB_NT_COMMENT);
     if (id == CB_NODE_NONE) return id;
-    dom->nodes[id].text = dom->intern.getn(utf8 ? utf8 : "", len);
+    dom->nodes[id].text = in->getn(utf8 ? utf8 : "", len);
     return id;
 }
 
 uint32_t cb_dom_new_doctype(CbDom *dom, const char *name) {
+    CbIntern *in = &dom->intern;
     uint32_t id;
     if (!dom) return CB_NODE_NONE;
     id = dom->new_node(CB_NT_DOCTYPE);
     if (id == CB_NODE_NONE) return id;
-    dom->nodes[id].text = dom->intern.get(name ? name : "html");
+    dom->nodes[id].text = in->get(name ? name : "html");
     return id;
 }
 
@@ -315,50 +322,55 @@ uint32_t cb_dom_last_element_child(const CbDom *dom, uint32_t node) {
 }
 
 const char *cb_dom_tag(const CbDom *dom, uint32_t node) {
+    CbIntern *in = &dom->intern;
     const CbNode *n = dom->node_const(node);
     if (!n || n->type != CB_NT_ELEMENT) return "";
     {
-        const char *s = dom->intern.str(n->tag);
+        const char *s = in->str(n->tag);
         return s ? s : "";
     }
 }
 
 const char *cb_dom_text(const CbDom *dom, uint32_t node) {
+    CbIntern *in = &dom->intern;
     const CbNode *n = dom->node_const(node);
     if (!n) return "";
     {
-        const char *s = dom->intern.str(n->text);
+        const char *s = in->str(n->text);
         return s ? s : "";
     }
 }
 
 const char *cb_dom_attr_name(const CbDom *dom, uint32_t node, uint32_t index) {
+    CbIntern *in = &dom->intern;
     const CbNode *n = dom->node_const(node);
     if (!n || index >= n->attr_count) return "";
     {
-        const char *s = dom->intern.str(dom->attrs[n->attr_offset + index].name);
+        const char *s = in->str(dom->attrs[n->attr_offset + index].name);
         return s ? s : "";
     }
 }
 
 const char *cb_dom_attr_value_at(const CbDom *dom, uint32_t node, uint32_t index) {
+    CbIntern *in = &dom->intern;
     const CbNode *n = dom->node_const(node);
     if (!n || index >= n->attr_count) return "";
     {
-        const char *s = dom->intern.str(dom->attrs[n->attr_offset + index].value);
+        const char *s = in->str(dom->attrs[n->attr_offset + index].value);
         return s ? s : "";
     }
 }
 
 const char *cb_dom_attr(const CbDom *dom, uint32_t node, const char *name) {
+    CbIntern *in = &dom->intern;
     const CbNode *n = dom->node_const(node);
     uint32_t i;
     if (!n || n->type != CB_NT_ELEMENT || !name) return "";
     for (i = 0; i < n->attr_count; i++) {
         const CbAttr *a = &dom->attrs[n->attr_offset + i];
-        const char *an = dom->intern.str(a->name);
+        const char *an = in->str(a->name);
         if (an && strcasecmp(an, name) == 0) {
-            const char *v = dom->intern.str(a->value);
+            const char *v = in->str(a->value);
             return v ? v : "";
         }
     }
@@ -366,18 +378,20 @@ const char *cb_dom_attr(const CbDom *dom, uint32_t node, const char *name) {
 }
 
 int cb_dom_has_attr(const CbDom *dom, uint32_t node, const char *name) {
+    CbIntern *in = &dom->intern;
     const CbNode *n = dom->node_const(node);
     uint32_t i;
     if (!n || n->type != CB_NT_ELEMENT || !name) return 0;
     for (i = 0; i < n->attr_count; i++) {
         const CbAttr *a = &dom->attrs[n->attr_offset + i];
-        const char *an = dom->intern.str(a->name);
+        const char *an = in->str(a->name);
         if (an && strcasecmp(an, name) == 0) return 1;
     }
     return 0;
 }
 
 int cb_dom_set_attr(CbDom *dom, uint32_t node, const char *name, const char *value) {
+    CbIntern *in = &dom->intern;
     CbNode *n;
     uint32_t i;
     char low[256];
@@ -386,14 +400,14 @@ int cb_dom_set_attr(CbDom *dom, uint32_t node, const char *name, const char *val
     ascii_lower_copy(low, name);
     n = &dom->nodes[node];
     for (i = 0; i < n->attr_count; i++) {
-        const char *an = dom->intern.str(dom->attrs[n->attr_offset + i].name);
+        const char *an = in->str(dom->attrs[n->attr_offset + i].name);
         if (an && strcasecmp(an, low) == 0) {
-            dom->attrs[n->attr_offset + i].value = dom->intern.get(value ? value : "");
+            dom->attrs[n->attr_offset + i].value = in->get(value ? value : "");
             return 0;
         }
     }
-    name_id = dom->intern.get(low);
-    val_id = dom->intern.get(value ? value : "");
+    name_id = in->get(low);
+    val_id = in->get(value ? value : "");
     while (dom->attr_count + n->attr_count + 1 > dom->attr_capacity) {
         uint32_t nc = dom->attr_capacity ? dom->attr_capacity * 2 : 64;
         CbAttr *na = (CbAttr *)realloc(dom->attrs, nc * sizeof(CbAttr));
@@ -541,7 +555,6 @@ static void append_text(CbDom *dom, uint32_t parent, const char *s, size_t len, 
         uint32_t t = dom->new_text(buf.data ? buf.data : "", buf.len);
         dom->append_child(parent, t);
     }
-    buf.drop();
 }
 
 int cb_html_parse(CbDom *dom, const char *bytes, size_t len, const CbHtmlOpts *opts) {
@@ -1063,7 +1076,6 @@ uint32_t cb_css_select_first(const CbDom *dom, uint32_t root, const char *select
     uint32_t hit = CB_NODE_NONE;
     list.init();
     if (cb_css_select_all(dom, root, selector_text, &list) > 0) hit = list.items[0];
-    list.drop();
     return hit;
 }
 
@@ -1154,13 +1166,11 @@ static int run_harness(const char *mode, CPLUS_NULLABLE char *html, size_t html_
         CbHtmlOpts hopts;
         memset(&hopts, 0, sizeof(hopts));
         if (cb_html_parse(&dom, html, html_len, &hopts) != 0) {
-            dom.drop();
             free(html);
             return 4;
         }
     }
     if (0) {
-        dom.drop();
         free(html);
         return 4;
     }
@@ -1189,8 +1199,6 @@ static int run_harness(const char *mode, CPLUS_NULLABLE char *html, size_t html_
         char *spec = spec_path ? read_file(spec_path, &slen) : NULL;
         if (!spec) {
             fprintf(stderr, "spec mode needs --spec FILE\n");
-            out.drop();
-            dom.drop();
             free(html);
             return 2;
         }
@@ -1206,8 +1214,6 @@ static int run_harness(const char *mode, CPLUS_NULLABLE char *html, size_t html_
         rc = 2;
     }
     if (rc == 0 && out.data && out.len > 0) fwrite(out.data, 1, out.len, stdout);
-    out.drop();
-    dom.drop();
     free(html);
     return rc == 0 ? 0 : 4;
 }

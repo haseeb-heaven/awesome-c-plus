@@ -52,11 +52,17 @@ typedef struct TAttr {
 static TAttr g_attrs[T_MAX_ATTRS];
 static int g_attr_count = 0;
 
+static CbDom *g_dom_p = 0;
+
 static void t_dom_init(CbDom *d) {
-    d->intern.init(1024);
+    CbIntern *in = &d->intern;
+    in->init(1024);
+    g_dom_p = d;
     d->node_capacity = 64;
     d->nodes = (CbNode *)calloc(64, sizeof(CbNode));
     d->node_count = 1;
+    d->attrs = 0;
+    d->attr_capacity = 0;
     d->attr_count = 0;
     d->root = 0;
     d->source_url = "";
@@ -66,6 +72,7 @@ static void t_dom_init(CbDom *d) {
 CbIntern *cb_dom_intern(CbDom *dom) { return &dom->intern; }
 
 uint32_t t_dom_element(CbDom *d, uint32_t parent, const char *tag) {
+    CbIntern *in = &d->intern;
     uint32_t id = d->node_count++;
     CbNode *n = &d->nodes[id];
     n->type = CB_NT_ELEMENT;
@@ -75,7 +82,7 @@ uint32_t t_dom_element(CbDom *d, uint32_t parent, const char *tag) {
     n->last_child = 0;
     n->next = 0;
     n->prev = 0;
-    n->tag = d->intern.get(tag);
+    n->tag = in->get(tag);
     n->ns = 0;
     n->attr_offset = 0;
     n->attr_count = 0;
@@ -91,12 +98,13 @@ uint32_t t_dom_element(CbDom *d, uint32_t parent, const char *tag) {
 }
 
 uint32_t t_dom_text(CbDom *d, uint32_t parent, const char *text) {
+    CbIntern *in = &d->intern;
     uint32_t id = d->node_count++;
     CbNode *n = &d->nodes[id];
     n->type = CB_NT_TEXT;
     n->parent = parent;
     n->tag = 0;
-    n->text = d->intern.get(text);
+    n->text = in->get(text);
     if (parent != 0) {
         if (d->nodes[parent].last_child == 0) d->nodes[parent].first_child = id;
         else d->nodes[d->nodes[parent].last_child].next = id;
@@ -107,22 +115,40 @@ uint32_t t_dom_text(CbDom *d, uint32_t parent, const char *text) {
 }
 
 void t_dom_attr(uint32_t node, const char *name, const char *value) {
-    TAttr *a = &g_attrs[g_attr_count++];
-    a->node = node;
-    strncpy(a->name, name, 31);
-    a->name[31] = 0;
-    strncpy(a->value, value, 127);
-    a->value[127] = 0;
+    TAttr *ta = &g_attrs[g_attr_count++];
+    CbAttr *a;
+    if (!g_dom_p) return;
+    if (!g_dom_p->attrs) {
+        g_dom_p->attrs = (CbAttr *)calloc(T_MAX_ATTRS, sizeof(CbAttr));
+        g_dom_p->attr_capacity = T_MAX_ATTRS;
+        g_dom_p->attr_count = 0;
+    }
+    if (g_dom_p->attr_count >= T_MAX_ATTRS) return;
+    ta->node = node;
+    strncpy(ta->name, name, 31);
+    ta->name[31] = 0;
+    strncpy(ta->value, value, 127);
+    ta->value[127] = 0;
+    a = &g_dom_p->attrs[g_dom_p->attr_count];
+    a->name = g_dom_p->intern.get(name);
+    a->value = g_dom_p->intern.get(value);
+    a->ns = 0;
+    if (g_dom_p->nodes[node].attr_count == 0)
+        g_dom_p->nodes[node].attr_offset = g_dom_p->attr_count;
+    g_dom_p->nodes[node].attr_count++;
+    g_dom_p->attr_count++;
 }
 
 const char *cb_dom_text(const CbDom *dom, uint32_t node) {
+    CbIntern *in = &dom->intern;
     if (!dom || node >= dom->node_count) return "";
-    return dom->intern.str(dom->nodes[node].text);
+    return in->str(dom->nodes[node].text);
 }
 
 const char *cb_dom_tag(const CbDom *dom, uint32_t node) {
+    CbIntern *in = &dom->intern;
     if (!dom || node >= dom->node_count) return "";
-    return dom->intern.str(dom->nodes[node].tag);
+    return in->str(dom->nodes[node].tag);
 }
 
 const char *cb_dom_attr(const CbDom *dom, uint32_t node, const char *name) {
@@ -275,8 +301,9 @@ static CbColor t_parse_color(const char *v) {
 }
 
 int cb_style_has(const CbStyleTable *table, uint32_t node, uint32_t prop) {
+    CbIntern *inp = table->intern;
     TStyleEntry *t = (TStyleEntry *)table->e;
-    const char *name = table->intern->str(prop);
+    const char *name = inp->str(prop);
     int i;
     for (i = 0; i < table->n; i++) {
         if (t[i].node == node && strcmp(t[i].prop, name) == 0) return 1;
@@ -285,8 +312,9 @@ int cb_style_has(const CbStyleTable *table, uint32_t node, uint32_t prop) {
 }
 
 uint32_t cb_style_keyword(const CbStyleTable *table, uint32_t node, uint32_t prop) {
+    CbIntern *inp = table->intern;
     TStyleEntry *t = (TStyleEntry *)table->e;
-    const char *name = table->intern->str(prop);
+    const char *name = inp->str(prop);
     char word[48];
     int i, w = 0;
     for (i = 0; i < table->n; i++) {
@@ -295,7 +323,7 @@ uint32_t cb_style_keyword(const CbStyleTable *table, uint32_t node, uint32_t pro
             while (*p == ' ' || *p == '\t') p++;
             while (*p && *p != ' ' && *p != '\t' && w < 47) word[w++] = *p++;
             word[w] = 0;
-            if (w > 0) return table->intern->get(word);
+            if (w > 0) return inp->get(word);
             return 0;
         }
     }
@@ -304,15 +332,17 @@ uint32_t cb_style_keyword(const CbStyleTable *table, uint32_t node, uint32_t pro
 
 int cb_style_keyword_is(const CbStyleTable *table, uint32_t node, uint32_t prop,
                         const char *keyword) {
+    CbIntern *inp = table->intern;
     uint32_t id = cb_style_keyword(table, node, prop);
     if (!id) return 0;
-    return strcmp(table->intern->str(id), keyword) == 0;
+    return strcmp(inp->str(id), keyword) == 0;
 }
 
 float cb_style_len(const CbStyleTable *table, uint32_t node, uint32_t prop, float pct_base,
                    float fallback) {
+    CbIntern *inp = table->intern;
     const char *v = t_find((CbStyleTable *)table, node,
-                           table->intern->str(prop));
+                           inp->str(prop));
     if (!v || !v[0]) return fallback;
     (void)pct_base;
     return t_parse_len_raw(v);
@@ -320,8 +350,9 @@ float cb_style_len(const CbStyleTable *table, uint32_t node, uint32_t prop, floa
 
 int cb_style_number(const CbStyleTable *table, uint32_t node, uint32_t prop, float fallback_num,
                     float *out) {
+    CbIntern *inp = table->intern;
     const char *v = t_find((CbStyleTable *)table, node,
-                           table->intern->str(prop));
+                           inp->str(prop));
     if (!v || !v[0]) return 0;
     *out = t_parse_len_raw(v);
     (void)fallback_num;
@@ -329,15 +360,17 @@ int cb_style_number(const CbStyleTable *table, uint32_t node, uint32_t prop, flo
 }
 
 int cb_style_color(const CbStyleTable *table, uint32_t node, uint32_t prop, CbColor *out) {
+    CbIntern *inp = table->intern;
     const char *v = t_find((CbStyleTable *)table, node,
-                           table->intern->str(prop));
+                           inp->str(prop));
     if (!v || !v[0]) return 0;
     *out = t_parse_color(v);
     return 1;
 }
 
 const char *cb_style_raw(const CbStyleTable *table, uint32_t node, uint32_t prop) {
-    const char *name = table->intern->str(prop);
+    CbIntern *inp = table->intern;
+    const char *name = inp->str(prop);
     int i;
     for (i = 0; i < table->n; i++) {
         if (table->e[i].node == node && strcmp(table->e[i].prop, name) == 0)
@@ -347,8 +380,9 @@ const char *cb_style_raw(const CbStyleTable *table, uint32_t node, uint32_t prop
 }
 
 int cb_style_display_none(const CbStyleTable *table, uint32_t node) {
+    CbIntern *inp = table->intern;
     const char *v = t_find((CbStyleTable *)table, node,
-                           table->intern->str(table->intern->get("display")));
+                           inp->str(inp->get("display")));
     return strcmp(v, "none") == 0;
 }
 

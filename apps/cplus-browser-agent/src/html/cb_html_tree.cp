@@ -1583,7 +1583,6 @@ class Tb {
                         if (ln2) ln2->text = tid;
                     }
                 }
-                buf.drop();
                 return;
             }
         }
@@ -2210,11 +2209,9 @@ int cb_html_parse(CbDom *dom, const char *bytes, size_t len, const CbHtmlOpts *o
     }
     decoded.init();
     if (cb_html_decode(bytes, len, enc, &decoded) != 0) {
-        decoded.drop();
         return -1;
     }
     rc = cb_html_tree_parse(dom, decoded.data_ptr(), decoded.length(), opts, CB_NODE_NONE, 0);
-    decoded.drop();
     return rc;
 }
 
@@ -2236,10 +2233,8 @@ int cb_html_parse_fragment(CbDom *dom, uint32_t context, const char *bytes, size
     }
     decoded.init();
     if (cb_html_decode(bytes, len, enc, &decoded) != 0) {
-        decoded.drop();
         return -1;
     }
     rc = cb_html_tree_parse(dom, decoded.data_ptr(), decoded.length(), opts, context, 1);
-    decoded.drop();
     return rc;
 }

@@ -185,10 +185,8 @@ static int collect_cells(const CbDom *dom, const CbStyleTable *styles, uint32_t 
                 text.init();
                 cbx_visible_text(dom, styles, cur, 0, 1, &text);
                 if (tvals_push(values, text.data ? text.data : "") != 0) {
-                    text.drop();
                     return -1;
                 }
-                text.drop();
                 if (cells_push(cells, c) != 0) return -1;
             }
         }

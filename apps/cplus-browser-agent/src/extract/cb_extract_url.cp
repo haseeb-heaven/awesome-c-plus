@@ -206,7 +206,6 @@ static int resolve_impl(CbBuf *out, const CbxBase *b, const char *s, size_t len)
                     if (s[k] != '\n' && s[k] != '\r' && s[k] != '\t') clean.putc(s[k]);
                 }
                 kind = resolve_impl(out, b, clean.data ? clean.data : "", clean.len);
-                clean.drop();
                 return kind;
             }
             if (s[j] == ':' || s[j] == '/' || s[j] == '?' || s[j] == '#') break;
@@ -322,14 +321,12 @@ int cbx_parse_base(const char *url, CbxBase *b) {
     kind = cbx_resolve_url(&none, url ? url : "", &out);
     cbx_base_drop(&none);
     if (kind != CBX_HREF_WEB) {
-        out.drop();
         return 0;
     }
     u = out.data ? out.data : "";
     ulen = out.len;
     sl = scheme_len(u, ulen);
     if (sl == 0 || sl + 3 > ulen) {
-        out.drop();
         return 0;
     }
     host = sl + 3;
@@ -348,7 +345,6 @@ int cbx_parse_base(const char *url, CbxBase *b) {
     while (cut > 0 && b->path.data[cut - 1] != '/') cut--;
     base_set(b, b->path.data ? b->path.data : "", cut, &b->dir);
     b->ok = 1;
-    out.drop();
     return 1;
 }
 
@@ -361,7 +357,6 @@ void cbx_url_value(const CbxBase *base, const char *href, CbBuf *out) {
     if (kind != CBX_HREF_INERT && kind != CBX_HREF_EMPTY && tmp.data) {
         out->append(tmp.data, tmp.len);
     }
-    tmp.drop();
 }
 
 int cbx_base_of(const CbDom *dom, const char *given, CbxBase *b) {
@@ -385,7 +380,6 @@ int cbx_base_of(const CbDom *dom, const char *given, CbxBase *b) {
                             cbx_base_drop(&old);
                         }
                     }
-                    resolved.drop();
                 }
             }
             return 1;

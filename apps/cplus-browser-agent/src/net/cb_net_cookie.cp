@@ -400,7 +400,6 @@ static void ck_js_skip_value(CkJson *j) {
     if (*j->p == '"') {
         tmp.init();
         ck_js_string(j, &tmp);
-        tmp.drop();
     } else if (*j->p == '{' || *j->p == '[') {
         char open = *j->p;
         char close = open == '{' ? '}' : ']';
@@ -409,7 +408,6 @@ static void ck_js_skip_value(CkJson *j) {
             if (*j->p == '"') {
                 tmp.init();
                 ck_js_string(j, &tmp);
-                tmp.drop();
                 continue;
             }
             if (*j->p == open) depth++;
@@ -455,8 +453,6 @@ static CbNetError ck_json_object(CbCookieJar *jar, CkJson *j, int default_secure
     str.init();
     ck_js_ws(j);
     if (*j->p != '{') {
-        key.drop();
-        str.drop();
         return CB_NET_ERR_URL;
     }
     j->p++;
@@ -550,8 +546,6 @@ done:
     free(value);
     free(domain);
     free(path);
-    key.drop();
-    str.drop();
     return rc;
 }
 
@@ -592,7 +586,6 @@ static CbNetError ck_json_load(CbCookieJar *jar, const char *text) {
                 strcmp(key.cstr(), "http_only") == 0 || strcmp(key.cstr(), "httpOnly") == 0)
                 is_cookie_obj = 1;
         }
-        key.drop();
         if (is_cookie_obj) return ck_json_object(jar, &j, 0);
         /* Mapping of name -> value string or cookie object. */
         j.p++;
@@ -604,14 +597,10 @@ static CbNetError ck_json_load(CbCookieJar *jar, const char *text) {
             valbuf.init();
             ck_js_ws(&j);
             if (ck_js_string(&j, &keybuf) != 0) {
-                keybuf.drop();
-                valbuf.drop();
                 return CB_NET_ERR_URL;
             }
             ck_js_ws(&j);
             if (*j.p != ':') {
-                keybuf.drop();
-                valbuf.drop();
                 return CB_NET_ERR_URL;
             }
             j.p++;
@@ -622,29 +611,21 @@ static CbNetError ck_json_load(CbCookieJar *jar, const char *text) {
                 CkJson sub = j;
                 rc = ck_json_object(jar, &sub, 0);
                 if (rc != CB_NET_OK) {
-                    keybuf.drop();
-                    valbuf.drop();
                     return rc;
                 }
                 j.p = text + (sub.p - text);
                 (void)start_pos;
             } else if (*j.p == '"') {
                 if (ck_js_string(&j, &valbuf) != 0) {
-                    keybuf.drop();
-                    valbuf.drop();
                     return CB_NET_ERR_URL;
                 }
                 rc = ck_append(jar, keybuf.cstr(), valbuf.cstr(), "", "/", 0, 0, 0);
                 if (rc != CB_NET_OK) {
-                    keybuf.drop();
-                    valbuf.drop();
                     return rc;
                 }
             } else {
                 ck_js_skip_value(&j);
             }
-            keybuf.drop();
-            valbuf.drop();
             ck_js_ws(&j);
             if (*j.p == ',') {
                 j.p++;

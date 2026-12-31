@@ -113,9 +113,7 @@ static int w12_emit_html(const char *path, CPLUS_NULLABLE const char *enc) {
         out.init();
         cb_html_serialize(&dom, dom.root, &out);
         w12_write_buf(&out);
-        out.drop();
     }
-    dom.drop();
     free(bytes);
     return rc == 0 ? 0 : 5;
 }
@@ -134,8 +132,6 @@ static int w12_emit_xml(const char *path) {
     out.init();
     cb_html_serialize_xml(&dom, dom.root, &out);
     w12_write_buf(&out);
-    out.drop();
-    dom.drop();
     free(bytes);
     return 0;
 }
@@ -160,8 +156,6 @@ static int w12_emit_text(const char *path, int inner) {
         dom.text_content(body != CB_NODE_NONE ? body : dom.root, &out);
     }
     w12_write_buf(&out);
-    out.drop();
-    dom.drop();
     free(bytes);
     return 0;
 }
@@ -189,8 +183,6 @@ static int w12_query(const char *path, const char *selector) {
         if (cls[0]) printf(".%s", cls);
         printf("\n");
     }
-    list.drop();
-    dom.drop();
     free(bytes);
     return 0;
 }
@@ -222,7 +214,6 @@ static int w12_attrs(const char *path) {
     printf("has-class=%d\n", dom.has_attr(n, "class"));
     printf("count=%u\n", node->attr_count);
     printf("tag=%s\n", dom.tag(n));
-    dom.drop();
     free(bytes);
     return 0;
 }
@@ -283,12 +274,10 @@ static int w12_domapi(void) {
     out.clear();
     cb_dom_inner_text(&dom, span1, &out);
     printf("inner-text=%s\n", out.data_ptr());
-    out.drop();
     list.init();
     if (list.push(span1) != 0) fails++;
     if (list.push(span2) != 0) fails++;
     printf("list-count=%u\n", list.count);
-    list.drop();
     /* cycle rejection: div is an ancestor of span1 */
     printf("cycle-append=%d\n", dom.append_child(span1, div));
     printf("cycle-insert=%d\n", dom.insert_before(span1, div, span1));
@@ -300,7 +289,6 @@ static int w12_domapi(void) {
     printf("bad-ids-append=%d\n", dom.append_child(0, span1));
     printf("is-element=%d\n", dom.is_element(text) == 0 && dom.is_element(div) == 1);
     printf("fails=%d\n", fails);
-    dom.drop();
     return 0;
 }
 
@@ -315,8 +303,6 @@ static int w12_clear_test(void) {
     out.init();
     cb_html_serialize(&dom, dom.root, &out);
     w12_write_buf(&out);
-    out.drop();
-    dom.drop();
     return 0;
 }
 
@@ -358,8 +344,6 @@ static int w12_max_depth(const char *path, int max_depth) {
     out.init();
     cb_html_serialize(&dom, dom.root, &out);
     printf("len=%zu\n", out.length());
-    out.drop();
-    dom.drop();
     free(bytes);
     return 0;
 }
@@ -376,7 +360,6 @@ static int w12_fragment(const char *ctx, const char *markup) {
         context = dom.new_element(ctx);
     }
     if (cb_html_parse_fragment(&dom, context, markup, strlen(markup), &opts) != 0) {
-        dom.drop();
         return 5;
     }
     out.init();
@@ -386,8 +369,6 @@ static int w12_fragment(const char *ctx, const char *markup) {
         cb_html_serialize_children(&dom, dom.root, &out);
     }
     w12_write_buf(&out);
-    out.drop();
-    dom.drop();
     return 0;
 }
 
@@ -398,7 +379,6 @@ static int w12_entity(const char *s) {
     used = cb_html_decode_entity(s, strlen(s), &out);
     printf("%zu|", used);
     w12_write_buf(&out);
-    out.drop();
     return 0;
 }
 
@@ -440,14 +420,10 @@ int main(int argc, char **argv) {
         if (dom.init() != 0) { free(bytes); return 3; }
         out.init();
         if (cb_html_decode(bytes, len, argv[3], &out) != 0) {
-            out.drop();
-            dom.drop();
             free(bytes);
             return 6;
         }
         w12_write_buf(&out);
-        out.drop();
-        dom.drop();
         free(bytes);
         return 0;
     }
@@ -455,14 +431,12 @@ int main(int argc, char **argv) {
         out.init();
         cb_html_escape_text(&out, argv[2], strlen(argv[2]));
         w12_write_buf(&out);
-        out.drop();
         return 0;
     }
     if (strcmp(argv[1], "escape-attr") == 0 && argc >= 3) {
         out.init();
         cb_html_escape_attr(&out, argv[2], strlen(argv[2]));
         w12_write_buf(&out);
-        out.drop();
         return 0;
     }
     return 2;

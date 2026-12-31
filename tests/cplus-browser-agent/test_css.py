@@ -54,6 +54,7 @@ static CbNode *g_nodes = 0;
 static CbAttr *g_attrs = 0;
 static CbDom g_dom;
 static int g_intern_ready = 0;
+static CbIntern *g_in = 0;
 
 static void lower_copy(const char *s, char *out, size_t cap) {
     size_t i = 0;
@@ -66,6 +67,8 @@ static void lower_copy(const char *s, char *out, size_t cap) {
 }
 
 static void dom_reset(void) {
+    CbIntern *in = &g_dom.intern;
+    g_in = in;
     if (!g_nodes) {
         g_nodes = (CbNode *)calloc(CAP_NODES, sizeof(CbNode));
         g_attrs = (CbAttr *)calloc(CAP_ATTRS, sizeof(CbAttr));
@@ -80,10 +83,10 @@ static void dom_reset(void) {
     g_dom.attr_capacity = CAP_ATTRS;
     g_dom.attr_count = 0;
     if (!g_intern_ready) {
-        g_dom.intern.init(8192);
+        g_in->init(8192);
         g_intern_ready = 1;
     } else {
-        g_dom.intern.clear();
+        g_in->clear();
     }
     {
         uint32_t doc = g_dom.node_count++;
@@ -104,8 +107,8 @@ static uint32_t d_new(uint32_t type) {
 
 static void d_attr(uint32_t node, const char *name, const char *value, size_t vlen) {
     CbAttr *a = &g_attrs[g_dom.attr_count];
-    a->name = g_dom.intern.get(name);
-    a->value = g_dom.intern.getn(value, vlen);
+    a->name = g_in->get(name);
+    a->value = g_in->getn(value, vlen);
     a->ns = 0;
     g_dom.attr_count++;
     g_nodes[node].attr_count++;
@@ -124,7 +127,7 @@ static void d_append(uint32_t parent, uint32_t child) {
 
 static uint32_t d_text(uint32_t parent, const char *s, size_t len) {
     uint32_t id = d_new(CB_NT_TEXT);
-    g_nodes[id].text = g_dom.intern.getn(s, len);
+    g_nodes[id].text = g_in->getn(s, len);
     d_append(parent, id);
     return id;
 }
@@ -199,7 +202,7 @@ static int build_dom(const char *path) {
         }
         if (tag[0] == 0) strcpy(tag, "div");
         node = d_new(CB_NT_ELEMENT);
-        g_nodes[node].tag = g_dom.intern.get(tag);
+        g_nodes[node].tag = g_in->get(tag);
         if (has_id) d_attr(node, "id", id_buf, strlen(id_buf));
         if (has_class) d_attr(node, "class", class_buf, strlen(class_buf));
         for (;;) {
@@ -359,11 +362,10 @@ static int cmd_select(int argc, char **argv) {
     } else {
         for (i = 0; i < list.count; i++) {
             uint32_t id = list.items[i];
-            const char *tag = g_dom.intern.str(g_nodes[id].tag);
+            const char *tag = g_in->str(g_nodes[id].tag);
             printf("%u:%s\n", id, tag ? tag : "");
         }
     }
-    free(list.items);
     return 0;
 }
 
@@ -400,8 +402,10 @@ static int cmd_parse(int argc, char **argv) {
     uint32_t i;
     uint32_t j;
     if (argc < 3) return 2;
+    CbIntern *sin;
     dom_reset();
     memset(&sheet, 0, sizeof(CbStylesheet));
+    sin = &g_dom.intern;
     if (parse_css_file(argv[2], &sheet) != 0) {
         printf("INVALID\n");
         return 0;
@@ -410,7 +414,7 @@ static int cmd_parse(int argc, char **argv) {
            sheet.selector_count, sheet.has_errors);
     for (i = 0; i < sheet.rule_count; i++) {
         CbCssRule *r = &sheet.rules[i];
-        const char *mq = r->media ? sheet.intern->str(r->media) : "";
+        const char *mq = r->media ? sin->str(r->media) : "";
         printf("rule %u origin=%u order=%u selectors=%u decls=%u media=[%s]\n", i, r->origin,
                r->order, r->selector_count, r->decl_count, mq ? mq : "");
         for (j = 0; j < r->selector_count; j++) {
@@ -421,8 +425,8 @@ static int cmd_parse(int argc, char **argv) {
         }
         for (j = 0; j < r->decl_count; j++) {
             CbCssDecl *d = &sheet.decls[r->decl_offset + j];
-            printf("  decl %s=%s%s\n", sheet.intern->str(d->prop),
-                   sheet.intern->str(d->value),
+            printf("  decl %s=%s%s\n", sin->str(d->prop),
+                   sin->str(d->value),
                    (d->flags & CB_DECL_IMPORTANT) ? " !" : "");
         }
     }
@@ -434,15 +438,17 @@ static int cmd_inline(int argc, char **argv) {
     CbStylesheet sheet;
     uint32_t i;
     if (argc < 3) return 2;
+    CbIntern *sin;
     dom_reset();
     memset(&sheet, 0, sizeof(CbStylesheet));
+    sin = &g_dom.intern;
     if (cb_css_stylesheet_init(&sheet, &g_dom.intern, CB_ORIGIN_AUTHOR) != 0) return 3;
     {
         int idx = cb_css_parse_inline(&sheet, argv[2], strlen(argv[2]));
         printf("idx=%d decls=%u\n", idx, sheet.decl_count);
         for (i = 0; i < sheet.decl_count; i++) {
-            printf("  %s=%s%s\n", sheet.intern->str(sheet.decls[i].prop),
-                   sheet.intern->str(sheet.decls[i].value),
+            printf("  %s=%s%s\n", sin->str(sheet.decls[i].prop),
+                   sin->str(sheet.decls[i].value),
                    (sheet.decls[i].flags & CB_DECL_IMPORTANT) ? " !" : "");
         }
     }
@@ -462,10 +468,10 @@ static int cmd_query(int argc, char **argv) {
     }
     node = (uint32_t)atoi(argv[9]);
     op = argv[10];
-    prop = argc > 11 ? g_dom.intern.get(argv[11]) : 0;
+    prop = argc > 11 ? g_in->get(argv[11]) : 0;
     if (strcmp(op, "keyword") == 0) {
         uint32_t k = cb_style_keyword(NULL, node, prop);
-        printf("%s\n", k ? g_dom.intern.str(k) : "");
+        printf("%s\n", k ? g_in->str(k) : "");
     } else if (strcmp(op, "keyword_is") == 0) {
         printf("%d\n", argc > 12 ? cb_style_keyword_is(NULL, node, prop, argv[12]) : 0);
     } else if (strcmp(op, "len") == 0) {

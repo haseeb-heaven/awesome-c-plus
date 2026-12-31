@@ -156,7 +156,6 @@ static void field_value(const CbDom *dom, const CbStyleTable *styles, uint32_t n
     if (attr && attr[0]) {
         const char *val;
         if (!dom->has_attr(node, attr)) {
-            s.drop();
             out->append("null", 4);
             return;
         }
@@ -191,19 +190,16 @@ static void field_value(const CbDom *dom, const CbStyleTable *styles, uint32_t n
             raw.init();
             dom->text_content(node, &raw);
             cbx_collapse(raw.data ? raw.data : "", raw.len, &s);
-            raw.drop();
             have = 1;
         } else {
             have = cbx_visible_text(dom, styles, node, 0, 0, &s) == 0;
         }
     } else {
-        s.drop();
         out->append("null", 4);
         return;
     }
     (void)rc;
     if (!have) {
-        s.drop();
         out->append("null", 4);
         return;
     }
@@ -215,15 +211,11 @@ static void field_value(const CbDom *dom, const CbStyleTable *styles, uint32_t n
             int ok = 0;
             clean_field(s.data ? s.data : "", pattern, v, &cleaned, &ok);
             if (!ok) {
-                cleaned.drop();
-                s.drop();
                 out->append("null", 4);
                 return;
             }
-            s.drop();
             s = cplus_move(cleaned);
         } else {
-            cleaned.drop();
         }
     }
     if (strcmp(kind, "number") == 0) {
@@ -241,11 +233,9 @@ static void field_value(const CbDom *dom, const CbStyleTable *styles, uint32_t n
         } else {
             out->append("null", 4);
         }
-        s.drop();
         return;
     }
     cbx_json_append(out, s.data ? s.data : "");
-    s.drop();
 }
 
 static void emit_fields(const CbDom *dom, const CbStyleTable *styles, uint32_t root, const CbxJson *obj,
@@ -307,7 +297,6 @@ static void emit_field_entries(const CbDom *dom, const CbStyleTable *styles, uin
         }
         }
         if (!hits_ok) {
-            list.drop();
             out->append("null", 4);
             continue;
         }
@@ -339,7 +328,6 @@ static void emit_field_entries(const CbDom *dom, const CbStyleTable *styles, uin
             }
             if (all) out->putc(']');
         }
-        list.drop();
     }
     out->putc('}');
 }

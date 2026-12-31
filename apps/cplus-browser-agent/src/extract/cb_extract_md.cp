@@ -213,7 +213,6 @@ static void md_pre(CbxMd *m, uint32_t node, int depth) {
     m->pending = 0;
     md_break(m, 2);
     (void)i;
-    raw.drop();
     (void)depth;
 }
 
@@ -229,8 +228,6 @@ static void md_inline_code(CbxMd *m, uint32_t node) {
     cbx_collapse(raw.data ? raw.data : "", raw.len, &collapsed);
     md_trim_buf(&collapsed, &start, &len);
     if (len == 0) {
-        raw.drop();
-        collapsed.drop();
         return;
     }
     for (i = 0; i < len; i++) {
@@ -244,8 +241,6 @@ static void md_inline_code(CbxMd *m, uint32_t node) {
     if (backticks) m->out->putc('`');
     m->out->putc('`');
     m->space = 0;
-    raw.drop();
-    collapsed.drop();
 }
 
 static void md_link(CbxMd *m, uint32_t node, int depth) {
@@ -270,8 +265,6 @@ static void md_link(CbxMd *m, uint32_t node, int depth) {
                 m->out->puts(url.data);
                 m->out->putc(')');
                 m->space = 0;
-                url.drop();
-                inner.drop();
                 return;
             }
         }
@@ -284,8 +277,6 @@ static void md_link(CbxMd *m, uint32_t node, int depth) {
         m->out->append(inner.data + start, len);
         m->space = 0;
     }
-    url.drop();
-    inner.drop();
 }
 
 static void md_image(CbxMd *m, uint32_t node) {
@@ -301,8 +292,6 @@ static void md_image(CbxMd *m, uint32_t node) {
     alt.init();
     kind = cbx_resolve_url(m->base, src, &url);
     if (kind == CBX_HREF_INERT || kind == CBX_HREF_EMPTY || !url.data) {
-        url.drop();
-        alt.drop();
         return;
     }
     cbx_collapse(cbx_attr(m->dom, node, "alt"), strlen(cbx_attr(m->dom, node, "alt")), &alt);
@@ -315,8 +304,6 @@ static void md_image(CbxMd *m, uint32_t node) {
     m->out->puts(url.data);
     m->out->putc(')');
     m->space = 0;
-    url.drop();
-    alt.drop();
 }
 
 /* ------------------------------------------------------------------ */
@@ -521,7 +508,6 @@ static void md_table(CbxMd *m, uint32_t node, int depth) {
                     if (ln > 0) memcpy(tp, content.data + st, ln);
                     tp[ln] = 0;
                 }
-                content.drop();
                 if (cell_count >= cell_cap) {
                     if (t.text) free(t.text);
                     break;
@@ -598,7 +584,6 @@ static void md_table(CbxMd *m, uint32_t node, int depth) {
         } else {
             m->out->putc('|');
         }
-        merged.drop();
     }
     m->out->putc('\n');
     m->out->putc('|');
@@ -681,7 +666,6 @@ void cbx_md_node(CbxMd *m, uint32_t node, int depth) {
             md_capture_children(m, node, &inner, depth);
             md_trim_buf(&inner, &st, &ln);
             if (ln > 0) m->out->append(inner.data + st, ln);
-            inner.drop();
             m->space = 0;
             md_break(m, 2);
             return;
@@ -755,7 +739,6 @@ void cbx_md_node(CbxMd *m, uint32_t node, int depth) {
                 m->out->putc(inner.data[i]);
                 if (inner.data[i] == '\n') line_start = 1;
             }
-            inner.drop();
             m->space = 0;
             md_break(m, 2);
             return;
@@ -771,7 +754,6 @@ void cbx_md_node(CbxMd *m, uint32_t node, int depth) {
             inner.init();
             md_capture_children(m, node, &inner, depth);
             md_wrapped(m, "**", &inner, "**");
-            inner.drop();
             return;
         }
         case CBX_TAG_EM: {
@@ -779,7 +761,6 @@ void cbx_md_node(CbxMd *m, uint32_t node, int depth) {
             inner.init();
             md_capture_children(m, node, &inner, depth);
             md_wrapped(m, "*", &inner, "*");
-            inner.drop();
             return;
         }
         case CBX_TAG_DEL: {
@@ -787,7 +768,6 @@ void cbx_md_node(CbxMd *m, uint32_t node, int depth) {
             inner.init();
             md_capture_children(m, node, &inner, depth);
             md_wrapped(m, "~~", &inner, "~~");
-            inner.drop();
             return;
         }
         case CBX_TAG_CODE:
@@ -798,7 +778,6 @@ void cbx_md_node(CbxMd *m, uint32_t node, int depth) {
             inner.init();
             md_capture_children(m, node, &inner, depth);
             md_wrapped(m, "\xe2\x80\x9c", &inner, "\xe2\x80\x9d");
-            inner.drop();
             return;
         }
         case CBX_TAG_RT: {
@@ -806,7 +785,6 @@ void cbx_md_node(CbxMd *m, uint32_t node, int depth) {
             inner.init();
             md_capture_children(m, node, &inner, depth);
             md_wrapped(m, "(", &inner, ")");
-            inner.drop();
             return;
         }
         case CBX_TAG_TABLE:
@@ -823,7 +801,6 @@ void cbx_md_node(CbxMd *m, uint32_t node, int depth) {
             inner.init();
             md_capture_children(m, node, &inner, depth);
             md_wrapped(m, "**", &inner, "**");
-            inner.drop();
             md_break(m, 2);
             return;
         }

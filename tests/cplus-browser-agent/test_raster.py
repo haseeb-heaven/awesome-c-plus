@@ -110,7 +110,6 @@ int main(int argc, char **argv) {
             if (rc == 0) cb_image_free(&jimg);
         }
     }
-    buf.drop();
     cb_canvas_drop(&c);
 
     {
@@ -130,7 +129,6 @@ int main(int argc, char **argv) {
                     snprintf(path, sizeof(path), "%s/out_resized.png", outdir);
                     write_all(path, buf.data, buf.len);
                 }
-                buf.drop();
                 cb_canvas_drop(&c2);
             }
             cb_image_free(&small);

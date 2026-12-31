@@ -261,8 +261,6 @@ static CPLUS_NULLABLE const char *enc_sniff_meta(const char *bytes, size_t len) 
             if (have_charset && charset_label[0]) {
                 const char *canon = cb_html_encoding_canonical(charset_label);
                 if (canon) {
-                    value.drop();
-                    content.drop();
                     return canon;
                 }
             }
@@ -276,14 +274,10 @@ static CPLUS_NULLABLE const char *enc_sniff_meta(const char *bytes, size_t len) 
                     label[n] = 0;
                     canon = cb_html_encoding_canonical(label);
                     if (canon) {
-                        value.drop();
-                        content.drop();
                         return canon;
                     }
                 }
             }
-            value.drop();
-            content.drop();
             i = j;
         }
         i++;

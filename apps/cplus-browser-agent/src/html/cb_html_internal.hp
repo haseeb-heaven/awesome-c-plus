@@ -489,8 +489,6 @@ class CbTokenizer {
                     nl = j - ns;
                     if (nl == 0) {
                         /* stray '=' or similar: skip a byte and keep going */
-                        an.drop();
-                        av.drop();
                         j++;
                         continue;
                     }
@@ -499,8 +497,6 @@ class CbTokenizer {
                         j++;
                         while (j < self->len && tok_ws((unsigned char)self->src[j])) j++;
                         if (j >= self->len) {
-                            an.drop();
-                            av.drop();
                             self->pos = self->len;
                             tok->type = CB_TOK_EOF;
                             return 2;
@@ -520,8 +516,6 @@ class CbTokenizer {
                                 j++;
                             }
                             if (j >= self->len) {
-                                an.drop();
-                                av.drop();
                                 self->pos = self->len;
                                 tok->type = CB_TOK_EOF;
                                 return 2;
@@ -544,8 +538,6 @@ class CbTokenizer {
                         }
                     }
                     tok->add_attr(an.data_ptr(), an.length(), av.data_ptr(), av.length());
-                    an.drop();
-                    av.drop();
                 }
             }
         }

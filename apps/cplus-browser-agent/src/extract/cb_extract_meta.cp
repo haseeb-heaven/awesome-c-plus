@@ -267,7 +267,6 @@ static void meta_link_tag(CbxMeta *m, const CbDom *dom, uint32_t node, const Cbx
     url.init();
     cbx_url_value(b, cbx_attr(dom, node, "href"), &url);
     if (url.len == 0) {
-        url.drop();
         return;
     }
     rel = dup_lower(cbx_attr(dom, node, "rel"));
@@ -307,7 +306,6 @@ static void meta_link_tag(CbxMeta *m, const CbDom *dom, uint32_t node, const Cbx
     }
     meta_link_free(&info);
     free(rel);
-    url.drop();
 }
 
 static int json_ld_type(const char *s) {
@@ -329,7 +327,6 @@ static void title_collapse(const CbDom *dom, uint32_t node, CbBuf *out) {
     raw.init();
     dom->text_content(node, &raw);
     cbx_collapse(raw.data ? raw.data : "", raw.len, out);
-    raw.drop();
 }
 
 static void json_ld_push(CbxMeta *m, const char *text) {
@@ -388,7 +385,6 @@ static CbxJson *micro_value(const CbDom *dom, uint32_t node, const CbxBase *b) {
         raw.init();
         dom->text_content(node, &raw);
         cbx_collapse(raw.data ? raw.data : "", raw.len, &buf);
-        raw.drop();
     }
     v = (CbxJson *)calloc(1, sizeof(CbxJson));
     if (v) {
@@ -401,7 +397,6 @@ static CbxJson *micro_value(const CbDom *dom, uint32_t node, const CbxBase *b) {
             v->slen = buf.len;
         }
     }
-    buf.drop();
     return v;
 }
 
@@ -419,7 +414,6 @@ static CbxJson *micro_clone(const CbxJson *v) {
     b.init();
     cbx_json_encode(v, &b);
     copy = cbx_json_parse(b.data ? b.data : "", b.len);
-    b.drop();
     return copy;
 }
 
@@ -560,10 +554,8 @@ static CbxJson *micro_build(const CbDom *dom, uint32_t scope, const CbxBase *b, 
         }
     }
     tb.puts("}}");
-    id.drop();
     micro_prop_free(props);
     parsed = cbx_json_parse(tb.data ? tb.data : "", tb.len);
-    tb.drop();
     return parsed;
 }
 
@@ -594,7 +586,6 @@ static void meta_walk(const CbxMeta *cm, const CbDom *dom, uint32_t node, const 
                 t.init();
                 title_collapse(dom, child, &t);
                 m->title = replace_str(m->title, t.data ? t.data : "");
-                t.drop();
             } else if (strcmp(name, "meta") == 0) {
                 meta_field(m, dom, child);
             } else if (strcmp(name, "link") == 0) {
@@ -604,7 +595,6 @@ static void meta_walk(const CbxMeta *cm, const CbDom *dom, uint32_t node, const 
                 raw.init();
                 dom->text_content(child, &raw);
                 json_ld_push(m, raw.data ? raw.data : "");
-                raw.drop();
             } else if (strcmp(name, "time") == 0) {
                 if (strcmp(cbx_attr(dom, child, "itemprop"), "dateModified") == 0) {
                     CbBuf t;
@@ -613,7 +603,6 @@ static void meta_walk(const CbxMeta *cm, const CbDom *dom, uint32_t node, const 
                     v = micro_value(dom, child, b);
                     if (v && v->type == CBX_JSON_STR) m->modified = replace_str(m->modified, v->str ? v->str : "");
                     cbx_json_free(v);
-                    t.drop();
                 } else if (!m->published[0]) {
                     CbxJson *v = micro_value(dom, child, b);
                     if (v && v->type == CBX_JSON_STR) m->published = replace_str(m->published, v->str ? v->str : "");
@@ -733,7 +722,6 @@ int cb_extract_metadata(const CbDom *dom, CbBuf *out) {
             res.init();
             cbx_url_value(&base, f, &res);
             m.canonical = replace_str(m.canonical, res.data ? res.data : "");
-            res.drop();
         }
     }
     out->putc('{');

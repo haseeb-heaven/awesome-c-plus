@@ -366,7 +366,6 @@ CbNetError cb_url_resolve(const CbUrl *base, const char *href, CbBuf *out) {
             out->putc('?');
             out->puts(base->query);
         }
-        tmp.drop();
         free(h);
         return CB_NET_OK;
     }
@@ -381,7 +380,6 @@ CbNetError cb_url_resolve(const CbUrl *base, const char *href, CbBuf *out) {
         } else {
             out->append(h, hlen);
         }
-        tmp.drop();
         free(h);
         return CB_NET_OK;
     }
@@ -398,7 +396,6 @@ CbNetError cb_url_resolve(const CbUrl *base, const char *href, CbBuf *out) {
             out->puts(base->query);
         }
         out->append(h, hlen);
-        tmp.drop();
         free(h);
         return CB_NET_OK;
     }
@@ -407,7 +404,6 @@ CbNetError cb_url_resolve(const CbUrl *base, const char *href, CbBuf *out) {
         cb_url_normalize_path(base->path ? base->path : "/", &tmp);
         out->puts(tmp.cstr());
         out->append(h, hlen);
-        tmp.drop();
         free(h);
         return CB_NET_OK;
     }
@@ -425,7 +421,6 @@ CbNetError cb_url_resolve(const CbUrl *base, const char *href, CbBuf *out) {
             out->putc('?');
             out->puts(keepq + 1);
         }
-        tmp.drop();
         free(h);
         return CB_NET_OK;
     }
@@ -445,7 +440,6 @@ CbNetError cb_url_resolve(const CbUrl *base, const char *href, CbBuf *out) {
         merged = (char *)malloc(dirlen + strlen(h) + 2);
         if (!merged) {
             free(h);
-            tmp.drop();
             return CB_NET_ERR_OOM;
         }
         if (!lastslash) {
@@ -464,7 +458,6 @@ CbNetError cb_url_resolve(const CbUrl *base, const char *href, CbBuf *out) {
         free(merged);
     }
 
-    tmp.drop();
     free(h);
     return rc;
 }

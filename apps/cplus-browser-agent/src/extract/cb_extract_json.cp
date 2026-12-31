@@ -103,13 +103,11 @@ static CPLUS_NULLABLE char *json_parse_string(const char *s, size_t len, size_t 
             char *res = (char *)malloc(b.len + 1);
             size_t rl = b.len;
             if (!res) {
-                b.drop();
                 return NULL;
             }
             if (rl > 0) memcpy(res, b.data, rl);
             res[rl] = 0;
             *out_len = rl;
-            b.drop();
             return res;
         }
         if (c == '\\') {
@@ -130,13 +128,11 @@ static CPLUS_NULLABLE char *json_parse_string(const char *s, size_t len, size_t 
                     uint32_t cp = 0;
                     int k;
                     if (*i + 4 > len) {
-                        b.drop();
                         return NULL;
                     }
                     for (k = 0; k < 4; k++) {
                         int h = hex_val(s[*i + k]);
                         if (h < 0) {
-                            b.drop();
                             return NULL;
                         }
                         cp = (cp << 4) | (uint32_t)h;
@@ -170,7 +166,6 @@ static CPLUS_NULLABLE char *json_parse_string(const char *s, size_t len, size_t 
         b.putc((char)c);
         (*i)++;
     }
-    b.drop();
     return NULL;
 }
 

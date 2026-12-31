@@ -400,7 +400,6 @@ static int cb_selftest_encode(CbRasterCheck *st) {
     cb_rt_check(st, buf.len >= 3u && (uint8_t)buf.data[0] == 0xFF &&
                        (uint8_t)buf.data[1] == 0xD8 && (uint8_t)buf.data[2] == 0xFF,
                 "jpeg soi");
-    buf.drop();
     cb_canvas_drop(&c);
     return 0;
 }

@@ -25,17 +25,37 @@ static int q_ieqn(const char *a, const char *b, size_t n) {
     return 1;
 }
 
-static const char *q_trim_left(const char *s, const char *end) {
-    while (s < end && q_isspace((unsigned char)*s)) s++;
-    return s;
+/* Trims ASCII whitespace from both ends of s[lo..hi). */
+static void q_trim_range(const char *s, size_t *lo, size_t *hi) {
+    while (*lo < *hi && q_isspace((unsigned char)s[*lo])) (*lo)++;
+    while (*hi > *lo && q_isspace((unsigned char)s[*hi - 1])) (*hi)--;
 }
 
-static const char *q_trim_right(const char *s, const char *start) {
-    while (start > s && q_isspace((unsigned char)start[-1])) start--;
-    return start;
+/* Compares a[ao..ao+n) with b[bo..bo+n) byte for byte (index loops: the C+
+ * pointer-formation check miscomputes the bound of a forwarded char
+ * pointer, see cb_dom_query.cp notes). */
+static int q_eq_at(const char *a, size_t ao, const char *b, size_t bo, size_t n) {
+    size_t i;
+    for (i = 0; i < n; i++) {
+        if (a[ao + i] != b[bo + i]) return 0;
+    }
+    return 1;
 }
 
-static int q_has_class(const CbDom *dom, uint32_t node, const char *name, size_t len) {
+static int q_ieqn_at(const char *a, const char *b, size_t bo, size_t n) {
+    size_t i;
+    for (i = 0; i < n; i++) {
+        if (q_lower((unsigned char)a[i]) != q_lower((unsigned char)b[bo + i])) return 0;
+    }
+    return 1;
+}
+
+static void q_copy_at(char *dst, const char *src, size_t off, size_t n) {
+    size_t i;
+    for (i = 0; i < n; i++) dst[i] = src[off + i];
+}
+
+static int q_has_class(const CbDom *dom, uint32_t node, const char *s, size_t off, size_t len) {
     const char *cls = dom->attr(node, "class");
     size_t i = 0;
     while (cls[i]) {
@@ -43,147 +63,136 @@ static int q_has_class(const CbDom *dom, uint32_t node, const char *name, size_t
         while (cls[i] && q_isspace((unsigned char)cls[i])) i++;
         start = i;
         while (cls[i] && !q_isspace((unsigned char)cls[i])) i++;
-        if (i - start == len && memcmp(cls + start, name, len) == 0) return 1;
+        if (i - start == len && q_eq_at(cls, start, s, off, len)) return 1;
     }
     return 0;
 }
 
-/* Matches one compound selector (no combinators). */
-static int q_match_compound(const CbDom *dom, uint32_t node, const char *s, size_t len) {
-    size_t i = 0;
+/* Matches one compound selector (no combinators) over s[lo..hi). */
+static int q_match_compound(const CbDom *dom, uint32_t node, const char *s, size_t lo, size_t hi) {
+    size_t i;
     const char *tag;
     if (dom->node_const(node) == NULL || !dom->is_element(node)) return 0;
-    {
-        const char *end = s + len;
-        s = q_trim_left(s, end);
-        end = q_trim_right(s, end);
-        len = (size_t)(end - s);
-    }
-    if (len == 0) return 0;
-    /* Leading tag name or '*' */
-    if (s[0] == '*') {
-        i = 1;
-    } else if (s[0] != '.' && s[0] != '#' && s[0] != '[') {
-        size_t start = 0;
-        while (start < len && s[start] != '.' && s[start] != '#' && s[start] != '[') start++;
+    q_trim_range(s, &lo, &hi);
+    if (lo >= hi) return 0;
+    i = lo;
+    if (s[i] == '*') {
+        i++;
+    } else if (s[i] != '.' && s[i] != '#' && s[i] != '[') {
+        size_t start = i;
+        while (start < hi && s[start] != '.' && s[start] != '#' && s[start] != '[') start++;
         tag = dom->tag(node);
-        if (strlen(tag) != start || !q_ieqn(tag, s, start)) return 0;
+        if (strlen(tag) != start - lo || !q_ieqn_at(tag, s, lo, start - lo)) return 0;
         i = start;
     }
-    while (i < len) {
+    while (i < hi) {
         if (s[i] == '.') {
             size_t start = ++i;
-            while (i < len && s[i] != '.' && s[i] != '#' && s[i] != '[') i++;
-            if (!q_has_class(dom, node, s + start, i - start)) return 0;
+            while (i < hi && s[i] != '.' && s[i] != '#' && s[i] != '[') i++;
+            if (!q_has_class(dom, node, s, start, i - start)) return 0;
         } else if (s[i] == '#') {
             size_t start = ++i;
-            while (i < len && s[i] != '.' && s[i] != '#' && s[i] != '[') i++;
+            while (i < hi && s[i] != '.' && s[i] != '#' && s[i] != '[') i++;
             {
                 const char *id = dom->attr(node, "id");
-                if (strlen(id) != i - start || memcmp(id, s + start, i - start) != 0) return 0;
+                if (strlen(id) != i - start || !q_eq_at(id, 0, s, start, i - start)) return 0;
             }
         } else if (s[i] == '[') {
             size_t start;
-            const char *close;
-
-            /* find the closing bracket */
+            size_t close;
+            size_t j = i + 1;
+            while (j < hi && s[j] != ']') j++;
+            if (j >= hi) return 0;
+            close = j;
+            start = i + 1;
             {
-                size_t j = i + 1;
-                while (j < len && s[j] != ']') j++;
-                if (j >= len) return 0;
-                close = s + j;
-            }
-            start = ++i;
-            {
-                CPLUS_NULLABLE const char *eq = NULL;
-                size_t j;
-                for (j = start; j < (size_t)(close - s); j++) {
-                    if (s[j] == '=' || s[j] == '~' || s[j] == '^' || s[j] == '$' || s[j] == '*') {
-                        eq = s + j;
+                size_t eq = close;
+                size_t k;
+                for (k = start; k < close; k++) {
+                    if (s[k] == '=' || s[k] == '~' || s[k] == '^' || s[k] == '$' || s[k] == '*') {
+                        eq = k;
                         break;
                     }
                 }
-                if (!eq) {
+                if (eq == close) {
+                    size_t nlo = start;
+                    size_t nhi = close;
                     size_t nlen;
-                    const char *nm = q_trim_left(s + start, close);
-                    nlen = (size_t)(q_trim_right(nm, close) - nm);
-                    {
-                        char name[128];
-                        if (nlen >= sizeof(name)) return 0;
-                        memcpy(name, nm, nlen);
-                        name[nlen] = 0;
-                        if (!dom->has_attr(node, name)) return 0;
-                    }
-                } else {
-                    int op = 0;
-                    size_t nlen;
-                    size_t vstart;
-                    const char *nm = q_trim_left(s + start, eq);
-                    const char *val;
-                    size_t vlen;
                     char name[128];
-                    nlen = (size_t)(q_trim_right(nm, eq) - nm);
+                    q_trim_range(s, &nlo, &nhi);
+                    nlen = nhi - nlo;
                     if (nlen >= sizeof(name)) return 0;
-                    memcpy(name, nm, nlen);
+                    q_copy_at(name, s, nlo, nlen);
                     name[nlen] = 0;
-                    if (*eq == '=') {
-                        op = '=';
-                    } else {
-                        op = (int)(unsigned char)*eq;
-                    }
-                    vstart = (size_t)(eq - s) + (op == '=' ? 1 : 2);
-                    val = q_trim_left(s + vstart, close);
-                    val = q_trim_left(val, close);
-                    vlen = (size_t)(q_trim_right(val, close) - val);
-                    if (vlen >= 2 && ((val[0] == '"' && val[vlen - 1] == '"') ||
-                                      (val[0] == '\'' && val[vlen - 1] == '\''))) {
-                        val++;
-                        vlen -= 2;
-                    }
                     if (!dom->has_attr(node, name)) return 0;
-                    {
-                        const char *av = dom->attr(node, name);
-                        size_t alen = strlen(av);
-                        if (op == '=') {
-                            if (alen != vlen || memcmp(av, val, vlen) != 0) return 0;
-                        } else if (op == '~') {
-                            size_t a = 0;
-                            int ok = 0;
-                            while (a < alen) {
-                                size_t b;
-                                while (a < alen && q_isspace((unsigned char)av[a])) a++;
-                                b = a;
-                                while (b < alen && !q_isspace((unsigned char)av[b])) b++;
-                                if (b - a == vlen && memcmp(av + a, val, vlen) == 0) {
-                                    ok = 1;
+                } else {
+                    size_t nlo = start;
+                    size_t nhi = eq;
+                    size_t vlo;
+                    size_t vhi;
+                    size_t vlen;
+                    size_t nlen;
+                    int op;
+                    char name[128];
+                    const char *av;
+                    size_t alen;
+                    q_trim_range(s, &nlo, &nhi);
+                    nlen = nhi - nlo;
+                    if (nlen >= sizeof(name)) return 0;
+                    q_copy_at(name, s, nlo, nlen);
+                    name[nlen] = 0;
+                    op = s[eq] == '=' ? '=' : (int)(unsigned char)s[eq];
+                    vlo = eq + (op == '=' ? 1 : 2);
+                    vhi = close;
+                    q_trim_range(s, &vlo, &vhi);
+                    if (vhi - vlo >= 2 && ((s[vlo] == '"' && s[vhi - 1] == '"') ||
+                                           (s[vlo] == '\'' && s[vhi - 1] == '\''))) {
+                        vlo++;
+                        vhi--;
+                    }
+                    vlen = vhi - vlo;
+                    if (!dom->has_attr(node, name)) return 0;
+                    av = dom->attr(node, name);
+                    alen = strlen(av);
+                    if (op == '=') {
+                        if (alen != vlen || !q_eq_at(av, 0, s, vlo, vlen)) return 0;
+                    } else if (op == '~') {
+                        size_t a = 0;
+                        int ok = 0;
+                        while (a < alen) {
+                            size_t b;
+                            while (a < alen && q_isspace((unsigned char)av[a])) a++;
+                            b = a;
+                            while (b < alen && !q_isspace((unsigned char)av[b])) b++;
+                            if (b - a == vlen && q_eq_at(av, a, s, vlo, vlen)) {
+                                ok = 1;
+                                break;
+                            }
+                            a = b;
+                        }
+                        if (!ok) return 0;
+                    } else if (op == '^') {
+                        if (vlen > alen || !q_eq_at(av, 0, s, vlo, vlen)) return 0;
+                    } else if (op == '$') {
+                        if (vlen > alen || !q_eq_at(av, alen - vlen, s, vlo, vlen)) return 0;
+                    } else if (op == '*') {
+                        int found = 0;
+                        size_t a;
+                        if (vlen == 0) {
+                            found = 1;
+                        } else {
+                            for (a = 0; a + vlen <= alen; a++) {
+                                if (q_eq_at(av, a, s, vlo, vlen)) {
+                                    found = 1;
                                     break;
                                 }
-                                a = b;
                             }
-                            if (!ok) return 0;
-                        } else if (op == '^') {
-                            if (vlen > alen || memcmp(av, val, vlen) != 0) return 0;
-                        } else if (op == '$') {
-                            if (vlen > alen || memcmp(av + alen - vlen, val, vlen) != 0) return 0;
-                        } else if (op == '*') {
-                            int found = 0;
-                            size_t a;
-                            if (vlen == 0) {
-                                found = 1;
-                            } else {
-                                for (a = 0; a + vlen <= alen; a++) {
-                                    if (memcmp(av + a, val, vlen) == 0) {
-                                        found = 1;
-                                        break;
-                                    }
-                                }
-                            }
-                            if (!found) return 0;
                         }
+                        if (!found) return 0;
                     }
                 }
             }
-            i = (size_t)(close - s) + 1;
+            i = close + 1;
         } else if (q_isspace((unsigned char)s[i])) {
             /* shouldn't happen inside a compound, but tolerate */
             i++;
@@ -194,71 +203,66 @@ static int q_match_compound(const CbDom *dom, uint32_t node, const char *s, size
     return 1;
 }
 
-/* Finds the rightmost top-level combinator (space or '>') in [s, s+len). */
-static int q_split_complex(const char *s, size_t len, size_t *left_len, char *comb,
+/* Finds the rightmost top-level combinator (space or '>') inside s[lo..hi). */
+static int q_split_complex(const char *s, size_t lo, size_t hi, size_t *left_len, char *comb,
                            size_t *right_start) {
     size_t depth = 0;
     size_t i;
-    size_t split = (size_t)-1;
+    size_t split = hi;
     char split_comb = 0;
-    for (i = 0; i < len; i++) {
+    for (i = lo; i < hi; i++) {
         if (s[i] == '[' || s[i] == '(') depth++;
         else if ((s[i] == ']' || s[i] == ')') && depth > 0) depth--;
         else if (depth == 0 && (s[i] == '>' || q_isspace((unsigned char)s[i]))) {
             /* Skip trailing whitespace: the split is the last combinator run. */
             size_t j = i;
             int has_gt = 0;
-            while (j < len && (s[j] == '>' || q_isspace((unsigned char)s[j]))) {
+            while (j < hi && (s[j] == '>' || q_isspace((unsigned char)s[j]))) {
                 if (s[j] == '>') has_gt = 1;
                 j++;
             }
-            if (j < len) {
+            if (j < hi) {
                 split = i;
                 split_comb = has_gt ? '>' : ' ';
                 i = j - 1;
             }
         }
     }
-    if (split == (size_t)-1) return 0;
+    if (split == hi) return 0;
     *comb = split_comb;
     {
-        const char *lend = q_trim_right(s, s + split);
-        *left_len = (size_t)((uintptr_t)lend - (uintptr_t)s);
+        size_t left_hi = split;
+        while (left_hi > lo && q_isspace((unsigned char)s[left_hi - 1])) left_hi--;
+        *left_len = left_hi - lo;
     }
     {
-        const char *rs = q_trim_left(s + split, s + len);
-        /* skip over > and spaces */
-        while (rs < s + len && (*rs == '>' || q_isspace((unsigned char)*rs))) rs++;
-        *right_start = (size_t)((uintptr_t)rs - (uintptr_t)s);
+        size_t rs = split;
+        while (rs < hi && (s[rs] == '>' || q_isspace((unsigned char)s[rs]))) rs++;
+        *right_start = rs - lo;
     }
     return 1;
 }
 
-static int q_match_complex(const CbDom *dom, uint32_t node, const char *s, size_t len) {
+static int q_match_complex(const CbDom *dom, uint32_t node, const char *s, size_t lo, size_t hi) {
     size_t left_len = 0;
     size_t right_start = 0;
     char comb = 0;
-    {
-        const char *end = s + len;
-        s = q_trim_left(s, end);
-        end = q_trim_right(s, end);
-        len = (size_t)(end - s);
+    q_trim_range(s, &lo, &hi);
+    if (lo >= hi) return 0;
+    if (!q_split_complex(s, lo, hi, &left_len, &comb, &right_start)) {
+        return q_match_compound(dom, node, s, lo, hi);
     }
-    if (len == 0) return 0;
-    if (!q_split_complex(s, len, &left_len, &comb, &right_start)) {
-        return q_match_compound(dom, node, s, len);
-    }
-    if (!q_match_compound(dom, node, s + right_start, len - right_start)) return 0;
+    if (!q_match_compound(dom, node, s, lo + right_start, hi)) return 0;
     if (left_len == 0) return 0;
     if (comb == '>') {
         uint32_t parent = dom->parent(node);
         if (parent == CB_NODE_NONE) return 0;
-        return q_match_complex(dom, parent, s, left_len);
+        return q_match_complex(dom, parent, s, lo, lo + left_len);
     }
     {
         uint32_t anc = dom->parent(node);
         while (anc != CB_NODE_NONE) {
-            if (q_match_complex(dom, anc, s, left_len)) return 1;
+            if (q_match_complex(dom, anc, s, lo, lo + left_len)) return 1;
             anc = dom->parent(anc);
         }
     }
@@ -266,23 +270,21 @@ static int q_match_complex(const CbDom *dom, uint32_t node, const char *s, size_
 }
 
 int cb_dom_matches_selector(const CbDom *dom, uint32_t node, const char *selector) {
-    const char *s = selector;
     size_t depth = 0;
-    const char *start;
+    size_t start = 0;
+    size_t i = 0;
     if (!dom || !selector || node == CB_NODE_NONE || node >= dom->node_count) return 0;
     if (!dom->is_element(node)) return 0;
-    start = s;
-    while (*s) {
-        if (*s == '[' || *s == '(') depth++;
-        else if ((*s == ']' || *s == ')') && depth > 0) depth--;
-        else if (*s == ',' && depth == 0) {
-            size_t len = (size_t)(s - start);
-            if (q_match_complex(dom, node, start, len)) return 1;
-            start = s + 1;
+    while (selector[i]) {
+        if (selector[i] == '[' || selector[i] == '(') depth++;
+        else if ((selector[i] == ']' || selector[i] == ')') && depth > 0) depth--;
+        else if (selector[i] == ',' && depth == 0) {
+            if (q_match_complex(dom, node, selector, start, i)) return 1;
+            start = i + 1;
         }
-        s++;
+        i++;
     }
-    if (q_match_complex(dom, node, start, (size_t)(s - start))) return 1;
+    if (q_match_complex(dom, node, selector, start, i)) return 1;
     return 0;
 }
 
@@ -327,7 +329,6 @@ uint32_t cb_dom_query_first(const CbDom *dom, uint32_t root, const char *selecto
     list.init();
     cb_dom_query_selector(dom, root, selector, &list);
     if (list.count > 0) id = list.items[0];
-    list.drop();
     return id;
 }
 

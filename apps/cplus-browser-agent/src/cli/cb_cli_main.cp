@@ -47,7 +47,6 @@ static void cb_self_check_resolve(CbSelfState *st, const char *base, const char 
     if (rc == CB_NET_OK) rc = cb_url_resolve(&b, href, &out);
     cb_self_check(st, rc == CB_NET_OK && strcmp(out.cstr(), expect) == 0, name);
     if (rc == CB_NET_OK) cb_url_drop(&b);
-    out.drop();
 }
 
 static int cb_run_selftest(void) {
@@ -190,10 +189,8 @@ static int cb_run_selftest(void) {
         cb_self_check(&st, cb_net_decode_body("bogus-enc", (const unsigned char *)"abc", 3, &decoded) ==
                                   CB_NET_ERR_UNSUPPORTED,
                       "decode unsupported");
-        decoded.drop();
     }
 
-    buf.drop();
     printf("selftest: %d passed, %d failed\n", st.passed, st.failed);
     return st.failed == 0 ? 0 : 1;
 }
@@ -249,10 +246,8 @@ int cb_cli_main(int argc, char **argv) {
     prc = cb_cli_parse(argc - 1, argv + 1, &opts, &err);
     if (prc != CB_EXIT_OK) {
         fprintf(stderr, "cplus-browser-agent: %s\n", err.cstr());
-        err.drop();
         return prc;
     }
-    err.drop();
 
     switch (opts.command) {
         case CB_CMD_NONE:

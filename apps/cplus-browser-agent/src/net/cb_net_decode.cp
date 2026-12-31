@@ -203,12 +203,10 @@ CbNetError cb_net_decode_body(const char *content_encoding, const unsigned char 
                 rc = CB_NET_ERR_UNSUPPORTED;
             }
             if (rc != CB_NET_OK) {
-                step.drop();
                 break;
             }
             next = (unsigned char *)malloc(step.length() ? step.length() : 1);
             if (!next) {
-                step.drop();
                 rc = CB_NET_ERR_OOM;
                 break;
             }
@@ -216,7 +214,6 @@ CbNetError cb_net_decode_body(const char *content_encoding, const unsigned char 
             free(cur);
             cur = next;
             cur_len = step.length();
-            step.drop();
         }
         if (rc == CB_NET_OK) {
             if (out->append((const char *)cur, cur_len) != 0) rc = CB_NET_ERR_OOM;

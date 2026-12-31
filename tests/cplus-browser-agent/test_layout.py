@@ -69,9 +69,10 @@ STUB_CP = r"""/* Test stubs for the layout module: an in-memory DOM builder, a f
 /* ---------------- DOM ---------------- */
 
 int cb_dom_init(CbDom *dom) {
+    CbIntern *in = &dom->intern;
     if (!dom) return -1;
     memset(dom, 0, sizeof(*dom));
-    if (dom->intern.init(256) != 0) return -1;
+    if (in->init(256) != 0) return -1;
     dom->node_capacity = 16;
     dom->nodes = (CbNode *)calloc(dom->node_capacity, sizeof(CbNode));
     if (!dom->nodes) return -1;
@@ -88,17 +89,19 @@ int cb_dom_init(CbDom *dom) {
 }
 
 void cb_dom_clear(CbDom *dom) {
+    CbIntern *in = &dom->intern;
     if (!dom) return;
     dom->node_count = 1;
     dom->attr_count = 0;
-    dom->intern.clear();
+    in->clear();
 }
 
 void cb_dom_drop(CbDom *dom) {
+    CbIntern *in = &dom->intern;
     if (!dom) return;
     free(dom->nodes);
     free(dom->attrs);
-    dom->intern.drop();
+    in->drop();
     memset(dom, 0, sizeof(*dom));
 }
 
@@ -136,6 +139,7 @@ uint32_t cb_dom_new_node(CbDom *dom, CbNodeType type) {
 }
 
 uint32_t cb_dom_new_element(CbDom *dom, const char *tag) {
+    CbIntern *in = &dom->intern;
     char buf[128];
     size_t i, len;
     uint32_t id;
@@ -152,18 +156,19 @@ uint32_t cb_dom_new_element(CbDom *dom, const char *tag) {
     id = dom->new_node(CB_NT_ELEMENT);
     if (id == CB_NODE_NONE) return id;
     n = &dom->nodes[id];
-    n->tag = dom->intern.get(buf);
+    n->tag = in->get(buf);
     return id;
 }
 
 uint32_t cb_dom_new_text(CbDom *dom, const char *utf8, size_t len) {
+    CbIntern *in = &dom->intern;
     uint32_t id;
     CbNode *n;
     if (!dom) return CB_NODE_NONE;
     id = dom->new_node(CB_NT_TEXT);
     if (id == CB_NODE_NONE) return id;
     n = &dom->nodes[id];
-    n->text = dom->intern.getn(utf8 ? utf8 : "", len);
+    n->text = in->getn(utf8 ? utf8 : "", len);
     return id;
 }
 
@@ -205,18 +210,21 @@ const CbNode *cb_dom_node_const(const CbDom *dom, uint32_t id) {
 }
 
 const char *cb_dom_tag(const CbDom *dom, uint32_t node) {
+    CbIntern *in = &dom->intern;
     const CbNode *n = dom->node_const(node);
     if (!n || n->type != CB_NT_ELEMENT) return "";
-    return dom->intern.str(n->tag);
+    return in->str(n->tag);
 }
 
 const char *cb_dom_text(const CbDom *dom, uint32_t node) {
+    CbIntern *in = &dom->intern;
     const CbNode *n = dom->node_const(node);
     if (!n) return "";
-    return dom->intern.str(n->text);
+    return in->str(n->text);
 }
 
 int cb_dom_set_attr(CbDom *dom, uint32_t node, const char *name, const char *value) {
+    CbIntern *in = &dom->intern;
     CbNode *n;
     uint32_t i;
     uint32_t nid, vid;
@@ -224,8 +232,8 @@ int cb_dom_set_attr(CbDom *dom, uint32_t node, const char *name, const char *val
     if (!dom || !name) return -1;
     n = dom->node(node);
     if (!n) return -1;
-    nid = dom->intern.get(name);
-    vid = dom->intern.get(value ? value : "");
+    nid = in->get(name);
+    vid = in->get(value ? value : "");
     for (i = n->attr_offset; i < n->attr_offset + n->attr_count; i++) {
         if (dom->attrs[i].name == nid) {
             dom->attrs[i].value = vid;
@@ -249,13 +257,14 @@ int cb_dom_set_attr(CbDom *dom, uint32_t node, const char *name, const char *val
 }
 
 const char *cb_dom_attr(const CbDom *dom, uint32_t node, const char *name) {
+    CbIntern *in = &dom->intern;
     const CbNode *n = dom->node_const(node);
     uint32_t i;
     uint32_t nid;
     if (!dom || !n || !name) return "";
-    nid = dom->intern.get(name);
+    nid = in->get(name);
     for (i = n->attr_offset; i < n->attr_offset + n->attr_count; i++) {
-        if (dom->attrs[i].name == nid) return dom->intern.str(dom->attrs[i].value);
+        if (dom->attrs[i].name == nid) return in->str(dom->attrs[i].value);
     }
     return "";
 }
@@ -289,10 +298,11 @@ void tst_styles_init(CbStyleTable *t, CbDom *d) {
 }
 
 void tst_style(CbStyleTable *t, uint32_t node, const char *prop, const char *value) {
+    CbIntern *inp = t->intern;
     uint32_t pid;
     uint32_t i;
     if (!t || !prop) return;
-    pid = t->intern->get(prop);
+    pid = inp->get(prop);
     for (i = 0; i < t->count; i++) {
         if (t->node[i] == node && t->prop[i] == pid) {
             snprintf(t->value[i], sizeof(t->value[i]), "%s", value ? value : "");
@@ -316,13 +326,14 @@ void tst_stylef(CbStyleTable *t, uint32_t node, const char *prop, const char *fm
 }
 
 static const char *tst_find(const CbStyleTable *table, uint32_t node, uint32_t prop) {
+    CbIntern *inp = table->intern;
     uint32_t i;
     const char *pname;
     if (!table || !table->intern || prop == 0) return "";
-    pname = table->intern->str(prop);
+    pname = inp->str(prop);
     for (i = 0; i < table->count; i++) {
         if (table->node[i] == node) {
-            const char *pn = table->intern->str(table->prop[i]);
+            const char *pn = inp->str(table->prop[i]);
             if (strcmp(pn, pname) == 0) return table->value[i];
         }
     }
@@ -389,7 +400,8 @@ int cb_style_color(const CbStyleTable *table, uint32_t node, uint32_t prop, CbCo
 }
 
 int cb_style_display_none(const CbStyleTable *table, uint32_t node) {
-    return cb_style_keyword_is(table, node, table->intern->get("display"), "none");
+    CbIntern *inp = table->intern;
+    return cb_style_keyword_is(table, node, inp->get("display"), "none");
 }
 
 int cb_style_visible(const CbStyleTable *table, uint32_t node) {

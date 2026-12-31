@@ -582,8 +582,9 @@ int cb_css__node_set(CbStyleTable *table, uint32_t node, uint32_t prop, const Cb
 }
 
 uint32_t cb_css__prop_id(CbStyleTable *table, const char *name) {
-    CbIntern *in = table->intern;
+    CbIntern *in;
     if (!table || !table->intern || !name) return 0;
+    in = table->intern;
     return in->get(name);
 }
 
@@ -654,10 +655,11 @@ int cb_style_number(const CbStyleTable *table, uint32_t node, uint32_t prop, flo
 }
 
 int cb_style_color(const CbStyleTable *table, uint32_t node, uint32_t prop, CbColor *out) {
-    CbIntern *in = table->intern;
+    CbIntern *in;
     const CbCssValue *v;
     table = cb_css__resolve_table(table);
     if (!table) return 0;
+    in = table->intern;
     v = cb_css__node_value(table, node, prop);
     if (!v && prop != 0) {
         const char *name = in->str(prop);
@@ -675,10 +677,11 @@ int cb_style_color(const CbStyleTable *table, uint32_t node, uint32_t prop, CbCo
 }
 
 const char *cb_style_raw(const CbStyleTable *table, uint32_t node, uint32_t prop) {
-    CbIntern *in = table->intern;
+    CbIntern *in;
     const CbCssValue *v;
     table = cb_css__resolve_table(table);
     if (!table) return "";
+    in = table->intern;
     v = cb_css__node_value(table, node, prop);
     if (!v || v->raw == 0) return "";
     {
@@ -688,9 +691,10 @@ const char *cb_style_raw(const CbStyleTable *table, uint32_t node, uint32_t prop
 }
 
 int cb_style_display_none(const CbStyleTable *table, uint32_t node) {
-    CbIntern *in = table->intern;
+    CbIntern *in;
     table = cb_css__resolve_table(table);
     if (!table || !table->intern) return 0;
+    in = table->intern;
     {
         uint32_t p = in->get("display");
         return cb_style_keyword_is(table, node, p, "none");
@@ -698,9 +702,10 @@ int cb_style_display_none(const CbStyleTable *table, uint32_t node) {
 }
 
 int cb_style_visible(const CbStyleTable *table, uint32_t node) {
-    CbIntern *in = table->intern;
+    CbIntern *in;
     table = cb_css__resolve_table(table);
     if (!table || !table->intern) return 0;
+    in = table->intern;
     if (cb_style_display_none(table, node)) return 0;
     {
         uint32_t p = in->get("visibility");

@@ -116,14 +116,10 @@ static int links_walk(CbxLinkCtx *ctx, uint32_t node, int depth) {
                                     ctx->out->append(internal ? "true" : "false", internal ? 4 : 5);
                                     ctx->out->putc('}');
                                     ctx->count++;
-                                    label.drop();
-                                    collapsed.drop();
                                 } else if (fresh < 0) {
-                                    url.drop();
                                     return -1;
                                 }
                             }
-                            url.drop();
                         } else {
                             if (links_walk(ctx, child, depth + 1) != 0) return -1;
                         }
