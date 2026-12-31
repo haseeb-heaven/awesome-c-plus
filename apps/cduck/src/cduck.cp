@@ -164,7 +164,7 @@ static int run_one_statement(EngineConfig *cfg, const char *sql, OutFormat fmt, 
         return 1;
     }
     Sb out;
-    sb_init(&out);
+    out.init();
     if (res->explain) {
         print_plan_text(res->plan, res->explain == 2, &out);
     } else if (fmt == FMT_JSON) {
@@ -238,7 +238,7 @@ static void st_expect_csv(EngineConfig *cfg, const char *name, const char *sql, 
         return;
     }
     Sb out;
-    sb_init(&out);
+    out.init();
     print_csv_result(res->table, 1, &out);
     const char *got = out.p ? out.p : "";
     if (strcmp(got, expected) != 0) {
@@ -359,7 +359,7 @@ static int run_repl(EngineConfig *cfg, OutFormat fmt, int show_header) {
     printf("cduck %s - analytical SQL engine (CSV + Parquet subset)\n", CDUCK_VERSION);
     printf("Type SQL ending with ';' to run it, or \\q to quit.\n");
     Sb buf;
-    sb_init_q(&buf);
+    buf.init_q();
     char line[8192];
     for (;;) {
         fputs(buf.n > 0 ? "   ...> " : "cduck> ", stdout);
@@ -378,8 +378,8 @@ static int run_repl(EngineConfig *cfg, OutFormat fmt, int show_header) {
             }
         }
         if (ll == 0 && buf.n == 0) continue;
-        sb_puts(&buf, line);
-        sb_putc(&buf, '\n');
+        buf.puts(line);
+        buf.putc('\n');
         int has_semi = strchr(buf.p, ';') != nullptr;
         if (!has_semi) continue;
         run_script(cfg, buf.p, fmt, show_header);
@@ -559,17 +559,17 @@ int main(int argc, char **argv) {
         /* prefix every statement with EXPLAIN unless it already starts with EXPLAIN */
         SqlList in = split_sql(sql_buf);
         Sb wrapped;
-        sb_init_q(&wrapped);
+        wrapped.init_q();
         for (int i = 0; i < in.n; i++) {
             const char *s = in.items[i];
             while (*s && isspace((unsigned char)*s)) s++;
             if (kw_eq(s, 7, "EXPLAIN")) {
-                sb_puts(&wrapped, in.items[i]);
+                wrapped.puts(in.items[i]);
             } else {
-                sb_puts(&wrapped, explain_mode == 2 ? "EXPLAIN ANALYZE " : "EXPLAIN ");
-                sb_puts(&wrapped, in.items[i]);
+                wrapped.puts(explain_mode == 2 ? "EXPLAIN ANALYZE " : "EXPLAIN ");
+                wrapped.puts(in.items[i]);
             }
-            sb_puts(&wrapped, ";\n");
+            wrapped.puts(";\n");
         }
         sqllist_free(&in);
         free(sql_buf);

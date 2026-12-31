@@ -1,5 +1,5 @@
 /* util.hp — shared helpers for csqlite: byte buffers, an arena for parse
- * trees (C+ stdlib datastack), varints, and the dynamic value type. */
+ * trees, varints, and the dynamic value type. */
 #ifndef CSQLITE_UTIL_HP
 #define CSQLITE_UTIL_HP
 
@@ -131,69 +131,71 @@ class Buf {
 };
 
 /* ------------------------------------------------------------------ */
-/* AstArena: bump allocator over the C+ stdlib VM datastack            */
+/* AstArena: bump allocator for parse trees                            */
 /* ------------------------------------------------------------------ */
 
-typedef struct AstArenaBlock {
-    struct AstArenaBlock *next;
+typedef struct AstArenaBlock AstArenaBlock;
+
+class AstArenaBlock {
+    AstArenaBlock *next;
     size_t used;
     size_t cap;
     unsigned char *data;
-} AstArenaBlock;
+};
 
-typedef struct AstArena {
+class AstArena {
     AstArenaBlock *head;
     size_t block_size;
-} AstArena;
 
-static void ast_arena_init(AstArena *a) {
-    a->head = (AstArenaBlock *)0;
-    a->block_size = 65536u;
-}
-
-static void ast_arena_drop(AstArena *a) {
-    AstArenaBlock *b = a->head;
-    while (b != (AstArenaBlock *)0) {
-        AstArenaBlock *nx = b->next;
-        free(b->data);
-        free(b);
-        b = nx;
+    void init(void) {
+        this->head = (AstArenaBlock *)0;
+        this->block_size = 65536u;
     }
-    a->head = (AstArenaBlock *)0;
-}
 
-static void *ast_arena_alloc(AstArena *a, size_t n) {
-    if (n == 0u) n = 1u;
-    n = (n + 15u) & ~(size_t)15u;
-    if (a->head == (AstArenaBlock *)0 || a->head->used + n > a->head->cap) {
-        size_t cap = a->block_size;
-        if (n + 64u > cap) cap = n + 64u;
-        AstArenaBlock *b = (AstArenaBlock *)malloc(sizeof(AstArenaBlock));
-        if (b == (AstArenaBlock *)0) abort();
-        b->data = (unsigned char *)malloc(cap);
-        if (b->data == (unsigned char *)0) abort();
-        b->used = 0;
-        b->cap = cap;
-        b->next = a->head;
-        a->head = b;
+    void drop(void) {
+        AstArenaBlock *b = this->head;
+        while (b != (AstArenaBlock *)0) {
+            AstArenaBlock *nx = b->next;
+            free(b->data);
+            free(b);
+            b = nx;
+        }
+        this->head = (AstArenaBlock *)0;
     }
-    void *p = a->head->data + a->head->used;
-    a->head->used += n;
-    return p;
-}
 
-static char *ast_arena_dup(AstArena *a, const char *s, size_t n) {
-    char *r = (char *)ast_arena_alloc(a, n + 1u);
-    if (r == (char *)0) return (char *)0;
-    if (s != (const char *)0 && n > 0u) memcpy(r, s, n);
-    r[n] = 0;
-    return r;
-}
+    void *alloc(size_t n) {
+        if (n == 0u) n = 1u;
+        n = (n + 15u) & ~(size_t)15u;
+        if (this->head == (AstArenaBlock *)0 || this->head->used + n > this->head->cap) {
+            size_t cap = this->block_size;
+            if (n + 64u > cap) cap = n + 64u;
+            AstArenaBlock *b = (AstArenaBlock *)malloc(sizeof(AstArenaBlock));
+            if (b == (AstArenaBlock *)0) abort();
+            b->data = (unsigned char *)malloc(cap);
+            if (b->data == (unsigned char *)0) abort();
+            b->used = 0;
+            b->cap = cap;
+            b->next = this->head;
+            this->head = b;
+        }
+        void *p = this->head->data + this->head->used;
+        this->head->used += n;
+        return p;
+    }
 
-static char *ast_arena_dup_str(AstArena *a, const char *s) {
-    if (s == (const char *)0) return (char *)0;
-    return ast_arena_dup(a, s, strlen(s));
-}
+    char *dup(const char *s, size_t n) {
+        char *r = (char *)this->alloc(n + 1u);
+        if (r == (char *)0) return (char *)0;
+        if (s != (const char *)0 && n > 0u) memcpy(r, s, n);
+        r[n] = 0;
+        return r;
+    }
+
+    char *dup_str(const char *s) {
+        if (s == (const char *)0) return (char *)0;
+        return this->dup(s, strlen(s));
+    }
+};
 
 /* ------------------------------------------------------------------ */
 /* Big-endian / little-endian integer helpers                          */
@@ -296,115 +298,6 @@ static int varint_len(uint64_t v) {
 #define AFF_TEXT 3
 #define AFF_NUMERIC 4
 
-typedef struct Val {
-    uint8_t type;
-    int64_t i;
-    double r;
-    char *s;
-    int n;
-} Val;
-
-static void val_init(Val *v) {
-    v->type = VT_NULL;
-    v->i = 0;
-    v->r = 0.0;
-    v->s = (char *)0;
-    v->n = 0;
-}
-
-static void val_free(Val *v) {
-    if (v->s != (char *)0) {
-        free(v->s);
-        v->s = (char *)0;
-    }
-    v->type = VT_NULL;
-    v->i = 0;
-    v->r = 0.0;
-    v->n = 0;
-}
-
-static void val_set_null(Val *v) {
-    val_free(v);
-}
-
-static void val_set_int(Val *v, int64_t x) {
-    val_free(v);
-    v->type = VT_INT;
-    v->i = x;
-}
-
-static void val_set_real(Val *v, double x) {
-    val_free(v);
-    v->type = VT_REAL;
-    v->r = x;
-}
-
-/* Takes ownership of a malloc'd buffer of n bytes (NUL terminated). */
-static void val_take_text(Val *v, char *p, int n) {
-    val_free(v);
-    v->type = VT_TEXT;
-    v->s = p;
-    v->n = n;
-}
-
-static void val_set_text_n(Val *v, const char *s, int n) {
-    char *p = (char *)malloc((size_t)n + 1u);
-    if (p == (char *)0) abort();
-    if (n > 0 && s != (const char *)0) memcpy(p, s, (size_t)n);
-    p[n] = 0;
-    val_take_text(v, p, n);
-}
-
-static void val_set_text(Val *v, const char *s) {
-    if (s == (const char *)0) {
-        val_set_null(v);
-        return;
-    }
-    val_set_text_n(v, s, (int)strlen(s));
-}
-
-static void val_set_blob(Val *v, const void *src, int n) {
-    char *p = (char *)malloc((size_t)n + 1u);
-    if (p == (char *)0) abort();
-    if (n > 0 && src != (const void *)0) memcpy(p, src, (size_t)n);
-    p[n] = 0;
-    val_free(v);
-    v->type = VT_BLOB;
-    v->s = p;
-    v->n = n;
-}
-
-/* Shallow copy of a value that has no owned payload (literal from an arena). */
-static void val_shallow(Val *dst, const Val *src) {
-    dst->type = src->type;
-    dst->i = src->i;
-    dst->r = src->r;
-    dst->s = src->s;
-    dst->n = src->n;
-}
-
-/* Deep copy into dst (dst must not hold a live allocation). */
-static void val_copy_raw(Val *dst, const Val *src) {
-    dst->type = src->type;
-    dst->i = src->i;
-    dst->r = src->r;
-    dst->n = src->n;
-    dst->s = (char *)0;
-    if ((src->type == VT_TEXT || src->type == VT_BLOB) && src->s != (char *)0) {
-        char *p = (char *)malloc((size_t)src->n + 1u);
-        if (p == (char *)0) abort();
-        if (src->n > 0) memcpy(p, src->s, (size_t)src->n);
-        p[src->n] = 0;
-        dst->s = p;
-    }
-}
-
-/* Deep copy into an initialized dst, releasing its previous payload. */
-static void val_copy(Val *dst, const Val *src) {
-    val_free(dst);
-    val_copy_raw(dst, src);
-}
-
 /* Parse a complete NUL-terminated numeric string.  Returns 1 when the whole
  * trimmed text is a number; *is_int is 1 for integer syntax. */
 static int text_to_number(const char *s, int n, int64_t *out_i, double *out_r, int *is_int) {
@@ -479,150 +372,324 @@ static double text_prefix_double(const char *s, int n) {
     return strtod(tmp, (char **)0);
 }
 
-static int64_t val_to_int(const Val *v) {
-    if (v->type == VT_INT) return v->i;
-    if (v->type == VT_REAL) return (int64_t)v->r;
-    if (v->type == VT_TEXT) {
-        int64_t iv = 0;
-        double rv = 0.0;
-        int isi = 0;
-        if (text_to_number(v->s, v->n, &iv, &rv, &isi)) return isi ? iv : (int64_t)rv;
-        return (int64_t)strtod(v->s, (char **)0);
+class Val {
+    uint8_t type;
+    int64_t i;
+    double r;
+    char *s;
+    int n;
+
+    void init(void) {
+        this->type = VT_NULL;
+        this->i = 0;
+        this->r = 0.0;
+        this->s = (char *)0;
+        this->n = 0;
     }
-    if (v->type == VT_BLOB) return 0;
-    return 0;
-}
 
-static double val_to_double(const Val *v) {
-    if (v->type == VT_REAL) return v->r;
-    if (v->type == VT_INT) return (double)v->i;
-    if (v->type == VT_TEXT) {
-        int64_t iv = 0;
-        double rv = 0.0;
-        int isi = 0;
-        if (text_to_number(v->s, v->n, &iv, &rv, &isi)) return isi ? (double)iv : rv;
-        return strtod(v->s, (char **)0);
+    void clear(void) {
+        if (this->s != (char *)0) {
+            free(this->s);
+            this->s = (char *)0;
+        }
+        this->type = VT_NULL;
+        this->i = 0;
+        this->r = 0.0;
+        this->n = 0;
     }
-    return 0.0;
-}
 
-static int val_is_number(const Val *v) {
-    return v->type == VT_INT || v->type == VT_REAL;
-}
+    void set_null(void) {
+        this->clear();
+    }
 
-static int val_is_numeric_text(const Val *v) {
-    int64_t iv = 0;
-    double rv = 0.0;
-    int isi = 0;
-    if (v->type != VT_TEXT) return 0;
-    return text_to_number(v->s, v->n, &iv, &rv, &isi);
-}
+    void set_int(int64_t x) {
+        this->clear();
+        this->type = VT_INT;
+        this->i = x;
+    }
 
-static int val_truthy(const Val *v) {
-    if (v->type == VT_NULL) return 0;
-    if (v->type == VT_INT) return v->i != 0;
-    if (v->type == VT_REAL) return v->r != 0.0;
-    if (v->type == VT_TEXT) {
-        int64_t iv = 0;
-        double rv = 0.0;
-        int isi = 0;
-        if (text_to_number(v->s, v->n, &iv, &rv, &isi)) return isi ? iv != 0 : rv != 0.0;
+    void set_real(double x) {
+        this->clear();
+        this->type = VT_REAL;
+        this->r = x;
+    }
+
+    /* Takes ownership of a malloc'd buffer of n bytes (NUL terminated). */
+    void take_text(char *p, int n) {
+        this->clear();
+        this->type = VT_TEXT;
+        this->s = p;
+        this->n = n;
+    }
+
+    void set_text_n(const char *s, int n) {
+        char *p = (char *)malloc((size_t)n + 1u);
+        if (p == (char *)0) abort();
+        if (n > 0 && s != (const char *)0) memcpy(p, s, (size_t)n);
+        p[n] = 0;
+        this->take_text(p, n);
+    }
+
+    void set_text(const char *s) {
+        if (s == (const char *)0) {
+            this->set_null();
+            return;
+        }
+        this->set_text_n(s, (int)strlen(s));
+    }
+
+    void set_blob(const void *src, int n) {
+        char *p = (char *)malloc((size_t)n + 1u);
+        if (p == (char *)0) abort();
+        if (n > 0 && src != (const void *)0) memcpy(p, src, (size_t)n);
+        p[n] = 0;
+        this->clear();
+        this->type = VT_BLOB;
+        this->s = p;
+        this->n = n;
+    }
+
+    /* Decode a hex string from the schema catalog into a text value. */
+    void set_hex(const char *hex) {
+        int hl = (int)strlen(hex);
+        int n = hl / 2;
+        char *p = (char *)malloc((size_t)n + 1u);
+        if (p == (char *)0) abort();
+        for (int k = 0; k < n; k++) {
+            int hi = 0;
+            int lo = 0;
+            char a = hex[k * 2];
+            char c = hex[k * 2 + 1];
+            if (a >= '0' && a <= '9') hi = a - '0';
+            else if (a >= 'a' && a <= 'f') hi = a - 'a' + 10;
+            else hi = 0;
+            if (c >= '0' && c <= '9') lo = c - '0';
+            else if (c >= 'a' && c <= 'f') lo = c - 'a' + 10;
+            else lo = 0;
+            p[k] = (char)((hi << 4) | lo);
+        }
+        p[n] = 0;
+        this->take_text(p, n);
+    }
+
+    /* Shallow copy of a value that has no owned payload (literal from an arena). */
+    void shallow(const Val *src) {
+        this->type = src->type;
+        this->i = src->i;
+        this->r = src->r;
+        this->s = src->s;
+        this->n = src->n;
+    }
+
+    /* Deep copy into dst (dst must not hold a live allocation). */
+    void copy_raw(const Val *src) {
+        this->type = src->type;
+        this->i = src->i;
+        this->r = src->r;
+        this->n = src->n;
+        this->s = (char *)0;
+        if ((src->type == VT_TEXT || src->type == VT_BLOB) && src->s != (char *)0) {
+            char *p = (char *)malloc((size_t)src->n + 1u);
+            if (p == (char *)0) abort();
+            if (src->n > 0) memcpy(p, src->s, (size_t)src->n);
+            p[src->n] = 0;
+            this->s = p;
+        }
+    }
+
+    /* Deep copy into an initialized dst, releasing its previous payload. */
+    void copy(const Val *src) {
+        this->clear();
+        this->copy_raw(src);
+    }
+
+    int64_t to_int(void) {
+        if (this->type == VT_INT) return this->i;
+        if (this->type == VT_REAL) return (int64_t)this->r;
+        if (this->type == VT_TEXT) {
+            int64_t iv = 0;
+            double rv = 0.0;
+            int isi = 0;
+            if (text_to_number(this->s, this->n, &iv, &rv, &isi)) return isi ? iv : (int64_t)rv;
+            return (int64_t)strtod(this->s, (char **)0);
+        }
+        if (this->type == VT_BLOB) return 0;
         return 0;
     }
-    return 0;
-}
 
-static int val_class(const Val *v) {
-    if (v->type == VT_NULL) return 0;
-    if (v->type == VT_INT || v->type == VT_REAL) return 1;
-    if (v->type == VT_TEXT) return 2;
-    return 3;
-}
+    double to_double(void) {
+        if (this->type == VT_REAL) return this->r;
+        if (this->type == VT_INT) return (double)this->i;
+        if (this->type == VT_TEXT) {
+            int64_t iv = 0;
+            double rv = 0.0;
+            int isi = 0;
+            if (text_to_number(this->s, this->n, &iv, &rv, &isi)) return isi ? (double)iv : rv;
+            return strtod(this->s, (char **)0);
+        }
+        return 0.0;
+    }
 
-/* Total ordering used by B-trees, ORDER BY and GROUP BY:
- * NULL < numbers < text < blob.  Text compares by unsigned byte order. */
-static int val_compare(const Val *a, const Val *b) {
-    int ca = val_class(a);
-    int cb = val_class(b);
-    if (ca != cb) return ca < cb ? -1 : 1;
-    if (ca == 0) return 0;
-    if (ca == 1) {
-        if (a->type == VT_INT && b->type == VT_INT) {
-            if (a->i < b->i) return -1;
-            if (a->i > b->i) return 1;
+    int is_number(void) {
+        return this->type == VT_INT || this->type == VT_REAL;
+    }
+
+    int is_numeric_text(void) {
+        int64_t iv = 0;
+        double rv = 0.0;
+        int isi = 0;
+        if (this->type != VT_TEXT) return 0;
+        return text_to_number(this->s, this->n, &iv, &rv, &isi);
+    }
+
+    int truthy(void) {
+        if (this->type == VT_NULL) return 0;
+        if (this->type == VT_INT) return this->i != 0;
+        if (this->type == VT_REAL) return this->r != 0.0;
+        if (this->type == VT_TEXT) {
+            int64_t iv = 0;
+            double rv = 0.0;
+            int isi = 0;
+            if (text_to_number(this->s, this->n, &iv, &rv, &isi)) return isi ? iv != 0 : rv != 0.0;
             return 0;
         }
-        double da = a->type == VT_INT ? (double)a->i : a->r;
-        double db = b->type == VT_INT ? (double)b->i : b->r;
-        if (da < db) return -1;
-        if (da > db) return 1;
         return 0;
     }
-    int na = a->n;
-    int nb = b->n;
-    int m = na < nb ? na : nb;
-    if (m > 0 && a->s != (char *)0 && b->s != (char *)0) {
-        int c = memcmp(a->s, b->s, (size_t)m);
-        if (c != 0) return c < 0 ? -1 : 1;
-    }
-    if (na < nb) return -1;
-    if (na > nb) return 1;
-    return 0;
-}
 
-/* Apply column affinity when storing or comparing a value. */
-static void val_apply_affinity(Val *v, int aff) {
-    if (v->type == VT_NULL) return;
-    if (aff == AFF_NONE || aff == AFF_NUMERIC) {
-        if (aff == AFF_NUMERIC && v->type == VT_TEXT) {
-            int64_t iv = 0;
-            double rv = 0.0;
-            int isi = 0;
-            if (text_to_number(v->s, v->n, &iv, &rv, &isi)) {
-                if (isi) val_set_int(v, iv);
-                else val_set_real(v, rv);
+    int value_class(void) {
+        if (this->type == VT_NULL) return 0;
+        if (this->type == VT_INT || this->type == VT_REAL) return 1;
+        if (this->type == VT_TEXT) return 2;
+        return 3;
+    }
+
+    /* Total ordering used by B-trees, ORDER BY and GROUP BY:
+     * NULL < numbers < text < blob.  Text compares by unsigned byte order. */
+    int compare(const Val *b) {
+        int ca = this->value_class();
+        int cb = b->value_class();
+        if (ca != cb) return ca < cb ? -1 : 1;
+        if (ca == 0) return 0;
+        if (ca == 1) {
+            if (this->type == VT_INT && b->type == VT_INT) {
+                if (this->i < b->i) return -1;
+                if (this->i > b->i) return 1;
+                return 0;
+            }
+            double da = this->type == VT_INT ? (double)this->i : this->r;
+            double db = b->type == VT_INT ? (double)b->i : b->r;
+            if (da < db) return -1;
+            if (da > db) return 1;
+            return 0;
+        }
+        int na = this->n;
+        int nb = b->n;
+        int m = na < nb ? na : nb;
+        if (m > 0 && this->s != (char *)0 && b->s != (char *)0) {
+            int c = memcmp(this->s, b->s, (size_t)m);
+            if (c != 0) return c < 0 ? -1 : 1;
+        }
+        if (na < nb) return -1;
+        if (na > nb) return 1;
+        return 0;
+    }
+
+    /* Apply column affinity when storing or comparing a value. */
+    void apply_affinity(int aff) {
+        if (this->type == VT_NULL) return;
+        if (aff == AFF_NONE || aff == AFF_NUMERIC) {
+            if (aff == AFF_NUMERIC && this->type == VT_TEXT) {
+                int64_t iv = 0;
+                double rv = 0.0;
+                int isi = 0;
+                if (text_to_number(this->s, this->n, &iv, &rv, &isi)) {
+                    if (isi) this->set_int(iv);
+                    else this->set_real(rv);
+                }
+            }
+            return;
+        }
+        if (aff == AFF_INT) {
+            if (this->type == VT_TEXT) {
+                int64_t iv = 0;
+                double rv = 0.0;
+                int isi = 0;
+                if (text_to_number(this->s, this->n, &iv, &rv, &isi)) {
+                    if (isi) this->set_int(iv);
+                }
+            } else if (this->type == VT_REAL) {
+                double d = this->r;
+                if (d == (double)(int64_t)d) this->set_int((int64_t)d);
+            }
+            return;
+        }
+        if (aff == AFF_REAL) {
+            if (this->type == VT_TEXT) {
+                int64_t iv = 0;
+                double rv = 0.0;
+                int isi = 0;
+                if (text_to_number(this->s, this->n, &iv, &rv, &isi)) this->set_real(isi ? (double)iv : rv);
+            } else if (this->type == VT_INT) {
+                this->set_real((double)this->i);
+            }
+            return;
+        }
+        if (aff == AFF_TEXT) {
+            if (this->type == VT_INT) {
+                char tmp[32];
+                snprintf(tmp, sizeof(tmp), "%lld", (long long)this->i);
+                this->set_text(tmp);
+            } else if (this->type == VT_REAL) {
+                char tmp[64];
+                snprintf(tmp, sizeof(tmp), "%.15g", this->r);
+                this->set_text(tmp);
             }
         }
-        return;
     }
-    if (aff == AFF_INT) {
-        if (v->type == VT_TEXT) {
-            int64_t iv = 0;
-            double rv = 0.0;
-            int isi = 0;
-            if (text_to_number(v->s, v->n, &iv, &rv, &isi)) {
-                if (isi) val_set_int(v, iv);
-            }
-        } else if (v->type == VT_REAL) {
-            double d = v->r;
-            if (d == (double)(int64_t)d) val_set_int(v, (int64_t)d);
+
+    /* Convert any value to text in a malloc'd buffer (caller frees). */
+    char *to_text_alloc(int *out_len) {
+        if (this->type == VT_TEXT) {
+            char *p = (char *)malloc((size_t)this->n + 1u);
+            if (p == (char *)0) abort();
+            if (this->n > 0) memcpy(p, this->s, (size_t)this->n);
+            p[this->n] = 0;
+            if (out_len != (int *)0) *out_len = this->n;
+            return p;
         }
-        return;
-    }
-    if (aff == AFF_REAL) {
-        if (v->type == VT_TEXT) {
-            int64_t iv = 0;
-            double rv = 0.0;
-            int isi = 0;
-            if (text_to_number(v->s, v->n, &iv, &rv, &isi)) val_set_real(v, isi ? (double)iv : rv);
-        } else if (v->type == VT_INT) {
-            val_set_real(v, (double)v->i);
-        }
-        return;
-    }
-    if (aff == AFF_TEXT) {
-        if (v->type == VT_INT) {
+        if (this->type == VT_INT) {
             char tmp[32];
-            snprintf(tmp, sizeof(tmp), "%lld", (long long)v->i);
-            val_set_text(v, tmp);
-        } else if (v->type == VT_REAL) {
-            char tmp[64];
-            snprintf(tmp, sizeof(tmp), "%.15g", v->r);
-            val_set_text(v, tmp);
+            int n = snprintf(tmp, sizeof(tmp), "%lld", (long long)this->i);
+            char *p = (char *)malloc((size_t)n + 1u);
+            if (p == (char *)0) abort();
+            memcpy(p, tmp, (size_t)n + 1u);
+            if (out_len != (int *)0) *out_len = n;
+            return p;
         }
+        if (this->type == VT_REAL) {
+            char tmp[64];
+            int n = snprintf(tmp, sizeof(tmp), "%.15g", this->r);
+            char *p = (char *)malloc((size_t)n + 1u);
+            if (p == (char *)0) abort();
+            memcpy(p, tmp, (size_t)n + 1u);
+            if (out_len != (int *)0) *out_len = n;
+            return p;
+        }
+        if (this->type == VT_BLOB) {
+            char *p = (char *)malloc((size_t)this->n + 1u);
+            if (p == (char *)0) abort();
+            if (this->n > 0) memcpy(p, this->s, (size_t)this->n);
+            p[this->n] = 0;
+            if (out_len != (int *)0) *out_len = this->n;
+            return p;
+        }
+        char *p = (char *)malloc(1u);
+        if (p == (char *)0) abort();
+        p[0] = 0;
+        if (out_len != (int *)0) *out_len = 0;
+        return p;
     }
-}
-
+};
 
 static const char *errno_text(int e) {
     switch (e) {

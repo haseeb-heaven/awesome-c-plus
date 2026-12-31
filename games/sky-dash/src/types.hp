@@ -1,0 +1,197 @@
+/* types.hp — sky-dash element classes (rooftop, entity, particle, trail
+ * point, colour, RNG, quad batch) for the Modern C+ port of
+ * haseeb-heaven/awesome-goose src/games2d/sky_dash/sky_dash.goose.
+ *
+ * A translation unit includes this header, then `stdlib/ctl/vector.hp`, then
+ * game.hp (the vector<...> specialisations are emitted by the C+ compiler
+ * where that include sits).
+ */
+#ifndef SKY_DASH_TYPES_HP
+#define SKY_DASH_TYPES_HP
+#include <cplus/cplus.h>
+#include <math.h>
+#include "../../common/fb.hp"
+#include "../../common/text.hp"
+
+#define SD_W 960
+#define SD_H 540
+#define SD_MAX_ROOFS 10
+#define SD_MAX_ENTS 40
+#define SD_MAX_PARTS 96
+#define SD_SCARF_LEN 6
+
+#define SD_ENT_NONE 0
+#define SD_ENT_LASER 1
+#define SD_ENT_DRONE 2
+#define SD_ENT_COIN 3
+#define SD_ENT_SHIELD 4
+
+class SdColor {
+public:
+    int r;
+    int g;
+    int b;
+
+    SdColor(void) {
+        this->r = 0;
+        this->g = 0;
+        this->b = 0;
+    }
+};
+
+class SdRoof {
+public:
+    float x;
+    float w;
+    float y;
+    int accent_hue;
+
+    SdRoof(void) {
+        this->x = 0.0f;
+        this->w = 0.0f;
+        this->y = 0.0f;
+        this->accent_hue = 0;
+    }
+    float right(void) { return this->x + this->w; }
+};
+
+class SdEntity {
+public:
+    int kind;
+    float x;
+    float y;
+    float w;
+    float h;
+    float phase;
+
+    SdEntity(void) {
+        this->kind = SD_ENT_NONE;
+        this->x = 0.0f;
+        this->y = 0.0f;
+        this->w = 0.0f;
+        this->h = 0.0f;
+        this->phase = 0.0f;
+    }
+    int present(void) { return this->kind != SD_ENT_NONE; }
+    int is_threat(void) { return this->kind == SD_ENT_LASER || this->kind == SD_ENT_DRONE; }
+    float bob_y(float time_s, float amplitude) {
+        if (this->kind != SD_ENT_DRONE) return this->y;
+        return this->y + sinf(time_s * 5.0f + this->phase) * amplitude;
+    }
+};
+
+class SdParticle {
+public:
+    float x;
+    float y;
+    float vx;
+    float vy;
+    float life;
+    float max_life;
+    int r;
+    int g;
+    int b;
+
+    SdParticle(void) {
+        this->x = 0.0f;
+        this->y = 0.0f;
+        this->vx = 0.0f;
+        this->vy = 0.0f;
+        this->life = 0.0f;
+        this->max_life = 0.0f;
+        this->r = 0;
+        this->g = 0;
+        this->b = 0;
+    }
+    int alive(void) { return this->life > 0.0f; }
+};
+
+class SdPoint {
+public:
+    float x;
+    float y;
+
+    SdPoint(void) {
+        this->x = 0.0f;
+        this->y = 0.0f;
+    }
+};
+
+class SdRng {
+public:
+    uint32_t state;
+
+    void seed(uint64_t s) {
+        uint32_t v = (uint32_t)(s ^ (s >> 32));
+        if (v == 0) v = 0x9e3779b9u;
+        this->state = v;
+    }
+    uint32_t next(void) {
+        uint32_t x = this->state;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        this->state = x;
+        return x;
+    }
+    float flt(void) {
+        return (float)((this->next() >> 8) & 0xFFFFFFu) / 16777216.0f;
+    }
+    int range(int n) {
+        int v = (int)(this->flt() * (float)n);
+        if (v < 0) v = 0;
+        if (v >= n) v = n - 1;
+        return v;
+    }
+};
+
+class SdPalette {
+public:
+    SdColor sky_band(int band) {
+        SdColor c = SdColor();
+        if (band == 0) { c.r = 14; c.g = 12; c.b = 34; }
+        else if (band == 1) { c.r = 24; c.g = 18; c.b = 52; }
+        else if (band == 2) { c.r = 44; c.g = 24; c.b = 72; }
+        else if (band == 3) { c.r = 76; c.g = 32; c.b = 92; }
+        else if (band == 4) { c.r = 118; c.g = 44; c.b = 102; }
+        else { c.r = 156; c.g = 66; c.b = 98; }
+        return c;
+    }
+
+    SdColor neon(int idx) {
+        SdColor c = SdColor();
+        if (idx == 0) { c.r = 60; c.g = 225; c.b = 255; }
+        else if (idx == 1) { c.r = 255; c.g = 90; c.b = 185; }
+        else { c.r = 135; c.g = 115; c.b = 255; }
+        return c;
+    }
+};
+
+/* one batched quad, alpha in 0..255, exactly like the Goose push_quad() */
+class SdBatch {
+public:
+    Framebuffer *fb;
+    int quads;
+
+    SdBatch(void) {
+        this->fb = NULL;
+        this->quads = 0;
+    }
+    void begin(Framebuffer *target) {
+        this->fb = target;
+        this->quads = 0;
+    }
+    void quad(float x, float y, float w, float h, int r, int g, int b, int a) {
+        if (w <= 0.0f || h <= 0.0f || a <= 0) return;
+        this->quads++;
+        int x0 = (int)floorf(x + 0.5f);
+        int y0 = (int)floorf(y + 0.5f);
+        int x1 = (int)floorf(x + w + 0.5f);
+        int y1 = (int)floorf(y + h + 0.5f);
+        if (x1 <= x0 || y1 <= y0) return;
+        uint32_t c = rgb(r, g, b);
+        if (a >= 255) fb_rect(this->fb, x0, y0, x1 - x0, y1 - y0, c);
+        else fb_rect_alpha(this->fb, x0, y0, x1 - x0, y1 - y0, c, (float)a / 255.0f);
+    }
+};
+#endif

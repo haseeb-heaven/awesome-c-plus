@@ -555,44 +555,4 @@ static int syn_line(int syn, int state, const char *s, int len, unsigned char *o
     }
 }
 
-/*
- * Return the syntax state entering line y, computing and caching states for
- * intermediate lines as needed. States are invalidated by buf_touch().
- */
-static int buf_syn_state(Buffer *b, int y) {
-    if (y < 0) return 0;
-    if (y >= b->nlines) y = b->nlines - 1;
-    if (b->syn_cap < b->nlines) {
-        int ncap = b->nlines + 32;
-        CPLUS_NULLABLE unsigned char *ns = (CPLUS_NULLABLE unsigned char *)malloc((size_t)ncap);
-        if (ns == NULL) return 0;
-        if (b->syn_state != NULL) {
-            int keep = b->syn_cap < b->syn_valid ? b->syn_cap : b->syn_valid;
-            memcpy(ns, b->syn_state, (size_t)keep);
-            free(b->syn_state);
-        }
-        b->syn_state = ns;
-        b->syn_cap = ncap;
-    }
-    if (b->syn_state == NULL) return 0;
-    if (b->syn_valid < 1) {
-        b->syn_state[0] = 0;
-        b->syn_valid = 1;
-    }
-    if (y < b->syn_valid) return b->syn_state[y];
-    int maxlen = 1;
-    for (int i = b->syn_valid - 1; i < y; i++) {
-        if (i >= 0 && i < b->nlines && b->lines[i].len > maxlen) maxlen = b->lines[i].len;
-    }
-    CPLUS_NULLABLE unsigned char *tok = (CPLUS_NULLABLE unsigned char *)malloc((size_t)maxlen + 1);
-    if (tok == NULL) return 0;
-    for (int i = b->syn_valid - 1; i < y; i++) {
-        int ns = syn_line(b->syntax, b->syn_state[i], line_str(&b->lines[i]), b->lines[i].len, tok);
-        b->syn_state[i + 1] = (unsigned char)ns;
-    }
-    b->syn_valid = y + 1;
-    free(tok);
-    return b->syn_state[y];
-}
-
 #endif

@@ -13,71 +13,69 @@
 #define AF_UNDER 4
 #define AF_REV 8
 
-typedef struct {
+class Attr {
     unsigned short fg;
     unsigned short bg;
     unsigned char flags;
-} Attr;
 
-typedef struct {
+    Attr(unsigned short fg, unsigned short bg, unsigned char flags) {
+        this->fg = fg;
+        this->bg = bg;
+        this->flags = flags;
+    }
+
+    int eq(Attr b) {
+        return this->fg == b.fg && this->bg == b.bg && this->flags == b.flags;
+    }
+
+    void ansi(BStr *out) {
+        out->adds("\x1b[0");
+        if (this->flags & AF_BOLD) out->adds(";1");
+        if (this->flags & AF_ITALIC) out->adds(";3");
+        if (this->flags & AF_UNDER) out->adds(";4");
+        if (this->flags & AF_REV) out->adds(";7");
+        if (this->fg != 0) out->addf(";38;5;%d", (int)this->fg);
+        if (this->bg != 0) out->addf(";48;5;%d", (int)this->bg);
+        out->adds("m");
+    }
+};
+
+class Cell {
     char ch[5];
     unsigned char n;
     Attr a;
     int src;
-} Cell;
 
-static Attr attr_make(unsigned short fg, unsigned short bg, unsigned char flags) {
-    Attr a;
-    a.fg = fg;
-    a.bg = bg;
-    a.flags = flags;
-    return a;
-}
+    void blank(Attr base) {
+        this->ch[0] = ' ';
+        this->n = 1;
+        this->a = base;
+        this->src = -1;
+    }
 
-static int attr_eq(Attr a, Attr b) {
-    return a.fg == b.fg && a.bg == b.bg && a.flags == b.flags;
-}
-
-static void ansi_attr(BStr *out, Attr a) {
-    bstr_adds(out, "\x1b[0");
-    if (a.flags & AF_BOLD) bstr_adds(out, ";1");
-    if (a.flags & AF_ITALIC) bstr_adds(out, ";3");
-    if (a.flags & AF_UNDER) bstr_adds(out, ";4");
-    if (a.flags & AF_REV) bstr_adds(out, ";7");
-    if (a.fg != 0) bstr_addf(out, ";38;5;%d", (int)a.fg);
-    if (a.bg != 0) bstr_addf(out, ";48;5;%d", (int)a.bg);
-    bstr_adds(out, "m");
-}
+    void text(const char *s, int n, Attr a, int src) {
+        if (n <= 0) n = 1;
+        if (n > 4) n = 4;
+        for (int i = 0; i < n; i++) this->ch[i] = s[i];
+        this->n = (unsigned char)n;
+        this->a = a;
+        this->src = src;
+    }
+};
 
 static Attr tok_attr(int tk) {
     switch (tk) {
-        case TK_COMMENT: return attr_make(244, 0, AF_ITALIC);
-        case TK_KEYWORD: return attr_make(75, 0, AF_BOLD);
-        case TK_TYPE: return attr_make(80, 0, 0);
-        case TK_STRING: return attr_make(114, 0, 0);
-        case TK_NUMBER: return attr_make(215, 0, 0);
-        case TK_PREPROC: return attr_make(170, 0, 0);
-        case TK_FUNC: return attr_make(221, 0, 0);
-        case TK_CONST: return attr_make(179, 0, 0);
-        case TK_HEADING: return attr_make(81, 0, AF_BOLD);
-        default: return attr_make(0, 0, 0);
+        case TK_COMMENT: return Attr(244, 0, AF_ITALIC);
+        case TK_KEYWORD: return Attr(75, 0, AF_BOLD);
+        case TK_TYPE: return Attr(80, 0, 0);
+        case TK_STRING: return Attr(114, 0, 0);
+        case TK_NUMBER: return Attr(215, 0, 0);
+        case TK_PREPROC: return Attr(170, 0, 0);
+        case TK_FUNC: return Attr(221, 0, 0);
+        case TK_CONST: return Attr(179, 0, 0);
+        case TK_HEADING: return Attr(81, 0, AF_BOLD);
+        default: return Attr(0, 0, 0);
     }
-}
-
-static void cell_blank(Cell *c, Attr base) {
-    c->ch[0] = ' ';
-    c->n = 1;
-    c->a = base;
-    c->src = -1;
-}
-
-static void cell_text(Cell *c, const char *s, int n, Attr a, int src) {
-    if (n <= 0) n = 1;
-    if (n > 4) n = 4;
-    for (int i = 0; i < n; i++) c->ch[i] = s[i];
-    c->n = (unsigned char)n;
-    c->a = a;
-    c->src = src;
 }
 
 /*
@@ -103,7 +101,7 @@ static int expand_line(int syn, int state_in, const char *s, int len, int tabsto
         if (c == '\t') {
             int spaces = tabstop - (d % tabstop);
             for (int k = 0; k < spaces && d < maxd; k++) {
-                cell_text(&exp[d], " ", 1, attr_make(0, 0, 0), i);
+                exp[d].text(" ", 1, Attr(0, 0, 0), i);
                 d++;
             }
             i++;
@@ -120,7 +118,7 @@ static int expand_line(int syn, int state_in, const char *s, int len, int tabsto
         int tk = TK_NONE;
         if (tok != NULL) tk = tok[i];
         Attr a = tok_attr(tk);
-        cell_text(&exp[d], s + i, cl, a, i);
+        exp[d].text(s + i, cl, a, i);
         d++;
         for (int k = 1; k <= cl && i + k <= len; k++) disp_of_byte[i + k] = d;
         i += cl;
@@ -131,18 +129,18 @@ static int expand_line(int syn, int state_in, const char *s, int len, int tabsto
 
 /* Emit a row of cells at 1-based terminal row `term_row`, column `col0`. */
 static void emit_row(BStr *out, int term_row, int col0, const Cell *cells, int ncols) {
-    bstr_addf(out, "\x1b[%d;%dH", term_row, col0);
-    Attr cur = attr_make(0, 0, 0);
+    out->addf("\x1b[%d;%dH", term_row, col0);
+    Attr cur = Attr(0, 0, 0);
     int have_attr = 0;
     for (int i = 0; i < ncols; i++) {
-        if (!have_attr || !attr_eq(cur, cells[i].a)) {
-            ansi_attr(out, cells[i].a);
+        if (!have_attr || !cur.eq(cells[i].a)) {
+            cells[i].a.ansi(out);
             cur = cells[i].a;
             have_attr = 1;
         }
-        bstr_addn(out, cells[i].ch, cells[i].n);
+        out->addn(cells[i].ch, cells[i].n);
     }
-    bstr_adds(out, "\x1b[0m\x1b[K");
+    out->adds("\x1b[0m\x1b[K");
 }
 
 static void gutter_num(int num, int width, char *buf, int cap) {
@@ -153,9 +151,16 @@ static void gutter_num(int num, int width, char *buf, int cap) {
     cvi_snprintf(buf, cap, "%*d", width, num);
 }
 
-static void render_window(Editor *ed, int wi, int scr_w, BStr *out, int *cur_row, int *cur_col) {
+class Renderer {
+    void window(Editor *ed, int wi, int scr_w, BStr *out, int *cur_row, int *cur_col);
+    void bottom_line(Editor *ed, int scr_w, BStr *out, int *cur_row, int *cur_col);
+    void strip_ansi(const char *ansi, int scr_w, int scr_h, BStr *out);
+    void screen(Editor *ed, BStr *out);
+};
+
+void Renderer::window(Editor *ed, int wi, int scr_w, BStr *out, int *cur_row, int *cur_col) {
     Win *w = &ed->wins[wi];
-    Buffer *b = win_buf(ed, w);
+    Buffer *b = ed->win_buf(w);
     int active = wi == ed->active;
     int ww = w->w;
     if (w->x >= scr_w) return;
@@ -200,8 +205,8 @@ static void render_window(Editor *ed, int wi, int scr_w, BStr *out, int *cur_row
         int cx = cvi_clamp(w->cx, 0, cl->len);
         int disp_cap = cl->len + 16;
         if (disp_cap > maxd_cap) disp_cap = maxd_cap;
-        int st = buf_syn_state(b, w->cy);
-        int nd = expand_line(b->syntax, st, line_str(cl), cl->len, ed->opt_tabstop, exp, disp_cap, disp_of_byte, tok, NULL);
+        int st = b->syn_state_at(w->cy);
+        int nd = expand_line(b->syntax, st, cl->str(), cl->len, ed->opt_tabstop, exp, disp_cap, disp_of_byte, tok, NULL);
         (void)nd;
         cur_disp = disp_of_byte[cx];
         if (cur_disp < w->left) w->left = cur_disp;
@@ -214,39 +219,39 @@ static void render_window(Editor *ed, int wi, int scr_w, BStr *out, int *cur_row
     int hl_me[64];
     int hl_n = 0;
     ReProg hlre;
-    memset(&hlre, 0, sizeof(hlre));
+    hlre.clear();
     int use_hl = ed->opt_hlsearch && ed->search_pat[0] != '\0';
     if (use_hl) {
-        if (!re_compile(&hlre, ed->search_pat, ed->opt_icase)) use_hl = 0;
+        if (!hlre.compile(ed->search_pat, ed->opt_icase)) use_hl = 0;
     }
 
     Range vr;
     int has_vr = 0;
     if (active && (ed->mode == MODE_VISUAL || ed->mode == MODE_VLINE)) {
-        vr = visual_range(ed);
+        vr = ed->visual_range();
         has_vr = 1;
     }
 
-    Attr base_attr = attr_make(0, 0, 0);
+    Attr base_attr = Attr(0, 0, 0);
 
     for (int r = 0; r < content_h; r++) {
         int y = w->top + r;
         int term_row = w->y + r + 1;
         Attr line_base = base_attr;
-        if (active && y == w->cy) line_base = attr_make(0, 236, 0);
-        for (int c = 0; c < ww; c++) cell_blank(&row_cells[c], line_base);
+        if (active && y == w->cy) line_base = Attr(0, 236, 0);
+        for (int c = 0; c < ww; c++) row_cells[c].blank(line_base);
         if (y < 0 || y >= b->nlines) {
             if (gutter_w < ww) {
-                cell_text(&row_cells[gutter_w], "~", 1, attr_make(240, 0, 0), -1);
+                row_cells[gutter_w].text("~", 1, Attr(240, 0, 0), -1);
             }
             emit_row(out, term_row, w->x + 1, row_cells, ww);
-            bstr_addc(out, '\n');
+            out->addc('\n');
             continue;
         }
         const Line *l = &b->lines[y];
         int len = l->len;
-        const char *s = line_str(l);
-        int st = buf_syn_state(b, y);
+        const char *s = l->str();
+        int st = b->syn_state_at(y);
         int need_disp = w->left + content_w;
         if (need_disp > maxd_cap) need_disp = maxd_cap;
         int nd = 0;
@@ -266,14 +271,14 @@ static void render_window(Editor *ed, int wi, int scr_w, BStr *out, int *cur_row
             char gb[32];
             gutter_num(num, gutter_w - 1, gb, sizeof(gb));
             int is_cur = active && y == w->cy;
-            Attr ga = attr_make(is_cur ? 250 : 240, line_base.bg, is_cur ? AF_BOLD : 0);
+            Attr ga = Attr(is_cur ? 250 : 240, line_base.bg, is_cur ? AF_BOLD : 0);
             for (int k = 0; k < gutter_w - 1; k++) {
                 char ch[2];
                 ch[0] = gb[k] != '\0' ? gb[k] : ' ';
                 ch[1] = '\0';
-                cell_text(&row_cells[k], ch, 1, ga, -1);
+                row_cells[k].text(ch, 1, ga, -1);
             }
-            cell_blank(&row_cells[gutter_w - 1], line_base);
+            row_cells[gutter_w - 1].blank(line_base);
         }
         /* text */
         for (int c = 0; c < content_w; c++) {
@@ -286,7 +291,7 @@ static void render_window(Editor *ed, int wi, int scr_w, BStr *out, int *cur_row
         }
         /* search highlight */
         if (use_hl && len > 0) {
-            hl_n = re_find_all(&hlre, s, len, hl_ms, hl_me, 64);
+            hl_n = hlre.find_all(s, len, hl_ms, hl_me, 64);
             hl_line = y;
         } else {
             hl_n = 0;
@@ -335,7 +340,7 @@ static void render_window(Editor *ed, int wi, int scr_w, BStr *out, int *cur_row
             *cur_col = ccol;
         }
         emit_row(out, term_row, w->x + 1, row_cells, ww);
-        bstr_addc(out, '\n');
+        out->addc('\n');
     }
 
     /* status line */
@@ -343,8 +348,8 @@ static void render_window(Editor *ed, int wi, int scr_w, BStr *out, int *cur_row
         int term_row = w->y + wh;
         unsigned short sbg = active ? 24 : 238;
         unsigned short sfg = active ? 255 : 250;
-        Attr sa = attr_make(sfg, sbg, 0);
-        for (int c = 0; c < ww; c++) cell_blank(&row_cells[c], sa);
+        Attr sa = Attr(sfg, sbg, 0);
+        for (int c = 0; c < ww; c++) row_cells[c].blank(sa);
 
         const char *mode_str = "NORMAL";
         unsigned short mbg = 25;
@@ -353,22 +358,23 @@ static void render_window(Editor *ed, int wi, int scr_w, BStr *out, int *cur_row
         else if (ed->mode == MODE_VLINE) { mode_str = "V-LINE"; mbg = 92; }
         else if (ed->mode == MODE_COMMAND) { mode_str = "COMMAND"; mbg = 130; }
         if (!active) mbg = active ? mbg : 242;
-        Attr ma = attr_make(255, mbg, AF_BOLD);
+        Attr ma = Attr(255, mbg, AF_BOLD);
         int col = 0;
-        cell_text(&row_cells[col++], " ", 1, ma, -1);
+        row_cells[col++].text(" ", 1, ma, -1);
         for (int k = 0; mode_str[k] != '\0' && col < ww; k++) {
             char ch[2];
             ch[0] = mode_str[k];
             ch[1] = '\0';
-            cell_text(&row_cells[col++], ch, 1, ma, -1);
+            row_cells[col++].text(ch, 1, ma, -1);
         }
-        if (col < ww) cell_text(&row_cells[col++], " ", 1, ma, -1);
+        if (col < ww) row_cells[col++].text(" ", 1, ma, -1);
 
         /* right side: visual label, line:col, percentage */
         const char *kind = (ed->mode == MODE_VISUAL) ? "-- VISUAL --" : (ed->mode == MODE_VLINE) ? "-- VISUAL LINE --" : "";
         int colno = 1;
         if (w->cy >= 0 && w->cy < b->nlines) {
-            colno = utf8_char_col(line_str(&b->lines[w->cy]), b->lines[w->cy].len, w->cx) + 1;
+            Line *cl = &b->lines[w->cy];
+            colno = utf8_char_col(cl->str(), cl->len, w->cx) + 1;
         }
         int pct = b->nlines > 0 ? (w->cy + 1) * 100 / b->nlines : 0;
         char right[128];
@@ -397,7 +403,7 @@ static void render_window(Editor *ed, int wi, int scr_w, BStr *out, int *cur_row
                 char ch[2];
                 ch[0] = left[k];
                 ch[1] = '\0';
-                cell_text(&row_cells[col++], ch, 1, sa, -1);
+                row_cells[col++].text(ch, 1, sa, -1);
             }
         }
         if (rstart > col) {
@@ -405,11 +411,11 @@ static void render_window(Editor *ed, int wi, int scr_w, BStr *out, int *cur_row
                 char ch[2];
                 ch[0] = right[k];
                 ch[1] = '\0';
-                cell_text(&row_cells[rstart + k], ch, 1, sa, -1);
+                row_cells[rstart + k].text(ch, 1, sa, -1);
             }
         }
         emit_row(out, term_row, w->x + 1, row_cells, ww);
-        bstr_addc(out, '\n');
+        out->addc('\n');
     }
 
     free(tok);
@@ -418,10 +424,10 @@ static void render_window(Editor *ed, int wi, int scr_w, BStr *out, int *cur_row
     free(row_cells);
 }
 
-static void render_bottom_line(Editor *ed, int scr_w, BStr *out, int *cur_row, int *cur_col) {
+void Renderer::bottom_line(Editor *ed, int scr_w, BStr *out, int *cur_row, int *cur_col) {
     Cell *row_cells = (Cell *)xmalloc(sizeof(Cell) * (size_t)(scr_w + 4));
-    Attr base = attr_make(0, 0, 0);
-    for (int c = 0; c < scr_w; c++) cell_blank(&row_cells[c], base);
+    Attr base = Attr(0, 0, 0);
+    for (int c = 0; c < scr_w; c++) row_cells[c].blank(base);
     int col = 0;
     if (ed->mode == MODE_COMMAND) {
         char prompt[8];
@@ -432,13 +438,13 @@ static void render_bottom_line(Editor *ed, int scr_w, BStr *out, int *cur_row, i
             char ch[2];
             ch[0] = prompt[k];
             ch[1] = '\0';
-            cell_text(&row_cells[col++], ch, 1, attr_make(255, 0, AF_BOLD), -1);
+            row_cells[col++].text(ch, 1, Attr(255, 0, AF_BOLD), -1);
         }
         for (int k = 0; ed->cmdline[k] != '\0' && col < scr_w; k++) {
             char ch[2];
             ch[0] = ed->cmdline[k];
             ch[1] = '\0';
-            cell_text(&row_cells[col++], ch, 1, base, -1);
+            row_cells[col++].text(ch, 1, base, -1);
         }
         *cur_row = ed->scr_h;
         *cur_col = col + 1;
@@ -449,12 +455,12 @@ static void render_bottom_line(Editor *ed, int scr_w, BStr *out, int *cur_row, i
             cvi_snprintf(tmp, sizeof(tmp), "-- %s --", ed->mode == MODE_VISUAL ? "VISUAL" : "VISUAL LINE");
             text = tmp;
         }
-        Attr ma = ed->msg_err ? attr_make(196, 0, AF_BOLD) : attr_make(0, 0, 0);
+        Attr ma = ed->msg_err ? Attr(196, 0, AF_BOLD) : Attr(0, 0, 0);
         for (int k = 0; text[k] != '\0' && col < scr_w; k++) {
             char ch[2];
             ch[0] = text[k];
             ch[1] = '\0';
-            cell_text(&row_cells[col++], ch, 1, ma, -1);
+            row_cells[col++].text(ch, 1, ma, -1);
         }
         if (ed->rec_reg >= 0) {
             char rec[64];
@@ -465,40 +471,40 @@ static void render_bottom_line(Editor *ed, int scr_w, BStr *out, int *cur_row, i
                     char ch[2];
                     ch[0] = rec[k];
                     ch[1] = '\0';
-                    cell_text(&row_cells[scr_w - rl + k], ch, 1, attr_make(215, 0, 0), -1);
+                    row_cells[scr_w - rl + k].text(ch, 1, Attr(215, 0, 0), -1);
                 }
             }
         }
     }
     emit_row(out, ed->scr_h, 1, row_cells, scr_w);
-    bstr_addc(out, '\n');
+    out->addc('\n');
     free(row_cells);
 }
 
 /* Render the complete screen (ANSI escape stream) into out. */
-static void render_screen(Editor *ed, BStr *out) {
+void Renderer::screen(Editor *ed, BStr *out) {
     int scr_w = ed->scr_w > 0 ? ed->scr_w : 80;
     int scr_h = ed->scr_h > 0 ? ed->scr_h : 24;
-    layout_apply(ed);
-    bstr_clear(out);
-    bstr_adds(out, "\x1b[?2026h\x1b[H");
+    ed->layout_apply();
+    out->clear();
+    out->adds("\x1b[?2026h\x1b[H");
     int cur_row = 1;
     int cur_col = 1;
     for (int i = 0; i < MAX_WIN; i++) {
-        if (ed->wins[i].used) render_window(ed, i, scr_w, out, &cur_row, &cur_col);
+        if (ed->wins[i].used) this->window(ed, i, scr_w, out, &cur_row, &cur_col);
     }
-    render_bottom_line(ed, scr_w, out, &cur_row, &cur_col);
-    bstr_addf(out, "\x1b[%d;%dH", cur_row, cur_col);
-    if (ed->mode == MODE_INSERT) bstr_adds(out, "\x1b[6 q");
-    else bstr_adds(out, "\x1b[2 q");
-    bstr_adds(out, "\x1b[?2026l");
+    this->bottom_line(ed, scr_w, out, &cur_row, &cur_col);
+    out->addf("\x1b[%d;%dH", cur_row, cur_col);
+    if (ed->mode == MODE_INSERT) out->adds("\x1b[6 q");
+    else out->adds("\x1b[2 q");
+    out->adds("\x1b[?2026l");
 }
 
 /*
  * Plain-text screen: interpret our own output subset (CUP, EL, SGR, sync
  * markers, newlines) into a WxH character grid and trim trailing blanks.
  */
-static void render_strip_ansi(const char *ansi, int scr_w, int scr_h, BStr *out) {
+void Renderer::strip_ansi(const char *ansi, int scr_w, int scr_h, BStr *out) {
     if (scr_w < 1) scr_w = 80;
     if (scr_h < 1) scr_h = 24;
     int n = scr_w * scr_h;
@@ -567,7 +573,7 @@ static void render_strip_ansi(const char *ansi, int scr_w, int scr_h, BStr *out)
         col++;
         i += cl;
     }
-    bstr_clear(out);
+    out->clear();
     for (int r = 0; r < scr_h; r++) {
         int e = scr_w;
         while (e > 0) {
@@ -577,9 +583,9 @@ static void render_strip_ansi(const char *ansi, int scr_w, int scr_h, BStr *out)
         }
         for (int k = 0; k < e; k++) {
             const char *cellp = &grid[(r * scr_w + k) * 5];
-            bstr_adds(out, cellp);
+            out->adds(cellp);
         }
-        if (r + 1 < scr_h) bstr_addc(out, '\n');
+        if (r + 1 < scr_h) out->addc('\n');
     }
     free(grid);
 }

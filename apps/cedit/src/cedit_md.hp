@@ -114,8 +114,8 @@ typedef struct MdOutlineEntry {
 } MdOutlineEntry;
 
 static void md_init(MdDoc *doc) {
-    cb_init(&doc->text);
-    cb_init(&doc->links);
+    doc->text.init();
+    doc->links.init();
     doc->blocks = (MdBlock *)0;
     doc->nblocks = 0;
     doc->cap_blocks = 0;
@@ -126,8 +126,8 @@ static void md_init(MdDoc *doc) {
 
 static void md_drop(MdDoc *doc) {
     size_t i;
-    cb_free(&doc->text);
-    cb_free(&doc->links);
+    doc->text.drop();
+    doc->links.drop();
     if (doc->blocks != (MdBlock *)0)
         free(doc->blocks);
     for (i = 0; i < doc->ntables; i++) {
@@ -182,14 +182,14 @@ static int md_spans_push(MdSpanVec *v, int style, size_t off, size_t len,
 
 static size_t md_text_add(MdDoc *doc, const char *p, size_t n) {
     size_t off = doc->text.len;
-    if (!cb_append_n(&doc->text, p, n))
+    if (!doc->text.append_n(p, n))
         return off;
     return off;
 }
 
 static size_t md_links_add(MdDoc *doc, const char *p, size_t n) {
     size_t off = doc->links.len;
-    if (!cb_append_n(&doc->links, p, n))
+    if (!doc->links.append_n(p, n))
         return off;
     return off;
 }
@@ -1098,17 +1098,17 @@ static void md_html_escape(CeditBuf *out, const char *p, size_t n, int attr) {
     for (i = 0; i < n; i++) {
         char c = p[i];
         if (c == '&')
-            cb_append_str(out, "&amp;");
+            out->append_str("&amp;");
         else if (c == '<')
-            cb_append_str(out, "&lt;");
+            out->append_str("&lt;");
         else if (c == '>')
-            cb_append_str(out, "&gt;");
+            out->append_str("&gt;");
         else if (c == '"')
-            cb_append_str(out, "&quot;");
+            out->append_str("&quot;");
         else if (attr && c == '\'')
-            cb_append_str(out, "&#39;");
+            out->append_str("&#39;");
         else
-            cb_append_n(out, &c, 1u);
+            out->append_n(&c, 1u);
     }
 }
 
@@ -1136,44 +1136,44 @@ static void md_html_inline(MdDoc *doc, size_t text_off, size_t text_len,
         int cur_link = (cur & MD_ST_LINK) != 0;
         if (cur_link && has_link &&
             (cur_href_off != s->href_off || cur_href_len != s->href_len)) {
-            cb_append_str(out, "</a>");
+            out->append_str("</a>");
             cur &= ~MD_ST_LINK;
         }
         if ((cur & MD_ST_LINK) && !has_link) {
-            cb_append_str(out, "</a>");
+            out->append_str("</a>");
             cur &= ~MD_ST_LINK;
         }
         if ((cur & MD_ST_CODE) && !(want & MD_ST_CODE))
-            cb_append_str(out, "</code>");
+            out->append_str("</code>");
         if ((cur & MD_ST_STRIKE) && !(want & MD_ST_STRIKE))
-            cb_append_str(out, "</del>");
+            out->append_str("</del>");
         if ((cur & MD_ST_ITALIC) && !(want & MD_ST_ITALIC))
-            cb_append_str(out, "</em>");
+            out->append_str("</em>");
         if ((cur & MD_ST_BOLD) && !(want & MD_ST_BOLD))
-            cb_append_str(out, "</strong>");
+            out->append_str("</strong>");
         cur = 0;
         if (want & MD_ST_BOLD) {
-            cb_append_str(out, "<strong>");
+            out->append_str("<strong>");
             cur |= MD_ST_BOLD;
         }
         if (want & MD_ST_ITALIC) {
-            cb_append_str(out, "<em>");
+            out->append_str("<em>");
             cur |= MD_ST_ITALIC;
         }
         if (want & MD_ST_STRIKE) {
-            cb_append_str(out, "<del>");
+            out->append_str("<del>");
             cur |= MD_ST_STRIKE;
         }
         if (want & MD_ST_CODE) {
-            cb_append_str(out, "<code>");
+            out->append_str("<code>");
             cur |= MD_ST_CODE;
         }
         if (has_link) {
-            cb_append_str(out, "<a href=\"");
+            out->append_str("<a href=\"");
             if (s->href_len > 0u)
                 md_html_escape(out, doc->links.data + s->href_off,
                                s->href_len, 1);
-            cb_append_str(out, "\">");
+            out->append_str("\">");
             cur |= MD_ST_LINK;
             cur_href_off = s->href_off;
             cur_href_len = s->href_len;
@@ -1181,15 +1181,15 @@ static void md_html_inline(MdDoc *doc, size_t text_off, size_t text_len,
         md_html_escape(out, doc->text.data + s->off, s->len, 0);
     }
     if (cur & MD_ST_LINK)
-        cb_append_str(out, "</a>");
+        out->append_str("</a>");
     if (cur & MD_ST_CODE)
-        cb_append_str(out, "</code>");
+        out->append_str("</code>");
     if (cur & MD_ST_STRIKE)
-        cb_append_str(out, "</del>");
+        out->append_str("</del>");
     if (cur & MD_ST_ITALIC)
-        cb_append_str(out, "</em>");
+        out->append_str("</em>");
     if (cur & MD_ST_BOLD)
-        cb_append_str(out, "</strong>");
+        out->append_str("</strong>");
     md_spans_free(&v);
 }
 
@@ -1255,84 +1255,84 @@ static void md_html_block_body(MdDoc *doc, MdBlock *b, CeditBuf *out) {
         int level = b->level < 1 ? 1 : (b->level > 6 ? 6 : b->level);
         char tag[8];
         snprintf(tag, sizeof(tag), "<h%d>", level);
-        cb_append_str(out, tag);
+        out->append_str(tag);
         md_html_inline(doc, b->text_off, b->text_len, out);
-        cb_append_str(out, "</h");
+        out->append_str("</h");
         snprintf(tag, sizeof(tag), "%d>", level);
-        cb_append_str(out, tag);
-        cb_append_str(out, "\n");
+        out->append_str(tag);
+        out->append_str("\n");
     } else if (b->type == MD_PARA) {
-        cb_append_str(out, "<p>");
+        out->append_str("<p>");
         md_html_inline(doc, b->text_off, b->text_len, out);
-        cb_append_str(out, "</p>\n");
+        out->append_str("</p>\n");
     } else if (b->type == MD_HR) {
-        cb_append_str(out, "<hr>\n");
+        out->append_str("<hr>\n");
     } else if (b->type == MD_CODE) {
         if (b->lang_len > 0u) {
-            cb_append_str(out, "<pre><code class=\"language-");
+            out->append_str("<pre><code class=\"language-");
             for (i = 0; i < (int)b->lang_len; i++) {
                 char c = doc->text.data[b->lang_off + (size_t)i];
                 if (isalnum((unsigned char)c) || c == '-' || c == '_' ||
                     c == '+')
-                    cb_append_ch(out, c);
+                    out->append_ch(c);
             }
-            cb_append_str(out, "\">");
+            out->append_str("\">");
         } else {
-            cb_append_str(out, "<pre><code>");
+            out->append_str("<pre><code>");
         }
         md_html_escape(out, doc->text.data + b->text_off, b->text_len, 0);
-        cb_append_str(out, "</code></pre>\n");
+        out->append_str("</code></pre>\n");
     } else if (b->type == MD_ITEM) {
         /* Lists are grouped by md_to_html; this emits the li body only. */
         if (b->checked >= 0) {
-            cb_append_str(out, b->checked ? "<input type=\"checkbox\" "
+            out->append_str(b->checked ? "<input type=\"checkbox\" "
                                             "checked disabled> "
                                           : "<input type=\"checkbox\" "
                                             "disabled> ");
         }
         md_html_inline(doc, b->text_off, b->text_len, out);
     } else if (b->type == MD_QUOTE) {
-        cb_append_str(out, "<p>");
+        out->append_str("<p>");
         md_html_inline(doc, b->text_off, b->text_len, out);
-        cb_append_str(out, "</p>\n");
+        out->append_str("</p>\n");
     } else if (b->type == MD_TABLE) {
         MdTable *t = &doc->tables[b->table_index];
         int r;
         int c;
         if (t->rows < 1 || t->cols < 1)
             return;
-        cb_append_str(out, "<table>\n<thead>\n<tr>\n");
+        out->append_str("<table>\n<thead>\n<tr>\n");
         for (c = 0; c < t->cols; c++) {
             MdCell *cell = &t->cells[(size_t)c];
-            cb_append_str(out, "<th");
+            out->append_str("<th");
             if (cell->align != MD_ALIGN_NONE) {
-                cb_append_str(out, " style=\"");
-                cb_append_str(out, md_align_css(cell->align));
-                cb_append_str(out, "\"");
+                out->append_str(" style=\"");
+                out->append_str(md_align_css(cell->align));
+                out->append_str("\"");
             }
-            cb_append_str(out, ">");
+            out->append_str(">");
             md_html_inline(doc, cell->off, cell->len, out);
-            cb_append_str(out, "</th>\n");
+            out->append_str("</th>\n");
         }
-        cb_append_str(out, "</tr>\n</thead>\n<tbody>\n");
+        out->append_str("</tr>\n</thead>\n<tbody>\n");
         for (r = 1; r < t->rows; r++) {
-            cb_append_str(out, "<tr>\n");
+            out->append_str("<tr>\n");
             for (c = 0; c < t->cols; c++) {
                 MdCell *cell =
                     &t->cells[(size_t)r * (size_t)t->cols + (size_t)c];
-                cb_append_str(out, "<td");
+                out->append_str("<td");
                 if (cell->align != MD_ALIGN_NONE) {
-                    cb_append_str(out, " style=\"");
-                    cb_append_str(out, md_align_css(cell->align));
-                    cb_append_str(out, "\"");
+                    out->append_str(" style=\"");
+                    out->append_str(md_align_css(cell->align));
+                    out->append_str("\"");
                 }
-                cb_append_str(out, ">");
+                out->append_str(">");
                 md_html_inline(doc, cell->off, cell->len, out);
-                cb_append_str(out, "</td>\n");
+                out->append_str("</td>\n");
             }
-            cb_append_str(out, "</tr>\n");
+            out->append_str("</tr>\n");
         }
-        cb_append_str(out, "</tbody>\n</table>\n");
+        out->append_str("</tbody>\n</table>\n");
     }
 }
 
@@ -1348,7 +1348,7 @@ static void md_html_emit(MdDoc *doc, CeditBuf *out) {
             int k;
             for (k = 0; k < MD_MAX_LIST_DEPTH; k++)
                 kind_stack[k] = 0;
-            cb_append_str(out, start_kind == 2 ? "<ol>\n" : "<ul>\n");
+            out->append_str(start_kind == 2 ? "<ol>\n" : "<ul>\n");
             kind_stack[0] = start_kind;
             while (i < doc->nblocks && doc->blocks[i].type == MD_ITEM) {
                 MdBlock *it = &doc->blocks[i];
@@ -1360,34 +1360,34 @@ static void md_html_emit(MdDoc *doc, CeditBuf *out) {
                     while (cur_depth < want) {
                         cur_depth++;
                         kind_stack[cur_depth] = want_kind;
-                        cb_append_str(out, want_kind == 2 ? "<ol>\n" : "<ul>\n");
+                        out->append_str(want_kind == 2 ? "<ol>\n" : "<ul>\n");
                         li_open = 0;
                     }
                 } else if (want < cur_depth) {
                     while (cur_depth > want) {
                         if (li_open) {
-                            cb_append_str(out, "</li>\n");
+                            out->append_str("</li>\n");
                             li_open = 0;
                         }
-                        cb_append_str(out, kind_stack[cur_depth] == 2 ? "</ol>\n"
+                        out->append_str(kind_stack[cur_depth] == 2 ? "</ol>\n"
                                                                       : "</ul>\n");
                         cur_depth--;
                         li_open = 1;
                     }
                 } else if (kind_stack[cur_depth] != want_kind) {
                     if (li_open) {
-                        cb_append_str(out, "</li>\n");
+                        out->append_str("</li>\n");
                         li_open = 0;
                     }
-                    cb_append_str(out, kind_stack[cur_depth] == 2 ? "</ol>\n"
+                    out->append_str(kind_stack[cur_depth] == 2 ? "</ol>\n"
                                                                   : "</ul>\n");
                     kind_stack[cur_depth] = want_kind;
-                    cb_append_str(out, want_kind == 2 ? "<ol>\n" : "<ul>\n");
+                    out->append_str(want_kind == 2 ? "<ol>\n" : "<ul>\n");
                 } else if (li_open) {
-                    cb_append_str(out, "</li>\n");
+                    out->append_str("</li>\n");
                     li_open = 0;
                 }
-                cb_append_str(out, it->checked >= 0 ? "<li class=\"task\">"
+                out->append_str(it->checked >= 0 ? "<li class=\"task\">"
                                                     : "<li>");
                 md_html_block_body(doc, it, out);
                 li_open = 1;
@@ -1395,10 +1395,10 @@ static void md_html_emit(MdDoc *doc, CeditBuf *out) {
             }
             for (;;) {
                 if (li_open) {
-                    cb_append_str(out, "</li>\n");
+                    out->append_str("</li>\n");
                     li_open = 0;
                 }
-                cb_append_str(out, kind_stack[cur_depth] == 2 ? "</ol>\n"
+                out->append_str(kind_stack[cur_depth] == 2 ? "</ol>\n"
                                                               : "</ul>\n");
                 if (cur_depth == 0)
                     break;
@@ -1419,13 +1419,13 @@ static void md_html_emit(MdDoc *doc, CeditBuf *out) {
                 j++;
             }
             if (alert != MD_ALERT_NONE) {
-                cb_append_str(out, "<div class=\"alert alert-");
-                cb_append_str(out, md_alert_class(alert));
-                cb_append_str(out, "\">\n<div class=\"alert-title\">");
-                cb_append_str(out, md_alert_name(alert));
-                cb_append_str(out, "</div>\n");
+                out->append_str("<div class=\"alert alert-");
+                out->append_str(md_alert_class(alert));
+                out->append_str("\">\n<div class=\"alert-title\">");
+                out->append_str(md_alert_name(alert));
+                out->append_str("</div>\n");
             } else {
-                cb_append_str(out, "<blockquote>\n");
+                out->append_str("<blockquote>\n");
             }
             while (i < j) {
                 MdBlock *q = &doc->blocks[i];
@@ -1434,9 +1434,9 @@ static void md_html_emit(MdDoc *doc, CeditBuf *out) {
                 i++;
             }
             if (alert != MD_ALERT_NONE)
-                cb_append_str(out, "</div>\n");
+                out->append_str("</div>\n");
             else
-                cb_append_str(out, "</blockquote>\n");
+                out->append_str("</blockquote>\n");
             continue;
         }
         md_html_block_body(doc, b, out);
@@ -1446,23 +1446,23 @@ static void md_html_emit(MdDoc *doc, CeditBuf *out) {
 
 static void md_write_html_document(MdDoc *doc, const char *title, int dark,
                                    CeditBuf *out) {
-    cb_clear(out);
-    cb_append_str(out, "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n");
-    cb_append_str(out, "<meta charset=\"utf-8\">\n");
-    cb_append_str(out, "<meta name=\"viewport\" content=\"width=device-width,"
+    out->clear();
+    out->append_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n");
+    out->append_str("<meta charset=\"utf-8\">\n");
+    out->append_str("<meta name=\"viewport\" content=\"width=device-width,"
                        "initial-scale=1\">\n<title>");
     if (title != (const char *)0)
         md_html_escape(out, title, strlen(title), 0);
     else
-        cb_append_str(out, "Document");
-    cb_append_str(out, "</title>\n<style>\n");
-    cb_append_str(out, MD_HTML_CSS);
-    cb_append_str(out, "</style>\n</head>\n<body");
+        out->append_str("Document");
+    out->append_str("</title>\n<style>\n");
+    out->append_str(MD_HTML_CSS);
+    out->append_str("</style>\n</head>\n<body");
     if (!dark)
-        cb_append_str(out, " class=\"light\"");
-    cb_append_str(out, ">\n<article class=\"markdown-body\">\n");
+        out->append_str(" class=\"light\"");
+    out->append_str(">\n<article class=\"markdown-body\">\n");
     md_html_emit(doc, out);
-    cb_append_str(out, "</article>\n</body>\n</html>\n");
+    out->append_str("</article>\n</body>\n</html>\n");
 }
 
 static int md_outline(MdDoc *doc, MdOutlineEntry *entries, int max) {

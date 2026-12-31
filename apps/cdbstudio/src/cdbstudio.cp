@@ -18,7 +18,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "cplus/cplus.h"
-#include "cdbstudio.h"
+#include "cdbstudio.hp"
 #include "cdb_core.hp"
 #include "cdb_gui.hp"
 
@@ -97,16 +97,16 @@ static void print_result_table(const CdbResult *r, FILE *f) {
 static void print_result(const CdbResult *r, const char *format) {
     if (format != NULL && strcasecmp(format, "json") == 0) {
         CdbBuf b;
-        cdb_buf_init(&b);
+        b.init();
         cdb_json_build(r, &b);
         if (!cdb_fwrite_all(stdout, b.data != NULL ? b.data : "", b.len)) fputs("cdbstudio: write error\n", stderr);
-        cdb_buf_free(&b);
+        b.drop();
     } else if (format != NULL && strcasecmp(format, "csv") == 0) {
         CdbBuf b;
-        cdb_buf_init(&b);
+        b.init();
         cdb_csv_build(r, &b);
         if (!cdb_fwrite_all(stdout, b.data != NULL ? b.data : "", b.len)) fputs("cdbstudio: write error\n", stderr);
-        cdb_buf_free(&b);
+        b.drop();
     } else {
         print_result_table(r, stdout);
     }
@@ -115,9 +115,9 @@ static void print_result(const CdbResult *r, const char *format) {
 static void result_as_table(CdbConn *c, const CdbTableList *tl, CdbResult *res) {
     memset(res, 0, sizeof(*res));
     const char *cols[4] = {"name", "kind", "rows", "columns"};
-    for (int i = 0; i < 4; i++) cdb_result_add_col(res, cols[i]);
+    for (int i = 0; i < 4; i++) res->add_col(cols[i]);
     for (int t = 0; t < tl->count; t++) {
-        cdb_result_add_row(res);
+        res->add_row();
         int base = (res->nrows - 1) * res->ncols;
         res->cells[base + 0] = cdb_dup(tl->items[t].name);
         res->cells[base + 1] = cdb_dup(tl->items[t].kind);
@@ -178,10 +178,10 @@ static int cdb_selftest(void) {
 
     /* 1. buffer growth */
     CdbBuf b;
-    cdb_buf_init(&b);
-    for (int i = 0; i < 1000; i++) cdb_buf_puts(&b, "abc");
+    b.init();
+    for (int i = 0; i < 1000; i++) b.puts("abc");
     st_check("buffer grows to 3000 bytes", b.len == 3000 && strncmp(b.data, "abcabc", 6) == 0);
-    cdb_buf_free(&b);
+    b.drop();
 
     /* 2. number literal detection */
     st_check("number literals (int/real/leading-zero/word)",
@@ -199,57 +199,57 @@ static int cdb_selftest(void) {
     int ok = cdb_import_csv_text(&c, csv, strlen(csv), "people", &nrows, err, sizeof(err));
     st_check("CSV parse handles quotes, commas, newlines, CRLF, BOM", ok && nrows == 3);
     CdbResult res;
-    ok = cdb_query(&c, "SELECT id, name, note FROM people ORDER BY id", &res, err, sizeof(err));
+    ok = c.query("SELECT id, name, note FROM people ORDER BY id", &res, err, sizeof(err));
     int csv_ok = ok && res.nrows == 3 && res.ncols == 3 &&
                  strcmp(res.cells[0 * 3 + 1], "Doe, Jane") == 0 &&
                  strcmp(res.cells[0 * 3 + 2], "said \"hi\"") == 0 &&
                  strcmp(res.cells[1 * 3 + 2], "line1\nline2") == 0 && res.cells[2 * 3 + 1] != NULL &&
                  res.cells[2 * 3 + 1][0] == '\0' && res.cells[2 * 3 + 2][0] == '\0';
     st_check("CSV values land in SQLite cells (quoted, multiline, empty text)", csv_ok);
-    cdb_result_free(&res);
+    res.clear();
 
     /* 4. type inference */
     CdbColumnList cols;
-    ok = cdb_table_columns(&c, "people", &cols, err, sizeof(err));
+    ok = c.table_columns("people", &cols, err, sizeof(err));
     st_check("CSV type inference: id INTEGER, name TEXT",
              ok && cols.count == 3 && strcmp(cols.items[0].type, "INTEGER") == 0 &&
                  strcmp(cols.items[1].type, "TEXT") == 0);
-    cdb_columns_free(&cols);
+    cols.drop();
 
     /* 5. semicolon-delimited file sniffing + REAL inference */
     const char *csv2 = "item;price\napple;1.50\nbanana;0.75\n";
     ok = cdb_import_csv_text(&c, csv2, strlen(csv2), "prices", &nrows, err, sizeof(err));
-    ok = ok && cdb_table_columns(&c, "prices", &cols, err, sizeof(err)) && cols.count == 2 &&
+    ok = ok && c.table_columns("prices", &cols, err, sizeof(err)) && cols.count == 2 &&
          strcmp(cols.items[1].type, "REAL") == 0;
-    cdb_columns_free(&cols);
+    cols.drop();
     st_check("semicolon-delimited CSV sniffed, REAL inferred", ok);
 
     /* 6. schema listing + DDL */
     CdbTableList tl;
-    ok = cdb_tables(&c, &tl, err, sizeof(err));
+    ok = c.tables(&tl, err, sizeof(err));
     int found_people = 0;
     for (int i = 0; i < tl.count; i++) {
         if (strcmp(tl.items[i].name, "people") == 0 && tl.items[i].rows == 3 && tl.items[i].ncols == 3)
             found_people = 1;
     }
-    char *ddl = cdb_table_ddl(&c, "people");
+    char *ddl = c.table_ddl("people");
     st_check("catalogue lists tables with row/column counts and DDL",
              ok && tl.count == 2 && found_people && ddl != NULL && strstr(ddl, "CREATE TABLE") != NULL);
     free(ddl);
-    cdb_tables_free(&tl);
+    tl.drop();
 
     /* 7. row edit / insert / delete */
-    ok = cdb_update_cell(&c, "people", 2, "name", "Robert", 0, err, sizeof(err));
+    ok = c.update_cell("people", 2, "name", "Robert", 0, err, sizeof(err));
     long long new_rowid = -1;
-    ok = ok && cdb_insert_row(&c, "people", &new_rowid, err, sizeof(err));
+    ok = ok && c.insert_row("people", &new_rowid, err, sizeof(err));
     ok = ok && new_rowid == 4;
-    ok = ok && cdb_query(&c, "SELECT name FROM people WHERE id = 2", &res, err, sizeof(err)) &&
+    ok = ok && c.query("SELECT name FROM people WHERE id = 2", &res, err, sizeof(err)) &&
          strcmp(res.cells[0], "Robert") == 0;
-    cdb_result_free(&res);
-    ok = ok && cdb_delete_row(&c, "people", new_rowid, err, sizeof(err));
-    ok = ok && cdb_query(&c, "SELECT COUNT(*) FROM people", &res, err, sizeof(err)) &&
+    res.clear();
+    ok = ok && c.delete_row("people", new_rowid, err, sizeof(err));
+    ok = ok && c.query("SELECT COUNT(*) FROM people", &res, err, sizeof(err)) &&
          strcmp(res.cells[0], "3") == 0;
-    cdb_result_free(&res);
+    res.clear();
     st_check("update cell, insert row, delete row", ok);
 
     /* 8. exports (CSV + JSON) */
@@ -257,9 +257,9 @@ static int cdb_selftest(void) {
     char tmpjson[256];
     snprintf(tmpcsv, sizeof(tmpcsv), "/tmp/cdbstudio-selftest-%ld.csv", (long)getpid());
     snprintf(tmpjson, sizeof(tmpjson), "/tmp/cdbstudio-selftest-%ld.json", (long)getpid());
-    ok = cdb_query(&c, "SELECT id, name, note FROM people ORDER BY id LIMIT 2", &res, err, sizeof(err));
-    int ex_csv = cdb_result_to_csv(&res, tmpcsv, err, sizeof(err));
-    int ex_json = cdb_result_to_json(&res, tmpjson, err, sizeof(err));
+    ok = c.query("SELECT id, name, note FROM people ORDER BY id LIMIT 2", &res, err, sizeof(err));
+    int ex_csv = res.to_csv(tmpcsv, err, sizeof(err));
+    int ex_json = res.to_json(tmpjson, err, sizeof(err));
     CPLUS_NULLABLE char *csv_out = NULL;
     CPLUS_NULLABLE char *json_out = NULL;
     size_t clen = 0, jlen = 0;
@@ -274,17 +274,17 @@ static int cdb_selftest(void) {
                  strstr(json_out, "\"id\": 3") == NULL);
     free(csv_out);
     free(json_out);
-    cdb_result_free(&res);
+    res.clear();
 
     /* 9. CSV writeback round trip */
     write_text_file(tmpcsv, "id,name\n1,Ada\n2,Lin\n");
     CdbConn csvc;
-    ok = cdb_open(&csvc, tmpcsv, err, sizeof(err));
+    ok = csvc.open(tmpcsv, err, sizeof(err));
     ok = ok && csvc.kind == CDB_KIND_CSV && strcmp(csvc.table, "cdbstudio_selftest") != 0;
-    ok = ok && cdb_update_cell(&csvc, csvc.table, 1, "name", "Ada L.", 0, err, sizeof(err));
+    ok = ok && csvc.update_cell(csvc.table, 1, "name", "Ada L.", 0, err, sizeof(err));
     ok = ok && csvc.dirty == 1;
-    ok = ok && cdb_save_csv(&csvc, err, sizeof(err)) && csvc.dirty == 0;
-    cdb_close(&csvc);
+    ok = ok && csvc.save_csv(err, sizeof(err)) && csvc.dirty == 0;
+    csvc.close();
     CPLUS_NULLABLE char *after = NULL;
     size_t alen = 0;
     cdb_read_file(tmpcsv, &after, &alen, err, sizeof(err));
@@ -295,7 +295,7 @@ static int cdb_selftest(void) {
     remove(tmpjson);
 
     /* 10. bad SQL reports an error, leaves no result */
-    ok = cdb_query(&c, "SELECT * FROM no_such_table", &res, err, sizeof(err));
+    ok = c.query("SELECT * FROM no_such_table", &res, err, sizeof(err));
     st_check("invalid SQL fails with an error message",
              !ok && strstr(err, "no such table") != NULL && res.nrows == 0);
 
@@ -319,37 +319,37 @@ static int cdb_selftest(void) {
     ok = cdb_history_append(hist, "SELECT 1;\nSELECT\t2;\\x", 1, 1.25, 2);
     ok = ok && cdb_history_append(hist, "BAD SQL", 0, 0.0, 0);
     CdbHistList hl;
-    ok = ok && cdb_history_load(hist, &hl) && hl.count == 2;
+    ok = ok && hl.load(hist) && hl.count == 2;
     ok = ok && strcmp(hl.items[0].sql, "SELECT 1;\nSELECT\t2;\\x") == 0 && hl.items[0].ok == 1 &&
          hl.items[1].ok == 0;
-    cdb_history_free(&hl);
+    hl.drop();
     ok = ok && cdb_history_clear(hist);
-    ok = ok && cdb_history_load(hist, &hl) && hl.count == 0;
-    cdb_history_free(&hl);
+    ok = ok && hl.load(hist) && hl.count == 0;
+    hl.drop();
     remove(hist);
     st_check("query history append/load/clear with escapes", ok);
 
     /* 13. missing + invalid database errors */
     err[0] = '\0';
-    ok = cdb_open(&csvc, "/tmp/cdbstudio-definitely-missing.db", err, sizeof(err));
+    ok = csvc.open("/tmp/cdbstudio-definitely-missing.db", err, sizeof(err));
     int missing_ok = !ok && strstr(err, "no such database file") != NULL;
     char tmpdb[256];
     snprintf(tmpdb, sizeof(tmpdb), "/tmp/cdbstudio-selftest-%ld.db", (long)getpid());
     write_text_file(tmpdb, "this is not a sqlite database at all\n");
     err[0] = '\0';
-    ok = cdb_open(&csvc, tmpdb, err, sizeof(err));
+    ok = csvc.open(tmpdb, err, sizeof(err));
     int garbage_ok = !ok && strstr(err, "not a SQLite database") != NULL;
     remove(tmpdb);
     st_check("negative opens: missing file, non-SQLite file", missing_ok && garbage_ok);
 
     /* 14. multi-statement script + read-only result DDL */
-    ok = cdb_query(&c, "CREATE TABLE t2(a INTEGER); INSERT INTO t2 VALUES (5); INSERT INTO t2 VALUES (6);",
+    ok = c.query("CREATE TABLE t2(a INTEGER); INSERT INTO t2 VALUES (5); INSERT INTO t2 VALUES (6);",
                    &res, err, sizeof(err));
-    ok = ok && cdb_query(&c, "SELECT SUM(a) FROM t2", &res, err, sizeof(err)) && strcmp(res.cells[0], "11") == 0;
-    cdb_result_free(&res);
+    ok = ok && c.query("SELECT SUM(a) FROM t2", &res, err, sizeof(err)) && strcmp(res.cells[0], "11") == 0;
+    res.clear();
     st_check("multi-statement script runs and executes DDL/DML", ok);
 
-    cdb_close(&c);
+    c.close();
     printf("SELFTEST %s %d/%d\n", g_st_pass == g_st_total ? "PASS" : "FAIL", g_st_pass, g_st_total);
     return g_st_pass == g_st_total ? 0 : 1;
 }
@@ -508,7 +508,7 @@ int main(int argc, char **argv) {
     }
     if (do_history) {
         CdbHistList hl;
-        cdb_history_load(hist_path, &hl);
+        hl.load(hist_path);
         int n = hl.count;
         int start = 0;
         if (limit > 0 && n > limit) start = n - limit;
@@ -538,7 +538,7 @@ int main(int argc, char **argv) {
                 printf("%s  %-4s %8.2f ms  %6d rows  %s\n", e->ts, e->ok ? "ok" : "err", e->ms, e->rows, sql);
             }
         }
-        cdb_history_free(&hl);
+        hl.drop();
         return 0;
     }
 
@@ -568,7 +568,7 @@ int main(int argc, char **argv) {
     CdbConn conn;
     char err[512];
     err[0] = '\0';
-    if (!cdb_open_ex(&conn, db_path, allow_create, err, sizeof(err))) {
+    if (!conn.open_ex(db_path, allow_create, err, sizeof(err))) {
         fprintf(stderr, "cdbstudio: %s\n", err);
         return 1;
     }
@@ -576,7 +576,7 @@ int main(int argc, char **argv) {
 
     if (import_csv != NULL) {
         long long rows = 0;
-        if (!cdb_import_csv(&conn, import_csv, table, &rows, err, sizeof(err))) {
+        if (!conn.import_csv(import_csv, table, &rows, err, sizeof(err))) {
             fprintf(stderr, "cdbstudio: import failed: %s\n", err);
             rc = 1;
         } else {
@@ -588,7 +588,7 @@ int main(int argc, char **argv) {
 
     if (rc == 0 && do_tables) {
         CdbTableList tl;
-        if (!cdb_tables(&conn, &tl, err, sizeof(err))) {
+        if (!conn.tables(&tl, err, sizeof(err))) {
             fprintf(stderr, "cdbstudio: %s\n", err);
             rc = 1;
         } else {
@@ -597,14 +597,14 @@ int main(int argc, char **argv) {
             print_result(&tr, format);
             if (format == NULL || strcasecmp(format, "table") == 0)
                 printf("%d table(s)/view(s) in %s\n", tl.count, conn.path);
-            cdb_result_free(&tr);
-            cdb_tables_free(&tl);
+            tr.clear();
+            tl.drop();
         }
     }
 
     if (rc == 0 && do_schema) {
         CdbTableList tl;
-        if (!cdb_tables(&conn, &tl, err, sizeof(err))) {
+        if (!conn.tables(&tl, err, sizeof(err))) {
             fprintf(stderr, "cdbstudio: %s\n", err);
             rc = 1;
         } else {
@@ -614,12 +614,12 @@ int main(int argc, char **argv) {
             for (int i = 0; i < tl.count && rc == 0; i++) {
                 if (table != NULL && strcmp(tl.items[i].name, table) != 0) continue;
                 CdbColumnList cl;
-                if (!cdb_table_columns(&conn, tl.items[i].name, &cl, err, sizeof(err))) {
+                if (!conn.table_columns(tl.items[i].name, &cl, err, sizeof(err))) {
                     fprintf(stderr, "cdbstudio: %s\n", err);
                     rc = 1;
                     break;
                 }
-                char *ddl = cdb_table_ddl(&conn, tl.items[i].name);
+                char *ddl = conn.table_ddl(tl.items[i].name);
                 if (json) {
                     if (shown > 0) fputs(",\n", stdout);
                     fputs("  {\"table\": ", stdout);
@@ -662,14 +662,14 @@ int main(int argc, char **argv) {
                 }
                 shown++;
                 free(ddl);
-                cdb_columns_free(&cl);
+                cl.drop();
             }
             if (json) fputs("\n]\n", stdout);
             if (rc == 0 && shown == 0 && table != NULL) {
                 fprintf(stderr, "cdbstudio: no such table or view: %s\n", table);
                 rc = 1;
             }
-            cdb_tables_free(&tl);
+            tl.drop();
         }
     }
 
@@ -681,14 +681,14 @@ int main(int argc, char **argv) {
             CdbResult res;
             int ok;
             if (query != NULL) {
-                ok = cdb_query(&conn, query, &res, err, sizeof(err));
+                ok = conn.query(query, &res, err, sizeof(err));
             } else if (table != NULL) {
                 CdbBuf q;
-                cdb_buf_init(&q);
-                cdb_buf_puts(&q, "SELECT * FROM ");
+                q.init();
+                q.puts("SELECT * FROM ");
                 cdb_quote_ident(&q, table);
-                char *sql = cdb_buf_take(&q);
-                ok = cdb_query(&conn, sql, &res, err, sizeof(err));
+                char *sql = q.take();
+                ok = conn.query(sql, &res, err, sizeof(err));
                 free(sql);
             } else {
                 fprintf(stderr, "cdbstudio: --export needs --query <sql> or --table <name>\n");
@@ -697,8 +697,8 @@ int main(int argc, char **argv) {
             }
             if (ok) {
                 int saved = strcasecmp(export_fmt, "json") == 0
-                                ? cdb_result_to_json(&res, out_file, err, sizeof(err))
-                                : cdb_result_to_csv(&res, out_file, err, sizeof(err));
+                                ? res.to_json(out_file, err, sizeof(err))
+                                : res.to_csv(out_file, err, sizeof(err));
                 if (!saved) {
                     fprintf(stderr, "cdbstudio: export failed: %s\n", err);
                     rc = 1;
@@ -706,7 +706,7 @@ int main(int argc, char **argv) {
                     printf("exported %d row(s) to %s (%s)\n", res.nrows, out_file,
                            strcasecmp(export_fmt, "json") == 0 ? "json" : "csv");
                 }
-                cdb_result_free(&res);
+                res.clear();
             } else if (rc == 0) {
                 fprintf(stderr, "cdbstudio: %s\n", err);
                 rc = 1;
@@ -716,7 +716,7 @@ int main(int argc, char **argv) {
 
     if (rc == 0 && query != NULL && export_fmt == NULL) {
         CdbResult res;
-        int ok = cdb_query(&conn, query, &res, err, sizeof(err));
+        int ok = conn.query(query, &res, err, sizeof(err));
         if (!ok) {
             fprintf(stderr, "cdbstudio: SQL error: %s\n", err);
             if (!no_history) cdb_history_append(hist_path, query, 0, 0.0, 0);
@@ -726,22 +726,22 @@ int main(int argc, char **argv) {
                 FILE *f = fopen(out_file, "wb");
                 if (f == NULL) {
                     fprintf(stderr, "cdbstudio: cannot write %s\n", out_file);
-                    cdb_result_free(&res);
-                    cdb_close(&conn);
+                    res.clear();
+                    conn.close();
                     return 1;
                 }
                 if (format != NULL && strcasecmp(format, "json") == 0) {
                     CdbBuf b;
-                    cdb_buf_init(&b);
+                    b.init();
                     cdb_json_build(&res, &b);
                     if (!cdb_fwrite_all(f, b.data != NULL ? b.data : "", b.len)) fputs("cdbstudio: write error\n", stderr);
-                    cdb_buf_free(&b);
+                    b.drop();
                 } else if (format != NULL && strcasecmp(format, "csv") == 0) {
                     CdbBuf b;
-                    cdb_buf_init(&b);
+                    b.init();
                     cdb_csv_build(&res, &b);
                     if (!cdb_fwrite_all(f, b.data != NULL ? b.data : "", b.len)) fputs("cdbstudio: write error\n", stderr);
-                    cdb_buf_free(&b);
+                    b.drop();
                 } else {
                     /* table format: simple TSV-free aligned text */
                     for (int i = 0; i < res.ncols; i++) fprintf(f, "%s%s", i > 0 ? "\t" : "", res.cols[i]);
@@ -769,7 +769,7 @@ int main(int argc, char **argv) {
                 }
             }
             if (!no_history) cdb_history_append(hist_path, query, 1, res.elapsed_ms, res.nrows);
-            cdb_result_free(&res);
+            res.clear();
         }
     }
 
@@ -777,7 +777,7 @@ int main(int argc, char **argv) {
         if (conn.kind != CDB_KIND_CSV) {
             fprintf(stderr, "cdbstudio: --save-csv only applies to CSV connections\n");
             rc = 2;
-        } else if (!cdb_save_csv(&conn, err, sizeof(err))) {
+        } else if (!conn.save_csv(err, sizeof(err))) {
             fprintf(stderr, "cdbstudio: save failed: %s\n", err);
             rc = 1;
         } else {
@@ -788,6 +788,6 @@ int main(int argc, char **argv) {
         print_help();
         rc = 0;
     }
-    cdb_close(&conn);
+    conn.close();
     return rc;
 }

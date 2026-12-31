@@ -215,7 +215,8 @@ typedef struct {
     int overwrite_next;
 } OpState;
 
-typedef struct {
+class App {
+public:
     Pane panes[2];
     int active;
     int w;
@@ -254,7 +255,7 @@ typedef struct {
     int headless;
     unsigned long frames;
     long long bytes_out;
-} App;
+};
 
 /* Defined later in this header. */
 static void app_reload(App *a);
@@ -303,13 +304,13 @@ static void app_hot_save(App *a) {
     app_hotlist_path(path, sizeof(path));
     cmc_dirname(path, dir, sizeof(dir));
     fs_mkdir_p(dir, (char *)0, 0u);
-    buf_init(&out);
+    out.init();
     for (i = 0; i < a->hot_count; i++) {
         snprintf(line, sizeof(line), "%s\t%s\n", a->hot_name[i], a->hot_path[i]);
-        buf_append_str(&out, line);
+        out.append_str( line);
     }
-    cmc_file_write(path, buf_bytes(&out), buf_size(&out), 0600u);
-    buf_drop(&out);
+    cmc_file_write(path, out.bytes(), out.size(), 0600u);
+    out.drop();
 }
 
 static void app_hot_load(App *a) {
@@ -322,9 +323,9 @@ static void app_hot_load(App *a) {
     a->hot_sel = 0;
     a->hot_top = 0;
     app_hotlist_path(path, sizeof(path));
-    buf_init(&data);
-    if (cmc_file_read(path, &data, 1024u * 1024u) == 0 && buf_size(&data) > 0u) {
-        text = buf_cstr(&data);
+    data.init();
+    if (cmc_file_read(path, &data, 1024u * 1024u) == 0 && data.size() > 0u) {
+        text = data.cstr();
         line = text;
         while (line != (char *)0 && *line != 0 && a->hot_count < CMC_MAX_HOT) {
             char *nl = strchr(line, '\n');
@@ -339,7 +340,7 @@ static void app_hot_load(App *a) {
             line = nl + 1;
         }
     }
-    buf_drop(&data);
+    data.drop();
     if (a->hot_count == 0) {
         const char *home = getenv("HOME");
         if (home == (const char *)0) home = "/";
@@ -1406,11 +1407,11 @@ static void prompt_accept(App *a) {
         long long pos = 0;
         int l = 1;
         if (line < 1) line = 1;
-        while (pos < (long long)buf_size(&a->editor.data) && l < line) {
-            if (buf_bytes(&a->editor.data)[pos] == '\n') l++;
+        while (pos < editor_data_size(&a->editor) && l < line) {
+            if (editor_data_at(&a->editor, pos) == '\n') l++;
             pos++;
         }
-        if (pos > (long long)buf_size(&a->editor.data)) pos = (long long)buf_size(&a->editor.data);
+        if (pos > editor_data_size(&a->editor)) pos = editor_data_size(&a->editor);
         a->editor.pos = pos;
         a->msg[0] = 0;
     }
@@ -1495,16 +1496,16 @@ static void app_do_view(App *a) {
         char entry[CMC_ARC_MAX];
         char title[CMC_PATH_MAX + CMC_ARC_MAX];
         Buf data;
-        buf_init(&data);
+        data.init();
         snprintf(entry, sizeof(entry), "%s%s", p->arc_dir, e->name);
         if (arc_read_entry(p->arc_file, entry, &data, VIEW_MAX_BYTES, err, sizeof(err)) != 0) {
-            buf_drop(&data);
+            data.drop();
             app_error(a, err);
             return;
         }
         snprintf(title, sizeof(title), "%s/%s", cmc_base(p->arc_file), entry);
-        viewer_load_data(&a->viewer, title, title, &data, (buf_size(&data) >= VIEW_MAX_BYTES) ? 1 : 0);
-        buf_drop(&data);
+        viewer_load_data(&a->viewer, title, title, &data, (data.size() >= VIEW_MAX_BYTES) ? 1 : 0);
+        data.drop();
     } else {
         char path[CMC_PATH_MAX];
         cmc_join(p->cwd, e->name, path, sizeof(path));
@@ -2358,7 +2359,7 @@ static void edit_key_app(App *a, Key k) {
         if (editor_save(&a->editor, err, sizeof(err)) != 0) app_error(a, err);
         else {
             char m[640];
-            snprintf(m, sizeof(m), "Saved %s (%lld bytes)", a->editor.path, (long long)buf_size(&a->editor.data));
+            snprintf(m, sizeof(m), "Saved %s (%lld bytes)", a->editor.path, editor_data_size(&a->editor));
             app_message(a, m);
         }
         return;

@@ -438,10 +438,10 @@ static int editor_export_to(Editor *ed, const char *override_path) {
                            : ed->export_path;
     int ok;
     editor_parse(ed);
-    cb_init(&html);
+    html.init();
     md_write_html_document(&ed->md, ed->title, ed->theme == 0, &html);
     ok = write_whole_file(path, html.data, html.len);
-    cb_free(&html);
+    html.drop();
     if (ok)
         editor_flash(ed, "Exported HTML");
     else
@@ -2414,12 +2414,12 @@ static int run_export(const char *in_path, const char *out_path, int light) {
     base = strrchr(in_path, '/');
     base = base != (const char *)0 ? base + 1 : in_path;
     snprintf(title, sizeof(title), "%s", base);
-    cb_init(&html);
+    html.init();
     md_write_html_document(&md, title, light ? 0 : 1, &html);
     ok = write_whole_file(out_path, html.data, html.len);
     printf("CEDIT_EXPORT ok=%d in=%s out=%s bytes=%d\n", ok, in_path, out_path,
            (int)html.len);
-    cb_free(&html);
+    html.drop();
     md_drop(&md);
     cd_drop(&doc);
     return ok ? 0 : 1;

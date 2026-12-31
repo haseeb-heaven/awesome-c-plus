@@ -243,19 +243,19 @@ static void draw_mode_line(Editor *ed, Screen *s, WinNode *n, bool active) {
     int lineno = line_number_of(b, w->point) + 1;
     int col = w->point - line_start_of(b, w->point) + 1;
     Str fl;
-    str_init(&fl);
-    if (b->readonly) str_add(&fl, " RO");
-    if (ed->line_numbers) str_add(&fl, " LN");
-    if (ed->whitespace_mode) str_add(&fl, " WS");
-    if (ed->auto_fill) str_add(&fl, " AF");
-    if (ed->overwrite_mode) str_add(&fl, " OW");
-    if (w->mark_active) str_add(&fl, " Mk");
+    fl.init();
+    if (b->readonly) fl.add(" RO");
+    if (ed->line_numbers) fl.add(" LN");
+    if (ed->whitespace_mode) fl.add(" WS");
+    if (ed->auto_fill) fl.add(" AF");
+    if (ed->overwrite_mode) fl.add(" OW");
+    if (w->mark_active) fl.add(" Mk");
     snprintf(left, sizeof left, "%c  %s%s   %s", b->modified ? '*' : '-', b->name,
              b->is_dired ? "" : "", "");
     snprintf(right, sizeof right, "L%d:C%d  %d%%  (%s%s)", lineno, col,
              b->len ? (int)((long)w->point * 100 / (long)b->len) : 100,
              mode_display_name(b->mode), fl.data ? fl.data : "");
-    str_free(&fl);
+    fl.drop();
     uint8_t fg = active ? CLR_BLACK : CLR_DEFAULT;
     uint8_t bg = active ? CLR_WHITE : CLR_BBLACK;
     uint8_t at = active ? ATTR_BOLD : ATTR_DIM;
@@ -486,24 +486,24 @@ static void draw_frame(Editor *ed) {
 /* ---- ANSI output --------------------------------------------------------- */
 
 static void sgr_append(Str *out, uint8_t fg, uint8_t bg, uint8_t attr) {
-    str_add(out, "\x1b[0");
-    if (fg >= 1 && fg <= 8) str_addf(out, ";%d", 29 + (int)fg);
-    else if (fg >= 9 && fg <= 16) str_addf(out, ";%d", 81 + (int)fg);
-    if (bg >= 1 && bg <= 8) str_addf(out, ";%d", 39 + (int)bg);
-    else if (bg >= 9 && bg <= 16) str_addf(out, ";%d", 91 + (int)bg);
-    if (attr & ATTR_BOLD) str_add(out, ";1");
-    if (attr & ATTR_DIM) str_add(out, ";2");
-    if (attr & ATTR_UNDERLINE) str_add(out, ";4");
-    if (attr & ATTR_REVERSE) str_add(out, ";7");
-    str_addc(out, 'm');
+    out->add("\x1b[0");
+    if (fg >= 1 && fg <= 8) out->addf(";%d", 29 + (int)fg);
+    else if (fg >= 9 && fg <= 16) out->addf(";%d", 81 + (int)fg);
+    if (bg >= 1 && bg <= 8) out->addf(";%d", 39 + (int)bg);
+    else if (bg >= 9 && bg <= 16) out->addf(";%d", 91 + (int)bg);
+    if (attr & ATTR_BOLD) out->add(";1");
+    if (attr & ATTR_DIM) out->add(";2");
+    if (attr & ATTR_UNDERLINE) out->add(";4");
+    if (attr & ATTR_REVERSE) out->add(";7");
+    out->addc('m');
 }
 
 static void screen_flush(Editor *ed, Screen *s) {
     Str out;
-    str_init(&out);
-    str_add(&out, "\x1b[?25l\x1b[H");
+    out.init();
+    out.add("\x1b[?25l\x1b[H");
     for (int y = 0; y < s->h; y++) {
-        if (y > 0) str_addf(&out, "\x1b[%d;1H", y + 1);
+        if (y > 0) out.addf("\x1b[%d;1H", y + 1);
         uint8_t cur_fg = 255, cur_bg = 255, cur_at = 255;
         char enc[8];
         for (int x = 0; x < s->w; x++) {
@@ -515,15 +515,15 @@ static void screen_flush(Editor *ed, Screen *s) {
                 cur_at = c->attr;
             }
             int n = utf8_encode(c->cp ? c->cp : ' ', enc);
-            str_addn(&out, enc, (size_t)n);
+            out.addn(enc, (size_t)n);
         }
-        str_add(&out, "\x1b[0m");
+        out.add("\x1b[0m");
     }
-    if (ed->cursor_visible) str_addf(&out, "\x1b[%d;%dH\x1b[?25h", ed->cursor_row + 1, ed->cursor_col + 1);
+    if (ed->cursor_visible) out.addf("\x1b[%d;%dH\x1b[?25h", ed->cursor_row + 1, ed->cursor_col + 1);
     size_t wrote = fwrite(out.data, 1, out.len, stdout);
     (void)wrote;
     fflush(stdout);
-    str_free(&out);
+    out.drop();
 }
 
 /* Plain-text rendering of the screen for `--dump-screen` and tests. */
@@ -534,18 +534,18 @@ static void dump_screen_plain(Editor *ed) {
     char enc[8];
     for (int y = 0; y < s->h; y++) {
         Str line;
-        str_init(&line);
+        line.init();
         for (int x = 0; x < s->w; x++) {
             Cell *c = &s->cells[y * s->w + x];
             int n = utf8_encode(c->cp ? c->cp : ' ', enc);
-            str_addn(&line, enc, (size_t)n);
+            line.addn(enc, (size_t)n);
         }
         while (line.len > 0 && line.data[line.len - 1] == ' ') {
             line.len--;
             line.data[line.len] = 0;
         }
         printf("%s\n", line.data ? line.data : "");
-        str_free(&line);
+        line.drop();
     }
     fflush(stdout);
 }

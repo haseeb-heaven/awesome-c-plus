@@ -17,6 +17,7 @@
 #include <stdint.h>
 #include <math.h>
 #include <time.h>
+#include <cplus/vector.h>
 #include "game.hp"
 #include "../../common/stage.hp"
 
@@ -220,7 +221,7 @@ int main(int argc, char **argv) {
         int sound = 0;
         g->step(dt, held, pressed, &sound);
         g->render(&fb);
-        ui.present(fb.px);
+        ui.present(fb.pixels());
         if (ui.is_closed()) running = 0;
         SDL_Delay(6);
     }

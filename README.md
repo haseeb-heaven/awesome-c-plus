@@ -290,7 +290,7 @@ window capture with the Wave 1 paint stream).
 | **[games/sky-dash](games/sky-dash/README.md)** — Faithful port of awesome-goose Sky Dash: synthwave rooftop endless runner with double-jump, slide, drones, lasers, shield, coin arcs and parallax skyline — SDL3 desktop + browser WASM (Play at `web/index.html?app=sky-dash`)<br><sub>900 frames at 960x540 · `0.356 s`</sub> | <img src="docs/screenshots/sky-dash/gameplay.png" width="360" alt="sky-dash screenshot"> |
 | **[games/super-goose](games/super-goose/README.md)** — Faithful port of awesome-goose Super Goose Bros: 4 worlds (112×15 tile maps), checkpoints, persistent JSON save/resume, feather power-up, patrolling foes, stomp bounce — SDL3 desktop + browser WASM (Play at `web/index.html?app=super-goose`)<br><sub>900 frames at 960x540 · `0.095 s`</sub> | <img src="docs/screenshots/super-goose/gameplay.png" width="360" alt="super-goose screenshot"> |
 | **[games/last-drop](games/last-drop/README.md)** — 3D arena slingshot port of rohit's Last Drop (buildwithblood.com): blood flood heightfield, heartbeat ring, three bosses and a procedural soundtrack (native SDL3 + WASM)<br><sub>1200 frames at 960x600 · 10.93 ms/frame (91.5 fps)</sub> | <img src="docs/screenshots/last-drop/last-drop-flood.png" width="360" alt="last-drop screenshot"> |
-| **[games/voxel-runner](games/voxel-runner/README.md)** — 3D endless cyber-highway runner, faithful port of Goose `voxel_runner`: one OpenGL 3.3 batched draw, GLSL directional/fog lighting, lane steering, jump gravity, pickups, procedural SFX — SDL3 desktop + browser WASM software rasteriser (Play at `web/index.html?app=voxel-runner`)<br><sub>3600 demo frames at 960x600 · 0.73 ms/frame (1363 fps)</sub> | <img src="docs/screenshots/voxel-runner/gameplay.png" width="360" alt="voxel-runner screenshot"> |
+| **[games/voxel-runner](games/voxel-runner/README.md)** — 3D endless cyber-highway runner, faithful port of Goose `voxel_runner`: one OpenGL 3.3 batched draw, GLSL directional/fog lighting, lane steering, jump gravity, pickups, procedural SFX — SDL3 desktop + browser WASM software rasteriser (Play at `web/index.html?app=voxel-runner`)<br><sub>3600 demo frames at 960x600 · 0.90 ms/frame (1113 fps)</sub> | <img src="docs/screenshots/voxel-runner/gameplay.png" width="360" alt="voxel-runner screenshot"> |
 
 ## Run in the browser (WASM)
 
@@ -452,7 +452,7 @@ table, method and baseline details.
 | **[pomodoro](benchmarks/pomodoro/results.md)** | 600 rendered frames with ring (headless) | — | 0.605 | — |
 | **[e-journal](benchmarks/e-journal/results.md)** | 600 rendered journal frames (headless) | — | 2.761 | — |
 | **[pixel-studio](benchmarks/pixel-studio/results.md)** | 300 rendered editor frames (headless) | — | 1.901 | — |
-| **[voxel-runner](benchmarks/voxel-runner/results.md)** | 3600 demo frames at 960x600 | — | 2.64 | — |
+| **[voxel-runner](benchmarks/voxel-runner/results.md)** | 3600 demo frames at 960x600 | — | 0.90 | — |
 
 The [blood-benchmarks](benchmarks/blood-benchmarks/README.md) suite (42 workloads ported from
 anomalyco/blood-benchmarks) is a separate cross-language benchmark set, not a project;

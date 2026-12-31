@@ -8,11 +8,12 @@
 #include <string.h>
 #include "ct_query.hp"
 
-typedef struct CtStyle {
+class CtStyle {
+public:
     const char *name;
     const char *ansi;
     int weight;
-} CtStyle;
+};
 
 static const CtStyle CT_STYLES[] = {
     {"comment", "\x1b[90m", 20},
@@ -36,27 +37,34 @@ static const CtStyle CT_STYLES[] = {
     {NULL, NULL, 0},
 };
 
-typedef struct CtSpan {
+class CtSpan {
+public:
     uint32_t start;
     uint32_t end;
     const char *capture;
     const char *ansi;
     int weight;
     int order;
-} CtSpan;
+};
 
-typedef struct CtSpans {
+class CtSpans {
+public:
     CtSpan *v;
     int n;
     int cap;
-} CtSpans;
 
-static void ct_spans_push(CtSpans *sp, CtSpan s) {
-    if (sp->n + 1 > sp->cap) {
-        sp->cap = sp->cap == 0 ? 32 : sp->cap * 2;
-        sp->v = (CtSpan *)ct_realloc_or_die(sp->v, (size_t)sp->cap * sizeof(CtSpan));
+    void push(CtSpan s);
+    void collect(CtTree *t, QResults *res);
+    void paint(CtTree *t, int color, CtBuf *out);
+    void write_json(CtTree *t, CtBuf *out);
+};
+
+void CtSpans::push(CtSpan s) {
+    if (this->n + 1 > this->cap) {
+        this->cap = this->cap == 0 ? 32 : this->cap * 2;
+        this->v = (CtSpan *)ct_realloc_or_die(this->v, (size_t)this->cap * sizeof(CtSpan));
     }
-    sp->v[sp->n++] = s;
+    this->v[this->n++] = s;
 }
 
 static void ct_style_for(const char *capture, const char **ansi, int *weight) {
@@ -84,7 +92,7 @@ static void ct_style_for(const char *capture, const char **ansi, int *weight) {
     *weight = 1;
 }
 
-static void ct_collect_spans(CtTree *t, QResults *res, CtSpans *sp) {
+void CtSpans::collect(CtTree *t, QResults *res) {
     int order = 0;
     int i, j;
     for (i = 0; i < res->n; i++) {
@@ -101,7 +109,7 @@ static void ct_collect_spans(CtTree *t, QResults *res, CtSpans *sp) {
             s.ansi = ansi;
             s.weight = weight;
             s.order = order++;
-            ct_spans_push(sp, s);
+            this->push(s);
         }
     }
 }
@@ -121,7 +129,7 @@ static int ct_spans_cmp_paint(const void *a, const void *b) {
 }
 
 /* Paint ANSI-styled source into out. */
-static void ct_highlight_paint(CtTree *t, CtSpans *sp, int color, CtBuf *out) {
+void CtSpans::paint(CtTree *t, int color, CtBuf *out) {
     size_t len = t->src_len;
     if (len == 0)
         return;
@@ -131,13 +139,13 @@ static void ct_highlight_paint(CtTree *t, CtSpans *sp, int color, CtBuf *out) {
     size_t i;
     for (i = 0; i < len; i++)
         style[i] = -1;
-    CtSpan *sorted = (CtSpan *)malloc((size_t)(sp->n > 0 ? sp->n : 1) * sizeof(CtSpan));
+    CtSpan *sorted = (CtSpan *)malloc((size_t)(this->n > 0 ? this->n : 1) * sizeof(CtSpan));
     if (sorted != (CtSpan *)0) {
-        if (sp->n > 0)
-            memcpy(sorted, sp->v, (size_t)sp->n * sizeof(CtSpan));
-        qsort(sorted, (size_t)sp->n, sizeof(CtSpan), ct_spans_cmp_paint);
+        if (this->n > 0)
+            memcpy(sorted, this->v, (size_t)this->n * sizeof(CtSpan));
+        qsort(sorted, (size_t)this->n, sizeof(CtSpan), ct_spans_cmp_paint);
         int k;
-        for (k = 0; k < sp->n; k++) {
+        for (k = 0; k < this->n; k++) {
             uint32_t s = sorted[k].start;
             uint32_t e = sorted[k].end;
             if (e > len)
@@ -157,19 +165,19 @@ static void ct_highlight_paint(CtTree *t, CtSpans *sp, int color, CtBuf *out) {
             want = sorted[style[i]].ansi;
         if (strcmp(want, cur_ansi) != 0) {
             if (tty && cur_ansi[0] != 0)
-                ct_buf_puts(out, "\x1b[0m");
+                out->puts("\x1b[0m");
             if (tty && want[0] != 0)
-                ct_buf_puts(out, want);
+                out->puts(want);
             cur_ansi = want;
         }
-        ct_buf_putc(out, t->src[i]);
+        out->putc(t->src[i]);
         if (t->src[i] == '\n' && tty && cur_ansi[0] != 0) {
-            ct_buf_puts(out, "\x1b[0m");
+            out->puts("\x1b[0m");
             cur_ansi = "";
         }
     }
     if (tty && cur_ansi[0] != 0)
-        ct_buf_puts(out, "\x1b[0m");
+        out->puts("\x1b[0m");
     free(style);
     free(sorted);
 }
@@ -184,25 +192,24 @@ static int ct_spans_cmp_emit(const void *a, const void *b) {
     return x->order < y->order ? -1 : (x->order > y->order ? 1 : 0);
 }
 
-static void ct_spans_write_json(CtTree *t, CtSpans *sp, CtBuf *out) {
-    qsort(sp->v, (size_t)sp->n, sizeof(CtSpan), ct_spans_cmp_emit);
-    ct_buf_puts(out, "[");
+void CtSpans::write_json(CtTree *t, CtBuf *out) {
+    qsort(this->v, (size_t)this->n, sizeof(CtSpan), ct_spans_cmp_emit);
+    out->puts("[");
     int k;
-    for (k = 0; k < sp->n; k++) {
-        CtSpan *s = &sp->v[k];
+    for (k = 0; k < this->n; k++) {
+        CtSpan *s = &this->v[k];
         if (k > 0)
-            ct_buf_putc(out, ',');
+            out->putc(',');
         int sl = 0, sc = 0, el = 0, ec = 0;
-        ct_tree_line_col(t, s->start, &sl, &sc);
-        ct_tree_line_col(t, s->end, &el, &ec);
-        ct_buf_puts(out, "{\"capture\":");
-        ct_json_escape(out, s->capture, strlen(s->capture));
-        ct_buf_printf(out, ",\"start_byte\":%u,\"end_byte\":%u,\"start_line\":%d,\"start_col\":%d,\"end_line\":%d,\"end_col\":%d,\"text\":",
-                      s->start, s->end, sl, sc, el, ec);
-        ct_json_escape(out, t->src + s->start, (size_t)(s->end - s->start));
-        ct_buf_putc(out, '}');
+        t->line_col(s->start, &sl, &sc);
+        t->line_col(s->end, &el, &ec);
+        out->puts("{\"capture\":");
+        out->json_escape(s->capture, strlen(s->capture));
+        out->printf(",\"start_byte\":%u,\"end_byte\":%u,\"start_line\":%d,\"start_col\":%d,\"end_line\":%d,\"end_col\":%d,\"text\":", s->start, s->end, sl, sc, el, ec);
+        out->json_escape(t->src + s->start, (size_t)(s->end - s->start));
+        out->putc('}');
     }
-    ct_buf_puts(out, "]");
+    out->puts("]");
 }
 
 #endif

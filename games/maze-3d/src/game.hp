@@ -40,7 +40,7 @@ class Maze3DGame {
     int steps;
     int won;
     float stride;
-    float zbuf[MAZE3D_W];
+    std::vector<float> zbuf;
     int cell_is_wall(int x, int y);
     int try_move(float dx, float dz, int *sound);
 
@@ -104,6 +104,9 @@ int Maze3DGame::try_move(float dx, float dz, int *sound) {
 }
 
 void Maze3DGame::reset(void) {
+    this->zbuf.clear();
+    for (int i = 0; i < MAZE3D_W; i++)
+        this->zbuf.push_back(0.0f);
     this->player_x = 2.5f;
     this->player_z = 2.5f;
     this->angle = 0.0f;
@@ -147,6 +150,7 @@ void Maze3DGame::render(Framebuffer *fb) {
     int y1 = MAZE3D_H - MAZE3D_HELP_H;
     int horizon = y0 + (y1 - y0) / 2;
     char hud[64];
+    uint32_t *pix = fb->pixels();
 
     for (int y = 0; y < y1; y++) {
         for (int x = 0; x < w; x++) {
@@ -158,7 +162,7 @@ void Maze3DGame::render(Framebuffer *fb) {
                 float t = (float)(y - horizon) / (float)(y1 - horizon + 1);
                 c = mixc(rgb(34, 36, 44), rgb(14, 15, 20), t);
             }
-            fb->px[(size_t)y * (size_t)w + (size_t)x] = c;
+            pix[(size_t)y * (size_t)w + (size_t)x] = c;
         }
     }
 
@@ -198,7 +202,7 @@ void Maze3DGame::render(Framebuffer *fb) {
         }
         float dist = side == 0 ? sidex - ddx : sidey - ddy;
         if (dist < 0.05f) dist = 0.05f;
-        this->zbuf[x] = dist;
+        this->zbuf.set((size_t)x, dist);
         int line_h = (int)((float)view_h / dist);
         if (line_h < 1) line_h = 1;
         int ds = horizon - line_h / 2;
@@ -219,7 +223,7 @@ void Maze3DGame::render(Framebuffer *fb) {
                 c = edge;
             else if (((y - ds) / 4 + (int)(tex * 8.0f)) % 2 == 0 && ((y - ds) % 6 == 0))
                 c = shade(wall, 0.85f);
-            fb->px[(size_t)y * (size_t)w + (size_t)x] = c;
+            pix[(size_t)y * (size_t)w + (size_t)x] = c;
         }
     }
 
@@ -246,7 +250,7 @@ void Maze3DGame::render(Framebuffer *fb) {
                 uint32_t c = mixc(rgb(220, 255, 220), rgb(70, 220, 130), f);
                 if ((xx == px0 || xx == px0 + sw - 1) && !this->won)
                     c = rgb(190, 255, 210);
-                fb->px[(size_t)yy * (size_t)w + (size_t)xx] = c;
+                pix[(size_t)yy * (size_t)w + (size_t)xx] = c;
             }
         }
     }
@@ -254,7 +258,7 @@ void Maze3DGame::render(Framebuffer *fb) {
     /* HUD */
     for (int y = 0; y < MAZE3D_HUD_H; y++)
         for (int x = 0; x < w; x++)
-            fb->px[(size_t)y * (size_t)w + (size_t)x] = mixc(rgb(18, 24, 40), rgb(26, 34, 56), (float)y / (float)MAZE3D_HUD_H);
+            pix[(size_t)y * (size_t)w + (size_t)x] = mixc(rgb(18, 24, 40), rgb(26, 34, 56), (float)y / (float)MAZE3D_HUD_H);
     fb_rect(fb, 0, MAZE3D_HUD_H - 1, w, 1, rgb(52, 74, 116));
     fb_text(fb, 14, 10, "C+ MAZE 3D", rgb(120, 220, 255), 2);
     snprintf(hud, sizeof(hud), "STEPS %d", this->steps);
@@ -267,7 +271,7 @@ void Maze3DGame::render(Framebuffer *fb) {
 
     for (int y = y1; y < MAZE3D_H; y++)
         for (int x = 0; x < w; x++)
-            fb->px[(size_t)y * (size_t)w + (size_t)x] = rgb(12, 16, 28);
+            pix[(size_t)y * (size_t)w + (size_t)x] = rgb(12, 16, 28);
     fb_text(fb, 14, MAZE3D_H - 17, "WASD/arrows move & turn   R restart", rgb(120, 130, 155), 1);
 
     if (this->won) {

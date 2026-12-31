@@ -1,5 +1,6 @@
 /* cssh - thin wrappers over the OpenSSL C ABI (libcrypto): SHA-256, SHA-1,
- * HMAC-SHA1, CSPRNG, X25519, Ed25519 and AES-GCM. */
+ * HMAC-SHA1, CSPRNG, X25519, Ed25519 and AES-GCM. Modern C+: X25519 state
+ * and key agreement live in class CsX25519. */
 #ifndef CSSH_CRYPTO_HP
 #define CSSH_CRYPTO_HP
 
@@ -42,51 +43,57 @@ static int cs_ct_equal(const void *a, const void *b, size_t n) {
 
 /* ---------------- X25519 ---------------- */
 
-struct CsX25519 {
+class CsX25519 {
+public:
     EVP_PKEY *pkey;
     unsigned char pub[32];
-};
 
-static void cs_x25519_free(struct CsX25519 *x) {
-    if (x->pkey != NULL)
-        EVP_PKEY_free(x->pkey);
-    x->pkey = (EVP_PKEY *)0;
-}
-
-static int cs_x25519_generate(struct CsX25519 *x) {
-    x->pkey = (EVP_PKEY *)0;
-    memset(x->pub, 0, sizeof(x->pub));
-    EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_X25519, NULL);
-    if (ctx == NULL)
-        return 0;
-    int ok = 0;
-    if (EVP_PKEY_keygen_init(ctx) == 1 && EVP_PKEY_keygen(ctx, &x->pkey) == 1) {
-        size_t l = 32;
-        if (EVP_PKEY_get_raw_public_key(x->pkey, x->pub, &l) == 1 && l == 32)
-            ok = 1;
+    CsX25519() {
+        this->pkey = (EVP_PKEY *)0;
+        memset(this->pub, 0, sizeof(this->pub));
     }
-    EVP_PKEY_CTX_free(ctx);
-    if (!ok)
-        cs_x25519_free(x);
-    return ok;
-}
 
-static int cs_x25519_shared(struct CsX25519 *x, const unsigned char peer[32], unsigned char out[32]) {
-    EVP_PKEY *pk = EVP_PKEY_new_raw_public_key(EVP_PKEY_X25519, NULL, peer, 32);
-    if (pk == NULL)
-        return 0;
-    EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new(x->pkey, NULL);
-    int ok = 0;
-    if (ctx != NULL) {
-        size_t l = 32;
-        if (EVP_PKEY_derive_init(ctx) == 1 && EVP_PKEY_derive_set_peer(ctx, pk) == 1 &&
-            EVP_PKEY_derive(ctx, out, &l) == 1 && l == 32)
-            ok = 1;
+    void free() {
+        if (this->pkey != NULL)
+            EVP_PKEY_free(this->pkey);
+        this->pkey = (EVP_PKEY *)0;
+    }
+
+    int generate() {
+        this->pkey = (EVP_PKEY *)0;
+        memset(this->pub, 0, sizeof(this->pub));
+        EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_X25519, NULL);
+        if (ctx == NULL)
+            return 0;
+        int ok = 0;
+        if (EVP_PKEY_keygen_init(ctx) == 1 && EVP_PKEY_keygen(ctx, &this->pkey) == 1) {
+            size_t l = 32;
+            if (EVP_PKEY_get_raw_public_key(this->pkey, this->pub, &l) == 1 && l == 32)
+                ok = 1;
+        }
         EVP_PKEY_CTX_free(ctx);
+        if (!ok)
+            this->free();
+        return ok;
     }
-    EVP_PKEY_free(pk);
-    return ok;
-}
+
+    int shared(const unsigned char peer[32], unsigned char out[32]) {
+        EVP_PKEY *pk = EVP_PKEY_new_raw_public_key(EVP_PKEY_X25519, NULL, peer, 32);
+        if (pk == NULL)
+            return 0;
+        EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new(this->pkey, NULL);
+        int ok = 0;
+        if (ctx != NULL) {
+            size_t l = 32;
+            if (EVP_PKEY_derive_init(ctx) == 1 && EVP_PKEY_derive_set_peer(ctx, pk) == 1 &&
+                EVP_PKEY_derive(ctx, out, &l) == 1 && l == 32)
+                ok = 1;
+            EVP_PKEY_CTX_free(ctx);
+        }
+        EVP_PKEY_free(pk);
+        return ok;
+    }
+};
 
 /* Raw X25519 scalar multiplication, for self-tests (RFC 7748 vector). */
 static int cs_x25519_public(const unsigned char scalar[32], unsigned char out[32]) {

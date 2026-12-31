@@ -20,7 +20,7 @@
 
 #include <time.h>
 
-typedef struct Options {
+class Options {
     const char *read_file;
     const char *iface;
     const char *write_file;
@@ -52,9 +52,53 @@ typedef struct Options {
     int no_color;
     int quiet;
     int list_interfaces;
-} Options;
 
-static void print_usage(void) {
+    void init(void) {
+        this->read_file = (const char *)0;
+        this->iface = (const char *)0;
+        this->write_file = (const char *)0;
+        this->filter = (const char *)0;
+        this->format = "table";
+        this->follow_format = (const char *)0;
+        this->nfields = 0;
+        this->nstats = 0;
+        this->sep = '\t';
+        this->header = -1;
+        this->header_set = 0;
+        this->count = 0;
+        this->have_count = 0;
+        this->duration = 0;
+        this->have_duration = 0;
+        this->snaplen = 262144;
+        this->promisc = 0;
+        this->detail_frame = -1;
+        this->hex_frame = -1;
+        this->follow_stream = -1;
+        this->have_follow = 0;
+        this->streams = 0;
+        this->tui = 0;
+        this->tui_frame = -1;
+        this->list_fields = 0;
+        this->selftest = 0;
+        this->no_color = 0;
+        this->quiet = 0;
+        this->list_interfaces = 0;
+    }
+
+    Options(void) {
+        this->init();
+    }
+};
+
+static void cw_json_string(FILE *out, const char *s) {
+    CWStr tmp = CWStr();
+    tmp.json(s);
+    fputs(tmp.cstr(), out);
+}
+
+class Cli {
+    void print_usage(void) {
+
     printf(
         CW_NAME " %s — network packet analyzer in C+\n"
         "\n"
@@ -107,35 +151,37 @@ static void print_usage(void) {
         "  booleans               and &&  or ||  not !  (parentheses)\n"
         "  field list             cwireshark -L\n",
         CW_VERSION);
-}
 
-static void print_fields(void) {
-    size_t i;
-    size_t n = sizeof(cw_fields) / sizeof(cw_fields[0]);
-    printf("%-38s %-4s %s\n", "Field", "Type", "Description");
-    for (i = 0; i < n; i++)
-        printf("%-38s %-4s %s\n", cw_fields[i].name, cw_fields[i].type, cw_fields[i].desc);
-    printf("%-38s %-4s %s\n", "port", "num", "Shorthand: tcp.port or udp.port");
-    printf("%-38s %-4s %s\n", "src port / dst port", "num", "Shorthand: source or destination transport port");
-    printf("%-38s %-4s %s\n", "host", "str", "Shorthand: ip.addr, ipv6.addr or ARP protocol addresses");
-    printf("%-38s %-4s %s\n", "src host / dst host", "str", "Shorthand: source or destination address");
-}
+    }
 
-static int parse_positive(const char *s, long *out) {
-    CPLUS_NULLABLE char *end = NULL;
-    long v;
-    if (s == (const char *)0 || *s == '\0')
-        return 0;
-    v = strtol(s, &end, 10);
-    if (end == (char *)0 || end == s || *end != '\0' || v < 0)
-        return 0;
-    *out = v;
-    return 1;
-}
+    void print_fields(void) {
+        int i;
+        int n = cw_field_count();
+        printf("%-38s %-4s %s\n", "Field", "Type", "Description");
+        for (i = 0; i < n; i++) {
+            FieldDef fd = cw_field_at(i);
+            printf("%-38s %-4s %s\n", fd.name, fd.type, fd.desc);
+        }
+        printf("%-38s %-4s %s\n", "port", "num", "Shorthand: tcp.port or udp.port");
+        printf("%-38s %-4s %s\n", "src port / dst port", "num", "Shorthand: source or destination transport port");
+        printf("%-38s %-4s %s\n", "host", "str", "Shorthand: ip.addr, ipv6.addr or ARP protocol addresses");
+        printf("%-38s %-4s %s\n", "src host / dst host", "str", "Shorthand: source or destination address");
+    }
 
-/* ---------------- output: table ---------------- */
+    int parse_positive(const char *s, long *out) {
+        CPLUS_NULLABLE char *end = NULL;
+        long v;
+        if (s == (const char *)0 || *s == '\0')
+            return 0;
+        v = strtol(s, &end, 10);
+        if (end == (char *)0 || end == s || *end != '\0' || v < 0)
+            return 0;
+        *out = v;
+        return 1;
+    }
 
-static void fmt_endpoint(const PacketRec *rec, int src, char *out, size_t n) {
+    void fmt_endpoint(const PacketRec *rec, int src, char *out, size_t n) {
+
     const Dissect *d = &rec->d;
     out[0] = '\0';
     if (d->has_arp) {
@@ -157,23 +203,26 @@ static void fmt_endpoint(const PacketRec *rec, int src, char *out, size_t n) {
         return;
     }
     snprintf(out, n, "-");
-}
 
-static void print_table(const PacketList *pl, const int *vis, int nvis, int color, int header) {
+    }
+
+    void print_table(const PacketList *pl, const int *vis, int nvis, int color, int header) {
+
     int i;
     uint64_t first_ns = 0;
     if (header)
         printf("%7s  %-14s  %-21s  %-21s  %-8s  %6s  %s\n", "No.", "Time", "Source", "Destination", "Protocol", "Length", "Info");
     if (nvis > 0)
-        first_ns = rec_ns(&pl->items[vis[0]]);
+        { PacketRec first = pl->item(vis[0]); first_ns = first.ns(); }
     for (i = 0; i < nvis; i++) {
-        const PacketRec *rec = &pl->items[vis[i]];
+        PacketRec recv = pl->item(vis[i]);
+        const PacketRec *rec = &recv;
         const Dissect *d = &rec->d;
         char src[64], dst[64], line[1400];
         double rel = 0.0;
-        uint64_t ns = rec_ns(rec);
-        fmt_endpoint(rec, 1, src, sizeof(src));
-        fmt_endpoint(rec, 0, dst, sizeof(dst));
+        uint64_t ns = rec->ns();
+        this->fmt_endpoint(rec, 1, src, sizeof(src));
+        this->fmt_endpoint(rec, 0, dst, sizeof(dst));
         if (ns >= first_ns)
             rel = (double)(ns - first_ns) / 1e9;
         snprintf(line, sizeof(line), "%7u  %-14.6f  %-21s  %-21s  %-8s  %6u  %s", rec->fm.number, rel, src, dst,
@@ -188,70 +237,48 @@ static void print_table(const PacketList *pl, const int *vis, int nvis, int colo
             printf("%s\n", line);
         }
     }
-}
 
-static void print_detail_packet(const PacketRec *rec) {
-    PacketTree t;
-    int i;
-    tree_build(&rec->fm, &rec->d, &t);
-    for (i = 0; i < t.count; i++) {
-        int k;
-        for (k = 0; k < t.lines[i].depth * 4; k++)
-            putchar(' ');
-        printf("%s\n", t.lines[i].text);
     }
-}
 
-static void print_hex_packet(const PacketRec *rec, int with_header) {
-    CWStr s;
-    cwstr_init(&s);
-    if (with_header)
-        cwstr_printf(&s, "Frame %u: %u bytes captured of %u bytes on wire\n", rec->fm.number, rec->fm.caplen, rec->fm.wirelen);
-    cw_hexdump(&s, rec->data, rec->caplen, rec->caplen);
-    fputs(s.data, stdout);
-    cwstr_free(&s);
-}
 
-static void json_string(FILE *out, const char *s) {
-    CWStr tmp;
-    cwstr_init(&tmp);
-    cwstr_json(&tmp, s);
-    fputs(tmp.data, out);
-    cwstr_free(&tmp);
-}
 
-static void print_packet_json(FILE *out, const PacketRec *rec) {
+    void json_string(FILE *out, const char *s) {
+        cw_json_string(out, s);
+    }
+
+    void print_packet_json(FILE *out, const PacketRec *rec) {
+
     const Dissect *d = &rec->d;
     char a[80], b[80], tbuf[48];
     int i;
     fprintf(out, "{\"frame\":{\"number\":%u,\"time_epoch\":\"%llu.%09u\",\"time\":", rec->fm.number,
             (unsigned long long)rec->fm.ts_sec, rec->fm.ts_nsec);
     cw_fmt_time(tbuf, sizeof(tbuf), rec->fm.ts_sec, rec->fm.ts_nsec);
-    json_string(out, tbuf);
+    this->json_string(out, tbuf);
     fprintf(out, ",\"cap_len\":%u,\"len\":%u,\"link_type\":\"%s\",\"protocols\":[", rec->fm.caplen, rec->fm.wirelen,
             cw_linktype_name(rec->fm.linktype));
     for (i = 0; i < d->nprotos; i++) {
         if (i > 0)
             fputc(',', out);
-        json_string(out, d->protos[i]);
+        this->json_string(out, d->protos[i]);
     }
     fprintf(out, "]},\"protocol\":");
-    json_string(out, d->protocol_col);
-    fmt_endpoint(rec, 1, a, sizeof(a));
-    fmt_endpoint(rec, 0, b, sizeof(b));
+    this->json_string(out, d->protocol_col);
+    this->fmt_endpoint(rec, 1, a, sizeof(a));
+    this->fmt_endpoint(rec, 0, b, sizeof(b));
     fprintf(out, ",\"src\":");
-    json_string(out, a);
+    this->json_string(out, a);
     fprintf(out, ",\"dst\":");
-    json_string(out, b);
+    this->json_string(out, b);
     fprintf(out, ",\"length\":%u,\"info\":", (unsigned)rec->fm.wirelen);
-    json_string(out, d->info);
+    this->json_string(out, d->info);
     if (d->has_eth) {
         cw_fmt_mac(a, sizeof(a), d->eth_src);
         cw_fmt_mac(b, sizeof(b), d->eth_dst);
         fprintf(out, ",\"eth\":{\"src\":");
-        json_string(out, a);
+        this->json_string(out, a);
         fprintf(out, ",\"dst\":");
-        json_string(out, b);
+        this->json_string(out, b);
         fprintf(out, ",\"type\":\"0x%04x\"}", (unsigned)d->eth_type);
     }
     if (d->has_vlan) {
@@ -261,15 +288,15 @@ static void print_packet_json(FILE *out, const PacketRec *rec) {
         cw_fmt_mac(a, sizeof(a), d->arp_sha);
         cw_fmt_mac(b, sizeof(b), d->arp_tha);
         fprintf(out, ",\"arp\":{\"opcode\":%u,\"src_mac\":", (unsigned)d->arp_op);
-        json_string(out, a);
+        this->json_string(out, a);
         fprintf(out, ",\"src_ip\":");
         cw_fmt_ip4(tbuf, sizeof(tbuf), d->arp_spa);
-        json_string(out, tbuf);
+        this->json_string(out, tbuf);
         fprintf(out, ",\"dst_mac\":");
-        json_string(out, b);
+        this->json_string(out, b);
         fprintf(out, ",\"dst_ip\":");
         cw_fmt_ip4(tbuf, sizeof(tbuf), d->arp_tpa);
-        json_string(out, tbuf);
+        this->json_string(out, tbuf);
         fprintf(out, "}");
     }
     if (d->has_ip) {
@@ -277,9 +304,9 @@ static void print_packet_json(FILE *out, const PacketRec *rec) {
             cw_fmt_ip6(a, sizeof(a), d->ip_src);
             cw_fmt_ip6(b, sizeof(b), d->ip_dst);
             fprintf(out, ",\"ipv6\":{\"src\":");
-            json_string(out, a);
+            this->json_string(out, a);
             fprintf(out, ",\"dst\":");
-            json_string(out, b);
+            this->json_string(out, b);
             fprintf(out, ",\"next_header\":%u,\"hlim\":%u,\"payload_len\":%u,\"flow\":%u,\"fragment\":%s}", (unsigned)d->ip_proto,
                     (unsigned)d->ip_ttl, (unsigned)(d->ip_total_len >= 40 ? d->ip_total_len - 40 : 0), (unsigned)d->ip_flow,
                     d->ip_is_fragment ? "true" : "false");
@@ -287,9 +314,9 @@ static void print_packet_json(FILE *out, const PacketRec *rec) {
             cw_fmt_ip4(a, sizeof(a), d->ip_src);
             cw_fmt_ip4(b, sizeof(b), d->ip_dst);
             fprintf(out, ",\"ip\":{\"src\":");
-            json_string(out, a);
+            this->json_string(out, a);
             fprintf(out, ",\"dst\":");
-            json_string(out, b);
+            this->json_string(out, b);
             fprintf(out, ",\"version\":%u,\"hdr_len\":%u,\"len\":%u,\"id\":%u,\"ttl\":%u,\"proto\":%u,\"checksum\":%u,\"checksum_status\":%d,\"flags\":%u,\"frag_offset\":%u,\"fragment\":%s}",
                     (unsigned)d->ip_version, (unsigned)d->ip_hdr_len, (unsigned)d->ip_total_len, (unsigned)d->ip_id,
                     (unsigned)d->ip_ttl, (unsigned)d->ip_proto, (unsigned)d->ip_checksum, d->ip_checksum_status,
@@ -324,12 +351,12 @@ static void print_packet_json(FILE *out, const PacketRec *rec) {
     if (d->has_dns) {
         fprintf(out, ",\"dns\":{\"id\":%u,\"response\":%s,\"opcode\":%u,\"rcode\":%u,\"qname\":", (unsigned)d->dns_id,
                 d->dns_is_response ? "true" : "false", (unsigned)d->dns_opcode, (unsigned)d->dns_rcode);
-        json_string(out, d->dns_qname);
+        this->json_string(out, d->dns_qname);
         fprintf(out, ",\"qtype\":%u,\"answers\":[", (unsigned)d->dns_qtype);
         for (i = 0; i < d->dns_answer_count; i++) {
             if (i > 0)
                 fputc(',', out);
-            json_string(out, d->dns_answers[i]);
+            this->json_string(out, d->dns_answers[i]);
         }
         fprintf(out, "]}");
     }
@@ -337,30 +364,30 @@ static void print_packet_json(FILE *out, const PacketRec *rec) {
         fprintf(out, ",\"http\":{\"request\":%s", d->http_is_request ? "true" : "false");
         if (d->http_is_request) {
             fprintf(out, ",\"method\":");
-            json_string(out, d->http_method);
+            this->json_string(out, d->http_method);
             fprintf(out, ",\"uri\":");
-            json_string(out, d->http_uri);
+            this->json_string(out, d->http_uri);
         } else {
             fprintf(out, ",\"status\":%d,\"phrase\":", d->http_status);
-            json_string(out, d->http_reason);
+            this->json_string(out, d->http_reason);
         }
         fprintf(out, ",\"version\":");
-        json_string(out, d->http_version);
+        this->json_string(out, d->http_version);
         if (d->http_host[0] != '\0') {
             fprintf(out, ",\"host\":");
-            json_string(out, d->http_host);
+            this->json_string(out, d->http_host);
         }
         if (d->http_user_agent[0] != '\0') {
             fprintf(out, ",\"user_agent\":");
-            json_string(out, d->http_user_agent);
+            this->json_string(out, d->http_user_agent);
         }
         if (d->http_server[0] != '\0') {
             fprintf(out, ",\"server\":");
-            json_string(out, d->http_server);
+            this->json_string(out, d->http_server);
         }
         if (d->http_content_type[0] != '\0') {
             fprintf(out, ",\"content_type\":");
-            json_string(out, d->http_content_type);
+            this->json_string(out, d->http_content_type);
         }
         if (d->http_has_length)
             fprintf(out, ",\"content_length\":%llu", (unsigned long long)d->http_content_length);
@@ -373,11 +400,11 @@ static void print_packet_json(FILE *out, const PacketRec *rec) {
             fprintf(out, ",\"handshake_type\":%d", d->tls_handshake_type);
             if (d->tls_sni[0] != '\0') {
                 fprintf(out, ",\"sni\":");
-                json_string(out, d->tls_sni);
+                this->json_string(out, d->tls_sni);
             }
             if (d->tls_alpn[0] != '\0') {
                 fprintf(out, ",\"alpn\":");
-                json_string(out, d->tls_alpn);
+                this->json_string(out, d->tls_alpn);
             }
         }
         if (d->tls_content_type == 21)
@@ -385,14 +412,73 @@ static void print_packet_json(FILE *out, const PacketRec *rec) {
         fprintf(out, "}");
     }
     fprintf(out, "}");
-}
 
-static void print_fields_packet(const PacketList *pl_unused, const PacketRec *rec, const Options *opt) {
+    }
+
+
+    void write_filtered_pcap(const Options *opt, const PacketList *pl, const int *vis, int nvis) {
+
+    char err[256];
+    PcapWriter w = PcapWriter();
+    w.open(opt->write_file, pl->linktype, pl->nano, err, sizeof(err));
+    int i;
+    if (w.failed || w.fp == (FILE *)0) {
+        fprintf(stderr, CW_NAME ": %s\n", err);
+        exit(1);
+    }
+    for (i = 0; i < nvis; i++) {
+        PacketRec rec = pl->item(vis[i]);
+        const PacketRec *rp = &rec;
+        PcapPacket pkt = PcapPacket();
+        pkt.ts_sec = rp->fm.ts_sec;
+        pkt.ts_nsec = rp->fm.ts_nsec;
+        pkt.caplen = rp->fm.caplen;
+        pkt.origlen = rp->fm.wirelen;
+        pkt.data = rp->data;
+        w.write(&pkt);
+    }
+    if (w.failed)
+        fprintf(stderr, CW_NAME ": error writing '%s'\n", opt->write_file);
+    w.drop();
+
+    }
+
+
+};
+
+static void print_detail_packet(const PacketRec *rec) {
+
+    PacketTree t = PacketTree();
+    int i;
+    t.build(&rec->fm, &rec->d);
+    for (i = 0; i < t.count; i++) {
+        int k;
+        for (k = 0; k < t.lines[i].depth * 4; k++)
+            putchar(' ');
+        printf("%s\n", t.lines[i].text);
+    }
+
+    }
+
+static void print_hex_packet(const PacketRec *rec, int with_header) {
+
+    CWStr s = CWStr();
+    
+    if (with_header)
+        s.printf("Frame %u: %u bytes captured of %u bytes on wire\n", rec->fm.number, rec->fm.caplen, rec->fm.wirelen);
+    s.hexdump(rec->data, rec->caplen, rec->caplen);
+    fputs(s.cstr(), stdout);
+    
+
+    }
+
+static void print_fields_packet(const PacketList *pl_unused, const PacketRec *rec, const Options *opt, const Filter *filter) {
+
     int i;
     (void)pl_unused;
     for (i = 0; i < opt->nfields; i++) {
         FVal vals[4];
-        int n = field_get_list(&rec->fm, &rec->d, opt->fields[i], vals, 4);
+        int n = filter->field_get_list(&rec->fm, &rec->d, opt->fields[i], vals, 4);
         if (i > 0)
             putchar(opt->sep);
         if (n > 0) {
@@ -408,65 +494,46 @@ static void print_fields_packet(const PacketList *pl_unused, const PacketRec *re
         }
     }
     putchar('\n');
-}
 
-static void write_filtered_pcap(const Options *opt, const PacketList *pl, const int *vis, int nvis) {
-    char err[256];
-    PcapWriter w = pcap_writer_open(opt->write_file, pl->linktype, pl->nano, err, sizeof(err));
-    int i;
-    if (w.failed || w.fp == (FILE *)0) {
-        fprintf(stderr, CW_NAME ": %s\n", err);
-        exit(1);
     }
-    for (i = 0; i < nvis; i++) {
-        const PacketRec *rec = &pl->items[vis[i]];
-        PcapPacket pkt;
-        pkt.ts_sec = rec->fm.ts_sec;
-        pkt.ts_nsec = rec->fm.ts_nsec;
-        pkt.caplen = rec->fm.caplen;
-        pkt.origlen = rec->fm.wirelen;
-        pkt.data = rec->data;
-        pcap_writer_write(&w, &pkt);
-    }
-    if (w.failed)
-        fprintf(stderr, CW_NAME ": error writing '%s'\n", opt->write_file);
-    PcapWriter_drop(&w);
-}
-
-/* ---------------- collection ---------------- */
 
 static int load_file(const char *path, PacketList *pl, char *err, size_t errlen) {
-    PcapReader r = pcap_reader_open(path);
-    PcapPacket pkt;
+
+    PcapReader r = PcapReader();
+    r.open(path);
+    PcapPacket pkt = PcapPacket();
     int rc;
     if (r.fp == (FILE *)0) {
         if (r.error[0] != '\0')
             snprintf(err, errlen, "%s", r.error);
         else
             snprintf(err, errlen, "cannot open '%s'", path);
-        PcapReader_drop(&r);
+        
         return -1;
     }
-    pl_init(pl, r.linktype, r.nano);
+    pl->init(r.linktype, r.nano);
     for (;;) {
         memset(&pkt, 0, sizeof(pkt));
-        rc = pcap_next(&r, &pkt);
+        rc = r.next(&pkt);
         if (rc == 0)
             break;
         if (rc < 0) {
             snprintf(err, errlen, "%s", r.error);
-            PcapReader_drop(&r);
+            
             return -1;
         }
-        pl_push_owned(pl, &pkt, r.linktype);
+        pl->push_owned(&pkt, r.linktype);
     }
-    PcapReader_drop(&r);
+    
     return 0;
-}
+
+    }
 
 static int run_capture_cli(const Options *opt, PacketList *pl, Filter *filter, int **out_vis, int *out_nvis) {
-    Capture cap = capture_open(opt->iface, opt->promisc, opt->snaplen);
-    PcapWriter w;
+
+    Capture cap = Capture();
+    cap.open(opt->iface, opt->promisc, opt->snaplen);
+    PcapWriter w = PcapWriter();
     char werr[256];
     int have_writer = 0;
     struct timespec start;
@@ -475,15 +542,15 @@ static int run_capture_cli(const Options *opt, PacketList *pl, Filter *filter, i
     int shown = 0;
     if (cap.fd < 0) {
         fprintf(stderr, CW_NAME ": %s\n", cap.error);
-        Capture_drop(&cap);
+        
         return 1;
     }
-    pl_init(pl, cap.linktype, 0);
+    pl->init(cap.linktype, 0);
     if (opt->write_file != (const char *)0) {
-        w = pcap_writer_open(opt->write_file, cap.linktype, 0, werr, sizeof(werr));
+        w.open(opt->write_file, cap.linktype, 0, werr, sizeof(werr));
         if (w.failed) {
             fprintf(stderr, CW_NAME ": %s\n", werr);
-            Capture_drop(&cap);
+            
             return 1;
         }
         have_writer = 1;
@@ -495,11 +562,10 @@ static int run_capture_cli(const Options *opt, PacketList *pl, Filter *filter, i
     }
     clock_gettime(CLOCK_MONOTONIC, &start);
     for (;;) {
-        PcapPacket pkt;
+        PcapPacket pkt = PcapPacket();
         int rc;
-        PacketRec *rec;
         uint64_t ns;
-        if (opt->have_count && (long)pl->count >= opt->count)
+        if (opt->have_count && (long)pl->count() >= opt->count)
             break;
         if (opt->have_duration) {
             struct timespec now;
@@ -508,7 +574,7 @@ static int run_capture_cli(const Options *opt, PacketList *pl, Filter *filter, i
                 break;
         }
         memset(&pkt, 0, sizeof(pkt));
-        rc = capture_next(&cap, &pkt, 200);
+        rc = cap.next(&pkt, 200);
         if (rc == 0)
             continue;
         if (rc < 0) {
@@ -517,55 +583,51 @@ static int run_capture_cli(const Options *opt, PacketList *pl, Filter *filter, i
             break;
         }
         if (have_writer) {
-            if (pcap_writer_write(&w, &pkt) < 0)
+            if (w.write(&pkt) < 0)
                 fprintf(stderr, CW_NAME ": error writing '%s'\n", opt->write_file);
         }
-        rec = pl_push_owned(pl, &pkt, cap.linktype);
-        if (filter->ok() && filter->matches(&rec->fm, &rec->d)) {
-            if (opt->format == (const char *)0 && !opt->tui) {
-                int idx = (int)(pl->count - 1);
-                int one = idx;
-                ns = rec_ns(rec);
-                if (shown == 0)
-                    first_display_ns = ns;
-                print_table(pl, &one, 1, !opt->no_color && isatty(STDOUT_FILENO), 0);
-                (void)first_ns;
-                fflush(stdout);
-                shown++;
+        pl->push_owned(&pkt, cap.linktype);
+        {
+            PacketRec rec = pl->item(pl->count() - 1);
+            if (filter->ok() && filter->matches(&rec.fm, &rec.d)) {
+                if (opt->format == (const char *)0 && !opt->tui) {
+                    int idx = (int)(pl->count() - 1);
+                    int one = idx;
+                    ns = rec.ns();
+                    if (shown == 0)
+                        first_display_ns = ns;
+                    Cli cli2 = Cli();
+                    cli2.print_table(pl, &one, 1, !opt->no_color && isatty(STDOUT_FILENO), 0);
+                    (void)first_ns;
+                    fflush(stdout);
+                    shown++;
+                }
             }
         }
     }
     if (have_writer)
-        PcapWriter_drop(&w);
-    Capture_drop(&cap);
-    *out_vis = pl_visible(pl, filter, out_nvis);
+        w.drop();
+    *out_vis = pl->visible(filter, out_nvis);
     return 0;
-}
+    }
 
 /* ---------------- main ---------------- */
 
 int main(int argc, char **argv) {
-    Options opt;
-    PacketList pl;
-    Filter filter;
+    Cli cli = Cli();
+    Options opt = Options();
+    opt.init();
+    PacketList pl = PacketList();
+    Filter filter = Filter();
     int i;
     CPLUS_NULLABLE int *vis = NULL;
     int nvis = 0;
     const char *source = "";
     int rc = 0;
-    memset(&opt, 0, sizeof(opt));
-    opt.snaplen = 262144;
-    opt.sep = '\t';
-    opt.header = -1;
-    opt.detail_frame = -1;
-    opt.hex_frame = -1;
-    opt.follow_stream = -1;
-    opt.tui_frame = -1;
-    opt.format = "table";
 
     for (i = 1; i < argc; i++) {
         const char *a = argv[i];
-        if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) { print_usage(); return 0; }
+        if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) { cli.print_usage(); return 0; }
         else if (strcmp(a, "-V") == 0 || strcmp(a, "--version") == 0) { printf(CW_NAME " %s\n", CW_VERSION); return 0; }
         else if (strcmp(a, "--selftest") == 0) { opt.selftest = 1; }
         else if (strcmp(a, "-L") == 0 || strcmp(a, "--list-fields") == 0) { opt.list_fields = 1; }
@@ -592,27 +654,27 @@ int main(int argc, char **argv) {
             }
         }
         else if (strcmp(a, "-c") == 0 && i + 1 < argc) {
-            if (!parse_positive(argv[++i], &opt.count)) { fprintf(stderr, CW_NAME ": invalid -c value\n"); return 2; }
+            if (!cli.parse_positive(argv[++i], &opt.count)) { fprintf(stderr, CW_NAME ": invalid -c value\n"); return 2; }
             opt.have_count = 1;
         }
         else if (strcmp(a, "-a") == 0 && i + 1 < argc) {
-            if (!parse_positive(argv[++i], &opt.duration)) { fprintf(stderr, CW_NAME ": invalid -a value\n"); return 2; }
+            if (!cli.parse_positive(argv[++i], &opt.duration)) { fprintf(stderr, CW_NAME ": invalid -a value\n"); return 2; }
             opt.have_duration = 1;
         }
         else if (strcmp(a, "-s") == 0 && i + 1 < argc) {
             long v = 0;
-            if (!parse_positive(argv[++i], &v)) { fprintf(stderr, CW_NAME ": invalid -s value\n"); return 2; }
+            if (!cli.parse_positive(argv[++i], &v)) { fprintf(stderr, CW_NAME ": invalid -s value\n"); return 2; }
             opt.snaplen = (uint32_t)v;
         }
         else if (strcmp(a, "-P") == 0) { opt.promisc = 1; }
         else if (strcmp(a, "-x") == 0 && i + 1 < argc) {
-            if (!parse_positive(argv[++i], &opt.detail_frame)) { fprintf(stderr, CW_NAME ": invalid -x value\n"); return 2; }
+            if (!cli.parse_positive(argv[++i], &opt.detail_frame)) { fprintf(stderr, CW_NAME ": invalid -x value\n"); return 2; }
         }
         else if (strcmp(a, "--hex") == 0 && i + 1 < argc) {
-            if (!parse_positive(argv[++i], &opt.hex_frame)) { fprintf(stderr, CW_NAME ": invalid --hex value\n"); return 2; }
+            if (!cli.parse_positive(argv[++i], &opt.hex_frame)) { fprintf(stderr, CW_NAME ": invalid --hex value\n"); return 2; }
         }
         else if (strcmp(a, "--follow") == 0 && i + 1 < argc) {
-            if (!parse_positive(argv[++i], &opt.follow_stream)) { fprintf(stderr, CW_NAME ": invalid --follow value\n"); return 2; }
+            if (!cli.parse_positive(argv[++i], &opt.follow_stream)) { fprintf(stderr, CW_NAME ": invalid --follow value\n"); return 2; }
             opt.have_follow = 1;
         }
         else if (strcmp(a, "--follow-format") == 0 && i + 1 < argc) { opt.follow_format = argv[++i]; }
@@ -621,7 +683,7 @@ int main(int argc, char **argv) {
             opt.tui = 1;
             if (i + 1 < argc && argv[i + 1][0] != '-') {
                 long v = 0;
-                if (parse_positive(argv[i + 1], &v)) {
+                if (cli.parse_positive(argv[i + 1], &v)) {
                     opt.tui_frame = v;
                     i++;
                 }
@@ -640,14 +702,13 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (opt.list_fields) { print_fields(); return 0; }
+    if (opt.list_fields) { cli.print_fields(); return 0; }
     if (opt.selftest) return cw_selftest_run();
     if (opt.list_interfaces) {
-        CWStr s;
-        cwstr_init(&s);
-        capture_list_interfaces(&s);
-        fputs(s.data, stdout);
-        cwstr_free(&s);
+        CWStr s = CWStr();
+        Capture caplist = Capture();
+        caplist.list_interfaces(&s);
+        fputs(s.cstr(), stdout);
         return 0;
     }
     if (opt.format != (const char *)0 && strcmp(opt.format, "fields") != 0 && strcmp(opt.format, "table") != 0 &&
@@ -693,19 +754,21 @@ int main(int argc, char **argv) {
 
     /* ---- TUI with live capture ---- */
     if (opt.tui && opt.iface != (const char *)0) {
-        Capture cap = capture_open(opt.iface, opt.promisc, opt.snaplen);
+        Capture cap = Capture();
         char label[256];
         int trc;
+        cap.open(opt.iface, opt.promisc, opt.snaplen);
         if (cap.fd < 0) {
             fprintf(stderr, CW_NAME ": %s\n", cap.error);
-            Capture_drop(&cap);
             return 1;
         }
-        pl_init(&pl, cap.linktype, 0);
+        pl.init(cap.linktype, 0);
         snprintf(label, sizeof(label), "%s (live)", opt.iface);
-        trc = tui_run(&pl, label, opt.filter, &cap, opt.have_count ? (uint32_t)opt.count : 0, (int)opt.tui_frame);
-        Capture_drop(&cap);
-        PacketList_drop(&pl);
+        {
+            TuiState tui = TuiState();
+            trc = tui.run(&pl, label, opt.filter, &cap, opt.have_count ? (uint32_t)opt.count : 0, (int)opt.tui_frame);
+        }
+        pl.drop();
         return trc;
     }
 
@@ -715,128 +778,134 @@ int main(int argc, char **argv) {
         err[0] = '\0';
         if (load_file(opt.read_file, &pl, err, sizeof(err)) != 0) {
             fprintf(stderr, CW_NAME ": %s\n", err);
-            PacketList_drop(&pl);
+            pl.drop();
             return 1;
         }
         source = opt.read_file;
-        vis = pl_visible(&pl, &filter, &nvis);
+        vis = pl.visible(&filter, &nvis);
     } else {
         int crc = run_capture_cli(&opt, &pl, &filter, &vis, &nvis);
         if (crc != 0) {
-            PacketList_drop(&pl);
+            pl.drop();
             return crc;
         }
         source = opt.iface;
     }
     if (vis == NULL) {
         fprintf(stderr, CW_NAME ": out of memory\n");
-        PacketList_drop(&pl);
+        pl.drop();
         return 1;
     }
 
     /* ---- write filtered pcap ---- */
     if (opt.write_file != (const char *)0 && opt.iface == (const char *)0)
-        write_filtered_pcap(&opt, &pl, vis, nvis);
+        cli.write_filtered_pcap(&opt, &pl, vis, nvis);
 
     if (opt.tui) {
-        int trc = tui_run(&pl, source, opt.filter, (Capture *)0, 0, (int)opt.tui_frame);
+        int trc;
+        {
+            TuiState tui = TuiState();
+            trc = tui.run(&pl, source, opt.filter, (Capture *)0, 0, (int)opt.tui_frame);
+        }
         free(vis);
-        PacketList_drop(&pl);
+        pl.drop();
         return trc;
     }
 
     if (opt.have_follow) {
-        TcpStream *streams = (TcpStream *)0;
-        int n = tcp_streams_build(&pl, vis, nvis, &streams);
-        CWStr out;
-        cwstr_init(&out);
+        TcpStreamPool pool = TcpStreamPool();
+        CWStr out = CWStr();
+        int n;
+        pool.build(&pl, vis, nvis);
+        n = pool.count();
         if (opt.follow_stream >= n) {
             fprintf(stderr, CW_NAME ": no TCP stream %ld (capture has %d streams; try --streams)\n", opt.follow_stream, n);
-            tcp_streams_free(streams, n);
-            cwstr_free(&out);
+            pool.drop();
             free(vis);
-            PacketList_drop(&pl);
+            pl.drop();
             return 1;
         }
-        follow_render(&streams[opt.follow_stream], (int)opt.follow_stream,
-                      opt.follow_format != (const char *)0 && strcmp(opt.follow_format, "hex") == 0, &out);
+        {
+            TcpStream stm = pool.at((int)opt.follow_stream);
+            stm.render((int)opt.follow_stream,
+                       opt.follow_format != (const char *)0 && strcmp(opt.follow_format, "hex") == 0, &out);
+        }
         if (!opt.no_color && isatty(STDOUT_FILENO)) {
             /* colour the direction headers only in text mode */
         }
-        fputs(out.data, stdout);
-        cwstr_free(&out);
-        tcp_streams_free(streams, n);
+        fputs(out.cstr(), stdout);
+        pool.drop();
         free(vis);
-        PacketList_drop(&pl);
+        pl.drop();
         return 0;
     }
     if (opt.streams) {
-        TcpStream *streams = (TcpStream *)0;
-        int n = tcp_streams_build(&pl, vis, nvis, &streams);
-        CWStr out;
-        cwstr_init(&out);
-        streams_render(streams, n, &out);
-        fputs(out.data, stdout);
-        cwstr_free(&out);
-        tcp_streams_free(streams, n);
+        TcpStreamPool pool = TcpStreamPool();
+        CWStr out = CWStr();
+        pool.build(&pl, vis, nvis);
+        pool.render(&out);
+        fputs(out.cstr(), stdout);
+        pool.drop();
         free(vis);
-        PacketList_drop(&pl);
+        pl.drop();
         return 0;
     }
     if (opt.nstats > 0) {
         int k;
         for (k = 0; k < opt.nstats; k++) {
-            CWStr out;
-            cwstr_init(&out);
-            stats_render(&pl, vis, nvis, opt.stats[k], source, &out);
-            fputs(out.data, stdout);
-            cwstr_free(&out);
+            CWStr out = CWStr();
+            Analyzer an = Analyzer();
+            an.render(&pl, vis, nvis, opt.stats[k], source, &out);
+            fputs(out.cstr(), stdout);
             if (k + 1 < opt.nstats)
                 putchar('\n');
         }
         free(vis);
-        PacketList_drop(&pl);
+        pl.drop();
         return 0;
     }
     if (opt.detail_frame >= 0 || opt.hex_frame >= 0) {
         long want = opt.detail_frame >= 0 ? opt.detail_frame : opt.hex_frame;
         uint32_t want32 = (uint32_t)want;
-        const PacketRec *found = pl_find_frame(&pl, want32);
-        if (found == (const PacketRec *)0) {
-            fprintf(stderr, CW_NAME ": frame %ld does not exist (capture has %zu frames)\n", want, pl.count);
+        PacketRec found = PacketRec();
+        if (!pl.find_frame(want32, &found)) {
+            fprintf(stderr, CW_NAME ": frame %ld does not exist (capture has %d frames)\n", want, pl.count());
             free(vis);
-            PacketList_drop(&pl);
+            pl.drop();
             return 1;
         }
         if (opt.detail_frame >= 0)
-            print_detail_packet(found);
+            print_detail_packet(&found);
         if (opt.hex_frame >= 0)
-            print_hex_packet(found, 0);
+            print_hex_packet(&found, 0);
         free(vis);
-        PacketList_drop(&pl);
+        pl.drop();
         return 0;
     }
 
     if (strcmp(opt.format, "table") == 0) {
         int color = !opt.no_color && isatty(STDOUT_FILENO);
-        print_table(&pl, vis, nvis, color, !opt.quiet);
+        cli.print_table(&pl, vis, nvis, color, !opt.quiet);
     } else if (strcmp(opt.format, "detail") == 0) {
         for (i = 0; i < nvis; i++) {
-            print_detail_packet(&pl.items[vis[i]]);
+            PacketRec rec = pl.item(vis[i]);
+            print_detail_packet(&rec);
             if (i + 1 < nvis)
                 putchar('\n');
         }
     } else if (strcmp(opt.format, "hex") == 0) {
         for (i = 0; i < nvis; i++) {
-            print_hex_packet(&pl.items[vis[i]], 1);
+            PacketRec rec = pl.item(vis[i]);
+            print_hex_packet(&rec, 1);
             if (i + 1 < nvis)
                 putchar('\n');
         }
     } else if (strcmp(opt.format, "json") == 0) {
         printf("[\n");
         for (i = 0; i < nvis; i++) {
+            PacketRec rec = pl.item(vis[i]);
             printf("  ");
-            print_packet_json(stdout, &pl.items[vis[i]]);
+            cli.print_packet_json(stdout, &rec);
             printf("%s\n", i + 1 < nvis ? "," : "");
         }
         printf("]\n");
@@ -850,8 +919,10 @@ int main(int argc, char **argv) {
             }
             putchar('\n');
         }
-        for (i = 0; i < nvis; i++)
-            print_fields_packet(&pl, &pl.items[vis[i]], &opt);
+        for (i = 0; i < nvis; i++) {
+            PacketRec rec = pl.item(vis[i]);
+            print_fields_packet(&pl, &rec, &opt, &filter);
+        }
     } else if (strcmp(opt.format, "csv") == 0) {
         int hdr = opt.header_set ? opt.header : 1;
         Options cop = opt;
@@ -876,7 +947,8 @@ int main(int argc, char **argv) {
             putchar('\n');
         }
         for (i = 0; i < nvis; i++) {
-            const PacketRec *rec = &pl.items[vis[i]];
+            PacketRec recv = pl.item(vis[i]);
+            const PacketRec *rec = &recv;
             const Dissect *d = &rec->d;
             int k;
             for (k = 0; k < cop.nfields; k++) {
@@ -884,7 +956,7 @@ int main(int argc, char **argv) {
                     putchar(cop.sep);
                 if (strcmp(cop.fields[k], "src") == 0 || strcmp(cop.fields[k], "dst") == 0) {
                     char e[80];
-                    fmt_endpoint(rec, strcmp(cop.fields[k], "src") == 0, e, sizeof(e));
+                    cli.fmt_endpoint(rec, strcmp(cop.fields[k], "src") == 0, e, sizeof(e));
                     fputs(e, stdout);
                 } else if (strcmp(cop.fields[k], "protocol") == 0) {
                     fputs(d->protocol_col, stdout);
@@ -892,7 +964,7 @@ int main(int argc, char **argv) {
                     fputs(d->info, stdout);
                 } else {
                     FVal vals[4];
-                    int n = field_get_list(&rec->fm, &rec->d, cop.fields[k], vals, 4);
+                    int n = filter.field_get_list(&rec->fm, &rec->d, cop.fields[k], vals, 4);
                     if (n > 0) {
                         int q;
                         for (q = 0; q < n; q++) {
@@ -911,7 +983,7 @@ int main(int argc, char **argv) {
     }
 
     free(vis);
-    PacketList_drop(&pl);
+    pl.drop();
     (void)rc;
     return 0;
 }

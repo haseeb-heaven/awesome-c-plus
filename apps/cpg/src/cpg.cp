@@ -24,7 +24,8 @@ static void on_signal(int sig) {
 /* CLI client                                                          */
 /* ================================================================== */
 
-typedef struct {
+class Client {
+public:
     int fd;
     unsigned char rbuf[8192];
     int rlen;
@@ -41,12 +42,12 @@ typedef struct {
     char last_error[512];
     char last_code[8];
     int verbose;
-} Client;
+};
 
 static int cl_send(Client *c, char type, const void *payload, int len) {
-    buf_addc(&c->out, type);
+    c->out.addc(type);
     buf_add_u32(&c->out, (uint32_t)(len + 4));
-    if (len > 0) buf_add(&c->out, payload, (size_t)len);
+    if (len > 0) c->out.add(payload, (size_t)len);
     return 0;
 }
 
@@ -87,7 +88,7 @@ static int cl_read_msg(Client *c, char *type, Buf *body) {
     int len = read_i32(hdr + 1);
     if (len < 4 || len > 128 * 1024 * 1024) return -1;
     int blen = len - 4;
-    buf_reserve(body, (size_t)blen);
+    body->reserve((size_t)blen);
     body->len = 0;
     if (blen > 0 && cl_read_exact(c, (unsigned char *)body->data, blen) != 0) return -1;
     body->len = (size_t)blen;
@@ -149,11 +150,11 @@ static void scram_make_nonce(char *out, size_t cap) {
     unsigned char raw[18];
     random_bytes(raw, 18);
     Buf b;
-    buf_init(&b);
+    b.init();
     base64_encode(raw, 18, &b);
     /* base64 may include '+' '/' '=' which are fine in SCRAM nonce (printable except ',') */
     str_copy(out, cap, b.data ? b.data : "nonce");
-    buf_free(&b);
+    b.free();
 }
 
 static int client_scram_initial(Client *c, ScramClient *sc, const unsigned char *mechs, int mlen) {
@@ -176,13 +177,13 @@ static int client_scram_initial(Client *c, ScramClient *sc, const unsigned char 
     char first[320];
     snprintf(first, sizeof(first), "n,,%s", sc->client_first_bare);
     Buf b;
-    buf_init(&b);
-    buf_adds(&b, "SCRAM-SHA-256");
-    buf_addc(&b, '\0');
+    b.init();
+    b.adds("SCRAM-SHA-256");
+    b.addc('\0');
     buf_add_i32(&b, (int)strlen(first));
-    buf_adds(&b, first);
+    b.adds(first);
     cl_send(c, 'p', b.data, (int)b.len);
-    buf_free(&b);
+    b.free();
     cl_flush(c);
     return 0;
 }
@@ -232,11 +233,11 @@ static int client_scram_continue(Client *c, ScramClient *sc, const char *server_
     unsigned char proof[32];
     for (int i = 0; i < 32; i++) proof[i] = (unsigned char)(client_key[i] ^ client_sig[i]);
     Buf p64;
-    buf_init(&p64);
+    p64.init();
     base64_encode(proof, 32, &p64);
     char final[900];
     snprintf(final, sizeof(final), "%s,p=%s", final_no_proof, p64.data ? p64.data : "");
-    buf_free(&p64);
+    p64.free();
     cl_send(c, 'p', final, (int)strlen(final));
     cl_flush(c);
     return 0;
@@ -264,7 +265,7 @@ static int client_scram_final(Client *c, ScramClient *sc, const char *server_fin
 static int client_connect(Client *c) {
     c->rlen = 0;
     c->rpos = 0;
-    buf_init(&c->out);
+    c->out.init();
     c->fd = socket(AF_INET, SOCK_STREAM, 0);
     if (c->fd < 0) {
         snprintf(c->last_error, sizeof(c->last_error), "socket: %s", strerror(errno));
@@ -290,22 +291,22 @@ static int client_connect(Client *c) {
     }
     /* startup packet */
     Buf b;
-    buf_init(&b);
+    b.init();
     buf_add_u32(&b, 0); /* placeholder length */
     buf_add_u32(&b, 196608);
-    buf_adds(&b, "user");
-    buf_addc(&b, '\0');
-    buf_adds(&b, c->user);
-    buf_addc(&b, '\0');
-    buf_adds(&b, "database");
-    buf_addc(&b, '\0');
-    buf_adds(&b, c->database);
-    buf_addc(&b, '\0');
-    buf_adds(&b, "client_encoding");
-    buf_addc(&b, '\0');
-    buf_adds(&b, "UTF8");
-    buf_addc(&b, '\0');
-    buf_addc(&b, '\0');
+    b.adds("user");
+    b.addc('\0');
+    b.adds(c->user);
+    b.addc('\0');
+    b.adds("database");
+    b.addc('\0');
+    b.adds(c->database);
+    b.addc('\0');
+    b.adds("client_encoding");
+    b.addc('\0');
+    b.adds("UTF8");
+    b.addc('\0');
+    b.addc('\0');
     int total = (int)b.len;
     b.data[0] = (char)((total >> 24) & 0xff);
     b.data[1] = (char)((total >> 16) & 0xff);
@@ -315,28 +316,28 @@ static int client_connect(Client *c) {
     while (off < b.len) {
         ssize_t w = send(c->fd, b.data + off, b.len - off, 0);
         if (w <= 0) {
-            buf_free(&b);
+            b.free();
             snprintf(c->last_error, sizeof(c->last_error), "startup send failed");
             return -1;
         }
         off += (size_t)w;
     }
-    buf_free(&b);
+    b.free();
     ScramClient sc;
     memset(&sc, 0, sizeof(sc));
     int authed = 0;
     for (;;) {
         char type = 0;
         Buf body;
-        buf_init(&body);
+        body.init();
         if (cl_read_msg(c, &type, &body) != 0) {
-            buf_free(&body);
+            body.free();
             snprintf(c->last_error, sizeof(c->last_error), "connection closed during startup");
             return -1;
         }
         if (type == 'E') {
             cl_parse_error(&body, c->last_code, sizeof(c->last_code), c->last_error, sizeof(c->last_error));
-            buf_free(&body);
+            body.free();
             return -1;
         }
         if (type == 'R') {
@@ -369,29 +370,29 @@ static int client_connect(Client *c) {
                 cl_flush(c);
             } else if (code == 10) {
                 if (client_scram_initial(c, &sc, (const unsigned char *)body.data + 4, (int)body.len - 4) != 0) {
-                    buf_free(&body);
+                    body.free();
                     snprintf(c->last_error, sizeof(c->last_error), "SCRAM negotiation failed");
                     return -1;
                 }
             } else if (code == 11) {
                 if (client_scram_continue(c, &sc, body.data + 4) != 0) {
-                    buf_free(&body);
+                    body.free();
                     snprintf(c->last_error, sizeof(c->last_error), "SCRAM continuation failed");
                     return -1;
                 }
             } else if (code == 12) {
                 if (client_scram_final(c, &sc, body.data + 4) != 0) {
-                    buf_free(&body);
+                    body.free();
                     snprintf(c->last_error, sizeof(c->last_error), "SCRAM server signature mismatch");
                     return -1;
                 }
             }
         } else if (type == 'Z') {
             c->txn_status = body.len > 0 ? (unsigned char)body.data[0] : 'I';
-            buf_free(&body);
+            body.free();
             break;
         }
-        buf_free(&body);
+        body.free();
     }
     (void)authed;
     c->last_ok = 1;
@@ -557,9 +558,9 @@ static int client_query(Client *c, const char *sql, const char *mode, int expand
     for (;;) {
         char type = 0;
         Buf body;
-        buf_init(&body);
+        body.init();
         if (cl_read_msg(c, &type, &body) != 0) {
-            buf_free(&body);
+            body.free();
             snprintf(c->last_error, sizeof(c->last_error), "connection lost while reading response");
             cli_result_free(&cur);
             return -1;
@@ -620,14 +621,14 @@ static int client_query(Client *c, const char *sql, const char *mode, int expand
             rc = -1;
         } else if (type == 'Z') {
             c->txn_status = body.len > 0 ? (unsigned char)body.data[0] : 'I';
-            buf_free(&body);
+            body.free();
             break;
         } else if (type == 'I') {
             /* empty query */
         } else if (type == 'N') {
             /* notice */
         }
-        buf_free(&body);
+        body.free();
     }
     if (cur.ncols > 0) cli_result_print(&cur, mode, expanded);
     cli_result_free(&cur);
@@ -707,7 +708,7 @@ static int handle_meta(Client *c, const char *line, const char *mode, int *expan
 static int cli_interactive(Client *c, const char *mode) {
     char line[4096];
     Buf stmt;
-    buf_init(&stmt);
+    stmt.init();
     int expanded = 0;
     int timing = 0;
     int quit = 0;
@@ -726,7 +727,7 @@ static int cli_interactive(Client *c, const char *mode) {
             if (m == 2) break;
             if (m == 1) continue;
         }
-        buf_adds(&stmt, line);
+        stmt.adds(line);
         /* execute if the buffer ends with a semicolon (ignoring trailing whitespace) */
         const char *q = stmt.data;
         const char *last_semi = nullptr;
@@ -753,7 +754,7 @@ static int cli_interactive(Client *c, const char *mode) {
             if (stmt.data) stmt.data[0] = '\0';
         }
     }
-    buf_free(&stmt);
+    stmt.free();
     return 0;
 }
 
@@ -833,17 +834,17 @@ static int st_run(Session *S, const char *sql, Buf *out) {
     int nres = 0;
     int rc = session_exec_sql(S, sql, res, 4, &nres, nullptr);
     if (out) {
-        buf_reserve(out, 1);
+        out->reserve(1);
         out->len = 0;
         out->data[0] = '\0';
         int wrote_any = 0;
         for (int i = 0; i < nres; i++) {
             for (int r = 0; r < res[i].nrows; r++) {
-                if (wrote_any) buf_addc(out, ';');
+                if (wrote_any) out->addc(';');
                 wrote_any = 1;
                 for (int c = 0; c < res[i].ncols; c++) {
-                    if (c > 0) buf_addc(out, '|');
-                    if (res[i].rows[r][c].type == VAL_NULL) buf_adds(out, "NULL");
+                    if (c > 0) out->addc('|');
+                    if (res[i].rows[r][c].type == VAL_NULL) out->adds("NULL");
                     else val_render(&res[i].rows[r][c], out);
                 }
             }
@@ -856,7 +857,7 @@ static int st_run(Session *S, const char *sql, Buf *out) {
 
 static int run_selftest(void) {
     Buf out;
-    buf_init(&out);
+    out.init();
     printf("TAP version 13\n");
 
     /* --- crypto --- */
@@ -881,14 +882,14 @@ static int run_selftest(void) {
     hex_encode(dk, 32, hex);
     st_eq(hex, "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43", "pbkdf2-hmac-sha256 iteration 2");
     Buf b64;
-    buf_init(&b64);
+    b64.init();
     base64_encode((const unsigned char *)"hello world", 11, &b64);
     st_eq(b64.data, "aGVsbG8gd29ybGQ=", "base64 encode");
     unsigned char dec[64];
     int dl = base64_decode("aGVsbG8gd29ybGQ=", dec, sizeof(dec));
     dec[dl >= 0 ? dl : 0] = '\0';
     st_eq((const char *)dec, "hello world", "base64 decode");
-    buf_free(&b64);
+    b64.free();
 
     /* --- parser --- */
     ParseResult pr = parse_sql("SELECT a, count(*) FROM t WHERE a = $2 AND b LIKE 'x%' ORDER BY a DESC LIMIT 3");
@@ -953,15 +954,15 @@ static int run_selftest(void) {
     st_check(st_run(&A, "CREATE INDEX big_n_idx ON big (n)", nullptr) == 0, "create secondary index");
     for (int batch = 0; batch < 20; batch++) {
         Buf sql;
-        buf_init(&sql);
-        buf_adds(&sql, "INSERT INTO big VALUES ");
+        sql.init();
+        sql.adds("INSERT INTO big VALUES ");
         for (int i = 0; i < 50; i++) {
             int id = batch * 50 + i;
-            if (i > 0) buf_addc(&sql, ',');
-            buf_addf(&sql, "(%d,'row-%03d',%d)", id, id, (id * 37) % 1000);
+            if (i > 0) sql.addc(',');
+            sql.addf("(%d,'row-%03d',%d)", id, id, (id * 37) % 1000);
         }
         int rc = st_run(&A, sql.data, nullptr);
-        buf_free(&sql);
+        sql.free();
         if (rc != 0) break;
     }
     st_check(st_run(&A, "SELECT count(*) FROM big", &out) == 0 && strcmp(out.data, "1000") == 0, "1000 rows inserted through B-tree indexes");
@@ -994,7 +995,7 @@ static int run_selftest(void) {
     engine_close(E);
     rm_tree_files(dir);
 
-    buf_free(&out);
+    out.free();
     printf("1..%d\n", g_st_pass + g_st_fail);
     printf("# passed %d, failed %d\n", g_st_pass, g_st_fail);
     return g_st_fail == 0 ? 0 : 1;
@@ -1286,35 +1287,35 @@ static int cmd_client(int argc, char **argv) {
             return 1;
         }
         Buf sql;
-        buf_init(&sql);
+        sql.init();
         char chunk[4096];
         size_t n;
-        while ((n = fread(chunk, 1, sizeof(chunk), f)) > 0) buf_add(&sql, chunk, n);
+        while ((n = fread(chunk, 1, sizeof(chunk), f)) > 0) sql.add(chunk, n);
         fclose(f);
         if (client_query(&c, sql.data ? sql.data : "", mode, 0, 0, timing) != 0) {
             fprintf(stderr, "ERROR: %s\n", c.last_error);
             rc = 1;
         }
-        buf_free(&sql);
+        sql.free();
     } else if (isatty(0)) {
         printf("cpg %s connected to %s:%d as %s (type \\? for help, \\q to quit)\n", CPG_VERSION, c.host, c.port, c.user);
         cli_interactive(&c, mode);
     } else {
         Buf sql;
-        buf_init(&sql);
+        sql.init();
         char chunk[4096];
         size_t n;
-        while ((n = fread(chunk, 1, sizeof(chunk), stdin)) > 0) buf_add(&sql, chunk, n);
+        while ((n = fread(chunk, 1, sizeof(chunk), stdin)) > 0) sql.add(chunk, n);
         if (client_query(&c, sql.data ? sql.data : "", mode, 0, 0, timing) != 0) {
             fprintf(stderr, "ERROR: %s\n", c.last_error);
             rc = 1;
         }
-        buf_free(&sql);
+        sql.free();
     }
     cl_send(&c, 'X', nullptr, 0);
     cl_flush(&c);
     close(c.fd);
-    buf_free(&c.out);
+    c.out.free();
     return rc;
 }
 

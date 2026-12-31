@@ -514,7 +514,7 @@ static Value cast_value(Value v, ValType t) {
     }
     if (t == TY_STR) {
         Sb sb;
-        sb_init(&sb);
+        sb.init();
         val_format(&sb, v);
         return val_str(tmp_strndup(sb.p ? sb.p : "", sb.n), sb.n);
     }
@@ -539,7 +539,7 @@ static Value cast_value(Value v, ValType t) {
 
 static int append_value_text(Sb *sb, Value v) {
     if (v.t == TY_STR) {
-        sb_putn(sb, v.s ? v.s : "", v.slen);
+        sb->putn(v.s ? v.s : "", v.slen);
     } else {
         val_format(sb, v);
     }
@@ -602,7 +602,7 @@ static Col *eval_binary(Expr *e, Batch *b) {
                 continue;
             }
             Sb sb;
-            sb_init(&sb);
+            sb.init();
             append_value_text(&sb, va);
             append_value_text(&sb, vb);
             char *out = tmp_strndup(sb.p ? sb.p : "", sb.n);
@@ -960,14 +960,14 @@ static Col *eval_scalar(Expr *e, Batch *b) {
                 continue;
             }
             Sb sb;
-            sb_init(&sb);
+            sb.init();
             int j = 0;
             while (j < s.slen) {
                 if (j + f.slen <= s.slen && memcmp(s.s + j, f.s, (size_t)f.slen) == 0) {
-                    sb_putn(&sb, t.s, t.slen);
+                    sb.putn(t.s, t.slen);
                     j += f.slen;
                 } else {
-                    sb_putc(&sb, s.s[j]);
+                    sb.putc(s.s[j]);
                     j++;
                 }
             }
@@ -984,7 +984,7 @@ static Col *eval_scalar(Expr *e, Batch *b) {
         c->len = n;
         for (int i = 0; i < n; i++) {
             Sb sb;
-            sb_init(&sb);
+            sb.init();
             for (int j = 0; j < k; j++) {
                 Value v = col_get(a[j], i);
                 if (v.t == TY_NULL) continue;

@@ -60,7 +60,7 @@ int main(int argc, char **argv) {
     if (mode == 5) {
         App *ua = (App *)calloc(1, sizeof(App));
         if (ua == (App *)0) return 1;
-        app_init(ua, self);
+        App_init(ua, self);
         char fld[FLEAM_PATH];
         if (folder != (const char *)0) {
             cpyn(fld, sizeof(fld), folder);
@@ -72,15 +72,15 @@ int main(int argc, char **argv) {
             path_join(fld, sizeof(fld), projdir, "examples/fleam-demo");
         }
         int rc = fleam_ui_demo(ua, uidir != (const char *)0 ? uidir : "/tmp/fleam-ui-demo", fld);
-        app_free(ua);
+        App_dispose(ua);
         free(ua);
         return rc;
     }
 
     App *a = (App *)calloc(1, sizeof(App));
     if (a == (App *)0) return 1;
-    app_init(a, self);
-    if (folder != (const char *)0) app_set_root(a, folder);
+    App_init(a, self);
+    if (folder != (const char *)0) App_set_root(a, folder);
     int rc = 0;
     (void)uidir;
     if (mode == 1) {
@@ -90,7 +90,7 @@ int main(int argc, char **argv) {
     } else {
         rc = fleam_ui_run(a);
     }
-    app_free(a);
+    App_dispose(a);
     free(a);
     return rc;
 }

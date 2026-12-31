@@ -87,9 +87,9 @@ find bar.
 | File | Lines | Responsibility |
 | --- | --- | --- |
 | `src/studio.h` | 266 | Shared types (documents, symbols, diagnostics, themes, config, proc/pty/LSP/LLDB) and module interfaces |
-| `src/studio_core.cp` | 1514 | Text buffer with undo/redo, find/replace, C+ lexer, symbol extractor, diagnostic parser, JSON helpers, config, project scan/search, themes |
-| `src/studio_proc.cp` | 1473 | Child process runner, pty terminal, LSP framing + server + client probe, LLDB driver, debug build |
-| `src/studio_gui.cp` | 1349 | SDL3 IDE shell: layout, rendering, mouse/keyboard, panels, live integration |
+| `src/studio_core.hp` | 1514 | Text buffer with undo/redo, find/replace, C+ lexer, symbol extractor, diagnostic parser, JSON helpers, config, project scan/search, themes |
+| `src/studio_proc.hp` | 1473 | Child process runner, pty terminal, LSP framing + server + client probe, LLDB driver, debug build |
+| `src/studio_gui.hp` | 1349 | SDL3 IDE shell: layout, rendering, mouse/keyboard, panels, live integration |
 | `src/main.cp` | 541 | CLI dispatch, headless commands, 13 built-in selftest checks |
 | `tests/cstudio/test_cstudio.py` | 564 | 40 end-to-end tests |
 | `benchmarks/cstudio/bench.py` | 112 | Benchmarks |

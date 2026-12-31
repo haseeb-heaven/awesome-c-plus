@@ -1,6 +1,7 @@
 /* cwget — command line, queue-file parsing and the job list. */
 #ifndef CWGET_OPTIONS_HP
 #define CWGET_OPTIONS_HP
+#include <cplus/cplus.h>
 
 #include <curl/curl.h>
 #include <stdio.h>
@@ -22,16 +23,33 @@
 #define CW_PROGRESS_PLAIN 2
 #define CW_PROGRESS_NONE 3
 
-typedef struct Job {
+/* One queued download: primary URL, mirrors, name overrides and checksum. */
+class Job {
     char url[CW_URL_MAX];
     char output[CW_PATH_MAX];
     char mirrors[CW_MIRROR_MAX][CW_URL_MAX];
     int mirror_count;
     int segments;
     char checksum[65];
-} Job;
 
-typedef struct Options {
+    Job(void) {
+        this->clear();
+    }
+
+    void clear(void) {
+        this->url[0] = '\0';
+        this->output[0] = '\0';
+        for (int i = 0; i < CW_MIRROR_MAX; i++)
+            this->mirrors[i][0] = '\0';
+        this->mirror_count = 0;
+        this->segments = 0;
+        this->checksum[0] = '\0';
+    }
+};
+
+
+/* Parsed command line plus the job queue built from URLs and queue files. */
+class Options {
     char out_document[CW_PATH_MAX];
     char directory_prefix[CW_PATH_MAX];
     char input_file[CW_PATH_MAX];
@@ -43,7 +61,7 @@ typedef struct Options {
     int timeout;
     int connect_timeout;
     double retry_delay;
-    double retry_backoff;
+    double retry_backoff_factor;
     double retry_max_delay;
     int max_redirects;
     int segments;
@@ -60,291 +78,332 @@ typedef struct Options {
     int show_help;
     int show_version;
     char error[512];
-    Job *jobs;
-    int job_count;
-    int job_cap;
+    vector<Job, arena> jobs;
     char pending_mirrors[CW_MIRROR_MAX][CW_URL_MAX];
     int pending_mirror_count;
-} Options;
 
-static void options_defaults(Options *o) {
-    memset(o, 0, sizeof(*o));
-    snprintf(o->user_agent, sizeof(o->user_agent), "cwget/%s", CWGET_VERSION);
-    o->tries = 3;
-    o->timeout = 60;
-    o->connect_timeout = 15;
-    o->retry_delay = 1.0;
-    o->retry_backoff = 2.0;
-    o->retry_max_delay = 30.0;
-    o->max_redirects = 5;
-    o->segments = 1;
-    o->min_segment_size = 65536ULL;
-    o->progress_mode = CW_PROGRESS_AUTO;
-}
+    Options(void) {
+        this->use_defaults();
+    }
 
-static void options_free(Options *o) {
-    if (o->jobs != NULL) {
-        free(o->jobs);
-        o->jobs = NULL;
+    void drop(void) {
+        this->jobs.drop();
     }
-    o->job_count = 0;
-    o->job_cap = 0;
-}
 
-static void options_error(Options *o, const char *fmt, ...) {
-    va_list ap;
-    if (o->error[0] != '\0')
-        return;
-    va_start(ap, fmt);
-    vsnprintf(o->error, sizeof(o->error), fmt, ap);
-    va_end(ap);
-}
+    void use_defaults(void) {
+        this->out_document[0] = '\0';
+        this->directory_prefix[0] = '\0';
+        this->input_file[0] = '\0';
+        this->header_count = 0;
+        snprintf(this->user_agent, sizeof(this->user_agent), "cwget/%s", CWGET_VERSION);
+        this->userpwd[0] = '\0';
+        this->tries = 3;
+        this->timeout = 60;
+        this->connect_timeout = 15;
+        this->retry_delay = 1.0;
+        this->retry_backoff_factor = 2.0;
+        this->retry_max_delay = 30.0;
+        this->max_redirects = 5;
+        this->segments = 1;
+        this->min_segment_size = 65536ULL;
+        this->continue_dl = 0;
+        this->no_clobber = 0;
+        this->quiet = 0;
+        this->progress_mode = CW_PROGRESS_AUTO;
+        this->json = 0;
+        this->limit_rate = 0;
+        this->checksum[0] = '\0';
+        this->checksum_set = 0;
+        this->selftest = 0;
+        this->show_help = 0;
+        this->show_version = 0;
+        this->error[0] = '\0';
+        this->jobs.clear();
+        this->pending_mirror_count = 0;
+    }
 
-/* Exponential backoff for retry number `attempt` (0-based), capped. */
-static double retry_backoff_seconds(const Options *o, int attempt) {
-    double d;
-    if (attempt <= 0)
-        return 0.0;
-    d = o->retry_delay;
-    for (int k = 1; k < attempt; k++) {
-        d *= o->retry_backoff;
-        if (d >= o->retry_max_delay)
-            return o->retry_max_delay;
+    void clear_error(void) {
+        this->error[0] = '\0';
     }
-    if (d > o->retry_max_delay)
-        d = o->retry_max_delay;
-    if (d < 0.0)
-        d = 0.0;
-    return d;
-}
 
-static int jobs_add(Options *o, const char *url, int line_no) {
-    Job *j;
-    if (!url_is_clean(url)) {
-        if (line_no > 0)
-            snprintf(o->error, sizeof(o->error), "line %d: invalid URL", line_no);
-        else
-            snprintf(o->error, sizeof(o->error), "invalid URL '%s'", url != NULL ? url : "");
-        return 0;
+    int job_count(void) { return (int)this->jobs.length(); }
+    Job job_at(int i) { return this->jobs.at((size_t)i); }
+    const char *out_document_cstr(void) { return this->out_document; }
+    int has_out_document(void) { return this->out_document[0] != '\0'; }
+    const char *directory_prefix_cstr(void) { return this->directory_prefix; }
+    int has_directory_prefix(void) { return this->directory_prefix[0] != '\0'; }
+    const char *user_agent_cstr(void) { return this->user_agent; }
+    int has_userpwd(void) { return this->userpwd[0] != '\0'; }
+    const char *userpwd_cstr(void) { return this->userpwd; }
+    const char *checksum_cstr(void) { return this->checksum; }
+    const char *error_cstr(void) { return this->error; }
+    int has_error(void) { return this->error[0] != '\0'; }
+
+    /* Overwrite the recorded error (later errors replace earlier ones). */
+    void set_error(const char *fmt, ...) {
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(this->error, sizeof(this->error), fmt, ap);
+        va_end(ap);
     }
-    if (!url_is_http(url)) {
-        if (line_no > 0)
-            snprintf(o->error, sizeof(o->error), "line %d: only http:// and https:// URLs are supported", line_no);
-        else
-            snprintf(o->error, sizeof(o->error), "'%s' is not an http:// or https:// URL", url);
-        return 0;
+
+    /* Record the first error only. */
+    void report_error(const char *fmt, ...) {
+        va_list ap;
+        if (this->error[0] != '\0')
+            return;
+        va_start(ap, fmt);
+        vsnprintf(this->error, sizeof(this->error), fmt, ap);
+        va_end(ap);
     }
-    if (strlen(url) >= CW_URL_MAX) {
-        snprintf(o->error, sizeof(o->error), "URL too long (max %d characters)", CW_URL_MAX - 1);
-        return 0;
+
+    /* Exponential backoff for retry number `attempt` (0-based), capped. */
+    double retry_backoff(int attempt) {
+        double d;
+        if (attempt <= 0)
+            return 0.0;
+        d = this->retry_delay;
+        for (int k = 1; k < attempt; k++) {
+            d *= this->retry_backoff_factor;
+            if (d >= this->retry_max_delay)
+                return this->retry_max_delay;
+        }
+        if (d > this->retry_max_delay)
+            d = this->retry_max_delay;
+        if (d < 0.0)
+            d = 0.0;
+        return d;
     }
-    if (o->job_count >= CW_MAX_JOBS) {
-        snprintf(o->error, sizeof(o->error), "too many URLs (max %d)", CW_MAX_JOBS);
-        return 0;
-    }
-    if (o->job_count >= o->job_cap) {
-        int next = o->job_cap == 0 ? 8 : o->job_cap * 2;
-        Job *grown = (Job *)realloc(o->jobs, (size_t)next * sizeof(Job));
-        if (grown == NULL) {
-            snprintf(o->error, sizeof(o->error), "out of memory");
+
+    int add_job(const char *url, int line_no) {
+        Url u = Url();
+        if (!u.is_clean(url)) {
+            if (line_no > 0)
+                this->set_error("line %d: invalid URL", line_no);
+            else
+                this->set_error("invalid URL '%s'", url != NULL ? url : "");
             return 0;
         }
-        o->jobs = grown;
-        o->job_cap = next;
+        if (!u.is_http(url)) {
+            if (line_no > 0)
+                this->set_error("line %d: only http:// and https:// URLs are supported", line_no);
+            else
+                this->set_error("'%s' is not an http:// or https:// URL", url);
+            return 0;
+        }
+        if (strlen(url) >= CW_URL_MAX) {
+            this->set_error("URL too long (max %d characters)", CW_URL_MAX - 1);
+            return 0;
+        }
+        if ((int)this->jobs.length() >= CW_MAX_JOBS) {
+            this->set_error("too many URLs (max %d)", CW_MAX_JOBS);
+            return 0;
+        }
+        Job j = Job();
+        snprintf(j.url, sizeof(j.url), "%s", url);
+        for (int k = 0; k < this->pending_mirror_count; k++)
+            snprintf(j.mirrors[k], sizeof(j.mirrors[k]), "%s", this->pending_mirrors[k]);
+        j.mirror_count = this->pending_mirror_count;
+        this->pending_mirror_count = 0;
+        this->jobs.push(j);
+        return 1;
     }
-    j = &o->jobs[o->job_count];
-    memset(j, 0, sizeof(*j));
-    snprintf(j->url, sizeof(j->url), "%s", url);
-    for (int k = 0; k < o->pending_mirror_count; k++)
-        snprintf(j->mirrors[k], sizeof(j->mirrors[k]), "%s", o->pending_mirrors[k]);
-    j->mirror_count = o->pending_mirror_count;
-    o->pending_mirror_count = 0;
-    o->job_count++;
-    return 1;
-}
 
-static int parse_checksum_value(const char *val, char out[65]) {
-    const char *hex = val;
-    if (cw_starts_with(hex, "sha256:"))
-        hex += 7;
-    else if (cw_starts_with(hex, "sha256="))
-        hex += 7;
-    return sha256_valid_hex(hex, out);
-}
+    int parse_checksum_value(const char *val, char *out) {
+        const char *hex = val;
+        Str s = Str();
+        Sha256 sha = Sha256();
+        if (s.starts_with(hex, "sha256:"))
+            hex += 7;
+        else if (s.starts_with(hex, "sha256="))
+            hex += 7;
+        return sha.check_hex(hex, out);
+    }
 
-/* Tokenize a queue line into up to `max` whitespace-separated fields.
- * Double quotes group a field (quotes are stripped).  Returns the count, or
- * -1 when a quote is unterminated or there are too many fields. */
-static int queue_tokenize(const char *line, char *fields, size_t field_cap,
-                          int max_fields, size_t *lens) {
-    size_t i = 0;
-    int count = 0;
-    while (line[i] != '\0') {
-        size_t o = 0;
-        int quoted = 0;
-        while (line[i] == ' ' || line[i] == '\t' || line[i] == '\r' || line[i] == '\n')
-            i++;
-        if (line[i] == '\0')
-            break;
-        if (count >= max_fields)
-            return -1;
-        if (line[i] == '#')
-            break;
+    /* Tokenize a queue line into up to `max` whitespace-separated fields.
+     * Double quotes group a field (quotes are stripped).  Returns the count, or
+     * -1 when a quote is unterminated or there are too many fields. */
+    int queue_tokenize(const char *line, char *fields, size_t field_cap,
+                       int max_fields, size_t *lens) {
+        size_t i = 0;
+        int count = 0;
         while (line[i] != '\0') {
-            char c = line[i];
-            if (quoted) {
-                if (c == '"') {
-                    quoted = 0;
+            size_t o = 0;
+            int quoted = 0;
+            while (line[i] == ' ' || line[i] == '\t' || line[i] == '\r' || line[i] == '\n')
+                i++;
+            if (line[i] == '\0')
+                break;
+            if (count >= max_fields)
+                return -1;
+            if (line[i] == '#')
+                break;
+            while (line[i] != '\0') {
+                char c = line[i];
+                if (quoted) {
+                    if (c == '"') {
+                        quoted = 0;
+                        i++;
+                        continue;
+                    }
+                    if (o + 1u >= field_cap)
+                        return -1;
+                    fields[count * field_cap + o++] = c;
                     i++;
                     continue;
                 }
+                if (c == '"') {
+                    quoted = 1;
+                    i++;
+                    continue;
+                }
+                if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
+                    break;
+                if (c == '#' && o == 0)
+                    break;
                 if (o + 1u >= field_cap)
                     return -1;
                 fields[count * field_cap + o++] = c;
                 i++;
-                continue;
             }
-            if (c == '"') {
-                quoted = 1;
-                i++;
-                continue;
+            if (quoted)
+                return -1;
+            fields[count * field_cap + o] = '\0';
+            lens[count] = o;
+            count++;
+            if (count >= max_fields && line[i] != '\0') {
+                while (line[i] == ' ' || line[i] == '\t' || line[i] == '\r' || line[i] == '\n')
+                    i++;
+                if (line[i] != '\0' && line[i] != '#')
+                    return -1;
             }
-            if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
-                break;
-            if (c == '#' && o == 0)
-                break;
-            if (o + 1u >= field_cap)
-                return -1;
-            fields[count * field_cap + o++] = c;
-            i++;
         }
-        if (quoted)
-            return -1;
-        fields[count * field_cap + o] = '\0';
-        lens[count] = o;
-        count++;
-        if (count >= max_fields && line[i] != '\0') {
-            while (line[i] == ' ' || line[i] == '\t' || line[i] == '\r' || line[i] == '\n')
-                i++;
-            if (line[i] != '\0' && line[i] != '#')
-                return -1;
+        return count;
+    }
+
+    /* Parse one queue-file line into a job.  Syntax:
+     *   URL [out=NAME] [segments=N] [mirror=URL]... [checksum=HEX]
+     * Lines beginning with '#' (after leading blanks) and blank lines are skipped
+     * (returns 1 for a skipped line, 0 on error, 2 for a job added). */
+    int queue_parse_line(const char *line, int line_no) {
+        char fields[12 * CW_URL_MAX];
+        size_t lens[12];
+        int n;
+        int added;
+        int k;
+        char target[CW_PATH_MAX];
+        char cksum[65];
+        Url u = Url();
+        Str s = Str();
+        Num num = Num();
+
+        n = this->queue_tokenize(line, fields, CW_URL_MAX, 12, lens);
+        if (n < 0) {
+            this->set_error("line %d: malformed queue line (unterminated quote or too many fields)", line_no);
+            return 0;
         }
+        if (n == 0)
+            return 1;
+        if (!u.is_http(fields)) {
+            this->set_error("line %d: '%s' is not an http:// or https:// URL", line_no, fields);
+            return 0;
+        }
+        if (!this->add_job(fields, line_no))
+            return 0;
+        added = (int)this->jobs.length() - 1;
+        target[0] = '\0';
+        cksum[0] = '\0';
+        for (k = 1; k < n; k++) {
+            const char *tok = fields + (size_t)k * CW_URL_MAX;
+            if (s.starts_with(tok, "out=")) {
+                const char *v = tok + 4;
+                if (v[0] == '\0' || strlen(v) >= sizeof(target)) {
+                    this->set_error("line %d: invalid out= value", line_no);
+                    return 0;
+                }
+                snprintf(target, sizeof(target), "%s", v);
+                Job j = this->jobs.at((size_t)added);
+                snprintf(j.output, sizeof(j.output), "%s", v);
+                this->jobs.set((size_t)added, j);
+            } else if (s.starts_with(tok, "segments=")) {
+                unsigned long long v = 0;
+                if (!num.parse_ull(tok + 9, &v) || v < 1ULL || v > CW_MAX_SEGMENTS) {
+                    this->set_error("line %d: segments= must be 1..%d", line_no, CW_MAX_SEGMENTS);
+                    return 0;
+                }
+                Job j = this->jobs.at((size_t)added);
+                j.segments = (int)v;
+                this->jobs.set((size_t)added, j);
+            } else if (s.starts_with(tok, "mirror=")) {
+                const char *v = tok + 7;
+                if (!u.is_http(v)) {
+                    this->set_error("line %d: mirror= must be an http:// or https:// URL", line_no);
+                    return 0;
+                }
+                Job j = this->jobs.at((size_t)added);
+                if (j.mirror_count >= CW_MIRROR_MAX) {
+                    this->set_error("line %d: too many mirrors (max %d)", line_no, CW_MIRROR_MAX);
+                    return 0;
+                }
+                snprintf(j.mirrors[j.mirror_count], CW_URL_MAX, "%s", v);
+                j.mirror_count++;
+                this->jobs.set((size_t)added, j);
+            } else if (s.starts_with(tok, "checksum=")) {
+                if (!this->parse_checksum_value(tok + 9, cksum)) {
+                    this->set_error("line %d: checksum= must be a 64-digit hex SHA-256", line_no);
+                    return 0;
+                }
+                Job j = this->jobs.at((size_t)added);
+                snprintf(j.checksum, sizeof(j.checksum), "%s", cksum);
+                this->jobs.set((size_t)added, j);
+            } else {
+                this->set_error("line %d: unknown queue option '%s'", line_no, tok);
+                return 0;
+            }
+        }
+        return 2;
     }
-    return count;
-}
 
-/* Parse one queue-file line into a job.  Syntax:
- *   URL [out=NAME] [segments=N] [mirror=URL]... [checksum=HEX]
- * Lines beginning with '#' (after leading blanks) and blank lines are skipped
- * (returns 1 for a skipped line, 0 on error, 2 for a job added). */
-static int queue_parse_line(Options *o, const char *line, int line_no) {
-    char fields[12 * CW_URL_MAX];
-    size_t lens[12];
-    int n;
-    int added;
-    int k;
-    char target[CW_PATH_MAX];
-    char cksum[65];
-
-    n = queue_tokenize(line, fields, CW_URL_MAX, 12, lens);
-    if (n < 0) {
-        snprintf(o->error, sizeof(o->error), "line %d: malformed queue line (unterminated quote or too many fields)", line_no);
-        return 0;
-    }
-    if (n == 0)
+    int queue_load_file(const char *path) {
+        FILE *f;
+        char line[8192];
+        int line_no = 0;
+        int rc;
+        if (strcmp(path, "-") == 0)
+            f = stdin;
+        else
+            f = fopen(path, "r");
+        if (f == NULL) {
+            this->set_error("cannot open queue file '%s'", path);
+            return 0;
+        }
+        while (fgets(line, sizeof(line), f) != NULL) {
+            line_no++;
+            if (strchr(line, '\n') == NULL && !feof(f)) {
+                this->set_error("line %d: queue line too long", line_no);
+                if (f != stdin)
+                    fclose(f);
+                return 0;
+            }
+            rc = this->queue_parse_line(line, line_no);
+            if (rc == 0) {
+                if (f != stdin)
+                    fclose(f);
+                return 0;
+            }
+        }
+        if (f != stdin)
+            fclose(f);
         return 1;
-    if (!url_is_http(fields)) {
-        snprintf(o->error, sizeof(o->error), "line %d: '%s' is not an http:// or https:// URL", line_no, fields);
-        return 0;
     }
-    if (!jobs_add(o, fields, line_no))
-        return 0;
-    added = o->job_count - 1;
-    target[0] = '\0';
-    cksum[0] = '\0';
-    for (k = 1; k < n; k++) {
-        const char *tok = fields + (size_t)k * CW_URL_MAX;
-        if (cw_starts_with(tok, "out=")) {
-            const char *v = tok + 4;
-            if (v[0] == '\0' || strlen(v) >= sizeof(target)) {
-                snprintf(o->error, sizeof(o->error), "line %d: invalid out= value", line_no);
-                return 0;
-            }
-            snprintf(target, sizeof(target), "%s", v);
-            snprintf(o->jobs[added].output, sizeof(o->jobs[added].output), "%s", v);
-        } else if (cw_starts_with(tok, "segments=")) {
-            unsigned long long v = 0;
-            if (!parse_ull(tok + 9, &v) || v < 1ULL || v > CW_MAX_SEGMENTS) {
-                snprintf(o->error, sizeof(o->error), "line %d: segments= must be 1..%d", line_no, CW_MAX_SEGMENTS);
-                return 0;
-            }
-            o->jobs[added].segments = (int)v;
-        } else if (cw_starts_with(tok, "mirror=")) {
-            const char *v = tok + 7;
-            if (!url_is_http(v)) {
-                snprintf(o->error, sizeof(o->error), "line %d: mirror= must be an http:// or https:// URL", line_no);
-                return 0;
-            }
-            if (o->jobs[added].mirror_count >= CW_MIRROR_MAX) {
-                snprintf(o->error, sizeof(o->error), "line %d: too many mirrors (max %d)", line_no, CW_MIRROR_MAX);
-                return 0;
-            }
-            snprintf(o->jobs[added].mirrors[o->jobs[added].mirror_count], CW_URL_MAX, "%s", v);
-            o->jobs[added].mirror_count++;
-        } else if (cw_starts_with(tok, "checksum=")) {
-            if (!parse_checksum_value(tok + 9, cksum)) {
-                snprintf(o->error, sizeof(o->error), "line %d: checksum= must be a 64-digit hex SHA-256", line_no);
-                return 0;
-            }
-            snprintf(o->jobs[added].checksum, sizeof(o->jobs[added].checksum), "%s", cksum);
-        } else {
-            snprintf(o->error, sizeof(o->error), "line %d: unknown queue option '%s'", line_no, tok);
-            return 0;
-        }
-    }
-    return 2;
-}
 
-static int queue_load_file(Options *o, const char *path) {
-    FILE *f;
-    char line[8192];
-    int line_no = 0;
-    int rc;
-    if (strcmp(path, "-") == 0)
-        f = stdin;
-    else
-        f = fopen(path, "r");
-    if (f == NULL) {
-        snprintf(o->error, sizeof(o->error), "cannot open queue file '%s'", path);
-        return 0;
+    void print_version(void) {
+        printf("cwget %s — Modern C+ download manager (segmented, resumable, mirrors)\n", CWGET_VERSION);
+        printf("built with C+ 0.4.0-alpha; transport libcurl %s\n", curl_version());
     }
-    while (fgets(line, sizeof(line), f) != NULL) {
-        line_no++;
-        if (strchr(line, '\n') == NULL && !feof(f)) {
-            snprintf(o->error, sizeof(o->error), "line %d: queue line too long", line_no);
-            if (f != stdin)
-                fclose(f);
-            return 0;
-        }
-        rc = queue_parse_line(o, line, line_no);
-        if (rc == 0) {
-            if (f != stdin)
-                fclose(f);
-            return 0;
-        }
-    }
-    if (f != stdin)
-        fclose(f);
-    return 1;
-}
 
-static void print_version(void) {
-    printf("cwget %s — Modern C+ download manager (segmented, resumable, mirrors)\n", CWGET_VERSION);
-    printf("built with C+ 0.4.0-alpha; transport libcurl %s\n", curl_version());
-}
-
-static void print_help(void) {
-    printf(
+    void print_help(void) {
+        printf(
 "cwget %s — download manager written in Modern C+\n"
 "\n"
 "Usage: cwget [OPTIONS] URL...\n"
@@ -365,7 +424,7 @@ static void print_help(void) {
 "Network:\n"
 "  -t, --tries=N                attempts per mirror (default 3)\n"
 "      --timeout=SECONDS        abort a transfer stalled this long (default 60, 0 = off)\n"
-"      --connect-timeout=SEC     connect timeout (default 15)\n"
+"      --connect-timeout=SEC    connect timeout (default 15)\n"
 "      --retry-delay=SECONDS    first retry delay (default 1.0)\n"
 "      --retry-backoff=FACTOR   delay multiplier per retry (default 2.0)\n"
 "      --retry-max-delay=SEC    retry delay cap (default 30)\n"
@@ -387,382 +446,385 @@ static void print_help(void) {
 "\n"
 "Exit codes: 0 ok · 1 local/checksum error · 2 usage error · 4 network error · 8 HTTP error\n",
         CWGET_VERSION, CW_MAX_SEGMENTS);
-}
-
-/* Long option value: --name=value or --name value.  Sets *consumed. */
-static int opt_take_long(int argc, const char *const *argv, int *i, const char *arg,
-                         const char *name, const char **val, const char **err) {
-    size_t n = strlen(name);
-    if (strncmp(arg, name, n) != 0)
-        return 0;
-    if (arg[n] == '=') {
-        *val = arg + n + 1;
-        return 1;
     }
-    if (arg[n] == '\0') {
-        if (*i + 1 >= argc) {
-            *err = name;
-            return 2;
+
+    /* Long option value: --name=value or --name value.  Sets *consumed. */
+    int take_long(int argc, const char *const *argv, int *i, const char *arg,
+                  const char *name, const char **val, const char **err) {
+        size_t n = strlen(name);
+        if (strncmp(arg, name, n) != 0)
+            return 0;
+        if (arg[n] == '=') {
+            *val = arg + n + 1;
+            return 1;
         }
-        *i = *i + 1;
-        *val = argv[*i];
-        return 1;
-    }
-    return 0;
-}
-
-/* Returns: 0 = continue, 1 = ok (help/version/selftest), -1 = usage error. */
-static int parse_options(int argc, const char *const *argv, Options *o) {
-    int i;
-    const char *val = NULL;
-    const char *err = NULL;
-
-    for (i = 1; i < argc; i++) {
-        const char *arg = argv[i];
-        int r;
-
-        if (strcmp(arg, "--") == 0) {
-            for (i = i + 1; i < argc; i++) {
-                if (!jobs_add(o, argv[i], 0))
-                    return -1;
+        if (arg[n] == '\0') {
+            if (*i + 1 >= argc) {
+                *err = name;
+                return 2;
             }
-            break;
+            *i = *i + 1;
+            *val = argv[*i];
+            return 1;
         }
-        if (arg[0] != '-' || arg[1] == '\0') {
-            if (!jobs_add(o, arg, 0))
-                return -1;
-            continue;
-        }
+        return 0;
+    }
 
-        if (arg[1] != '-') {
-            /* Short options. */
-            char c = arg[1];
-            const char *rest = arg + 2;
-            if (c == 'h') {
-                o->show_help = 1;
+    /* Returns: 0 = continue, 1 = ok (help/version/selftest), -1 = usage error. */
+    int parse(int argc, const char *const *argv) {
+        int i;
+        CPLUS_NULLABLE const char *val = NULL;
+        CPLUS_NULLABLE const char *err = NULL;
+        Num num = Num();
+        Url url = Url();
+
+        for (i = 1; i < argc; i++) {
+            const char *arg = argv[i];
+            int r;
+
+            if (strcmp(arg, "--") == 0) {
+                for (i = i + 1; i < argc; i++) {
+                    if (!this->add_job(argv[i], 0))
+                        return -1;
+                }
+                break;
+            }
+            if (arg[0] != '-' || arg[1] == '\0') {
+                if (!this->add_job(arg, 0))
+                    return -1;
+                continue;
+            }
+
+            if (arg[1] != '-') {
+                /* Short options. */
+                char c = arg[1];
+                const char *rest = arg + 2;
+                if (c == 'h') {
+                    this->show_help = 1;
+                    return 1;
+                }
+                if (c == 'c') {
+                    if (rest[0] != '\0') {
+                        this->report_error("unexpected argument after -c: '%s'", arg);
+                        return -1;
+                    }
+                    this->continue_dl = 1;
+                    continue;
+                }
+                if (c == 'q') {
+                    if (rest[0] != '\0') {
+                        this->report_error("unexpected argument after -q: '%s'", arg);
+                        return -1;
+                    }
+                    this->quiet = 1;
+                    this->progress_mode = CW_PROGRESS_NONE;
+                    continue;
+                }
+                if (c == 'O' || c == 'P' || c == 'i' || c == 't') {
+                    const char *v;
+                    if (rest[0] != '\0') {
+                        v = rest;
+                    } else {
+                        if (i + 1 >= argc) {
+                            this->report_error("option -%c requires a value", c);
+                            return -1;
+                        }
+                        i++;
+                        v = argv[i];
+                    }
+                    if (c == 'O') {
+                        if (strlen(v) >= sizeof(this->out_document)) {
+                            this->report_error("-O value too long");
+                            return -1;
+                        }
+                        snprintf(this->out_document, sizeof(this->out_document), "%s", v);
+                    } else if (c == 'P') {
+                        if (strlen(v) >= sizeof(this->directory_prefix)) {
+                            this->report_error("-P value too long");
+                            return -1;
+                        }
+                        snprintf(this->directory_prefix, sizeof(this->directory_prefix), "%s", v);
+                    } else if (c == 'i') {
+                        if (strlen(v) >= sizeof(this->input_file)) {
+                            this->report_error("-i value too long");
+                            return -1;
+                        }
+                        snprintf(this->input_file, sizeof(this->input_file), "%s", v);
+                    } else {
+                        long n = 0;
+                        if (!num.parse_long(v, &n) || n < 0 || n > CW_TRIES_MAX) {
+                            this->report_error("-t expects an integer between 0 and %d", CW_TRIES_MAX);
+                            return -1;
+                        }
+                        this->tries = n == 0 ? CW_TRIES_MAX : n;
+                    }
+                    continue;
+                }
+                this->report_error("unknown option '%s'", arg);
+                return -1;
+            }
+
+            /* Long options. */
+            if (strcmp(arg, "--help") == 0) {
+                this->show_help = 1;
                 return 1;
             }
-            if (c == 'c') {
-                if (rest[0] != '\0') {
-                    options_error(o, "unexpected argument after -c: '%s'", arg);
+            if (strcmp(arg, "--version") == 0) {
+                this->show_version = 1;
+                return 1;
+            }
+            if (strcmp(arg, "--selftest") == 0) {
+                this->selftest = 1;
+                return 1;
+            }
+            if (strcmp(arg, "--continue") == 0) {
+                this->continue_dl = 1;
+                continue;
+            }
+            if (strcmp(arg, "--no-clobber") == 0) {
+                this->no_clobber = 1;
+                continue;
+            }
+            if (strcmp(arg, "--quiet") == 0) {
+                this->quiet = 1;
+                this->progress_mode = CW_PROGRESS_NONE;
+                continue;
+            }
+            if (strcmp(arg, "--json") == 0) {
+                this->json = 1;
+                continue;
+            }
+            val = NULL;
+            err = NULL;
+
+            r = this->take_long(argc, argv, &i, arg, "--output-document", &val, &err);
+            if (r == 2) { this->report_error("option %s requires a value", err); return -1; }
+            if (r == 1) {
+                if (strlen(val) >= sizeof(this->out_document)) { this->report_error("--output-document value too long"); return -1; }
+                snprintf(this->out_document, sizeof(this->out_document), "%s", val);
+                continue;
+            }
+            r = this->take_long(argc, argv, &i, arg, "--directory-prefix", &val, &err);
+            if (r == 2) { this->report_error("option %s requires a value", err); return -1; }
+            if (r == 1) {
+                if (strlen(val) >= sizeof(this->directory_prefix)) { this->report_error("--directory-prefix value too long"); return -1; }
+                snprintf(this->directory_prefix, sizeof(this->directory_prefix), "%s", val);
+                continue;
+            }
+            r = this->take_long(argc, argv, &i, arg, "--input-file", &val, &err);
+            if (r == 2) { this->report_error("option %s requires a value", err); return -1; }
+            if (r == 1) {
+                if (strlen(val) >= sizeof(this->input_file)) { this->report_error("--input-file value too long"); return -1; }
+                snprintf(this->input_file, sizeof(this->input_file), "%s", val);
+                continue;
+            }
+            r = this->take_long(argc, argv, &i, arg, "--tries", &val, &err);
+            if (r == 2) { this->report_error("option %s requires a value", err); return -1; }
+            if (r == 1) {
+                long n = 0;
+                if (!num.parse_long(val, &n) || n < 0 || n > CW_TRIES_MAX) {
+                    this->report_error("--tries expects an integer between 0 and %d", CW_TRIES_MAX);
                     return -1;
                 }
-                o->continue_dl = 1;
+                this->tries = n == 0 ? CW_TRIES_MAX : n;
                 continue;
             }
-            if (c == 'q') {
-                if (rest[0] != '\0') {
-                    options_error(o, "unexpected argument after -q: '%s'", arg);
+            r = this->take_long(argc, argv, &i, arg, "--timeout", &val, &err);
+            if (r == 2) { this->report_error("option %s requires a value", err); return -1; }
+            if (r == 1) {
+                long n = 0;
+                if (!num.parse_long(val, &n) || n < 0 || n > 86400) {
+                    this->report_error("--timeout expects seconds between 0 and 86400");
                     return -1;
                 }
-                o->quiet = 1;
-                o->progress_mode = CW_PROGRESS_NONE;
+                this->timeout = (int)n;
                 continue;
             }
-            if (c == 'O' || c == 'P' || c == 'i' || c == 't') {
-                const char *v;
-                if (rest[0] != '\0') {
-                    v = rest;
-                } else {
-                    if (i + 1 >= argc) {
-                        options_error(o, "option -%c requires a value", c);
-                        return -1;
-                    }
-                    i++;
-                    v = argv[i];
+            r = this->take_long(argc, argv, &i, arg, "--connect-timeout", &val, &err);
+            if (r == 2) { this->report_error("option %s requires a value", err); return -1; }
+            if (r == 1) {
+                long n = 0;
+                if (!num.parse_long(val, &n) || n < 1 || n > 3600) {
+                    this->report_error("--connect-timeout expects seconds between 1 and 3600");
+                    return -1;
                 }
-                if (c == 'O') {
-                    if (strlen(v) >= sizeof(o->out_document)) {
-                        options_error(o, "-O value too long");
-                        return -1;
-                    }
-                    snprintf(o->out_document, sizeof(o->out_document), "%s", v);
-                } else if (c == 'P') {
-                    if (strlen(v) >= sizeof(o->directory_prefix)) {
-                        options_error(o, "-P value too long");
-                        return -1;
-                    }
-                    snprintf(o->directory_prefix, sizeof(o->directory_prefix), "%s", v);
-                } else if (c == 'i') {
-                    if (strlen(v) >= sizeof(o->input_file)) {
-                        options_error(o, "-i value too long");
-                        return -1;
-                    }
-                    snprintf(o->input_file, sizeof(o->input_file), "%s", v);
-                } else {
-                    long n = 0;
-                    if (!parse_long(v, &n) || n < 0 || n > CW_TRIES_MAX) {
-                        options_error(o, "-t expects an integer between 0 and %d", CW_TRIES_MAX);
-                        return -1;
-                    }
-                    o->tries = n == 0 ? CW_TRIES_MAX : n;
+                this->connect_timeout = (int)n;
+                continue;
+            }
+            r = this->take_long(argc, argv, &i, arg, "--retry-delay", &val, &err);
+            if (r == 2) { this->report_error("option %s requires a value", err); return -1; }
+            if (r == 1) {
+                double d = 0.0;
+                if (!num.parse_double(val, &d) || d < 0.0 || d > 3600.0) {
+                    this->report_error("--retry-delay expects seconds between 0 and 3600");
+                    return -1;
+                }
+                this->retry_delay = d;
+                continue;
+            }
+            r = this->take_long(argc, argv, &i, arg, "--retry-backoff", &val, &err);
+            if (r == 2) { this->report_error("option %s requires a value", err); return -1; }
+            if (r == 1) {
+                double d = 0.0;
+                if (!num.parse_double(val, &d) || d < 1.0 || d > 10.0) {
+                    this->report_error("--retry-backoff expects a factor between 1 and 10");
+                    return -1;
+                }
+                this->retry_backoff_factor = d;
+                continue;
+            }
+            r = this->take_long(argc, argv, &i, arg, "--retry-max-delay", &val, &err);
+            if (r == 2) { this->report_error("option %s requires a value", err); return -1; }
+            if (r == 1) {
+                double d = 0.0;
+                if (!num.parse_double(val, &d) || d < 0.0 || d > 3600.0) {
+                    this->report_error("--retry-max-delay expects seconds between 0 and 3600");
+                    return -1;
+                }
+                this->retry_max_delay = d;
+                continue;
+            }
+            r = this->take_long(argc, argv, &i, arg, "--max-redirects", &val, &err);
+            if (r == 2) { this->report_error("option %s requires a value", err); return -1; }
+            if (r == 1) {
+                long n = 0;
+                if (!num.parse_long(val, &n) || n < 0 || n > 50) {
+                    this->report_error("--max-redirects expects an integer between 0 and 50");
+                    return -1;
+                }
+                this->max_redirects = (int)n;
+                continue;
+            }
+            r = this->take_long(argc, argv, &i, arg, "--segments", &val, &err);
+            if (r == 2) { this->report_error("option %s requires a value", err); return -1; }
+            if (r == 1) {
+                long n = 0;
+                if (!num.parse_long(val, &n) || n < 1 || n > CW_MAX_SEGMENTS) {
+                    this->report_error("--segments expects an integer between 1 and %d", CW_MAX_SEGMENTS);
+                    return -1;
+                }
+                this->segments = (int)n;
+                continue;
+            }
+            r = this->take_long(argc, argv, &i, arg, "--min-segment-size", &val, &err);
+            if (r == 2) { this->report_error("option %s requires a value", err); return -1; }
+            if (r == 1) {
+                unsigned long long n = 0;
+                if (!num.parse_ull(val, &n) || n < 1ULL) {
+                    this->report_error("--min-segment-size expects a positive byte count");
+                    return -1;
+                }
+                this->min_segment_size = n;
+                continue;
+            }
+            r = this->take_long(argc, argv, &i, arg, "--mirror", &val, &err);
+            if (r == 2) { this->report_error("option %s requires a value", err); return -1; }
+            if (r == 1) {
+                if (!url.is_http(val)) {
+                    this->report_error("--mirror expects an http:// or https:// URL");
+                    return -1;
+                }
+                if (strlen(val) >= CW_URL_MAX) {
+                    this->report_error("--mirror URL too long");
+                    return -1;
+                }
+                if (this->pending_mirror_count >= CW_MIRROR_MAX) {
+                    this->report_error("too many --mirror values for one URL (max %d)", CW_MIRROR_MAX);
+                    return -1;
+                }
+                snprintf(this->pending_mirrors[this->pending_mirror_count], CW_URL_MAX, "%s", val);
+                this->pending_mirror_count++;
+                continue;
+            }
+            r = this->take_long(argc, argv, &i, arg, "--checksum", &val, &err);
+            if (r == 2) { this->report_error("option %s requires a value", err); return -1; }
+            if (r == 1) {
+                if (!this->parse_checksum_value(val, this->checksum)) {
+                    this->report_error("--checksum expects sha256:<64 hex digits>");
+                    return -1;
+                }
+                this->checksum_set = 1;
+                continue;
+            }
+            r = this->take_long(argc, argv, &i, arg, "--limit-rate", &val, &err);
+            if (r == 2) { this->report_error("option %s requires a value", err); return -1; }
+            if (r == 1) {
+                unsigned long long n = 0;
+                if (!num.parse_ull(val, &n)) {
+                    this->report_error("--limit-rate expects bytes per second");
+                    return -1;
+                }
+                this->limit_rate = n;
+                continue;
+            }
+            r = this->take_long(argc, argv, &i, arg, "--header", &val, &err);
+            if (r == 2) { this->report_error("option %s requires a value", err); return -1; }
+            if (r == 1) {
+                if (strchr(val, '\r') != NULL || strchr(val, '\n') != NULL) {
+                    this->report_error("--header must not contain CR or LF");
+                    return -1;
+                }
+                if (this->header_count >= CW_HEADER_MAX) {
+                    this->report_error("too many --header values (max %d)", CW_HEADER_MAX);
+                    return -1;
+                }
+                snprintf(this->headers[this->header_count], sizeof(this->headers[0]), "%s", val);
+                this->header_count++;
+                continue;
+            }
+            r = this->take_long(argc, argv, &i, arg, "--user-agent", &val, &err);
+            if (r == 2) { this->report_error("option %s requires a value", err); return -1; }
+            if (r == 1) {
+                if (strlen(val) >= sizeof(this->user_agent) || strchr(val, '\r') != NULL || strchr(val, '\n') != NULL) {
+                    this->report_error("--user-agent value is too long or has CR/LF");
+                    return -1;
+                }
+                snprintf(this->user_agent, sizeof(this->user_agent), "%s", val);
+                continue;
+            }
+            r = this->take_long(argc, argv, &i, arg, "--user", &val, &err);
+            if (r == 2) { this->report_error("option %s requires a value", err); return -1; }
+            if (r == 1) {
+                if (strlen(val) >= sizeof(this->userpwd) || strchr(val, '\r') != NULL || strchr(val, '\n') != NULL) {
+                    this->report_error("--user value is too long or has CR/LF");
+                    return -1;
+                }
+                snprintf(this->userpwd, sizeof(this->userpwd), "%s", val);
+                continue;
+            }
+            r = this->take_long(argc, argv, &i, arg, "--progress", &val, &err);
+            if (r == 2) { this->report_error("option %s requires a value", err); return -1; }
+            if (r == 1) {
+                if (strcmp(val, "auto") == 0) this->progress_mode = CW_PROGRESS_AUTO;
+                else if (strcmp(val, "bar") == 0) this->progress_mode = CW_PROGRESS_BAR;
+                else if (strcmp(val, "plain") == 0) this->progress_mode = CW_PROGRESS_PLAIN;
+                else if (strcmp(val, "none") == 0) this->progress_mode = CW_PROGRESS_NONE;
+                else {
+                    this->report_error("--progress expects auto, bar, plain or none");
+                    return -1;
                 }
                 continue;
             }
-            options_error(o, "unknown option '%s'", arg);
+            this->report_error("unknown option '%s'", arg);
             return -1;
         }
 
-        /* Long options. */
-        if (strcmp(arg, "--help") == 0) {
-            o->show_help = 1;
-            return 1;
-        }
-        if (strcmp(arg, "--version") == 0) {
-            o->show_version = 1;
-            return 1;
-        }
-        if (strcmp(arg, "--selftest") == 0) {
-            o->selftest = 1;
-            return 1;
-        }
-        if (strcmp(arg, "--continue") == 0) {
-            o->continue_dl = 1;
-            continue;
-        }
-        if (strcmp(arg, "--no-clobber") == 0) {
-            o->no_clobber = 1;
-            continue;
-        }
-        if (strcmp(arg, "--quiet") == 0) {
-            o->quiet = 1;
-            o->progress_mode = CW_PROGRESS_NONE;
-            continue;
-        }
-        if (strcmp(arg, "--json") == 0) {
-            o->json = 1;
-            continue;
-        }
-        val = NULL;
-        err = NULL;
-
-        r = opt_take_long(argc, argv, &i, arg, "--output-document", &val, &err);
-        if (r == 2) { options_error(o, "option %s requires a value", err); return -1; }
-        if (r == 1) {
-            if (strlen(val) >= sizeof(o->out_document)) { options_error(o, "--output-document value too long"); return -1; }
-            snprintf(o->out_document, sizeof(o->out_document), "%s", val);
-            continue;
-        }
-        r = opt_take_long(argc, argv, &i, arg, "--directory-prefix", &val, &err);
-        if (r == 2) { options_error(o, "option %s requires a value", err); return -1; }
-        if (r == 1) {
-            if (strlen(val) >= sizeof(o->directory_prefix)) { options_error(o, "--directory-prefix value too long"); return -1; }
-            snprintf(o->directory_prefix, sizeof(o->directory_prefix), "%s", val);
-            continue;
-        }
-        r = opt_take_long(argc, argv, &i, arg, "--input-file", &val, &err);
-        if (r == 2) { options_error(o, "option %s requires a value", err); return -1; }
-        if (r == 1) {
-            if (strlen(val) >= sizeof(o->input_file)) { options_error(o, "--input-file value too long"); return -1; }
-            snprintf(o->input_file, sizeof(o->input_file), "%s", val);
-            continue;
-        }
-        r = opt_take_long(argc, argv, &i, arg, "--tries", &val, &err);
-        if (r == 2) { options_error(o, "option %s requires a value", err); return -1; }
-        if (r == 1) {
-            long n = 0;
-            if (!parse_long(val, &n) || n < 0 || n > CW_TRIES_MAX) {
-                options_error(o, "--tries expects an integer between 0 and %d", CW_TRIES_MAX);
-                return -1;
+        if (this->input_file[0] != '\0') {
+            if (strcmp(this->input_file, "-") == 0) {
+                /* Read queue from stdin after any direct URLs were queued. */
+                if (!this->queue_load_file("-"))
+                    return -1;
+            } else {
+                if (!this->queue_load_file(this->input_file))
+                    return -1;
             }
-            o->tries = n == 0 ? CW_TRIES_MAX : n;
-            continue;
         }
-        r = opt_take_long(argc, argv, &i, arg, "--timeout", &val, &err);
-        if (r == 2) { options_error(o, "option %s requires a value", err); return -1; }
-        if (r == 1) {
-            long n = 0;
-            if (!parse_long(val, &n) || n < 0 || n > 86400) {
-                options_error(o, "--timeout expects seconds between 0 and 86400");
-                return -1;
-            }
-            o->timeout = (int)n;
-            continue;
+        if (this->out_document[0] != '\0' && this->jobs.length() > 1) {
+            this->report_error("-O/--output-document cannot be used with multiple URLs");
+            return -1;
         }
-        r = opt_take_long(argc, argv, &i, arg, "--connect-timeout", &val, &err);
-        if (r == 2) { options_error(o, "option %s requires a value", err); return -1; }
-        if (r == 1) {
-            long n = 0;
-            if (!parse_long(val, &n) || n < 1 || n > 3600) {
-                options_error(o, "--connect-timeout expects seconds between 1 and 3600");
-                return -1;
-            }
-            o->connect_timeout = (int)n;
-            continue;
-        }
-        r = opt_take_long(argc, argv, &i, arg, "--retry-delay", &val, &err);
-        if (r == 2) { options_error(o, "option %s requires a value", err); return -1; }
-        if (r == 1) {
-            double d = 0.0;
-            if (!parse_double(val, &d) || d < 0.0 || d > 3600.0) {
-                options_error(o, "--retry-delay expects seconds between 0 and 3600");
-                return -1;
-            }
-            o->retry_delay = d;
-            continue;
-        }
-        r = opt_take_long(argc, argv, &i, arg, "--retry-backoff", &val, &err);
-        if (r == 2) { options_error(o, "option %s requires a value", err); return -1; }
-        if (r == 1) {
-            double d = 0.0;
-            if (!parse_double(val, &d) || d < 1.0 || d > 10.0) {
-                options_error(o, "--retry-backoff expects a factor between 1 and 10");
-                return -1;
-            }
-            o->retry_backoff = d;
-            continue;
-        }
-        r = opt_take_long(argc, argv, &i, arg, "--retry-max-delay", &val, &err);
-        if (r == 2) { options_error(o, "option %s requires a value", err); return -1; }
-        if (r == 1) {
-            double d = 0.0;
-            if (!parse_double(val, &d) || d < 0.0 || d > 3600.0) {
-                options_error(o, "--retry-max-delay expects seconds between 0 and 3600");
-                return -1;
-            }
-            o->retry_max_delay = d;
-            continue;
-        }
-        r = opt_take_long(argc, argv, &i, arg, "--max-redirects", &val, &err);
-        if (r == 2) { options_error(o, "option %s requires a value", err); return -1; }
-        if (r == 1) {
-            long n = 0;
-            if (!parse_long(val, &n) || n < 0 || n > 50) {
-                options_error(o, "--max-redirects expects an integer between 0 and 50");
-                return -1;
-            }
-            o->max_redirects = (int)n;
-            continue;
-        }
-        r = opt_take_long(argc, argv, &i, arg, "--segments", &val, &err);
-        if (r == 2) { options_error(o, "option %s requires a value", err); return -1; }
-        if (r == 1) {
-            long n = 0;
-            if (!parse_long(val, &n) || n < 1 || n > CW_MAX_SEGMENTS) {
-                options_error(o, "--segments expects an integer between 1 and %d", CW_MAX_SEGMENTS);
-                return -1;
-            }
-            o->segments = (int)n;
-            continue;
-        }
-        r = opt_take_long(argc, argv, &i, arg, "--min-segment-size", &val, &err);
-        if (r == 2) { options_error(o, "option %s requires a value", err); return -1; }
-        if (r == 1) {
-            unsigned long long n = 0;
-            if (!parse_ull(val, &n) || n < 1ULL) {
-                options_error(o, "--min-segment-size expects a positive byte count");
-                return -1;
-            }
-            o->min_segment_size = n;
-            continue;
-        }
-        r = opt_take_long(argc, argv, &i, arg, "--mirror", &val, &err);
-        if (r == 2) { options_error(o, "option %s requires a value", err); return -1; }
-        if (r == 1) {
-            if (!url_is_http(val)) {
-                options_error(o, "--mirror expects an http:// or https:// URL");
-                return -1;
-            }
-            if (strlen(val) >= CW_URL_MAX) {
-                options_error(o, "--mirror URL too long");
-                return -1;
-            }
-            if (o->pending_mirror_count >= CW_MIRROR_MAX) {
-                options_error(o, "too many --mirror values for one URL (max %d)", CW_MIRROR_MAX);
-                return -1;
-            }
-            snprintf(o->pending_mirrors[o->pending_mirror_count], CW_URL_MAX, "%s", val);
-            o->pending_mirror_count++;
-            continue;
-        }
-        r = opt_take_long(argc, argv, &i, arg, "--checksum", &val, &err);
-        if (r == 2) { options_error(o, "option %s requires a value", err); return -1; }
-        if (r == 1) {
-            if (!parse_checksum_value(val, o->checksum)) {
-                options_error(o, "--checksum expects sha256:<64 hex digits>");
-                return -1;
-            }
-            o->checksum_set = 1;
-            continue;
-        }
-        r = opt_take_long(argc, argv, &i, arg, "--limit-rate", &val, &err);
-        if (r == 2) { options_error(o, "option %s requires a value", err); return -1; }
-        if (r == 1) {
-            unsigned long long n = 0;
-            if (!parse_ull(val, &n)) {
-                options_error(o, "--limit-rate expects bytes per second");
-                return -1;
-            }
-            o->limit_rate = n;
-            continue;
-        }
-        r = opt_take_long(argc, argv, &i, arg, "--header", &val, &err);
-        if (r == 2) { options_error(o, "option %s requires a value", err); return -1; }
-        if (r == 1) {
-            if (strchr(val, '\r') != NULL || strchr(val, '\n') != NULL) {
-                options_error(o, "--header must not contain CR or LF");
-                return -1;
-            }
-            if (o->header_count >= CW_HEADER_MAX) {
-                options_error(o, "too many --header values (max %d)", CW_HEADER_MAX);
-                return -1;
-            }
-            snprintf(o->headers[o->header_count], sizeof(o->headers[0]), "%s", val);
-            o->header_count++;
-            continue;
-        }
-        r = opt_take_long(argc, argv, &i, arg, "--user-agent", &val, &err);
-        if (r == 2) { options_error(o, "option %s requires a value", err); return -1; }
-        if (r == 1) {
-            if (strlen(val) >= sizeof(o->user_agent) || strchr(val, '\r') != NULL || strchr(val, '\n') != NULL) {
-                options_error(o, "--user-agent value is too long or has CR/LF");
-                return -1;
-            }
-            snprintf(o->user_agent, sizeof(o->user_agent), "%s", val);
-            continue;
-        }
-        r = opt_take_long(argc, argv, &i, arg, "--user", &val, &err);
-        if (r == 2) { options_error(o, "option %s requires a value", err); return -1; }
-        if (r == 1) {
-            if (strlen(val) >= sizeof(o->userpwd) || strchr(val, '\r') != NULL || strchr(val, '\n') != NULL) {
-                options_error(o, "--user value is too long or has CR/LF");
-                return -1;
-            }
-            snprintf(o->userpwd, sizeof(o->userpwd), "%s", val);
-            continue;
-        }
-        r = opt_take_long(argc, argv, &i, arg, "--progress", &val, &err);
-        if (r == 2) { options_error(o, "option %s requires a value", err); return -1; }
-        if (r == 1) {
-            if (strcmp(val, "auto") == 0) o->progress_mode = CW_PROGRESS_AUTO;
-            else if (strcmp(val, "bar") == 0) o->progress_mode = CW_PROGRESS_BAR;
-            else if (strcmp(val, "plain") == 0) o->progress_mode = CW_PROGRESS_PLAIN;
-            else if (strcmp(val, "none") == 0) o->progress_mode = CW_PROGRESS_NONE;
-            else {
-                options_error(o, "--progress expects auto, bar, plain or none");
-                return -1;
-            }
-            continue;
-        }
-        options_error(o, "unknown option '%s'", arg);
-        return -1;
+        return 0;
     }
-
-    if (o->input_file[0] != '\0') {
-        if (strcmp(o->input_file, "-") == 0) {
-            /* Read queue from stdin after any direct URLs were queued. */
-            if (!queue_load_file(o, "-"))
-                return -1;
-        } else {
-            if (!queue_load_file(o, o->input_file))
-                return -1;
-        }
-    }
-    if (o->out_document[0] != '\0' && o->job_count > 1) {
-        options_error(o, "-O/--output-document cannot be used with multiple URLs");
-        return -1;
-    }
-    return 0;
-}
+};
 
 #endif

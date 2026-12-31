@@ -75,122 +75,138 @@ static Style st_bga(uint8_t fg, uint8_t bg, uint8_t attrs) { return st_make(fg, 
 /* Growable byte buffer                                                */
 /* ------------------------------------------------------------------ */
 
-typedef struct {
+/* Buf is a binary-safe growable byte buffer class backed by the C+
+ * checked allocator; drop() releases it deterministically. */
+class Buf {
     unsigned char *data;
     size_t len;
     size_t cap;
-} Buf;
 
-static void buf_init(Buf *b) {
-    b->data = (unsigned char *)0;
-    b->len = 0;
-    b->cap = 0;
-}
-
-static void buf_drop(Buf *b) {
-    if (b->data != (unsigned char *)0) stdlib_release(b->data);
-    b->data = (unsigned char *)0;
-    b->len = 0;
-    b->cap = 0;
-}
-
-static size_t buf_size(Buf *b) { return b->len; }
-static size_t buf_capacity(Buf *b) { return b->cap; }
-static unsigned char *buf_bytes(Buf *b) { return b->data; }
-
-static void buf_clear(Buf *b) {
-    b->len = 0;
-    if (b->data != (unsigned char *)0) b->data[0] = 0;
-}
-
-static int buf_reserve(Buf *b, size_t want) {
-    size_t next;
-    void *grown;
-    if (want + 1u <= b->cap) return 0;
-    next = b->cap == 0u ? (size_t)256 : b->cap;
-    while (next < want + 1u) {
-        if (next > ((size_t)-1) / 2u) return -1;
-        next *= 2u;
+public:
+    Buf() {
+        this->data = (unsigned char *)0;
+        this->len = 0;
+        this->cap = 0;
     }
-    grown = stdlib_realloc(b->data, next);
-    if (grown == (void *)0) return -1;
-    b->data = (unsigned char *)grown;
-    b->cap = next;
-    return 0;
-}
 
-static int buf_append(Buf *b, const void *p, size_t n) {
-    if (n == 0u) return 0;
-    if (buf_reserve(b, b->len + n) != 0) return -1;
-    memcpy(b->data + b->len, p, n);
-    b->len += n;
-    b->data[b->len] = 0;
-    return 0;
-}
-
-static int buf_append_str(Buf *b, const char *s) {
-    if (s == (const char *)0) return 0;
-    return buf_append(b, s, strlen(s));
-}
-
-static int buf_putc(Buf *b, int c) {
-    unsigned char ch = (unsigned char)c;
-    return buf_append(b, &ch, 1u);
-}
-
-static int buf_append_cp(Buf *b, uint32_t cp) {
-    unsigned char tmp[4];
-    int n = 0;
-    if (cp < 0x80u) {
-        tmp[0] = (unsigned char)cp;
-        n = 1;
-    } else if (cp < 0x800u) {
-        tmp[0] = (unsigned char)(0xC0u | (cp >> 6));
-        tmp[1] = (unsigned char)(0x80u | (cp & 0x3Fu));
-        n = 2;
-    } else if (cp < 0x10000u) {
-        tmp[0] = (unsigned char)(0xE0u | (cp >> 12));
-        tmp[1] = (unsigned char)(0x80u | ((cp >> 6) & 0x3Fu));
-        tmp[2] = (unsigned char)(0x80u | (cp & 0x3Fu));
-        n = 3;
-    } else if (cp < 0x110000u) {
-        tmp[0] = (unsigned char)(0xF0u | (cp >> 18));
-        tmp[1] = (unsigned char)(0x80u | ((cp >> 12) & 0x3Fu));
-        tmp[2] = (unsigned char)(0x80u | ((cp >> 6) & 0x3Fu));
-        tmp[3] = (unsigned char)(0x80u | (cp & 0x3Fu));
-        n = 4;
-    } else {
-        tmp[0] = '?';
-        n = 1;
+    void init(void) {
+        this->data = (unsigned char *)0;
+        this->len = 0;
+        this->cap = 0;
     }
-    return buf_append(b, tmp, (size_t)n);
-}
 
-/* Replace [pos, pos+del) with ins[0..add). */
-static int buf_splice(Buf *b, size_t pos, size_t del, const unsigned char *ins, size_t add) {
-    size_t tail;
-    size_t newsz;
-    if (pos > b->len) pos = b->len;
-    if (del > b->len - pos) del = b->len - pos;
-    tail = b->len - pos - del;
-    newsz = pos + add + tail;
-    if (newsz > b->len) {
-        if (buf_reserve(b, newsz) != 0) return -1;
+    void drop(void) {
+        if (this->data != (unsigned char *)0) stdlib_release(this->data);
+        this->data = (unsigned char *)0;
+        this->len = 0;
+        this->cap = 0;
     }
-    if (tail > 0u) memmove(b->data + pos + add, b->data + pos + del, tail);
-    if (add > 0u && ins != (const unsigned char *)0) memmove(b->data + pos, ins, add);
-    b->len = newsz;
-    b->data[b->len] = 0;
-    return 0;
-}
 
-static char *buf_cstr(Buf *b) {
-    if (b->data == (unsigned char *)0) {
-        if (buf_reserve(b, 8u) != 0) return (char *)0;
-        b->data[0] = 0;
+    size_t size(void) { return this->len; }
+    size_t capacity(void) { return this->cap; }
+    unsigned char *bytes(void) { return this->data; }
+
+    void clear(void) {
+        this->len = 0;
+        if (this->data != (unsigned char *)0) this->data[0] = 0;
     }
-    return (char *)b->data;
-}
+
+    int reserve(size_t want) {
+        size_t next;
+        void *grown;
+        if (want + 1u <= this->cap) return 0;
+        next = this->cap == 0u ? (size_t)256 : this->cap;
+        while (next < want + 1u) {
+            if (next > ((size_t)-1) / 2u) return -1;
+            next *= 2u;
+        }
+        grown = stdlib_realloc(this->data, next);
+        if (grown == (void *)0) return -1;
+        this->data = (unsigned char *)grown;
+        this->cap = next;
+        return 0;
+    }
+
+    int append(const void *p, size_t n) {
+        if (n == 0u) return 0;
+        if (this->reserve(this->len + n) != 0) return -1;
+        memcpy(this->data + this->len, p, n);
+        this->len += n;
+        this->data[this->len] = 0;
+        return 0;
+    }
+
+    int append_str(const char *s) {
+        if (s == (const char *)0) return 0;
+        return this->append(s, strlen(s));
+    }
+
+    int putc(int c) {
+        unsigned char ch = (unsigned char)c;
+        return this->append(&ch, 1u);
+    }
+
+    int append_cp(uint32_t cp) {
+        unsigned char tmp[4];
+        int n = 0;
+        if (cp < 0x80u) {
+            tmp[0] = (unsigned char)cp;
+            n = 1;
+        } else if (cp < 0x800u) {
+            tmp[0] = (unsigned char)(0xC0u | (cp >> 6));
+            tmp[1] = (unsigned char)(0x80u | (cp & 0x3Fu));
+            n = 2;
+        } else if (cp < 0x10000u) {
+            tmp[0] = (unsigned char)(0xE0u | (cp >> 12));
+            tmp[1] = (unsigned char)(0x80u | ((cp >> 6) & 0x3Fu));
+            tmp[2] = (unsigned char)(0x80u | (cp & 0x3Fu));
+            n = 3;
+        } else if (cp < 0x110000u) {
+            tmp[0] = (unsigned char)(0xF0u | (cp >> 18));
+            tmp[1] = (unsigned char)(0x80u | ((cp >> 12) & 0x3Fu));
+            tmp[2] = (unsigned char)(0x80u | ((cp >> 6) & 0x3Fu));
+            tmp[3] = (unsigned char)(0x80u | (cp & 0x3Fu));
+            n = 4;
+        } else {
+            tmp[0] = '?';
+            n = 1;
+        }
+        return this->append(tmp, (size_t)n);
+    }
+
+    /* Replace [pos, pos+del) with ins[0..add). */
+    int splice(size_t pos, size_t del, const unsigned char *ins, size_t add) {
+        size_t tail;
+        size_t newsz;
+        if (pos > this->len) pos = this->len;
+        if (del > this->len - pos) del = this->len - pos;
+        tail = this->len - pos - del;
+        newsz = pos + add + tail;
+        if (newsz > this->len) {
+            if (this->reserve(newsz) != 0) return -1;
+        }
+        if (tail > 0u) memmove(this->data + pos + add, this->data + pos + del, tail);
+        if (add > 0u && ins != (const unsigned char *)0) memmove(this->data + pos, ins, add);
+        this->len = newsz;
+        this->data[this->len] = 0;
+        return 0;
+    }
+
+    char *cstr(void) {
+        if (this->data == (unsigned char *)0) {
+            if (this->reserve(8u) != 0) return (char *)0;
+            this->data[0] = 0;
+        }
+        return (char *)this->data;
+    }
+
+    int equals(const char *s) {
+        if (s == (const char *)0) return 0;
+        size_t n = strlen(s);
+        if (this->len != n) return 0;
+        return memcmp(this->data, s, n) == 0;
+    }
+};
 
 /* ------------------------------------------------------------------ */
 /* String / path helpers                                               */
@@ -421,12 +437,12 @@ static int cmc_file_read(const char *path, Buf *out, size_t cap) {
             return -1;
         }
         if (n == 0) break;
-        if (cap > 0u && buf_size(out) + (size_t)n > cap) {
-            size_t room = cap > buf_size(out) ? cap - buf_size(out) : 0u;
-            if (room > 0u) buf_append(out, chunk, room);
+        if (cap > 0u && out->size() + (size_t)n > cap) {
+            size_t room = cap > out->size() ? cap - out->size() : 0u;
+            if (room > 0u) out->append( chunk, room);
             break;
         }
-        if (buf_append(out, chunk, (size_t)n) != 0) {
+        if (out->append( chunk, (size_t)n) != 0) {
             close(fd);
             errno = ENOMEM;
             return -1;

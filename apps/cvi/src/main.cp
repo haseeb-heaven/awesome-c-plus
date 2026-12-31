@@ -11,23 +11,7 @@
 
 /* --------------------------------------------------------------- scripted */
 
-static int run_keys(Editor *ed, const char *keys) {
-    if (keys == NULL) return 0;
-    BStr k;
-    bstr_init(&k);
-    bstr_adds(&k, keys);
-    int pos = 0;
-    int count = 0;
-    while (pos < k.len && !ed->quit) {
-        int key = 0;
-        int consumed = keys_decode_next(bstr_c(&k), k.len, &pos, &key);
-        if (consumed <= 0) break;
-        ed_feed_key(ed, key);
-        count++;
-    }
-    bstr_free(&k);
-    return count;
-}
+
 
 static void print_help(void) {
     printf("cvi %s — Vim-inspired modal text editor (Modern C+)\n\n", CVI_VERSION);
@@ -90,18 +74,18 @@ static int st_pass = 0;
 static Editor st_ed;
 
 static void st_reset(const char *init_text) {
-    ed_free(&st_ed);
-    ed_init(&st_ed);
-    Buffer *b = cur_buf(&st_ed);
-    buf_set_from_text(b, init_text, (int)strlen(init_text));
+    st_ed.shutdown();
+    st_ed.init();
+    Buffer *b = st_ed.cur_buf();
+    b->set_from_text(init_text, (int)strlen(init_text));
     b->modified = 0;
     st_ed.scr_w = 100;
     st_ed.scr_h = 30;
-    Win *w = cur_win(&st_ed);
+    Win *w = st_ed.cur_win();
     w->cy = 0;
     w->cx = 0;
     w->want_x = 0;
-    layout_apply(&st_ed);
+    st_ed.layout_apply();
 }
 
 static void st_fail_msg(const char *name, const char *detail) {
@@ -110,25 +94,26 @@ static void st_fail_msg(const char *name, const char *detail) {
 }
 
 static void st_keys(const char *keys) {
-    run_keys(&st_ed, keys);
+    st_ed.run_keys(keys);
 }
 
 static void st_expect_buf(const char *name, const char *expect) {
     BStr t;
-    bstr_init(&t);
-    buf_to_text(cur_buf(&st_ed), &t);
-    if (strcmp(bstr_c(&t), expect) == 0) {
+    t.init();
+    Buffer *sb = st_ed.cur_buf();
+    sb->to_text(&t);
+    if (strcmp(t.c(), expect) == 0) {
         st_pass++;
     } else {
         char det[512];
-        cvi_snprintf(det, sizeof(det), "buffer mismatch: got [%s] want [%s]", bstr_c(&t), expect);
+        cvi_snprintf(det, sizeof(det), "buffer mismatch: got [%s] want [%s]", t.c(), expect);
         st_fail_msg(name, det);
     }
-    bstr_free(&t);
+    t.drop();
 }
 
 static void st_expect_cursor(const char *name, int cy, int cx) {
-    Win *w = cur_win(&st_ed);
+    Win *w = st_ed.cur_win();
     if (w->cy == cy && w->cx == cx) {
         st_pass++;
     } else {
@@ -155,16 +140,16 @@ static void st_expect_eq(const char *name, const char *got, const char *want) {
 
 static int st_re_hit(const char *pat, const char *s, int icase, int want_s, int want_e) {
     ReProg re;
-    if (!re_compile(&re, pat, icase)) return 0;
+    if (!re.compile(pat, icase)) return 0;
     int ms = 0, me = 0;
-    if (!re_search_line(&re, s, (int)strlen(s), 0, &ms, &me)) return 0;
+    if (!re.search_line(s, (int)strlen(s), 0, &ms, &me)) return 0;
     return ms == want_s && me == want_e;
 }
 
 static void selftest(void) {
     st_fail = 0;
     st_pass = 0;
-    ed_init(&st_ed);
+    st_ed.init();
 
     /* --- regex engine --- */
     st_expect_true("re literal", st_re_hit("abc", "xxabcxx", 0, 2, 5));
@@ -452,8 +437,8 @@ static void selftest(void) {
 
     /* --- syntax highlighting --- */
     st_reset("int main(void) { return 42; }\n");
-    cur_buf(&st_ed)->syntax = SYN_C;
-    cur_buf(&st_ed)->syn_valid = 0;
+    st_ed.cur_buf()->syntax = SYN_C;
+    st_ed.cur_buf()->syn_valid = 0;
     st_expect_true("syntax detection", syn_detect("/tmp/x.cp") == SYN_C && syn_detect("/tmp/x.py") == SYN_PYTHON &&
                                          syn_detect("/tmp/x.md") == SYN_MD && syn_detect("/tmp/x.json") == SYN_JSON);
     {
@@ -472,33 +457,34 @@ static void selftest(void) {
     /* --- splits and buffers --- */
     st_reset("one\ntwo\nthree\n");
     st_keys(":vsp\\n");
-    st_expect_true("vsplit creates window", win_count(&st_ed) == 2);
+    st_expect_true("vsplit creates window", st_ed.win_count() == 2);
     st_keys("\\x17w");
-    st_expect_true("ctrl-w w cycles", win_count(&st_ed) == 2);
+    st_expect_true("ctrl-w w cycles", st_ed.win_count() == 2);
     st_keys("\\x17c");
-    st_expect_true("ctrl-w c closes", win_count(&st_ed) == 1);
+    st_expect_true("ctrl-w c closes", st_ed.win_count() == 1);
     st_keys(":sp\\n");
-    st_expect_true("split creates window", win_count(&st_ed) == 2);
+    st_expect_true("split creates window", st_ed.win_count() == 2);
     st_keys(":only\\n");
-    st_expect_true("only closes others", win_count(&st_ed) == 1);
+    st_expect_true("only closes others", st_ed.win_count() == 1);
 
     /* --- render smoke test --- */
     st_reset("line one\nline two\n");
     {
-        BStr out, plain;
-        bstr_init(&out);
-        bstr_init(&plain);
-        render_screen(&st_ed, &out);
-        render_strip_ansi(bstr_c(&out), st_ed.scr_w, st_ed.scr_h, &plain);
-        st_expect_true("render contains status", strstr(bstr_c(&plain), "NORMAL") != NULL);
-        st_expect_true("render contains line text", strstr(bstr_c(&plain), "line one") != NULL);
-        st_expect_true("render contains line numbers", strstr(bstr_c(&plain), "1") != NULL);
-        st_expect_true("render has ansi colors", strstr(bstr_c(&out), "\x1b[38;5;") != NULL || strlen(bstr_c(&out)) > 50);
-        bstr_free(&out);
-        bstr_free(&plain);
+        BStr out;
+        BStr plain;
+        out.init();
+        plain.init();
+        Renderer r; r.screen(&st_ed, &out);
+        Renderer rp; rp.strip_ansi(out.c(), st_ed.scr_w, st_ed.scr_h, &plain);
+        st_expect_true("render contains status", strstr(plain.c(), "NORMAL") != NULL);
+        st_expect_true("render contains line text", strstr(plain.c(), "line one") != NULL);
+        st_expect_true("render contains line numbers", strstr(plain.c(), "1") != NULL);
+        st_expect_true("render has ansi colors", strstr(out.c(), "\x1b[38;5;") != NULL || strlen(out.c()) > 50);
+        out.drop();
+        plain.drop();
     }
 
-    ed_free(&st_ed);
+    st_ed.shutdown();
     int total = st_pass + st_fail;
     printf("cvi selftest: %d/%d checks passed\n", st_pass, total);
     if (st_fail == 0) printf("OK\n");
@@ -511,11 +497,12 @@ static void bench_append_lines(Buffer *b, int n) {
     for (int i = 0; i < n; i++) {
         char line[128];
         cvi_snprintf(line, sizeof(line), "int value_%d = %d; // line number %d with some words", i, i * 3 % 97, i);
-        buf_insert_line_at(b, b->nlines);
-        line_set(&b->lines[b->nlines - 1], line, (int)strlen(line));
-        b->lines[b->nlines - 1].len = (int)strlen(line);
+        b->insert_line_at(b->nlines);
+        Line *ln = &b->lines[b->nlines - 1];
+        ln->set(line, (int)strlen(line));
+        ln->len = (int)strlen(line);
         b->nlines--;
-        buf_append_line_raw(b, line, (int)strlen(line));
+        b->append_line_raw(line, (int)strlen(line));
     }
     b->modified = 0;
 }
@@ -523,92 +510,93 @@ static void bench_append_lines(Buffer *b, int n) {
 static int run_bench(const char *name, int iters) {
     if (iters <= 0) iters = 200;
     Editor *ed = (Editor *)xmalloc(sizeof(Editor));
-    ed_init(ed);
+    ed->init();
     ed->scr_w = 120;
     ed->scr_h = 40;
     BStr out;
-    bstr_init(&out);
+    out.init();
     if (strcmp(name, "open") == 0) {
         /* Build a 10,000-line file in memory, write it once, then time open. */
         Buffer tmp;
-        buf_init(&tmp);
+        tmp.init();
         bench_append_lines(&tmp, 10000);
-        buf_write_file(&tmp, "/tmp/cvi_bench_open.txt");
-        buf_free(&tmp);
+        tmp.write_file("/tmp/cvi_bench_open.txt");
+        tmp.drop();
         long long t0 = cvi_now_us();
         for (int i = 0; i < iters; i++) {
-            ed_free(ed);
-            ed_init(ed);
-            ed_open_file(ed, "/tmp/cvi_bench_open.txt");
+            ed->shutdown();
+            ed->init();
+            ed->open_file("/tmp/cvi_bench_open.txt");
         }
         long long dt = cvi_now_us() - t0;
-        printf("bench open iters=%d total_us=%lld per_us=%.2f lines=%d\n", iters, dt, (double)dt / iters, cur_buf(ed)->nlines);
+        printf("bench open iters=%d total_us=%lld per_us=%.2f lines=%d\n", iters, dt, (double)dt / iters, ed->cur_buf()->nlines);
     } else if (strcmp(name, "motion") == 0) {
-        bench_append_lines(cur_buf(ed), 10000);
+        bench_append_lines(ed->cur_buf(), 10000);
         long long t0 = cvi_now_us();
         for (int i = 0; i < iters; i++) {
-            for (int k = 0; k < 100; k++) ed_feed_key(ed, 'j');
-            for (int k = 0; k < 100; k++) ed_feed_key(ed, 'k');
+            for (int k = 0; k < 100; k++) ed->feed_key('j');
+            for (int k = 0; k < 100; k++) ed->feed_key('k');
         }
         long long dt = cvi_now_us() - t0;
         printf("bench motion iters=%d total_us=%lld per_us=%.2f keys_per_sec=%.0f\n", iters, dt, (double)dt / iters, (double)iters * 200.0 / ((double)dt / 1e6));
     } else if (strcmp(name, "insert") == 0) {
-        bench_append_lines(cur_buf(ed), 1000);
+        bench_append_lines(ed->cur_buf(), 1000);
         long long t0 = cvi_now_us();
         for (int i = 0; i < iters; i++) {
-            ed_feed_key(ed, 'i');
-            for (int k = 0; k < 40; k++) ed_feed_key(ed, 'x');
-            ed_feed_key(ed, K_ESC);
+            ed->feed_key('i');
+            for (int k = 0; k < 40; k++) ed->feed_key('x');
+            ed->feed_key(K_ESC);
         }
         long long dt = cvi_now_us() - t0;
         printf("bench insert iters=%d total_us=%lld per_us=%.2f chars_per_sec=%.0f\n", iters, dt, (double)dt / iters, (double)iters * 40.0 / ((double)dt / 1e6));
     } else if (strcmp(name, "render") == 0) {
-        cur_buf(ed)->syntax = SYN_C;
-        bench_append_lines(cur_buf(ed), 2000);
-        cur_buf(ed)->syntax = SYN_C;
+        ed->cur_buf()->syntax = SYN_C;
+        bench_append_lines(ed->cur_buf(), 2000);
+        ed->cur_buf()->syntax = SYN_C;
         long long t0 = cvi_now_us();
         for (int i = 0; i < iters; i++) {
-            render_screen(ed, &out);
+            Renderer r; r.screen(ed, &out);
         }
         long long dt = cvi_now_us() - t0;
         printf("bench render iters=%d total_us=%lld per_us=%.2f frames_per_sec=%.1f screen=%dx%d\n", iters, dt, (double)dt / iters, (double)iters / ((double)dt / 1e6), ed->scr_w, ed->scr_h);
     } else if (strcmp(name, "search") == 0) {
-        bench_append_lines(cur_buf(ed), 10000);
-        run_keys(ed, "/value_9999\\n");
+        bench_append_lines(ed->cur_buf(), 10000);
+        ed->run_keys("/value_9999\\n");
         long long t0 = cvi_now_us();
         for (int i = 0; i < iters; i++) {
-            ed_feed_key(ed, 'n');
+            ed->feed_key('n');
         }
         long long dt = cvi_now_us() - t0;
         printf("bench search iters=%d total_us=%lld per_us=%.2f\n", iters, dt, (double)dt / iters);
     } else if (strcmp(name, "substitute") == 0) {
-        bench_append_lines(cur_buf(ed), 2000);
+        bench_append_lines(ed->cur_buf(), 2000);
         long long t0 = cvi_now_us();
         for (int i = 0; i < iters; i++) {
-            run_keys(ed, ":%s/line/LINE/g\\n");
-            ed_feed_key(ed, 'u');
-            run_keys(ed, ":%s/LINE/line/g\\n");
-            ed_feed_key(ed, 'u');
+            ed->run_keys(":%s/line/LINE/g\\n");
+            ed->feed_key('u');
+            ed->run_keys(":%s/LINE/line/g\\n");
+            ed->feed_key('u');
         }
         long long dt = cvi_now_us() - t0;
         printf("bench substitute iters=%d total_us=%lld per_us=%.2f lines=2000\n", iters, dt, (double)dt / iters);
     } else if (strcmp(name, "save") == 0) {
-        bench_append_lines(cur_buf(ed), 10000);
+        bench_append_lines(ed->cur_buf(), 10000);
         long long t0 = cvi_now_us();
+        Buffer *bs = ed->cur_buf();
         for (int i = 0; i < iters; i++) {
-            buf_write_file(cur_buf(ed), "/tmp/cvi_bench_save.txt");
+            bs->write_file("/tmp/cvi_bench_save.txt");
         }
         long long dt = cvi_now_us() - t0;
         printf("bench save iters=%d total_us=%lld per_us=%.2f lines=10000\n", iters, dt, (double)dt / iters);
     } else {
         printf("unknown bench: %s\n", name);
-        bstr_free(&out);
-        ed_free(ed);
+        out.drop();
+        ed->shutdown();
         free(ed);
         return 2;
     }
-    bstr_free(&out);
-    ed_free(ed);
+    out.drop();
+    ed->shutdown();
     free(ed);
     return 0;
 }
@@ -679,7 +667,7 @@ int main(int argc, char **argv) {
 
     /* Read keys from a file if requested. */
     BStr keybuf;
-    bstr_init(&keybuf);
+    keybuf.init();
     if (keys_file != NULL) {
         FILE *f = fopen(keys_file, "rb");
         if (f == NULL) {
@@ -689,50 +677,51 @@ int main(int argc, char **argv) {
         char chunk[512];
         for (;;) {
             size_t nr = fread(chunk, 1, sizeof(chunk), f);
-            if (nr > 0) bstr_addn(&keybuf, chunk, (int)nr);
+            if (nr > 0) keybuf.addn(chunk, (int)nr);
             if (nr < sizeof(chunk)) break;
         }
         fclose(f);
-        keys = bstr_c(&keybuf);
+        keys = keybuf.c();
     }
 
     int scripted = (keys != NULL) || (dump != NULL) || do_write || (write_to != NULL);
     if (!scripted && (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO))) {
         fprintf(stderr, "cvi: stdin/stdout is not a terminal; use --keys for scripted mode (see --help)\n");
-        bstr_free(&keybuf);
+        keybuf.drop();
         return 2;
     }
 
     Editor *ed = (Editor *)xmalloc(sizeof(Editor));
-    ed_init(ed);
+    ed->init();
     ed->scr_w = scr_w;
     ed->scr_h = scr_h;
     if (nfiles > 0) {
-        ed_open_file(ed, files[0]);
+        ed->open_file(files[0]);
         for (int i = 1; i < nfiles; i++) {
-            int bi = ed_open_buffer(ed, files[i], 0);
+            int bi = ed->open_buffer(files[i], 0);
             (void)bi;
         }
     }
 
     int rc = 0;
     if (scripted) {
-        if (keys != NULL) run_keys(ed, keys);
+        if (keys != NULL) ed->run_keys(keys);
         if (do_write) {
             for (int i = 0; i < ed->nbuf; i++) {
                 if (ed->bufs[i].named && ed->bufs[i].modified) {
-                    if (buf_write_file(&ed->bufs[i], ed->bufs[i].path) != 0) {
-                        fprintf(stderr, "cvi: cannot write %s\n", ed->bufs[i].path);
+                    Buffer *wb = &ed->bufs[i];
+                    if (wb->write_file(wb->path) != 0) {
+                        fprintf(stderr, "cvi: cannot write %s\n", wb->path);
                         rc = 1;
                     } else {
-                        ed->bufs[i].modified = 0;
+                        wb->modified = 0;
                     }
                 }
             }
         }
         if (write_to != NULL) {
-            Buffer *b = cur_buf(ed);
-            if (buf_write_file(b, write_to) != 0) {
+            Buffer *b = ed->cur_buf();
+            if (b->write_file(write_to) != 0) {
                 fprintf(stderr, "cvi: cannot write %s\n", write_to);
                 rc = 1;
             } else {
@@ -742,53 +731,60 @@ int main(int argc, char **argv) {
         if (dump != NULL) {
             if (strcmp(dump, "buffer") == 0) {
                 BStr t;
-                bstr_init(&t);
-                buf_to_text(cur_buf(ed), &t);
+                t.init();
+                Buffer *db = ed->cur_buf();
+                db->to_text(&t);
                 if (t.len > 0) {
-                    size_t wr = fwrite(bstr_c(&t), 1, (size_t)t.len, stdout);
+                    size_t wr = fwrite(t.c(), 1, (size_t)t.len, stdout);
                     (void)wr;
                 }
-                bstr_free(&t);
+                t.drop();
             } else if (strcmp(dump, "screen") == 0 || strcmp(dump, "plain") == 0) {
                 BStr out;
-                bstr_init(&out);
-                render_screen(ed, &out);
+                out.init();
+                Renderer r; r.screen(ed, &out);
                 if (strcmp(dump, "plain") == 0) {
                     BStr plain;
-                    bstr_init(&plain);
-                    render_strip_ansi(bstr_c(&out), ed->scr_w, ed->scr_h, &plain);
-                    fputs(bstr_c(&plain), stdout);
-                    bstr_free(&plain);
+                    plain.init();
+                    Renderer rp; rp.strip_ansi(out.c(), ed->scr_w, ed->scr_h, &plain);
+                    fputs(plain.c(), stdout);
+                    plain.drop();
                 } else {
-                    size_t wr = fwrite(bstr_c(&out), 1, (size_t)out.len, stdout);
+                    size_t wr = fwrite(out.c(), 1, (size_t)out.len, stdout);
                     (void)wr;
                     if (fputc('\n', stdout) == EOF) rc = 1;
                 }
-                bstr_free(&out);
+                out.drop();
             } else if (strcmp(dump, "status") == 0) {
-                Win *w = cur_win(ed);
-                Buffer *b = cur_buf(ed);
+                Win *w = ed->cur_win();
+                Buffer *b = ed->cur_buf();
                 const char *m = "normal";
                 if (ed->mode == MODE_INSERT) m = "insert";
                 else if (ed->mode == MODE_VISUAL) m = "visual";
                 else if (ed->mode == MODE_VLINE) m = "visual-line";
                 else if (ed->mode == MODE_COMMAND) m = "command";
+                int col = 1;
+                if (w->cy >= 0 && w->cy < b->nlines) {
+                    Line *cl = &b->lines[w->cy];
+                    col = utf8_char_col(cl->str(), cl->len, w->cx) + 1;
+                }
                 printf("mode=%s buf=%d/%d file=%s lines=%d modified=%d cursor=%d:%d windows=%d msg=%s\n",
                        m, cvi_clamp(w->buf, 0, ed->nbuf - 1) + 1, ed->nbuf, b->named ? b->path : "",
                        b->nlines, b->modified, w->cy + 1,
-                       (w->cy >= 0 && w->cy < b->nlines) ? utf8_char_col(line_str(&b->lines[w->cy]), b->lines[w->cy].len, w->cx) + 1 : 1,
-                       win_count(ed), ed->msg);
+                       col,
+                       ed->win_count(), ed->msg);
             }
         }
-        ed_free(ed);
+        ed->shutdown();
         free(ed);
-        bstr_free(&keybuf);
+        keybuf.drop();
         return rc;
     }
 
-    rc = run_interactive(ed);
-    ed_free(ed);
+    TermRaw term;
+    rc = term.run(ed);
+    ed->shutdown();
     free(ed);
-    bstr_free(&keybuf);
+    keybuf.drop();
     return rc;
 }

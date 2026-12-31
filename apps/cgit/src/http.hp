@@ -9,14 +9,14 @@ static int http_is_url(const char *s) {
 }
 
 static size_t http_curl_write(char *ptr, size_t size, size_t nmemb, void *userdata) {
-    struct Buf *b = (struct Buf *)userdata;
+    Buf *b = (Buf *)userdata;
     size_t total = size * nmemb;
-    buf_add(b, ptr, total);
+    b->add(ptr, total);
     return total;
 }
 
 static int http_request(const char *url, const char *post_body, size_t post_len, const char *content_type,
-                        struct Buf *out, long *status_out) {
+                        Buf *out, long *status_out) {
     CURL *curl = curl_easy_init();
     CURLcode res;
     struct curl_slist *headers = (struct curl_slist *)0;
@@ -45,7 +45,7 @@ static int http_request(const char *url, const char *post_body, size_t post_len,
 }
 
 /* Reads one pkt-line. Returns 1 for data, 0 for a flush packet, -1 on error. */
-static int pkt_read(const unsigned char *data, size_t len, size_t *pos, struct Buf *payload) {
+static int pkt_read(const unsigned char *data, size_t len, size_t *pos, Buf *payload) {
     unsigned int n = 0u;
     int i;
     if (*pos + 4u > len)
@@ -63,140 +63,157 @@ static int pkt_read(const unsigned char *data, size_t len, size_t *pos, struct B
         return 0;
     if (*pos + (n - 4u) > len)
         return -1;
-    buf_clear(payload);
-    buf_add(payload, data + *pos, n - 4u);
+    payload->clear();
+    payload->add(data + *pos, n - 4u);
     *pos += n - 4u;
     return 1;
 }
 
-static void pkt_write(struct Buf *out, const char *payload, size_t len) {
+static void pkt_write(Buf *out, const char *payload, size_t len) {
     char hdr[8];
     snprintf(hdr, sizeof(hdr), "%04x", (unsigned int)(len + 4u));
-    buf_adds(out, hdr);
-    buf_add(out, payload, len);
+    out->adds(hdr);
+    out->add(payload, len);
 }
 
-static void pkt_write_str(struct Buf *out, const char *s) { pkt_write(out, s, strlen(s)); }
+static void pkt_write_str(Buf *out, const char *s) { pkt_write(out, s, strlen(s)); }
 
-static void pkt_flush(struct Buf *out) { buf_adds(out, "0000"); }
+static void pkt_flush(Buf *out) { out->adds("0000"); }
 
-struct HttpRefs {
-    struct StrVec names;
-    struct Oid *oids;
+/* Refs advertised by a smart HTTP server's upload-pack discovery. */
+class HttpRefs {
+    StrVec names;
+    Oid *oids;
     size_t count;
-    char *head_symref; /* e.g. "refs/heads/main" or NULL */
+    char *head_symref;
+
+  public:
+    HttpRefs() {
+        this->names.init();
+        this->oids = (Oid *)0;
+        this->count = 0u;
+        this->head_symref = (char *)0;
+    }
+
+    void init(void) {
+        this->names.init();
+        this->oids = (Oid *)0;
+        this->count = 0u;
+        this->head_symref = (char *)0;
+    }
+
+    void drop(void) {
+        this->names.drop();
+        cg_free(this->oids);
+        cg_free(this->head_symref);
+        this->oids = (Oid *)0;
+        this->count = 0u;
+        this->head_symref = (char *)0;
+    }
+
+    int discover(const char *url) {
+        char *base = cg_strdup(url);
+        char *req;
+        long status = 0;
+        size_t pos = 0u;
+        int rc = 0;
+        size_t blen;
+        Buf resp = Buf();
+        Buf payload = Buf();
+        while (strlen(base) > 0u && base[strlen(base) - 1u] == '/')
+            base[strlen(base) - 1u] = '\0';
+        this->names.init();
+        this->oids = (Oid *)0;
+        this->count = 0u;
+        this->head_symref = (char *)0;
+        req = cg_fmt("%s/info/refs?service=git-upload-pack", base);
+        if (http_request(req, (const char *)0, 0u, (const char *)0, &resp, &status) != 0) {
+            fprintf(stderr, "fatal: unable to access '%s'\n", url);
+            rc = 128;
+            goto done;
+        }
+        if (status != 200) {
+            fprintf(stderr, "fatal: unable to access '%s' (HTTP %ld)\n", url, status);
+            rc = 128;
+            goto done;
+        }
+        if (pkt_read(resp.data, resp.len, &pos, &payload) != 1 ||
+            !cg_startswith((const char *)payload.cstr(), "# service=git-upload-pack")) {
+            fprintf(stderr, "fatal: '%s' does not appear to be a git repository (dumb HTTP is not supported)\n", url);
+            rc = 128;
+            goto done;
+        }
+        pkt_read(resp.data, resp.len, &pos, &payload); /* flush */
+        blen = 0u;
+        while (pos < resp.len) {
+            int r = pkt_read(resp.data, resp.len, &pos, &payload);
+            const char *txt;
+            char hex[41];
+            Oid oid = Oid();
+            const char *name;
+            if (r <= 0)
+                break;
+            txt = payload.cstr();
+            if (strlen(txt) < 41u || txt[40] != ' ')
+                continue;
+            memcpy(hex, txt, 40u);
+            hex[40] = '\0';
+            if (oid.from_hex(hex) != 0)
+                continue;
+            name = txt + 41u;
+            if (blen == 0u) {
+                const char *nul = (const char *)memchr(payload.data, 0, payload.len);
+                if (nul != (const char *)0) {
+                    const char *caps = nul + 1u;
+                    const char *sym = strstr(caps, "symref=");
+                    if (sym != (const char *)0) {
+                        const char *e = sym + 7;
+                        const char *sp = strchr(e, ' ');
+                        const char *colon = strchr(e, ':');
+                        if (colon != (const char *)0 && (sp == (const char *)0 || colon < sp))
+                            this->head_symref = cg_strndup(colon + 1u, sp == (const char *)0 ? strlen(colon + 1u) : (size_t)(sp - colon - 1u));
+                    }
+                }
+                blen = 1u;
+            }
+            {
+                const unsigned char *nulpos = (const unsigned char *)memchr(payload.data, 0, payload.len);
+                size_t namelen = nulpos != (const unsigned char *)0 ? (size_t)(nulpos - (payload.data + 41u)) : strlen(name);
+                char *ncopy = cg_strndup(name, namelen);
+                {
+                    size_t nl = strlen(ncopy);
+                    while (nl > 0u && (ncopy[nl - 1u] == '\n' || ncopy[nl - 1u] == '\r' || ncopy[nl - 1u] == ' '))
+                        ncopy[--nl] = '\0';
+                }
+                if (!cg_streq(ncopy, "capabilities^{}")) {
+                    {
+                        Oid *grown = (Oid *)cg_realloc(this->oids, (this->count + 1u) * sizeof(Oid));
+                        this->oids = grown;
+                        grown[this->count] = oid;
+                    }
+                    this->names.push(ncopy);
+                    this->count += 1u;
+                }
+                cg_free(ncopy);
+            }
+        }
+    done:
+        resp.drop();
+        payload.drop();
+        cg_free(req);
+        cg_free(base);
+        return rc;
+    }
 };
 
-static void http_refs_free(struct HttpRefs *hr) {
-    sv_free(&hr->names);
-    cg_free(hr->oids);
-    cg_free(hr->head_symref);
-    hr->oids = (struct Oid *)0;
-    hr->count = 0u;
-    hr->head_symref = (char *)0;
-}
-
-static int http_discover(const char *url, struct HttpRefs *out) {
-    char *base = cg_strdup(url);
-    char *req;
-    struct Buf resp;
-    long status = 0;
-    size_t pos = 0u;
-    struct Buf payload;
-    int rc = 0;
-    size_t blen;
-    while (strlen(base) > 0u && base[strlen(base) - 1u] == '/')
-        base[strlen(base) - 1u] = '\0';
-    sv_init(&out->names);
-    out->oids = (struct Oid *)0;
-    out->count = 0u;
-    out->head_symref = (char *)0;
-    req = cg_fmt("%s/info/refs?service=git-upload-pack", base);
-    buf_init(&resp);
-    buf_init(&payload);
-    if (http_request(req, (const char *)0, 0u, (const char *)0, &resp, &status) != 0) {
-        fprintf(stderr, "fatal: unable to access '%s'\n", url);
-        rc = 128;
-        goto done;
-    }
-    if (status != 200) {
-        fprintf(stderr, "fatal: unable to access '%s' (HTTP %ld)\n", url, status);
-        rc = 128;
-        goto done;
-    }
-    if (pkt_read(resp.data, resp.len, &pos, &payload) != 1 ||
-        !cg_startswith((const char *)buf_cstr(&payload), "# service=git-upload-pack")) {
-        fprintf(stderr, "fatal: '%s' does not appear to be a git repository (dumb HTTP is not supported)\n", url);
-        rc = 128;
-        goto done;
-    }
-    pkt_read(resp.data, resp.len, &pos, &payload); /* flush */
-    blen = 0u;
-    while (pos < resp.len) {
-        int r = pkt_read(resp.data, resp.len, &pos, &payload);
-        const char *txt;
-        char hex[41];
-        struct Oid oid;
-        const char *name;
-        if (r <= 0)
-            break;
-        txt = buf_cstr(&payload);
-        if (strlen(txt) < 41u || txt[40] != ' ')
-            continue;
-        memcpy(hex, txt, 40u);
-        hex[40] = '\0';
-        if (oid_from_hex(hex, &oid) != 0)
-            continue;
-        name = txt + 41u;
-        if (blen == 0u) {
-            const char *nul = (const char *)memchr(payload.data, 0, payload.len);
-            if (nul != (const char *)0) {
-                const char *caps = nul + 1u;
-                const char *sym = strstr(caps, "symref=");
-                if (sym != (const char *)0) {
-                    const char *e = sym + 7;
-                    const char *sp = strchr(e, ' ');
-                    const char *colon = strchr(e, ':');
-                    if (colon != (const char *)0 && (sp == (const char *)0 || colon < sp))
-                        out->head_symref = cg_strndup(colon + 1u, sp == (const char *)0 ? strlen(colon + 1u) : (size_t)(sp - colon - 1u));
-                }
-            }
-            blen = 1u;
-        }
-        {
-            const unsigned char *nulpos = (const unsigned char *)memchr(payload.data, 0, payload.len);
-            size_t namelen = nulpos != (const unsigned char *)0 ? (size_t)(nulpos - (payload.data + 41u)) : strlen(name);
-            char *ncopy = cg_strndup(name, namelen);
-            {
-                size_t nl = strlen(ncopy);
-                while (nl > 0u && (ncopy[nl - 1u] == '\n' || ncopy[nl - 1u] == '\r' || ncopy[nl - 1u] == ' '))
-                    ncopy[--nl] = '\0';
-            }
-            if (!cg_streq(ncopy, "capabilities^{}")) {
-                out->oids = (struct Oid *)cg_realloc(out->oids, (out->count + 1u) * sizeof(struct Oid));
-                out->oids[out->count] = oid;
-                sv_push(&out->names, ncopy);
-                out->count += 1u;
-            }
-            cg_free(ncopy);
-        }
-    }
-done:
-    buf_free(&resp);
-    buf_free(&payload);
-    cg_free(req);
-    cg_free(base);
-    return rc;
-}
-
 /* Requests `wants` from upload-pack and returns the packfile bytes. */
-static int http_fetch_pack(const char *url, struct Oid *wants, size_t nwants, struct Buf *pack_out) {
+static int http_fetch_pack(const char *url, Oid *wants, size_t nwants, Buf *pack_out) {
     char *base = cg_strdup(url);
     char *requrl;
-    struct Buf req;
-    struct Buf resp;
-    struct Buf payload;
-    struct Buf pack;
+    Buf req;
+    Buf resp;
+    Buf payload;
+    Buf pack;
     long status = 0;
     size_t i;
     size_t pos = 0u;
@@ -204,13 +221,14 @@ static int http_fetch_pack(const char *url, struct Oid *wants, size_t nwants, st
     while (strlen(base) > 0u && base[strlen(base) - 1u] == '/')
         base[strlen(base) - 1u] = '\0';
     requrl = cg_fmt("%s/git-upload-pack", base);
-    buf_init(&req);
-    buf_init(&resp);
-    buf_init(&payload);
-    buf_init(&pack);
+    req.init();
+    resp.init();
+    payload.init();
+    pack.init();
     for (i = 0; i < nwants; i++) {
         char hex[41];
-        oid_hex(&wants[i], hex);
+        Oid woid = wants[i];
+        woid.hex(hex);
         if (i == 0u) {
             char line[256];
             snprintf(line, sizeof(line), "want %s multi_ack_detailed side-band-64k ofs-delta agent=cgit/%s\n", hex,
@@ -242,7 +260,7 @@ static int http_fetch_pack(const char *url, struct Oid *wants, size_t nwants, st
             if (r < 0) {
                 /* might be raw pack data without sideband framing */
                 if (!seen_pack) {
-                    buf_add(&pack, resp.data + pos, resp.len - pos);
+                    pack.add(resp.data + pos, resp.len - pos);
                 }
                 break;
             }
@@ -251,7 +269,7 @@ static int http_fetch_pack(const char *url, struct Oid *wants, size_t nwants, st
             if (payload.len > 0u && payload.data[0] >= 1u && payload.data[0] <= 3u) {
                 int chan = payload.data[0];
                 if (chan == 1) {
-                    buf_add(&pack, payload.data + 1u, payload.len - 1u);
+                    pack.add(payload.data + 1u, payload.len - 1u);
                     seen_pack = 1;
                 } else if (chan == 3) {
                     fprintf(stderr, "remote error: %.*s", (int)(payload.len - 1u), (const char *)(payload.data + 1u));
@@ -261,7 +279,7 @@ static int http_fetch_pack(const char *url, struct Oid *wants, size_t nwants, st
                 continue;
             }
             if (payload.len >= 4u && memcmp(payload.data, "PACK", 4u) == 0) {
-                buf_add(&pack, payload.data, payload.len);
+                pack.add(payload.data, payload.len);
                 seen_pack = 1;
                 continue;
             }
@@ -273,12 +291,12 @@ static int http_fetch_pack(const char *url, struct Oid *wants, size_t nwants, st
         rc = 128;
         goto done;
     }
-    buf_add(pack_out, pack.data, pack.len);
+    pack_out->add(pack.data, pack.len);
 done:
-    buf_free(&req);
-    buf_free(&resp);
-    buf_free(&payload);
-    buf_free(&pack);
+    req.drop();
+    resp.drop();
+    payload.drop();
+    pack.drop();
     cg_free(requrl);
     cg_free(base);
     return rc;

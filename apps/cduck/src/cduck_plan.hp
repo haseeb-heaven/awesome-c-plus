@@ -40,19 +40,19 @@ static void plan_add(PlanNode *parent, PlanNode *kid) {
 }
 
 static void plan_print(PlanNode *p, Sb *sb, int depth, int analyze) {
-    for (int i = 0; i < depth; i++) sb_puts(sb, "  ");
-    if (depth > 0) sb_puts(sb, "-> ");
-    sb_puts(sb, p->label);
+    for (int i = 0; i < depth; i++) sb->puts("  ");
+    if (depth > 0) sb->puts("-> ");
+    sb->puts(p->label);
     if (p->detail[0]) {
-        sb_puts(sb, " ");
-        sb_puts(sb, p->detail);
+        sb->puts(" ");
+        sb->puts(p->detail);
     }
     if (analyze) {
-        sb_printf(sb, "  [rows=%ld, time=%.3f ms]", p->act_rows, p->ms);
+        sb->printf("  [rows=%ld, time=%.3f ms]", p->act_rows, p->ms);
     } else if (p->est_rows >= 0) {
-        sb_printf(sb, "  [est_rows=%ld]", p->est_rows);
+        sb->printf("  [est_rows=%ld]", p->est_rows);
     }
-    sb_puts(sb, "\n");
+    sb->puts("\n");
     for (int i = 0; i < p->nkids; i++) plan_print(p->kids[i], sb, depth + 1, analyze);
 }
 
@@ -135,142 +135,136 @@ static const char *op_name(ExOpKind op) {
 
 static void expr_label_into(Sb *sb, Expr *e) {
     if (e == nullptr) {
-        sb_puts(sb, "?");
+        sb->puts("?");
         return;
     }
     switch (e->kind) {
         case EX_LIT:
             if (e->lit.t == TY_STR) {
-                sb_putc(sb, '\'');
-                sb_putn(sb, e->lit.s, e->lit.slen);
-                sb_putc(sb, '\'');
+                sb->putc('\'');
+                sb->putn(e->lit.s, e->lit.slen);
+                sb->putc('\'');
             } else {
                 val_format(sb, e->lit);
             }
             break;
         case EX_COL:
             if (e->qual != nullptr) {
-                sb_puts(sb, e->qual);
-                sb_putc(sb, '.');
+                sb->puts(e->qual);
+                sb->putc('.');
             }
-            sb_puts(sb, e->name);
+            sb->puts(e->name);
             break;
         case EX_STAR:
             if (e->qual != nullptr) {
-                sb_puts(sb, e->qual);
-                sb_putc(sb, '.');
+                sb->puts(e->qual);
+                sb->putc('.');
             }
-            sb_putc(sb, '*');
+            sb->putc('*');
             break;
         case EX_UNARY:
-            if (e->op == OP_NOT) sb_puts(sb, "NOT ");
-            else sb_puts(sb, op_name(e->op));
+            if (e->op == OP_NOT) sb->puts("NOT ");
+            else sb->puts(op_name(e->op));
             expr_label_into(sb, e->lhs);
             break;
         case EX_BINARY:
             expr_label_into(sb, e->lhs);
-            sb_putc(sb, ' ');
-            sb_puts(sb, op_name(e->op));
-            sb_putc(sb, ' ');
+            sb->putc(' ');
+            sb->puts(op_name(e->op));
+            sb->putc(' ');
             expr_label_into(sb, e->rhs);
             break;
         case EX_ISNULL:
             expr_label_into(sb, e->lhs);
-            sb_puts(sb, e->neg ? " IS NOT NULL" : " IS NULL");
+            sb->puts(e->neg ? " IS NOT NULL" : " IS NULL");
             break;
         case EX_BETWEEN:
             expr_label_into(sb, e->lhs);
-            sb_puts(sb, e->neg ? " NOT BETWEEN " : " BETWEEN ");
+            sb->puts(e->neg ? " NOT BETWEEN " : " BETWEEN ");
             expr_label_into(sb, e->args[0]);
-            sb_puts(sb, " AND ");
+            sb->puts(" AND ");
             expr_label_into(sb, e->args[1]);
             break;
         case EX_IN:
             expr_label_into(sb, e->lhs);
-            sb_puts(sb, e->neg ? " NOT IN (" : " IN (");
+            sb->puts(e->neg ? " NOT IN (" : " IN (");
             for (int i = 0; i < e->nargs; i++) {
-                if (i > 0) sb_puts(sb, ", ");
+                if (i > 0) sb->puts(", ");
                 expr_label_into(sb, e->args[i]);
             }
-            sb_putc(sb, ')');
+            sb->putc(')');
             break;
         case EX_LIKE:
             expr_label_into(sb, e->lhs);
-            sb_puts(sb, e->neg ? " NOT " : " ");
-            sb_puts(sb, e->like_ci ? "ILIKE " : "LIKE ");
+            sb->puts(e->neg ? " NOT " : " ");
+            sb->puts(e->like_ci ? "ILIKE " : "LIKE ");
             expr_label_into(sb, e->rhs);
             break;
         case EX_CASE:
-            sb_puts(sb, "CASE");
+            sb->puts("CASE");
             break;
         case EX_CAST:
-            sb_puts(sb, "CAST(");
+            sb->puts("CAST(");
             expr_label_into(sb, e->lhs);
-            sb_puts(sb, " AS ");
-            sb_puts(sb, (e->cast_type == TY_INT) ? "INT" : (e->cast_type == TY_DOUBLE ? "DOUBLE" : (e->cast_type == TY_STR ? "STRING" : "BOOL")));
-            sb_putc(sb, ')');
+            sb->puts(" AS ");
+            sb->puts((e->cast_type == TY_INT) ? "INT" : (e->cast_type == TY_DOUBLE ? "DOUBLE" : (e->cast_type == TY_STR ? "STRING" : "BOOL")));
+            sb->putc(')');
             break;
         case EX_FUNC:
-            sb_puts(sb, func_name(e->func));
-            sb_putc(sb, '(');
+            sb->puts(func_name(e->func));
+            sb->putc('(');
             for (int i = 0; i < e->nargs; i++) {
-                if (i > 0) sb_puts(sb, ", ");
+                if (i > 0) sb->puts(", ");
                 expr_label_into(sb, e->args[i]);
             }
-            sb_putc(sb, ')');
+            sb->putc(')');
             break;
         case EX_AGG:
-            sb_puts(sb, agg_name(e->func));
-            sb_putc(sb, '(');
-            if (e->agg_distinct) sb_puts(sb, "DISTINCT ");
-            if (e->agg_star) sb_putc(sb, '*');
+            sb->puts(agg_name(e->func));
+            sb->putc('(');
+            if (e->agg_distinct) sb->puts("DISTINCT ");
+            if (e->agg_star) sb->putc('*');
             else if (e->nargs > 0) expr_label_into(sb, e->args[0]);
-            sb_putc(sb, ')');
+            sb->putc(')');
             break;
         case EX_WINDOW:
-            sb_puts(sb, agg_name(e->func));
-            sb_putc(sb, '(');
+            sb->puts(agg_name(e->func));
+            sb->putc('(');
             for (int i = 0; i < e->nargs; i++) {
-                if (i > 0) sb_puts(sb, ", ");
+                if (i > 0) sb->puts(", ");
                 expr_label_into(sb, e->args[i]);
             }
-            sb_putc(sb, ')');
-            sb_puts(sb, " OVER (");
+            sb->putc(')');
+            sb->puts(" OVER (");
             if (e->npart > 0) {
-                sb_puts(sb, "PARTITION BY ");
+                sb->puts("PARTITION BY ");
                 for (int i = 0; i < e->npart; i++) {
-                    if (i > 0) sb_puts(sb, ", ");
+                    if (i > 0) sb->puts(", ");
                     expr_label_into(sb, e->part[i]);
                 }
-                if (e->norder > 0) sb_putc(sb, ' ');
+                if (e->norder > 0) sb->putc(' ');
             }
             if (e->norder > 0) {
-                sb_puts(sb, "ORDER BY ");
+                sb->puts("ORDER BY ");
                 for (int i = 0; i < e->norder; i++) {
-                    if (i > 0) sb_puts(sb, ", ");
+                    if (i > 0) sb->puts(", ");
                     expr_label_into(sb, e->order[i].e);
-                    if (e->order[i].desc) sb_puts(sb, " DESC");
+                    if (e->order[i].desc) sb->puts(" DESC");
                 }
             }
-            sb_putc(sb, ')');
+            sb->putc(')');
             break;
         default:
-            sb_puts(sb, "?");
+            sb->puts("?");
             break;
     }
 }
 
-static char *sb_detach(Sb *sb) {
-    char *p = sb->p;
-    sb->p = nullptr;
-    return p;
-}
-
 static char *expr_label(Expr *e) {
     Sb sb;
-    sb_init_q(&sb);
+    sb.init_q();
     expr_label_into(&sb, e);
-    char *p = sb_detach(&sb);
+    char *p = sb.detach();
     return p ? p : qm_strdup("?");
 }
 

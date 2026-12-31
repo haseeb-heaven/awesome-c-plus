@@ -1862,15 +1862,43 @@ long sysconf(int name) {
 
 static uintptr_t g_vm_next;
 
+/* Released mappings are recycled: the C+ stdlib reserves a 64 MB datastack per
+ * string/vector value, and a bump-only mmap would exhaust the 2 GB wasm linear
+ * memory address space after a few dozen values. */
+#define VM_FREE_MAX 256
+typedef struct VmFree { uintptr_t base; size_t span; } VmFree;
+static VmFree g_vm_free[VM_FREE_MAX];
+static int g_vm_free_n;
+
+static size_t vm_span(size_t len) {
+    if (len == 0) len = 1;
+    return (len + 65535u) & ~(size_t)65535u;
+}
+
 void *mmap(void *addr, size_t len, int prot, int flags, int fd, long long offset) {
     (void)addr; (void)prot; (void)flags; (void)fd; (void)offset;
-    if (len == 0) len = 1;
+    size_t span = vm_span(len);
+    int best = -1;
+    for (int i = 0; i < g_vm_free_n; i++) {
+        if (g_vm_free[i].span >= span && (best < 0 || g_vm_free[i].span < g_vm_free[best].span))
+            best = i;
+    }
+    if (best >= 0) {
+        uintptr_t base = g_vm_free[best].base;
+        size_t left = g_vm_free[best].span - span;
+        if (left >= 65536u) {
+            g_vm_free[best].base = base + span;
+            g_vm_free[best].span = left;
+        } else {
+            g_vm_free[best] = g_vm_free[--g_vm_free_n];
+        }
+        return (void *)base;
+    }
     if (g_vm_next == 0) {
         size_t pages = __builtin_wasm_memory_size(0);
         g_vm_next = ((uintptr_t)pages * 65536u + 65535u) & ~(uintptr_t)65535u;
     }
     uintptr_t base = g_vm_next;
-    size_t span = (len + 65535u) & ~(size_t)65535u;
     g_vm_next = base + span;
     return (void *)base;
 }
@@ -1884,7 +1912,12 @@ int mprotect(void *addr, size_t len, int prot) {
     return prev < 0 ? -1 : 0;
 }
 int munmap(void *addr, size_t len) {
-    (void)addr; (void)len;
+    if (!addr) return 0;
+    size_t span = vm_span(len);
+    if (g_vm_free_n >= VM_FREE_MAX) return 0;
+    g_vm_free[g_vm_free_n].base = (uintptr_t)addr;
+    g_vm_free[g_vm_free_n].span = span;
+    g_vm_free_n++;
     return 0;
 }
 

@@ -133,15 +133,15 @@ static int backend_send(Backend *b, const char *request, JVal **resp,
     size_t plen;
     int want_id;
     SB buf;
-    sb_init(&buf);
-    sb_puts(&buf, request);
-    sb_putc(&buf, '\n');
+    buf.init();
+    buf.puts(request);
+    buf.putc('\n');
     plen = buf.len;
     payload = buf.p;
     if (b->wfd < 0 || !b->started) {
         if (err != (char *)0 && errsz > 0u)
             snprintf(err, errsz, "backend is not running");
-        sb_free(&buf);
+        buf.drop();
         return -1;
     }
     if (getenv("CGDB_DEBUG") != (char *)0)
@@ -149,10 +149,10 @@ static int backend_send(Backend *b, const char *request, JVal **resp,
     if (backend_write_all(b->wfd, payload, plen) != 0) {
         if (err != (char *)0 && errsz > 0u)
             snprintf(err, errsz, "backend pipe write failed");
-        sb_free(&buf);
+        buf.drop();
         return -1;
     }
-    sb_free(&buf);
+    buf.drop();
     want_id = b->next_id;
     for (;;) {
         char jerr[160];
@@ -185,9 +185,9 @@ static int backend_send(Backend *b, const char *request, JVal **resp,
  * fields and the closing brace, then calls backend_send(). */
 static int backend_request(Backend *b, SB *req, const char *cmd) {
     b->next_id++;
-    sb_reset(req);
-    sb_printf(req, "{\"id\":%d,\"cmd\":", b->next_id);
-    sb_json_str(req, cmd);
+    req->reset();
+    req->printf("{\"id\":%d,\"cmd\":", b->next_id);
+    req->json_str(cmd);
     return b->next_id;
 }
 
@@ -210,7 +210,7 @@ static void backend_drain_output(Backend *b, SB *sink) {
         n = pread(b->out_fd, chunk, want, (off_t)b->out_offset);
         if (n <= 0)
             break;
-        sb_putn(sink, chunk, (size_t)n);
+        sink->putn(chunk, (size_t)n);
         b->out_offset += (long long)n;
     }
 }

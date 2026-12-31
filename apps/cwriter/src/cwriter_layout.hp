@@ -1,0 +1,1007 @@
+/*
+ * cwriter_layout.hp — TrueType metrics (stb_truetype) and the paginated layout
+ * engine: word wrap, aligned blocks, headings, lists, tables, images, page
+ * breaks, plus caret mapping and hit testing for the GUI.
+ */
+#ifndef CWRITER_LAYOUT_HP
+#define CWRITER_LAYOUT_HP
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+#include "stb_truetype.h"
+#include "stb_image.h"
+#include "cwriter.hp"
+
+/* ---------- font registry ---------- */
+
+enum { CW_FACES = 6 };
+
+class CwFace {
+    unsigned char *data;
+    long size;
+    stbtt_fontinfo info;
+    int ok;
+    char path[512];
+
+    CwFace(void) {
+        this->data = NULL;
+        this->size = 0;
+        memset(&this->info, 0, sizeof(this->info));
+        this->ok = 0;
+        memset(this->path, 0, sizeof(this->path));
+    }
+};
+
+class CwFonts {
+    CwFace faces[CW_FACES];
+    int inited;
+
+    CwFonts(void) {
+        this->inited = 0;
+        for (int i = 0; i < CW_FACES; i++) {
+            CwFace *slot = &this->faces[i];
+            slot->data = NULL;
+            slot->size = 0;
+            memset(&slot->info, 0, sizeof(slot->info));
+            slot->ok = 0;
+            slot->path[0] = '\0';
+        }
+    }
+
+    const char *face_file(int i, int k) {
+        static const char *files[CW_FACES][4] = {
+            {"Georgia.ttf", "Times New Roman.ttf", "DejaVuSerif.ttf", "LiberationSerif-Regular.ttf"},
+            {"Georgia Bold.ttf", "Times New Roman Bold.ttf", "DejaVuSerif-Bold.ttf", "LiberationSerif-Bold.ttf"},
+            {"Georgia Italic.ttf", "Times New Roman Italic.ttf", "DejaVuSerif-Italic.ttf", "LiberationSerif-Italic.ttf"},
+            {"Georgia Bold Italic.ttf", "Times New Roman Bold Italic.ttf", "DejaVuSerif-BoldItalic.ttf", "LiberationSerif-BoldItalic.ttf"},
+            {"Arial.ttf", "DejaVuSans.ttf", "LiberationSans-Regular.ttf", "FreeSans.ttf"},
+            {"Arial Bold.ttf", "DejaVuSans-Bold.ttf", "LiberationSans-Bold.ttf", "FreeSansBold.ttf"},
+        };
+        return files[i][k];
+    }
+
+    const char *font_dir(int d) {
+        static const char *dirs[] = {
+            "/System/Library/Fonts/Supplemental",
+            "/System/Library/Fonts",
+            "/Library/Fonts",
+            "/usr/share/fonts/truetype/dejavu",
+            "/usr/share/fonts/truetype/liberation",
+            "/usr/share/fonts/truetype/liberation2",
+            "/usr/share/fonts/truetype/freefont",
+            "/usr/share/fonts/TTF",
+            "/usr/share/fonts",
+        };
+        return dirs[d];
+    }
+
+    int face_load_file(CwFace *f, const char *path) {
+        FILE *fp = fopen(path, "rb");
+        if (fp == NULL) return 0;
+        long sz = -1;
+        unsigned char *buf = NULL;
+        int ok = 0;
+        if (fseek(fp, 0, SEEK_END) == 0) {
+            sz = ftell(fp);
+            if (sz > 0 && sz <= 64L * 1024L * 1024L && fseek(fp, 0, SEEK_SET) == 0) {
+                buf = (unsigned char *)cw_mem_alloc((size_t)sz);
+                if (buf != NULL) {
+                    size_t got = fread(buf, 1, (size_t)sz, fp);
+                    if (got == (size_t)sz) {
+                        int off = stbtt_GetFontOffsetForIndex(buf, 0);
+                        if (off >= 0 && stbtt_InitFont(&f->info, buf, off)) ok = 1;
+                    }
+                }
+            }
+        }
+        fclose(fp);
+        if (!ok) {
+            cw_mem_free(buf);
+            return 0;
+        }
+        f->data = buf;
+        f->size = sz;
+        f->ok = 1;
+        snprintf(f->path, sizeof(f->path), "%s", path);
+        return 1;
+    }
+
+    void init(void) {
+        if (this->inited) return;
+        this->inited = 1;
+        const char *envdir = getenv("CW_FONT_DIR");
+        for (int i = 0; i < CW_FACES; i++) {
+            CwFace *fi = &this->faces[i];
+            fi->data = NULL;
+            fi->size = 0;
+            memset(&fi->info, 0, sizeof(fi->info));
+            fi->ok = 0;
+            fi->path[0] = '\0';
+            char cand[1024];
+            if (envdir != NULL && envdir[0] != '\0') {
+                for (int k = 0; k < 4 && !fi->ok; k++) {
+                    snprintf(cand, sizeof(cand), "%s/%s", envdir, this->face_file(i, k));
+                    this->face_load_file(fi, cand);
+                }
+            }
+            for (int d = 0; d < 9 && !fi->ok; d++) {
+                for (int k = 0; k < 4 && !fi->ok; k++) {
+                    snprintf(cand, sizeof(cand), "%s/%s", this->font_dir(d), this->face_file(i, k));
+                    this->face_load_file(fi, cand);
+                }
+            }
+            if (!fi->ok && i > 0 && this->faces[0].ok) {
+                fi->data = this->faces[0].data;
+                fi->size = this->faces[0].size;
+                fi->info = this->faces[0].info;
+                fi->ok = 1;
+                snprintf(fi->path, sizeof(fi->path), "%s", this->faces[0].path);
+            }
+        }
+        if (!this->faces[4].ok && this->faces[0].ok) {
+            CwFace *f4 = &this->faces[4];
+            f4->data = this->faces[0].data;
+            f4->size = this->faces[0].size;
+            f4->info = this->faces[0].info;
+            f4->ok = 1;
+            snprintf(f4->path, sizeof(f4->path), "%s", this->faces[0].path);
+        }
+        if (!this->faces[5].ok && this->faces[1].ok) {
+            CwFace *f5 = &this->faces[5];
+            f5->data = this->faces[1].data;
+            f5->size = this->faces[1].size;
+            f5->info = this->faces[1].info;
+            f5->ok = 1;
+            snprintf(f5->path, sizeof(f5->path), "%s", this->faces[1].path);
+        }
+    }
+
+    int ready(void) {
+        this->init();
+        return this->faces[0].ok;
+    }
+
+    const char *font_path(int face) {
+        this->init();
+        if (face < 0 || face >= CW_FACES) face = 0;
+        return this->faces[face].path;
+    }
+
+    int face_resolve(int face) {
+        if (face < 0 || face >= CW_FACES) face = 0;
+        if (this->faces[face].ok) return face;
+        if (this->faces[0].ok) return 0;
+        return -1;
+    }
+
+    int face_for_style(unsigned char style, int family) {
+        if (family == 1) {
+            return (style & CW_STYLE_BOLD) ? 5 : 4;
+        }
+        int f = 0;
+        if (style & CW_STYLE_BOLD) f += 1;
+        if (style & CW_STYLE_ITALIC) f += 2;
+        return f;
+    }
+
+    float measure(const char *s, int n, int face, int size) {
+        this->init();
+        int fr = this->face_resolve(face);
+        if (fr < 0) return (float)n * (float)size * 0.5f;
+        float sc = stbtt_ScaleForPixelHeight(&this->faces[fr].info, (float)size);
+        float w = 0.0f;
+        for (int i = 0; i < n; i++) {
+            unsigned char c = (unsigned char)s[i];
+            int cp = c < 128 ? (int)c : '?';
+            int adv = 0;
+            int lsb = 0;
+            stbtt_GetCodepointHMetrics(&this->faces[fr].info, cp, &adv, &lsb);
+            w += (float)adv * sc;
+        }
+        return w;
+    }
+
+    float measure_styled(const CwText *t, int a, int b, int family, int size) {
+        if (t == NULL) return 0.0f;
+        if (a < 0) a = 0;
+        if (b > t->len) b = t->len;
+        float w = 0.0f;
+        int i = a;
+        while (i < b) {
+            int j = i;
+            unsigned char st = t->style[i];
+            while (j < b && t->style[j] == st) j++;
+            int face = this->face_for_style(st, family);
+            w += this->measure(t->text + i, j - i, face, size);
+            i = j;
+        }
+        return w;
+    }
+
+    float ascent(int face, int size) {
+        this->init();
+        int fr = this->face_resolve(face);
+        if (fr < 0) return (float)size * 0.8f;
+        float sc = stbtt_ScaleForPixelHeight(&this->faces[fr].info, (float)size);
+        int asc = 0;
+        int desc = 0;
+        int gap = 0;
+        stbtt_GetFontVMetrics(&this->faces[fr].info, &asc, &desc, &gap);
+        return (float)asc * sc;
+    }
+
+    float descent(int face, int size) {
+        this->init();
+        int fr = this->face_resolve(face);
+        if (fr < 0) return (float)size * 0.2f;
+        float sc = stbtt_ScaleForPixelHeight(&this->faces[fr].info, (float)size);
+        int asc = 0;
+        int desc = 0;
+        int gap = 0;
+        stbtt_GetFontVMetrics(&this->faces[fr].info, &asc, &desc, &gap);
+        return (float)(-desc) * sc;
+    }
+};
+
+static CwFonts g_fonts;
+
+/* ---------- layout value types ---------- */
+
+class CwSpan {
+    int block;
+    int cell;
+    int pos;
+    int len;
+    int text_off;
+    int text_len;
+    float x;
+    float baseline;
+    float w;
+    int face;
+    int size;
+    unsigned char style;
+};
+
+class CwLine {
+    int page;
+    int block;
+    int cell;
+    int pos_start;
+    int pos_end;
+    float x;
+    float y;
+    float w;
+    float h;
+    float baseline;
+    float content_x;
+    int span_first;
+    int span_count;
+    int size;
+    int family;
+    int align;
+    int in_table;
+};
+
+class CwRect {
+    int kind;
+    int page;
+    float x;
+    float y;
+    float w;
+    float h;
+    int block;
+    int cell;
+    unsigned char r;
+    unsigned char g;
+    unsigned char b;
+    int outline;
+};
+
+class CwImageBox {
+    int page;
+    float x;
+    float y;
+    float w;
+    float h;
+    int block;
+    char *src;
+    char path[1024];
+    int ok;
+    int nat_w;
+    int nat_h;
+};
+
+/* ---------- paginated layout result ---------- */
+
+class CwLayout {
+    const CwDoc *doc;
+    int page_count;
+    int page_w;
+    int page_h;
+    CwLine *lines;
+    int nlines;
+    int lines_cap;
+    CwSpan *spans;
+    int nspans;
+    int spans_cap;
+    CwRect *rects;
+    int nrects;
+    int rects_cap;
+    CwImageBox *images;
+    int nimages;
+    int images_cap;
+    CwOutBuf scratch;
+    int page;
+    float y;
+    float x0;
+    float cw;
+    float page_bottom;
+
+    CwLayout(void) {
+        this->scratch = CwOutBuf();
+        this->doc = NULL;
+        this->page_count = 0;
+        this->page_w = 0;
+        this->page_h = 0;
+        this->lines = NULL;
+        this->nlines = 0;
+        this->lines_cap = 0;
+        this->spans = NULL;
+        this->nspans = 0;
+        this->spans_cap = 0;
+        this->rects = NULL;
+        this->nrects = 0;
+        this->rects_cap = 0;
+        this->images = NULL;
+        this->nimages = 0;
+        this->images_cap = 0;
+        this->page = 0;
+        this->y = 0.0f;
+        this->x0 = 0.0f;
+        this->cw = 0.0f;
+        this->page_bottom = 0.0f;
+    }
+
+    void drop(void) {
+        this->reset_storage();
+    }
+
+    void reset_storage(void) {
+        cw_mem_free(this->lines);
+        cw_mem_free(this->spans);
+        cw_mem_free(this->rects);
+        cw_mem_free(this->images);
+        this->scratch.drop();
+        this->lines = NULL;
+        this->nlines = 0;
+        this->lines_cap = 0;
+        this->spans = NULL;
+        this->nspans = 0;
+        this->spans_cap = 0;
+        this->rects = NULL;
+        this->nrects = 0;
+        this->rects_cap = 0;
+        this->images = NULL;
+        this->nimages = 0;
+        this->images_cap = 0;
+        this->doc = NULL;
+        this->page_count = 0;
+        this->page_w = 0;
+        this->page_h = 0;
+        this->page = 0;
+        this->y = 0.0f;
+        this->x0 = 0.0f;
+        this->cw = 0.0f;
+        this->page_bottom = 0.0f;
+    }
+
+    int push_line(CwLine ln) {
+        if (this->nlines + 1 > this->lines_cap) {
+            int newcap = this->lines_cap > 0 ? this->lines_cap * 2 : 128;
+            CwLine *nl = (CwLine *)cw_mem_alloc((size_t)newcap * sizeof(CwLine));
+            if (nl == NULL) return 0;
+            if (this->lines != NULL) {
+                memcpy(nl, this->lines, (size_t)this->nlines * sizeof(CwLine));
+                cw_mem_free(this->lines);
+            }
+            this->lines = nl;
+            this->lines_cap = newcap;
+        }
+        this->lines[this->nlines++] = ln;
+        return 1;
+    }
+
+    int push_span(CwSpan sp) {
+        if (this->nspans + 1 > this->spans_cap) {
+            int newcap = this->spans_cap > 0 ? this->spans_cap * 2 : 256;
+            CwSpan *ns = (CwSpan *)cw_mem_alloc((size_t)newcap * sizeof(CwSpan));
+            if (ns == NULL) return 0;
+            if (this->spans != NULL) {
+                memcpy(ns, this->spans, (size_t)this->nspans * sizeof(CwSpan));
+                cw_mem_free(this->spans);
+            }
+            this->spans = ns;
+            this->spans_cap = newcap;
+        }
+        this->spans[this->nspans++] = sp;
+        return 1;
+    }
+
+    int push_rect(CwRect r) {
+        if (this->nrects + 1 > this->rects_cap) {
+            int newcap = this->rects_cap > 0 ? this->rects_cap * 2 : 64;
+            CwRect *nr = (CwRect *)cw_mem_alloc((size_t)newcap * sizeof(CwRect));
+            if (nr == NULL) return 0;
+            if (this->rects != NULL) {
+                memcpy(nr, this->rects, (size_t)this->nrects * sizeof(CwRect));
+                cw_mem_free(this->rects);
+            }
+            this->rects = nr;
+            this->rects_cap = newcap;
+        }
+        this->rects[this->nrects++] = r;
+        return 1;
+    }
+
+    int push_image(CwImageBox ib) {
+        if (this->nimages + 1 > this->images_cap) {
+            int newcap = this->images_cap > 0 ? this->images_cap * 2 : 8;
+            CwImageBox *ni = (CwImageBox *)cw_mem_alloc((size_t)newcap * sizeof(CwImageBox));
+            if (ni == NULL) return 0;
+            if (this->images != NULL) {
+                memcpy(ni, this->images, (size_t)this->nimages * sizeof(CwImageBox));
+                cw_mem_free(this->images);
+            }
+            this->images = ni;
+            this->images_cap = newcap;
+        }
+        this->images[this->nimages++] = ib;
+        return 1;
+    }
+
+    int push_scratch(const char *s) {
+        int off = this->scratch.length();
+        this->scratch.puts(s);
+        this->scratch.putc('\0');
+        return off;
+    }
+
+    const char *scratch_ptr(int off) {
+        if (off < 0) return NULL;
+        return this->scratch.c_str() + off;
+    }
+    void new_page(void) {
+        this->page++;
+        this->y = (float)CW_MARGIN;
+    }
+
+    void emit_line(int block, int cell, const CwText *t, int a, int b, float x_text, float avail, float line_h, int size, int family, int align, int in_table, int marker, int number, float marker_x) {
+    while (b > a && t->text[b - 1] == ' ') b--;
+    float w = g_fonts.measure_styled(t, a, b, family, size);
+    float x = x_text;
+    if (align == CW_ALIGN_CENTER) x += (avail - w) * 0.5f;
+    else if (align == CW_ALIGN_RIGHT) x += avail - w;
+    if (x < x_text) x = x_text;
+    int base_face = g_fonts.face_for_style(0, family);
+    float asc = g_fonts.ascent(base_face, size);
+    float desc = g_fonts.descent(base_face, size);
+    float baseline = this->y + (line_h - (asc + desc)) * 0.5f + asc;
+    CwLine ln;
+    memset(&ln, 0, sizeof(ln));
+    ln.page = this->page;
+    ln.block = block;
+    ln.cell = cell;
+    ln.pos_start = a;
+    ln.pos_end = b;
+    ln.x = x;
+    ln.y = this->y;
+    ln.w = w;
+    ln.h = line_h;
+    ln.baseline = baseline;
+    ln.content_x = x;
+    ln.span_first = this->nspans;
+    ln.size = size;
+    ln.family = family;
+    ln.align = align;
+    ln.in_table = in_table;
+    this->push_line(ln);
+    if (marker == 1) {
+        CwRect r;
+        memset(&r, 0, sizeof(r));
+        r.kind = 1;
+        r.page = this->page;
+        r.x = marker_x;
+        r.y = this->y + line_h * 0.5f - 2.5f;
+        r.w = 5.5f;
+        r.h = 5.5f;
+        r.block = block;
+        r.cell = -1;
+        r.r = 34;
+        r.g = 38;
+        r.b = 48;
+        this->push_rect(r);
+    } else if (marker == 2) {
+        char num[16];
+        snprintf(num, sizeof(num), "%d.", number);
+        int off = this->push_scratch(num);
+        if (off >= 0) {
+            CwSpan sp;
+            memset(&sp, 0, sizeof(sp));
+            sp.block = block;
+            sp.cell = -1;
+            sp.pos = a;
+            sp.len = 0;
+            sp.text_off = off;
+            sp.text_len = (int)strlen(num);
+            float nw = g_fonts.measure(num, sp.text_len, base_face, size);
+            sp.x = marker_x - nw;
+            if (sp.x < CW_MARGIN - 24) sp.x = CW_MARGIN - 24;
+            sp.baseline = baseline;
+            sp.w = nw;
+            sp.face = base_face;
+            sp.size = size;
+            sp.style = 0;
+            this->push_span(sp);
+        }
+    }
+    int i = a;
+    while (i < b) {
+        int j = i;
+        unsigned char sty = t->style[i];
+        while (j < b && t->style[j] == sty) j++;
+        CwSpan sp;
+        memset(&sp, 0, sizeof(sp));
+        sp.block = block;
+        sp.cell = cell;
+        sp.pos = i;
+        sp.len = j - i;
+        sp.text_off = -1;
+        sp.text_len = 0;
+        sp.x = x + g_fonts.measure_styled(t, a, i, family, size);
+        sp.baseline = baseline;
+        sp.w = g_fonts.measure_styled(t, i, j, family, size);
+        sp.face = g_fonts.face_for_style(sty, family);
+        sp.size = size;
+        sp.style = sty;
+        this->push_span(sp);
+        i = j;
+    }
+    this->lines[this->nlines - 1].span_count = this->nspans - ln.span_first;
+}
+    int wrap_loop(int block, int cell, const CwText *t, float x_text, float avail, float line_h, int size, int family, int align, int in_table, int marker, int number, float marker_x, int emit) {
+    int len = t->len;
+    int lines = 0;
+    int first = 1;
+    int i = 0;
+    if (len == 0) {
+        if (emit) {
+            if (this->y + line_h > this->page_bottom) this->new_page();
+            this->emit_line(block, cell, t, 0, 0, x_text, avail, line_h, size, family, align, in_table,
+                      first ? marker : 0, number, marker_x);
+            this->y += line_h;
+        }
+        return 1;
+    }
+    while (i < len) {
+        while (i < len && t->text[i] == ' ') i++;
+        if (i >= len) break;
+        int line_start = i;
+        int line_end = i;
+        while (i < len) {
+            int j = i;
+            while (j < len && t->text[j] != ' ') j++;
+            float w_try = g_fonts.measure_styled(t, line_start, j, family, size);
+            if (w_try <= avail) {
+                line_end = j;
+                i = j;
+                while (i < len && t->text[i] == ' ') i++;
+                continue;
+            }
+            if (line_end == line_start) {
+                int k = line_start + 1;
+                int last = line_start + 1;
+                while (k <= j) {
+                    if (g_fonts.measure_styled(t, line_start, k, family, size) > avail && k > line_start + 1) {
+                        last = k - 1;
+                        break;
+                    }
+                    last = k;
+                    k++;
+                }
+                line_end = last;
+                i = last;
+                break;
+            }
+            break;
+        }
+        if (line_end <= line_start) break;
+        if (emit) {
+            if (this->y + line_h > this->page_bottom) this->new_page();
+            this->emit_line(block, cell, t, line_start, line_end, x_text, avail, line_h, size, family, align,
+                      in_table, first ? marker : 0, number, marker_x);
+            this->y += line_h;
+        }
+        lines++;
+        first = 0;
+    }
+    if (lines < 1) lines = 1;
+    return lines;
+}
+    void table_block(int block, const CwBlock *b) {
+    int rows = b->rows;
+    int cols = b->cols;
+    if (cols < 1) cols = 1;
+    if (cols > 6) cols = 6;
+    if (rows < 1) rows = 1;
+    float colw = this->cw / (float)cols;
+    int size = 15;
+    float line_h = 22.0f;
+    float pad = 6.0f;
+    if (this->y + line_h + 2 * pad > this->page_bottom) this->new_page();
+    this->y += 4.0f;
+    for (int r = 0; r < rows; r++) {
+        int maxlines = 1;
+        for (int c = 0; c < cols; c++) {
+            int idx = r * cols + c;
+            if (idx >= b->rows * b->cols) continue;
+            int n = this->wrap_loop(block, idx, &b->cells[idx], 0, colw - 2 * pad, line_h, size, 0,
+                              CW_ALIGN_LEFT, 1, 0, 0, 0, 0);
+            if (n > maxlines) maxlines = n;
+        }
+        float rowh = (float)maxlines * line_h + 2 * pad;
+        if (this->y + rowh > this->page_bottom) this->new_page();
+        float row_y = this->y;
+        if (r == 0) {
+            CwRect fill;
+            memset(&fill, 0, sizeof(fill));
+            fill.kind = 2;
+            fill.page = this->page;
+            fill.x = this->x0;
+            fill.y = row_y;
+            fill.w = this->cw;
+            fill.h = rowh;
+            fill.block = block;
+            fill.cell = -1;
+            fill.r = 243;
+            fill.g = 244;
+            fill.b = 246;
+            this->push_rect(fill);
+        }
+        for (int c = 0; c < cols; c++) {
+            int idx = r * cols + c;
+            if (idx >= b->rows * b->cols) continue;
+            this->y = row_y + pad;
+            this->wrap_loop(block, idx, &b->cells[idx], this->x0 + (float)c * colw + pad, colw - 2 * pad,
+                      line_h, size, 0, CW_ALIGN_LEFT, 1, 0, 0, 0, 1);
+        }
+        this->y = row_y + rowh;
+        CwRect border;
+        memset(&border, 0, sizeof(border));
+        border.kind = 0;
+        border.page = this->page;
+        border.x = this->x0;
+        border.y = row_y;
+        border.w = this->cw;
+        border.h = rowh;
+        border.block = block;
+        border.cell = -1;
+        border.r = 158;
+        border.g = 164;
+        border.b = 172;
+        border.outline = 1;
+        this->push_rect(border);
+        for (int c = 1; c < cols; c++) {
+            CwRect grid;
+            memset(&grid, 0, sizeof(grid));
+            grid.kind = 0;
+            grid.page = this->page;
+            grid.x = this->x0 + (float)c * colw;
+            grid.y = row_y;
+            grid.w = 1.0f;
+            grid.h = rowh;
+            grid.block = block;
+            grid.cell = -1;
+            grid.r = 158;
+            grid.g = 164;
+            grid.b = 172;
+            this->push_rect(grid);
+        }
+    }
+    this->y += 12.0f;
+}
+    void image_block(int block, const CwBlock *b) {
+    int nat_w = 0;
+    int nat_h = 0;
+    int ok = 0;
+    char resolved[1024];
+    resolved[0] = '\0';
+    if (b->src != NULL && b->src[0] != '\0') {
+        const char *src = b->src;
+        if (src[0] != '/') {
+            const char *dp = this->doc->path;
+            const char *slash = dp != NULL ? strrchr(dp, '/') : NULL;
+            if (slash != NULL) {
+                size_t dlen = (size_t)(slash - dp);
+                if (dlen > sizeof(resolved) - 4) dlen = sizeof(resolved) - 4;
+                memcpy(resolved, dp, dlen);
+                resolved[dlen] = '/';
+                snprintf(resolved + dlen + 1, sizeof(resolved) - dlen - 1, "%s", src);
+                if (stbi_info(resolved, &nat_w, &nat_h, NULL) && nat_w > 0 && nat_h > 0) ok = 1;
+            }
+        }
+        if (!ok) {
+            if (stbi_info(src, &nat_w, &nat_h, NULL) && nat_w > 0 && nat_h > 0) {
+                ok = 1;
+                snprintf(resolved, sizeof(resolved), "%s", src);
+            } else {
+                nat_w = 0;
+                nat_h = 0;
+                snprintf(resolved, sizeof(resolved), "%s", src);
+            }
+        }
+    }
+    float w = b->img_width > 0 ? (float)b->img_width : 420.0f;
+    if (w > this->cw) w = this->cw;
+    float h = ok ? w * (float)nat_h / (float)nat_w : 120.0f;
+    if (h > 520.0f) {
+        float k = 520.0f / h;
+        h = 520.0f;
+        w *= k;
+    }
+    float x = this->x0;
+    if (b->align == CW_ALIGN_CENTER) x = this->x0 + (this->cw - w) * 0.5f;
+    else if (b->align == CW_ALIGN_RIGHT) x = this->x0 + this->cw - w;
+    if (this->y + h > this->page_bottom) this->new_page();
+    CwImageBox ib;
+    memset(&ib, 0, sizeof(ib));
+    ib.page = this->page;
+    ib.x = x;
+    ib.y = this->y;
+    ib.w = w;
+    ib.h = h;
+    ib.block = block;
+    ib.src = b->src;
+    snprintf(ib.path, sizeof(ib.path), "%s", resolved);
+    ib.ok = ok;
+    ib.nat_w = nat_w;
+    ib.nat_h = nat_h;
+    this->push_image(ib);
+    this->y += h + 12.0f;
+}
+    void lay_block(int block, const CwBlock *b, int number) {
+    if (b->kind == CW_KIND_TABLE) {
+        this->table_block(block, b);
+        return;
+    }
+    if (b->kind == CW_KIND_IMAGE) {
+        this->image_block(block, b);
+        return;
+    }
+    int size = 16;
+    float line_h = 24.0f;
+    float space_before = 0.0f;
+    float space_after = 10.0f;
+    int heading = b->kind == CW_KIND_HEADING;
+    if (heading) {
+        int lv = b->level;
+        if (lv < 1) lv = 1;
+        if (lv > 4) lv = 4;
+        if (lv == 1) {
+            size = 30;
+            line_h = 40.0f;
+        } else if (lv == 2) {
+            size = 24;
+            line_h = 34.0f;
+        } else if (lv == 3) {
+            size = 19;
+            line_h = 28.0f;
+        } else {
+            size = 17;
+            line_h = 24.0f;
+        }
+        space_before = 14.0f;
+        space_after = 12.0f;
+    }
+    int marker = 0;
+    float indent = 0.0f;
+    float marker_x = 0.0f;
+    if (b->kind == CW_KIND_BULLET) {
+        marker = 1;
+        indent = 28.0f;
+        marker_x = this->x0 + 9.0f;
+        space_after = 4.0f;
+    } else if (b->kind == CW_KIND_NUMBERED) {
+        marker = 2;
+        indent = 30.0f;
+        marker_x = this->x0 + 22.0f;
+        space_after = 4.0f;
+    }
+    if (this->y > (float)CW_MARGIN + 1.0f) this->y += space_before;
+    if (heading) {
+        if (this->y + line_h + 2 * line_h > this->page_bottom) this->new_page();
+        if (this->y < (float)CW_MARGIN) this->y = (float)CW_MARGIN;
+    }
+    float avail = this->cw - indent;
+    this->wrap_loop(block, -1, &b->text, this->x0 + indent, avail, line_h, size, 0, b->align, 0, marker,
+              number, marker_x, 1);
+    this->y += space_after;
+}
+    int build(const CwDoc *d) {
+        this->reset_storage();
+        g_fonts.init();
+        this->doc = d;
+        this->page_w = CW_PAGE_W;
+        this->page_h = CW_PAGE_H;
+        this->page_count = 1;
+        this->page = 1;
+        this->x0 = (float)CW_MARGIN;
+        this->cw = (float)(CW_PAGE_W - 2 * CW_MARGIN);
+        this->y = (float)CW_MARGIN;
+        this->page_bottom = (float)(CW_PAGE_H - CW_MARGIN);
+        if (d->nblocks == 0) {
+            CwText empty = CwText();
+            this->wrap_loop(0, -1, &empty, this->x0, this->cw, 24.0f, 16, 0, CW_ALIGN_LEFT, 0, 0, 0, 0, 1);
+            empty.drop();
+        }
+        int number = 0;
+        for (int bi = 0; bi < d->nblocks; bi++) {
+            if (d->blocks[bi].kind == CW_KIND_NUMBERED) number++;
+            else number = 0;
+            this->lay_block(bi, &d->blocks[bi], number);
+        }
+        this->page_count = this->page;
+        return this->page_count;
+    }
+    const CwText *text_at(int block, int cell) {
+    if (this->doc == NULL || block < 0 || block >= this->doc->nblocks) return NULL;
+    const CwBlock *b = &this->doc->blocks[block];
+    if (cell < 0) {
+        if (b->kind == CW_KIND_TABLE) return NULL;
+        return &b->text;
+    }
+    if (b->kind != CW_KIND_TABLE) return NULL;
+    if (cell >= b->rows * b->cols) return NULL;
+    return &b->cells[cell];
+}
+    int line_at(int block, int cell, int pos) {
+    int best = -1;
+    int best_exact = 0;
+    for (int i = 0; i < this->nlines; i++) {
+        const CwLine *ln = &this->lines[i];
+        if (ln->block != block || ln->cell != cell) continue;
+        if (pos >= ln->pos_start && pos <= ln->pos_end) {
+            if (pos < ln->pos_end) return i;
+            best = i;
+            best_exact = 1;
+        }
+    }
+    if (best >= 0) return best;
+    /* fall back: closest line of this block */
+    int dist = 0x7fffffff;
+    for (int i = 0; i < this->nlines; i++) {
+        const CwLine *ln = &this->lines[i];
+        if (ln->block != block || ln->cell != cell) continue;
+        int d = pos < ln->pos_start ? ln->pos_start - pos : pos - ln->pos_end;
+        if (d < dist) {
+            dist = d;
+            best = i;
+        }
+    }
+    (void)best_exact;
+    return best;
+}
+    int caret(CwPos pos, int *page, float *x, float *y, float *h) {
+    int li = this->line_at(pos.block, pos.cell, pos.pos);
+    if (li >= 0) {
+        const CwLine *ln = &this->lines[li];
+        const CwText *t = this->text_at(ln->block, ln->cell);
+        int p = pos.pos;
+        if (p < ln->pos_start) p = ln->pos_start;
+        if (p > ln->pos_end) p = ln->pos_end;
+        float cx = ln->content_x;
+        if (t != NULL) {
+            float w = g_fonts.measure_styled(t, ln->pos_start, p, ln->family, ln->size);
+            /* only count up to end-of-line text (trailing spaces excluded) */
+            if (t != NULL && ln->pos_end < p) w = ln->w;
+            if (p >= ln->pos_end) w = ln->w;
+            cx = ln->content_x + w;
+        }
+        *page = ln->page;
+        *x = cx;
+        *y = ln->y;
+        *h = ln->h;
+        return 1;
+    }
+    for (int i = 0; i < this->nimages; i++) {
+        if (this->images[i].block == pos.block) {
+            *page = this->images[i].page;
+            *x = this->images[i].x;
+            *y = this->images[i].y;
+            *h = this->images[i].h;
+            return 1;
+        }
+    }
+    *page = 1;
+    *x = (float)CW_MARGIN;
+    *y = (float)CW_MARGIN;
+    *h = 24.0f;
+    return 0;
+}
+    int hit(int page, float px, float py, CwPos *out, int *out_line) {
+    out->block = 0;
+    out->cell = -1;
+    out->pos = 0;
+    if (out_line != NULL) *out_line = -1;
+    /* images first */
+    for (int i = 0; i < this->nimages; i++) {
+        const CwImageBox *ib = &this->images[i];
+        if (ib->page == page && px >= ib->x && px <= ib->x + ib->w && py >= ib->y && py <= ib->y + ib->h) {
+            out->block = ib->block;
+            out->cell = -1;
+            out->pos = 0;
+            return 1;
+        }
+    }
+    int best = -1;
+    int best_dist = 0x7fffffff;
+    for (int i = 0; i < this->nlines; i++) {
+        const CwLine *ln = &this->lines[i];
+        if (ln->page != page) continue;
+        if (py >= ln->y && py <= ln->y + ln->h) {
+            best = i;
+            break;
+        }
+        int d = py < ln->y ? (int)(ln->y - py) : (int)(py - (ln->y + ln->h));
+        if (d < best_dist) {
+            best_dist = d;
+            best = i;
+        }
+    }
+    if (best < 0) return 0;
+    const CwLine *ln = &this->lines[best];
+    const CwText *t = this->text_at(ln->block, ln->cell);
+    int pos = ln->pos_start;
+    if (t != NULL) {
+        if (py < ln->y - 40 && ln->pos_start == ln->pos_end) {
+            pos = ln->pos_start;
+        } else {
+            float rel = px - ln->content_x;
+            if (rel <= 0) {
+                pos = ln->pos_start;
+            } else if (rel >= ln->w) {
+                pos = ln->pos_end;
+            } else {
+                pos = ln->pos_end;
+                for (int p = ln->pos_start + 1; p <= ln->pos_end; p++) {
+                    float w0 = g_fonts.measure_styled(t, ln->pos_start, p - 1, ln->family, ln->size);
+                    float w1 = g_fonts.measure_styled(t, ln->pos_start, p, ln->family, ln->size);
+                    if (rel >= w0 && rel < w1) {
+                        pos = (rel - w0 < w1 - rel) ? p - 1 : p;
+                        break;
+                    }
+                }
+            }
+        }
+    } else {
+        pos = 0;
+    }
+    out->block = ln->block;
+    out->cell = ln->cell;
+    out->pos = pos;
+    if (out_line != NULL) *out_line = best;
+    return 1;
+}
+    int page_of_block(int block) {
+    for (int i = 0; i < this->nlines; i++) {
+        if (this->lines[i].block == block) return this->lines[i].page;
+    }
+    for (int i = 0; i < this->nimages; i++) {
+        if (this->images[i].block == block) return this->images[i].page;
+    }
+    return 1;
+}
+};
+
+#endif

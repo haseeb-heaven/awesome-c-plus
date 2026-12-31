@@ -774,11 +774,11 @@ static void cmd_describe_variable(Editor *ed, const char *name) {
         return;
     }
     Str out;
-    str_init(&out);
+    out.init();
     lisp_print_val(&out, v);
     Buffer *hb = help_buffer(ed, "*Help*");
     help_append(hb, "%s\n\nValue: %s\n", name, out.data ? out.data : "nil");
-    str_free(&out);
+    out.drop();
     help_show(ed, hb, 0);
 }
 
@@ -802,16 +802,16 @@ static void cmd_fill_paragraph(Editor *ed) {
         end = nxt_end;
     }
     Str text;
-    str_init(&text);
+    text.init();
     Str line;
-    str_init(&line);
+    line.init();
     Str out;
-    str_init(&out);
+    out.init();
     for (int i = start; i < end; i++) {
         if (b->text[i] == '\n') {
-            str_addc(&line, ' ');
+            line.addc(' ');
         } else {
-            str_addc(&line, b->text[i]);
+            line.addc(b->text[i]);
         }
     }
     size_t p = 0;
@@ -822,13 +822,13 @@ static void cmd_fill_paragraph(Editor *ed) {
         if (q > p) {
             size_t wl = q - p;
             if (text.len > 0 && (int)(text.len + 1 + wl) > ed->fill_column) {
-                str_addc(&out, '\n');
+                out.addc('\n');
                 text.len = 0;
             } else if (text.len > 0) {
-                str_addc(&out, ' ');
+                out.addc(' ');
             }
-            str_addn(&out, line.data + p, wl);
-            str_addn(&text, line.data + p, wl);
+            out.addn(line.data + p, wl);
+            text.addn(line.data + p, wl);
         }
         p = q;
     }
@@ -836,9 +836,9 @@ static void cmd_fill_paragraph(Editor *ed) {
     edit_delete(ed, b, start, (size_t)(end - start));
     edit_insert(ed, b, start, out.data ? out.data : "", out.len);
     w->point = start;
-    str_free(&text);
-    str_free(&line);
-    str_free(&out);
+    text.drop();
+    line.drop();
+    out.drop();
     ed_message(ed, "Filled paragraph");
 }
 
@@ -868,10 +868,10 @@ static void cmd_shell_command(Editor *ed, const char *cmdline) {
         return;
     }
     Str out;
-    str_init(&out);
+    out.init();
     char buf[512];
     size_t n;
-    while ((n = fread(buf, 1, sizeof buf, p)) > 0) str_addn(&out, buf, n);
+    while ((n = fread(buf, 1, sizeof buf, p)) > 0) out.addn(buf, n);
     int rc = pclose(p);
     Buffer *sb = help_buffer(ed, "*shell*");
     sb->readonly = false;
@@ -881,7 +881,7 @@ static void cmd_shell_command(Editor *ed, const char *cmdline) {
     sb->readonly = true;
     help_show(ed, sb, 0);
     ed_message(ed, "Shell command exited %d (%d bytes)", rc, (int)out.len);
-    str_free(&out);
+    out.drop();
 }
 
 static void cmd_revert(Editor *ed) {
@@ -1160,15 +1160,15 @@ static void cmd_dispatch(Editor *ed, int id) {
         while (last >= ls && (b->text[last] == ' ' || b->text[last] == '\t')) last--;
         bool opens = last >= ls && (b->text[last] == '{' || b->text[last] == ':' || b->text[last] == '(');
         Str s;
-        str_init(&s);
-        str_addc(&s, '\n');
-        if (indent_len > 0) str_addn(&s, b->text + ls, (size_t)indent_len);
+        s.init();
+        s.addc('\n');
+        if (indent_len > 0) s.addn(b->text + ls, (size_t)indent_len);
         if (opens) {
-            for (int k = 0; k < ed->indent_width; k++) str_addc(&s, ' ');
+            for (int k = 0; k < ed->indent_width; k++) s.addc(' ');
         }
         edit_insert(ed, b, w->point, s.data, s.len);
         w->point += (int)s.len;
-        str_free(&s);
+        s.drop();
         break;
     }
     case CMD_DELETE_CHAR:
@@ -1613,16 +1613,16 @@ static void completion_collect(Editor *ed, MiniKind kind, const char *prefix, St
     if (kind == MINI_MX) {
         for (int i = 0; i < ed->ncmds && count < max_items; i++) {
             if (strncmp(ed->cmds[i].name, prefix, strlen(prefix)) == 0) {
-                if (count) str_addc(out, ' ');
-                str_add(out, ed->cmds[i].name);
+                if (count) out->addc(' ');
+                out->add(ed->cmds[i].name);
                 count++;
             }
         }
     } else if (kind == MINI_SWITCH_BUFFER || kind == MINI_KILL_BUFFER) {
         for (Buffer *b = ed->bufs; b && count < max_items; b = b->next) {
             if (strncmp(b->name, prefix, strlen(prefix)) == 0) {
-                if (count) str_addc(out, ' ');
-                str_add(out, b->name);
+                if (count) out->addc(' ');
+                out->add(b->name);
                 count++;
             }
         }
@@ -1640,11 +1640,11 @@ static void completion_collect(Editor *ed, MiniKind kind, const char *prefix, St
         while ((de = readdir(d)) != NULL && count < max_items) {
             if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
             if (strncmp(de->d_name, base, strlen(base)) != 0) continue;
-            if (count) str_addc(out, ' ');
-            str_add(out, de->d_name);
+            if (count) out->addc(' ');
+            out->add(de->d_name);
             char full[4096];
             path_join(dir, de->d_name, full, sizeof full);
-            if (path_is_dir(full)) str_addc(out, '/');
+            if (path_is_dir(full)) out->addc('/');
             count++;
         }
         closedir(d);
@@ -1654,7 +1654,7 @@ static void completion_collect(Editor *ed, MiniKind kind, const char *prefix, St
 static void mini_complete(Editor *ed) {
     MiniState *m = &ed->mini;
     Str out;
-    str_init(&out);
+    out.init();
     completion_collect(ed, m->kind, m->input, &out, 40);
     if (out.len == 0) {
         ed_message(ed, "[No match]");
@@ -1691,7 +1691,7 @@ static void mini_complete(Editor *ed) {
             ed_message(ed, "[%s]", out.data);
         }
     }
-    str_free(&out);
+    out.drop();
 }
 
 /* ---- minibuffer key handling --------------------------------------------- */
@@ -2042,10 +2042,10 @@ static void mini_accept(Editor *ed) {
             break;
         }
         Str out;
-        str_init(&out);
+        out.init();
         lisp_print_val(&out, v);
         ed_message(ed, "=> %s", out.data ? out.data : "nil");
-        str_free(&out);
+        out.drop();
         break;
     }
     case MINI_LOAD_FILE: {

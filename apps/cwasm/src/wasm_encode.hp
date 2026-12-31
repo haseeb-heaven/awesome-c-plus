@@ -11,481 +11,487 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include "stdlib/arena.hp"
+#include "stdlib/ctl/string.hp"
 #include "wasm_format.hp"
 #include "wasm_module.hp"
 #include "wasm_decode.hp"
 
-typedef struct {
-    uint8_t *data;
-    size_t len;
-    size_t cap;
+class WasmBuf {
+    ArenaString bytes;
     int failed;
-} WasmBuf;
 
-static void wb_free(WasmBuf *b) {
-    free(b->data);
-    b->data = (uint8_t *)0;
-    b->len = 0;
-    b->cap = 0;
-}
+    WasmBuf(void) {
+        this->bytes = ArenaString();
+        this->failed = 0;
+    }
 
-static void wb_reserve(WasmBuf *b, size_t extra) {
-    if (b->failed)
-        return;
-    if (b->len + extra > b->cap) {
-        size_t nc = b->cap != 0 ? b->cap * 2 : 256;
-        uint8_t *p;
-        while (nc < b->len + extra)
-            nc *= 2;
-        p = (uint8_t *)realloc(b->data, nc);
-        if (p == (uint8_t *)0) {
-            b->failed = 1;
+    size_t length(void) {
+        return this->bytes.length();
+    }
+
+    const uint8_t *ptr(void) {
+        const char *p = this->bytes.c_str();
+        return (const uint8_t *)(p != (const char *)0 ? p : "");
+    }
+
+    void clear(void) {
+        this->bytes.clear();
+        this->failed = 0;
+    }
+
+    void u8(uint8_t v) {
+        if (!this->failed)
+            this->bytes.push_back((char)v);
+    }
+
+    void put_bytes(const uint8_t *p, size_t n) {
+        size_t i;
+        if (n == 0)
             return;
-        }
-        b->data = p;
-        b->cap = nc;
+        for (i = 0; i < n; i++)
+            this->u8(p[i]);
     }
-}
 
-static void wb_u8(WasmBuf *b, uint8_t v) {
-    wb_reserve(b, 1);
-    if (!b->failed)
-        b->data[b->len++] = v;
-}
-
-static void wb_bytes(WasmBuf *b, const uint8_t *p, size_t n) {
-    if (n == 0)
-        return;
-    wb_reserve(b, n);
-    if (!b->failed) {
-        memcpy(b->data + b->len, p, n);
-        b->len += n;
+    void u32(uint32_t v) {
+        do {
+            uint8_t byte = (uint8_t)(v & 0x7f);
+            v >>= 7;
+            if (v != 0)
+                byte |= 0x80;
+            this->u8(byte);
+        } while (v != 0);
     }
-}
 
-static void wb_u32(WasmBuf *b, uint32_t v) {
-    do {
-        uint8_t byte = (uint8_t)(v & 0x7f);
-        v >>= 7;
-        if (v != 0)
-            byte |= 0x80;
-        wb_u8(b, byte);
-    } while (v != 0);
-}
-
-static void wb_u64(WasmBuf *b, uint64_t v) {
-    do {
-        uint8_t byte = (uint8_t)(v & 0x7f);
-        v >>= 7;
-        if (v != 0)
-            byte |= 0x80;
-        wb_u8(b, byte);
-    } while (v != 0);
-}
-
-static void wb_s64(WasmBuf *b, int64_t v) {
-    int more = 1;
-    while (more) {
-        uint8_t byte = (uint8_t)(v & 0x7f);
-        v >>= 7;
-        if ((v == 0 && (byte & 0x40) == 0) || (v == -1 && (byte & 0x40) != 0))
-            more = 0;
-        else
-            byte |= 0x80;
-        wb_u8(b, byte);
+    void u64(uint64_t v) {
+        do {
+            uint8_t byte = (uint8_t)(v & 0x7f);
+            v >>= 7;
+            if (v != 0)
+                byte |= 0x80;
+            this->u8(byte);
+        } while (v != 0);
     }
-}
 
-static void wb_s33(WasmBuf *b, int64_t v) {
-    wb_s64(b, v);
-}
-
-static void wb_f32_bits(WasmBuf *b, uint32_t bits) {
-    uint8_t d[4];
-    d[0] = (uint8_t)(bits & 0xff);
-    d[1] = (uint8_t)((bits >> 8) & 0xff);
-    d[2] = (uint8_t)((bits >> 16) & 0xff);
-    d[3] = (uint8_t)((bits >> 24) & 0xff);
-    wb_bytes(b, d, 4);
-}
-
-static void wb_f64_bits(WasmBuf *b, uint64_t bits) {
-    uint8_t d[8];
-    int i;
-    for (i = 0; i < 8; i++)
-        d[i] = (uint8_t)((bits >> (8 * i)) & 0xff);
-    wb_bytes(b, d, 8);
-}
-
-static void wb_name(WasmBuf *b, const char *s) {
-    size_t n = s != (const char *)0 ? strlen(s) : 0;
-    wb_u32(b, (uint32_t)n);
-    wb_bytes(b, (const uint8_t *)s, n);
-}
-
-static void wb_limits(WasmBuf *b, uint32_t min, uint32_t max, uint8_t has_max) {
-    wb_u8(b, has_max ? 0x01 : 0x00);
-    wb_u32(b, min);
-    if (has_max)
-        wb_u32(b, max);
-}
-
-static void wb_section(WasmBuf *out, uint8_t id, const WasmBuf *payload) {
-    wb_u8(out, id);
-    wb_u32(out, (uint32_t)payload->len);
-    wb_bytes(out, payload->data, payload->len);
-}
-
-/* Encode one decoded instruction in canonical form. */
-static int wasm_encode_instr(WasmBuf *out, const WasmInstr *in) {
-    const WasmOpMeta *meta = in->meta;
-    if (meta == (const WasmOpMeta *)0)
-        return -1;
-    if (in->prefix == 0) {
-        wb_u8(out, (uint8_t)in->op);
-    } else {
-        wb_u8(out, in->prefix);
-        wb_u32(out, in->op);
-    }
-    switch (meta->imm) {
-        case IMM_NONE:
-            break;
-        case IMM_BLOCKTYPE:
-            if (in->bt_kind == 0)
-                wb_u8(out, VT_EMPTY);
-            else if (in->bt_kind == 1)
-                wb_u8(out, in->bt_val);
+    void s64(int64_t v) {
+        int more = 1;
+        while (more) {
+            uint8_t byte = (uint8_t)(v & 0x7f);
+            v >>= 7;
+            if ((v == 0 && (byte & 0x40) == 0) || (v == -1 && (byte & 0x40) != 0))
+                more = 0;
             else
-                wb_s33(out, (int64_t)in->typeidx);
-            break;
-        case IMM_LABEL:
-            wb_u32(out, in->labelidx);
-            break;
-        case IMM_FUNCIDX:
-            wb_u32(out, in->funcidx);
-            break;
-        case IMM_TYPEIDX:
-            wb_u32(out, in->typeidx);
-            break;
-        case IMM_TABLEIDX:
-            wb_u32(out, in->tableidx);
-            break;
-        case IMM_MEMIDX:
-            wb_u32(out, in->memidx);
-            break;
-        case IMM_GLOBALIDX:
-            wb_u32(out, in->globalidx);
-            break;
-        case IMM_LOCALIDX:
-            wb_u32(out, in->localidx);
-            break;
-        case IMM_DATAIDX:
-            wb_u32(out, in->dataidx);
-            break;
-        case IMM_ELEMIDX:
-            wb_u32(out, in->elemidx);
-            break;
-        case IMM_BRTABLE: {
-            uint32_t i;
-            wb_u32(out, in->ntargets);
-            for (i = 0; i < in->ntargets; i++)
-                wb_u32(out, in->targets[i]);
-            wb_u32(out, in->default_target);
-            break;
+                byte |= 0x80;
+            this->u8(byte);
         }
-        case IMM_CALL_INDIRECT:
-            wb_u32(out, in->typeidx);
-            wb_u32(out, in->tableidx);
-            break;
-        case IMM_MEMARG:
-            wb_u32(out, in->align);
-            wb_u32(out, in->offset_field);
-            break;
-        case IMM_MEMARG_LANE:
-            wb_u32(out, in->align);
-            wb_u32(out, in->offset_field);
-            wb_u8(out, in->lane);
-            break;
-        case IMM_I32:
-            wb_s64(out, (int64_t)(int32_t)in->u32);
-            break;
-        case IMM_I64:
-            wb_s64(out, in->s64);
-            break;
-        case IMM_F32:
-            wb_f32_bits(out, in->u32);
-            break;
-        case IMM_F64:
-            wb_f64_bits(out, in->u64);
-            break;
-        case IMM_V128:
-        case IMM_SHUFFLE:
-            wb_bytes(out, in->lanes, 16);
-            break;
-        case IMM_LANE:
-            wb_u8(out, in->lane);
-            break;
-        case IMM_SELECT_T:
-            wb_u32(out, 1);
-            wb_u8(out, in->valtype);
-            break;
-        case IMM_HEAPTYPE:
-            wb_u8(out, in->valtype);
-            break;
-        case IMM_MEM_INIT:
-            wb_u32(out, in->dataidx);
-            wb_u32(out, in->memidx);
-            break;
-        case IMM_MEM_COPY:
-            wb_u32(out, in->memidx);
-            wb_u32(out, in->memidx2);
-            break;
-        case IMM_TABLE_INIT:
-            wb_u32(out, in->elemidx);
-            wb_u32(out, in->tableidx);
-            break;
-        case IMM_TABLE_COPY:
-            wb_u32(out, in->tableidx);
-            wb_u32(out, in->tableidx2);
-            break;
-        default:
-            return -1;
     }
-    return 0;
-}
 
-/* Re-encode an instruction sequence held in [off, off+len). */
-static int wasm_recode_expr(WasmBuf *out, const WasmModule *m, uint32_t off, uint32_t len) {
+    void s33(int64_t v) {
+        this->s64(v);
+    }
+
+    void f32_bits(uint32_t bits) {
+        uint8_t d[4];
+        d[0] = (uint8_t)(bits & 0xff);
+        d[1] = (uint8_t)((bits >> 8) & 0xff);
+        d[2] = (uint8_t)((bits >> 16) & 0xff);
+        d[3] = (uint8_t)((bits >> 24) & 0xff);
+        this->put_bytes(d, 4);
+    }
+
+    void f64_bits(uint64_t bits) {
+        uint8_t d[8];
+        int i;
+        for (i = 0; i < 8; i++)
+            d[i] = (uint8_t)((bits >> (8 * i)) & 0xff);
+        this->put_bytes(d, 8);
+    }
+
+    void name(const char *s) {
+        size_t n = s != (const char *)0 ? strlen(s) : 0;
+        this->u32((uint32_t)n);
+        this->put_bytes((const uint8_t *)s, n);
+    }
+
+    void limits(uint32_t min, uint32_t max, uint8_t has_max) {
+        this->u8(has_max ? 0x01 : 0x00);
+        this->u32(min);
+        if (has_max)
+            this->u32(max);
+    }
+
+    void section(uint8_t id, const WasmBuf *payload) {
+        this->u8(id);
+        this->u32((uint32_t)payload->length());
+        this->put_bytes(payload->ptr(), payload->length());
+    }
+
+    void drop(void) {
+        this->bytes.drop();
+    }
+};
+
+class WasmEncoder {
+    WasmModule *m;
     WasmReader r;
-    WasmError local;
-    wasm_error_clear(&local);
-    wasm_reader_init(&r, m->bytes, m->len, &local);
-    r.pos = off;
-    r.limit = off + len;
-    while (r.pos < r.limit) {
-        WasmInstr in;
-        if (wasm_decode_instr(&r, &in) != 0)
+    WasmError local_err;
+    WasmInstr cur;
+    WasmBuf scratch;
+    WasmBuf payload;
+    WasmBuf sec;
+
+    WasmEncoder(WasmModule *m) {
+        this->r = WasmReader();
+        this->local_err = WasmError();
+        this->cur = WasmInstr();
+        this->scratch = WasmBuf();
+        this->payload = WasmBuf();
+        this->sec = WasmBuf();
+        this->m = m;
+    }
+
+    /* Encode one decoded instruction in canonical form. */
+    int encode_instr(WasmBuf *out) {
+        const WasmOpMeta *meta = this->cur.meta;
+        if (meta == (const WasmOpMeta *)0)
             return -1;
-        if (wasm_encode_instr(out, &in) != 0) {
-            wasm_instr_free(&in);
-            return -1;
+        if (this->cur.prefix == 0) {
+            out->u8((uint8_t)this->cur.op);
+        } else {
+            out->u8(this->cur.prefix);
+            out->u32(this->cur.op);
         }
-        wasm_instr_free(&in);
-    }
-    return 0;
-}
-
-/* Re-encode a function body (locals header + instruction sequence). */
-static int wasm_recode_body(WasmBuf *out, const WasmModule *m, const WasmCode *c) {
-    WasmReader r;
-    WasmError local;
-    WasmBuf body;
-    uint32_t ndecls = 0, j;
-    memset((void *)&body, 0, sizeof(body));
-    wasm_error_clear(&local);
-    wasm_reader_init(&r, m->bytes, m->len, &local);
-    r.pos = c->body_off;
-    r.limit = c->body_off + c->body_len;
-    if (wasm_rd_u32(&r, &ndecls) != 0)
-        return -1;
-    wb_u32(&body, ndecls);
-    for (j = 0; j < ndecls; j++) {
-        uint32_t cnt = 0;
-        uint8_t vt = 0;
-        if (wasm_rd_u32(&r, &cnt) != 0 || wasm_rd_u8(&r, &vt) != 0) {
-            wb_free(&body);
-            return -1;
-        }
-        wb_u32(&body, cnt);
-        wb_u8(&body, vt);
-    }
-    if (wasm_recode_expr(&body, m, (uint32_t)r.pos, c->code_len) != 0) {
-        wb_free(&body);
-        return -1;
-    }
-    wb_u32(out, (uint32_t)body.len);
-    wb_bytes(out, body.data, body.len);
-    wb_free(&body);
-    return 0;
-}
-
-static int wb_emit_customs_after(const WasmModule *m, WasmBuf *out, int after_id) {
-    uint32_t i;
-    for (i = 0; i < m->ncustoms; i++) {
-        const WasmCustom *c = &m->customs[i];
-        WasmBuf payload;
-        if (c->after_id != after_id)
-            continue;
-        memset((void *)&payload, 0, sizeof(payload));
-        wb_name(&payload, c->name);
-        wb_bytes(&payload, m->bytes + c->payload_off, c->payload_len);
-        wb_section(out, SEC_CUSTOM, &payload);
-        wb_free(&payload);
-    }
-    return 0;
-}
-
-static int wasm_recode_module(const WasmModule *m, WasmBuf *out) {
-    static const uint8_t magic[8] = {WASM_MAGIC0, WASM_MAGIC1, WASM_MAGIC2, WASM_MAGIC3, 1, 0, 0, 0};
-    static const uint8_t order[12] = {SEC_TYPE, SEC_IMPORT, SEC_FUNCTION, SEC_TABLE, SEC_MEMORY, SEC_GLOBAL,
-                                      SEC_EXPORT, SEC_START, SEC_ELEMENT, SEC_DATACOUNT, SEC_CODE, SEC_DATA};
-    uint32_t i;
-    int oi;
-    wb_bytes(out, magic, 8);
-    wb_emit_customs_after(m, out, -1);
-
-    for (oi = 0; oi < 12; oi++) {
-        uint8_t id = order[oi];
-        WasmBuf p;
-        memset((void *)&p, 0, sizeof(WasmBuf));
-        switch (id) {
-            case SEC_TYPE:
-                if (!m->s_type) continue;
-                wb_u32(&p, m->ntypes);
-                for (i = 0; i < m->ntypes; i++) {
-                    uint32_t j;
-                    wb_u8(&p, 0x60);
-                    wb_u32(&p, m->types[i].nparams);
-                    for (j = 0; j < m->types[i].nparams; j++)
-                        wb_u8(&p, m->types[i].params[j]);
-                    wb_u32(&p, m->types[i].nresults);
-                    for (j = 0; j < m->types[i].nresults; j++)
-                        wb_u8(&p, m->types[i].results[j]);
-                }
+        switch (meta->imm) {
+            case IMM_NONE:
                 break;
-            case SEC_IMPORT:
-                if (!m->s_import) continue;
-                wb_u32(&p, m->nimports);
-                for (i = 0; i < m->nimports; i++) {
-                    const WasmImport *im = &m->imports[i];
-                    wb_name(&p, im->module);
-                    wb_name(&p, im->name);
-                    wb_u8(&p, im->kind);
-                    if (im->kind == EXT_FUNC) {
-                        wb_u32(&p, im->typeidx);
-                    } else if (im->kind == EXT_TABLE) {
-                        wb_u8(&p, im->reftype);
-                        wb_limits(&p, im->min, im->max, im->has_max);
-                    } else if (im->kind == EXT_MEMORY) {
-                        wb_limits(&p, im->min, im->max, im->has_max);
-                    } else if (im->kind == EXT_GLOBAL) {
-                        wb_u8(&p, im->valtype);
-                        wb_u8(&p, im->mut);
-                    }
-                }
+            case IMM_BLOCKTYPE:
+                if (this->cur.bt_kind == 0)
+                    out->u8(VT_EMPTY);
+                else if (this->cur.bt_kind == 1)
+                    out->u8(this->cur.bt_val);
+                else
+                    out->s33((int64_t)this->cur.typeidx);
                 break;
-            case SEC_FUNCTION:
-                if (!m->s_function) continue;
-                wb_u32(&p, m->ndefined_funcs);
-                for (i = 0; i < m->ndefined_funcs; i++)
-                    wb_u32(&p, m->func_types[m->n_imported_funcs + i]);
+            case IMM_LABEL:
+                out->u32(this->cur.labelidx);
                 break;
-            case SEC_TABLE:
-                if (!m->s_table) continue;
-                wb_u32(&p, m->ntables - m->n_imported_tables);
-                for (i = m->n_imported_tables; i < m->ntables; i++) {
-                    wb_u8(&p, m->tables[i].reftype);
-                    wb_limits(&p, m->tables[i].min, m->tables[i].max, m->tables[i].has_max);
-                }
+            case IMM_FUNCIDX:
+                out->u32(this->cur.funcidx);
                 break;
-            case SEC_MEMORY:
-                if (!m->s_memory) continue;
-                wb_u32(&p, m->nmems - m->n_imported_mems);
-                for (i = m->n_imported_mems; i < m->nmems; i++)
-                    wb_limits(&p, m->mems[i].min, m->mems[i].max, m->mems[i].has_max);
+            case IMM_TYPEIDX:
+                out->u32(this->cur.typeidx);
                 break;
-            case SEC_GLOBAL:
-                if (!m->s_global) continue;
-                wb_u32(&p, m->nglobals - m->n_imported_globals);
-                for (i = m->n_imported_globals; i < m->nglobals; i++) {
-                    wb_u8(&p, m->globals[i].type);
-                    wb_u8(&p, m->globals[i].mut);
-                    if (wasm_recode_expr(&p, m, m->globals[i].init_off, m->globals[i].init_len) != 0) {
-                        wb_free(&p);
-                        return -1;
-                    }
-                }
+            case IMM_TABLEIDX:
+                out->u32(this->cur.tableidx);
                 break;
-            case SEC_EXPORT:
-                if (!m->s_export) continue;
-                wb_u32(&p, m->nexports);
-                for (i = 0; i < m->nexports; i++) {
-                    wb_name(&p, m->exports[i].name);
-                    wb_u8(&p, m->exports[i].kind);
-                    wb_u32(&p, m->exports[i].index);
-                }
+            case IMM_MEMIDX:
+                out->u32(this->cur.memidx);
                 break;
-            case SEC_START:
-                if (!m->has_start) continue;
-                wb_u32(&p, m->start_func);
+            case IMM_GLOBALIDX:
+                out->u32(this->cur.globalidx);
                 break;
-            case SEC_ELEMENT:
-                if (!m->s_element) continue;
-                wb_u32(&p, m->nelems);
-                for (i = 0; i < m->nelems; i++) {
-                    const WasmElem *e = &m->elems[i];
-                    uint32_t j;
-                    wb_u32(&p, e->flags);
-                    if (e->flags == 2 || e->flags == 6)
-                        wb_u32(&p, e->tableidx);
-                    if (e->flags == 0 || e->flags == 2 || e->flags == 4 || e->flags == 6) {
-                        if (wasm_recode_expr(&p, m, e->offset_off, e->offset_len) != 0) { wb_free(&p); return -1; }
-                    }
-                    if (e->flags == 1 || e->flags == 2 || e->flags == 3)
-                        wb_u8(&p, 0x00);
-                    if (e->flags == 5 || e->flags == 6 || e->flags == 7)
-                        wb_u8(&p, e->elemtype);
-                    if (e->flags <= 3) {
-                        wb_u32(&p, e->nfuncs);
-                        for (j = 0; j < e->nfuncs; j++)
-                            wb_u32(&p, e->funcidxs[j]);
-                    } else {
-                        wb_u32(&p, e->nexprs);
-                        for (j = 0; j < e->nexprs; j++) {
-                            if (wasm_recode_expr(&p, m, e->expr_off[j], e->expr_len[j]) != 0) { wb_free(&p); return -1; }
-                        }
-                    }
-                }
+            case IMM_LOCALIDX:
+                out->u32(this->cur.localidx);
                 break;
-            case SEC_DATACOUNT:
-                if (!m->s_datacount) continue;
-                wb_u32(&p, m->datacount);
+            case IMM_DATAIDX:
+                out->u32(this->cur.dataidx);
                 break;
-            case SEC_CODE:
-                if (!m->s_code) continue;
-                if (m->ndefined_funcs != m->ncodes) { wb_free(&p); return -1; }
-                wb_u32(&p, m->ncodes);
-                for (i = 0; i < m->ncodes; i++) {
-                    if (wasm_recode_body(&p, m, &m->codes[i]) != 0) { wb_free(&p); return -1; }
-                }
+            case IMM_ELEMIDX:
+                out->u32(this->cur.elemidx);
                 break;
-            case SEC_DATA:
-                if (!m->s_data) continue;
-                wb_u32(&p, m->ndatas);
-                for (i = 0; i < m->ndatas; i++) {
-                    const WasmData *d = &m->datas[i];
-                    wb_u32(&p, d->flags);
-                    if (d->flags == 2)
-                        wb_u32(&p, d->memidx);
-                    if (d->flags == 0 || d->flags == 2) {
-                        if (wasm_recode_expr(&p, m, d->offset_off, d->offset_len) != 0) { wb_free(&p); return -1; }
-                    }
-                    wb_u32(&p, d->data_len);
-                    wb_bytes(&p, m->bytes + d->data_off, d->data_len);
-                }
+            case IMM_BRTABLE: {
+                uint32_t i;
+                out->u32(this->cur.ntargets());
+                for (i = 0; i < this->cur.ntargets(); i++)
+                    out->u32(this->cur.target_at(i));
+                out->u32(this->cur.default_target);
+                break;
+            }
+            case IMM_CALL_INDIRECT:
+                out->u32(this->cur.typeidx);
+                out->u32(this->cur.tableidx);
+                break;
+            case IMM_MEMARG:
+                out->u32(this->cur.align);
+                out->u32(this->cur.offset_field);
+                break;
+            case IMM_MEMARG_LANE:
+                out->u32(this->cur.align);
+                out->u32(this->cur.offset_field);
+                out->u8(this->cur.lane);
+                break;
+            case IMM_I32:
+                out->s64((int64_t)(int32_t)this->cur.u32);
+                break;
+            case IMM_I64:
+                out->s64(this->cur.s64);
+                break;
+            case IMM_F32:
+                out->f32_bits(this->cur.u32);
+                break;
+            case IMM_F64:
+                out->f64_bits(this->cur.u64);
+                break;
+            case IMM_V128:
+            case IMM_SHUFFLE:
+                out->put_bytes(this->cur.lanes, 16);
+                break;
+            case IMM_LANE:
+                out->u8(this->cur.lane);
+                break;
+            case IMM_SELECT_T:
+                out->u32(1);
+                out->u8(this->cur.valtype);
+                break;
+            case IMM_HEAPTYPE:
+                out->u8(this->cur.valtype);
+                break;
+            case IMM_MEM_INIT:
+                out->u32(this->cur.dataidx);
+                out->u32(this->cur.memidx);
+                break;
+            case IMM_MEM_COPY:
+                out->u32(this->cur.memidx);
+                out->u32(this->cur.memidx2);
+                break;
+            case IMM_TABLE_INIT:
+                out->u32(this->cur.elemidx);
+                out->u32(this->cur.tableidx);
+                break;
+            case IMM_TABLE_COPY:
+                out->u32(this->cur.tableidx);
+                out->u32(this->cur.tableidx2);
                 break;
             default:
-                break;
+                return -1;
         }
-        if (p.failed || out->failed) {
-            wb_free(&p);
-            return -1;
-        }
-        wb_section(out, id, &p);
-        wb_free(&p);
-        wb_emit_customs_after(m, out, id);
+        return 0;
     }
-    return out->failed ? -1 : 0;
-}
+
+    /* Re-encode an instruction sequence held in [off, off+len). */
+    int recode_expr(WasmBuf *out, uint32_t off, uint32_t len) {
+        this->r.init(this->m->bytes, this->m->len, &this->local_err);
+        this->r.pos = off;
+        this->r.limit = off + len;
+        while (this->r.pos < this->r.limit) {
+            if (this->r.decode_instr(&this->cur) != 0)
+                return -1;
+            if (this->encode_instr(out) != 0)
+                return -1;
+        }
+        return 0;
+    }
+
+    /* Re-encode a function body (locals header + instruction sequence). */
+    int recode_body(WasmBuf *out, const WasmCode *c) {
+        uint32_t ndecls = 0, j;
+        this->scratch.clear();
+        this->r.init(this->m->bytes, this->m->len, &this->local_err);
+        this->r.pos = c->body_off;
+        this->r.limit = c->body_off + c->body_len;
+        if (this->r.u32(&ndecls) != 0)
+            return -1;
+        this->scratch.u32(ndecls);
+        for (j = 0; j < ndecls; j++) {
+            uint32_t cnt = 0;
+            uint8_t vt = 0;
+            if (this->r.u32(&cnt) != 0 || this->r.u8(&vt) != 0)
+                return -1;
+            this->scratch.u32(cnt);
+            this->scratch.u8(vt);
+        }
+        if (this->recode_expr(&this->scratch, (uint32_t)this->r.pos, c->code_len) != 0)
+            return -1;
+        out->u32((uint32_t)this->scratch.length());
+        out->put_bytes(this->scratch.ptr(), this->scratch.length());
+        return 0;
+    }
+
+    int emit_customs_after(WasmBuf *out, int after_id) {
+        uint32_t i;
+        for (i = 0; i < this->m->custom_count(); i++) {
+            WasmCustom c = this->m->custom_at(i);
+            if (c.after_id != after_id)
+                continue;
+            this->payload.clear();
+            this->payload.name(this->m->str(c.name_off));
+            this->payload.put_bytes(this->m->bytes + c.payload_off, c.payload_len);
+            out->section(SEC_CUSTOM, &this->payload);
+        }
+        return 0;
+    }
+
+    int recode_module(WasmBuf *out) {
+        static const uint8_t magic[8] = {WASM_MAGIC0, WASM_MAGIC1, WASM_MAGIC2, WASM_MAGIC3, 1, 0, 0, 0};
+        static const uint8_t order[12] = {SEC_TYPE, SEC_IMPORT, SEC_FUNCTION, SEC_TABLE, SEC_MEMORY, SEC_GLOBAL,
+                                          SEC_EXPORT, SEC_START, SEC_ELEMENT, SEC_DATACOUNT, SEC_CODE, SEC_DATA};
+        uint32_t i;
+        int oi;
+        out->put_bytes(magic, 8);
+        this->emit_customs_after(out, -1);
+
+        for (oi = 0; oi < 12; oi++) {
+            uint8_t id = order[oi];
+            this->sec.clear();
+            switch (id) {
+                case SEC_TYPE:
+                    if (!this->m->s_type) continue;
+                    this->sec.u32((uint32_t)this->m->type_count());
+                    for (i = 0; i < this->m->type_count(); i++) {
+                        uint32_t j;
+                        WasmFuncType ft = this->m->type_at(i);
+                        const uint8_t *pp = this->m->ft_params(&ft);
+                        const uint8_t *rp = this->m->ft_results(&ft);
+                        this->sec.u8(0x60);
+                        this->sec.u32(ft.nparams);
+                        for (j = 0; j < ft.nparams; j++)
+                            this->sec.u8(pp[j]);
+                        this->sec.u32(ft.nresults);
+                        for (j = 0; j < ft.nresults; j++)
+                            this->sec.u8(rp[j]);
+                    }
+                    break;
+                case SEC_IMPORT:
+                    if (!this->m->s_import) continue;
+                    this->sec.u32((uint32_t)this->m->import_count());
+                    for (i = 0; i < this->m->import_count(); i++) {
+                        WasmImport im = this->m->import_at(i);
+                        this->sec.name(this->m->str(im.module_off));
+                        this->sec.name(this->m->str(im.name_off));
+                        this->sec.u8(im.kind);
+                        if (im.kind == EXT_FUNC) {
+                            this->sec.u32(im.typeidx);
+                        } else if (im.kind == EXT_TABLE) {
+                            this->sec.u8(im.reftype);
+                            this->sec.limits(im.min, im.max, im.has_max);
+                        } else if (im.kind == EXT_MEMORY) {
+                            this->sec.limits(im.min, im.max, im.has_max);
+                        } else if (im.kind == EXT_GLOBAL) {
+                            this->sec.u8(im.valtype);
+                            this->sec.u8(im.mut);
+                        }
+                    }
+                    break;
+                case SEC_FUNCTION:
+                    if (!this->m->s_function) continue;
+                    this->sec.u32(this->m->ndefined_funcs);
+                    for (i = 0; i < this->m->ndefined_funcs; i++)
+                        this->sec.u32(this->m->func_type_at(this->m->n_imported_funcs + i));
+                    break;
+                case SEC_TABLE:
+                    if (!this->m->s_table) continue;
+                    this->sec.u32((uint32_t)this->m->table_count() - this->m->n_imported_tables);
+                    for (i = this->m->n_imported_tables; i < this->m->table_count(); i++) {
+                        WasmTable t = this->m->table_at(i);
+                        this->sec.u8(t.reftype);
+                        this->sec.limits(t.min, t.max, t.has_max);
+                    }
+                    break;
+                case SEC_MEMORY:
+                    if (!this->m->s_memory) continue;
+                    this->sec.u32((uint32_t)this->m->mem_count() - this->m->n_imported_mems);
+                    for (i = this->m->n_imported_mems; i < this->m->mem_count(); i++) {
+                        WasmMemory mm = this->m->mem_at(i);
+                        this->sec.limits(mm.min, mm.max, mm.has_max);
+                    }
+                    break;
+                case SEC_GLOBAL:
+                    if (!this->m->s_global) continue;
+                    this->sec.u32((uint32_t)this->m->global_count() - this->m->n_imported_globals);
+                    for (i = this->m->n_imported_globals; i < this->m->global_count(); i++) {
+                        WasmGlobal g = this->m->global_at(i);
+                        this->sec.u8(g.type);
+                        this->sec.u8(g.mut);
+                        if (this->recode_expr(&this->sec, g.init_off, g.init_len) != 0)
+                            return -1;
+                    }
+                    break;
+                case SEC_EXPORT:
+                    if (!this->m->s_export) continue;
+                    this->sec.u32((uint32_t)this->m->export_count());
+                    for (i = 0; i < this->m->export_count(); i++) {
+                        WasmExport e = this->m->export_at(i);
+                        this->sec.name(this->m->str(e.name_off));
+                        this->sec.u8(e.kind);
+                        this->sec.u32(e.index);
+                    }
+                    break;
+                case SEC_START:
+                    if (!this->m->has_start) continue;
+                    this->sec.u32(this->m->start_func);
+                    break;
+                case SEC_ELEMENT:
+                    if (!this->m->s_element) continue;
+                    this->sec.u32((uint32_t)this->m->elem_count());
+                    for (i = 0; i < this->m->elem_count(); i++) {
+                        WasmElem e = this->m->elem_at(i);
+                        uint32_t j;
+                        this->sec.u32(e.flags);
+                        if (e.flags == 2 || e.flags == 6)
+                            this->sec.u32(e.tableidx);
+                        if (e.flags == 0 || e.flags == 2 || e.flags == 4 || e.flags == 6) {
+                            if (this->recode_expr(&this->sec, e.offset_off, e.offset_len) != 0)
+                                return -1;
+                        }
+                        if (e.flags == 1 || e.flags == 2 || e.flags == 3)
+                            this->sec.u8(0x00);
+                        if (e.flags == 5 || e.flags == 6 || e.flags == 7)
+                            this->sec.u8(e.elemtype);
+                        if (e.flags <= 3) {
+                            this->sec.u32(e.nfuncs);
+                            for (j = 0; j < e.nfuncs; j++)
+                                this->sec.u32(this->m->elem_func(e.func_off + j));
+                        } else {
+                            this->sec.u32(e.nexprs);
+                            for (j = 0; j < e.nexprs; j++) {
+                                if (this->recode_expr(&this->sec, this->m->elem_expr_off(e.expr_base + j),
+                                                      this->m->elem_expr_len(e.expr_base + j)) != 0)
+                                    return -1;
+                            }
+                        }
+                    }
+                    break;
+                case SEC_DATACOUNT:
+                    if (!this->m->s_datacount) continue;
+                    this->sec.u32(this->m->datacount);
+                    break;
+                case SEC_CODE:
+                    if (!this->m->s_code) continue;
+                    if (this->m->ndefined_funcs != (uint32_t)this->m->code_count())
+                        return -1;
+                    this->sec.u32((uint32_t)this->m->code_count());
+                    for (i = 0; i < this->m->code_count(); i++) {
+                        WasmCode c = this->m->code_at(i);
+                        if (this->recode_body(&this->sec, &c) != 0)
+                            return -1;
+                    }
+                    break;
+                case SEC_DATA:
+                    if (!this->m->s_data) continue;
+                    this->sec.u32((uint32_t)this->m->data_count());
+                    for (i = 0; i < this->m->data_count(); i++) {
+                        WasmData d = this->m->data_at(i);
+                        this->sec.u32(d.flags);
+                        if (d.flags == 2)
+                            this->sec.u32(d.memidx);
+                        if (d.flags == 0 || d.flags == 2) {
+                            if (this->recode_expr(&this->sec, d.offset_off, d.offset_len) != 0)
+                                return -1;
+                        }
+                        this->sec.u32(d.data_len);
+                        this->sec.put_bytes(this->m->bytes + d.data_off, d.data_len);
+                    }
+                    break;
+                default:
+                    break;
+            }
+            if (this->sec.failed || out->failed)
+                return -1;
+            out->section(id, &this->sec);
+            this->emit_customs_after(out, id);
+        }
+        return out->failed ? -1 : 0;
+    }
+};
 
 #endif

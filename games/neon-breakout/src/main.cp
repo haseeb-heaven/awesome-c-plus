@@ -16,6 +16,8 @@
 #include <stdint.h>
 #include <math.h>
 #include <time.h>
+#include "types.hp"
+#include "stdlib/ctl/vector.hp"
 #include "game.hp"
 #include "../../common/png.hp"
 #include "../../common/stage.hp"
@@ -45,7 +47,7 @@ static void setup_demo(BreakoutGame *g, uint64_t seed) {
     g->launched = 1;
     for (int r = 4; r < 6; r++) {
         for (int c = 3; c < 7; c++) {
-            g->bricks[r * NB_COLS + c].hp = 0;
+            g->set_brick_hp(r * NB_COLS + c, 0);
             g->remaining_bricks--;
         }
     }
@@ -65,23 +67,23 @@ static int selftest(void) {
         return 1;
     }
 
-    BreakoutGame g;
+    BreakoutGame g = BreakoutGame();
     g.reset(123);
     chk(g.remaining_bricks == 60, "initial brick count must be 60");
     chk(g.lives == 3 && g.level == 1 && g.score == 0 && g.combo == 0, "fresh game starts at level 1, 3 lives, score 0");
-    chk(fabsf(g.bricks[0].w - 64.8f) < 0.01f && fabsf(g.bricks[0].x - 40.0f) < 0.01f &&
-        fabsf(g.bricks[0].y - 84.0f) < 0.01f && fabsf(g.bricks[1].x - 112.8f) < 0.01f,
+    chk(fabsf(g.brick(0).w - 64.8f) < 0.01f && fabsf(g.brick(0).x - 40.0f) < 0.01f &&
+        fabsf(g.brick(0).y - 84.0f) < 0.01f && fabsf(g.brick(1).x - 112.8f) < 0.01f,
         "brick geometry: 64.8 wide, 8 gap, margin 40, start y 84");
-    chk(g.bricks[0].hp == 2 && g.bricks[9].hp == 2 && g.bricks[10].hp == 2 &&
-        g.bricks[19].hp == 2 && g.bricks[20].hp == 1 && g.bricks[59].hp == 1,
+    chk(g.brick(0).hp == 2 && g.brick(9).hp == 2 && g.brick(10).hp == 2 &&
+        g.brick(19).hp == 2 && g.brick(20).hp == 1 && g.brick(59).hp == 1,
         "armored bricks: top two rows take 2 hits, lower four rows 1 hit");
     chk(fabsf(g.ball_r - 8.0f) < 0.001f && fabsf(g.paddle_w - 118.0f) < 0.001f &&
         fabsf(g.paddle_h - 14.0f) < 0.001f && !g.launched, "ball radius 8, paddle 118x14, unlaunched");
 
     /* the original --test: forced brick hit awards 50 pts, decrements count */
     g.launched = 1;
-    g.ball_x = g.bricks[55].x + g.bricks[55].w * 0.5f;
-    g.ball_y = g.bricks[55].y + g.bricks[55].h + g.ball_r - 1.0f;
+    g.ball_x = g.brick(55).x + g.brick(55).w * 0.5f;
+    g.ball_y = g.brick(55).y + g.brick(55).h + g.ball_r - 1.0f;
     g.ball_vx = 0.0f;
     g.ball_vy = -100.0f;
     g.step(0.016f, 0.0f, 0);
@@ -89,17 +91,17 @@ static int selftest(void) {
         "brick hit must decrement brick count and award 50 pts");
 
     /* combo multiplies consecutive brick hits: 50 then 100 */
-    BreakoutGame gc;
+    BreakoutGame gc = BreakoutGame();
     gc.reset(456);
     gc.launched = 1;
-    gc.ball_x = gc.bricks[57].x + gc.bricks[57].w * 0.5f;
-    gc.ball_y = gc.bricks[57].y + gc.bricks[57].h + gc.ball_r - 1.0f;
+    gc.ball_x = gc.brick(57).x + gc.brick(57).w * 0.5f;
+    gc.ball_y = gc.brick(57).y + gc.brick(57).h + gc.ball_r - 1.0f;
     gc.ball_vx = 0.0f;
     gc.ball_vy = -100.0f;
     gc.step(0.016f, 0.0f, 0);
     int s1 = gc.score;
-    gc.ball_x = gc.bricks[58].x + gc.bricks[58].w * 0.5f;
-    gc.ball_y = gc.bricks[58].y + gc.bricks[58].h + gc.ball_r - 1.0f;
+    gc.ball_x = gc.brick(58).x + gc.brick(58).w * 0.5f;
+    gc.ball_y = gc.brick(58).y + gc.brick(58).h + gc.ball_r - 1.0f;
     gc.ball_vx = 0.0f;
     gc.ball_vy = -100.0f;
     gc.step(0.016f, 0.0f, 0);
@@ -107,26 +109,26 @@ static int selftest(void) {
         "combo scoring: consecutive brick hits score 50 then 100 (150 total)");
 
     /* armored brick needs two hits; first hit keeps it on the board */
-    BreakoutGame ga;
+    BreakoutGame ga = BreakoutGame();
     ga.reset(789);
     ga.launched = 1;
-    ga.ball_x = ga.bricks[0].x + ga.bricks[0].w * 0.5f;
-    ga.ball_y = ga.bricks[0].y + ga.bricks[0].h + ga.ball_r - 1.0f;
+    ga.ball_x = ga.brick(0).x + ga.brick(0).w * 0.5f;
+    ga.ball_y = ga.brick(0).y + ga.brick(0).h + ga.ball_r - 1.0f;
     ga.ball_vx = 0.0f;
     ga.ball_vy = -100.0f;
     ga.step(0.016f, 0.0f, 0);
-    int after1 = ga.bricks[0].hp;
+    int after1 = ga.brick(0).hp;
     int rem1 = ga.remaining_bricks;
-    ga.ball_x = ga.bricks[0].x + ga.bricks[0].w * 0.5f;
-    ga.ball_y = ga.bricks[0].y + ga.bricks[0].h + ga.ball_r - 1.0f;
+    ga.ball_x = ga.brick(0).x + ga.brick(0).w * 0.5f;
+    ga.ball_y = ga.brick(0).y + ga.brick(0).h + ga.ball_r - 1.0f;
     ga.ball_vx = 0.0f;
     ga.ball_vy = -100.0f;
     ga.step(0.016f, 0.0f, 0);
-    chk(after1 == 1 && rem1 == 60 && ga.bricks[0].hp == 0 && ga.remaining_bricks == 59 &&
+    chk(after1 == 1 && rem1 == 60 && ga.brick(0).hp == 0 && ga.remaining_bricks == 59 &&
         ga.score == 150 && ga.hit_brick, "armored brick: first hit chips to hp 1, second hit destroys it");
 
     /* the original --test: forced paddle bounce reverses vertical velocity */
-    BreakoutGame gp;
+    BreakoutGame gp = BreakoutGame();
     gp.reset(123);
     gp.launched = 1;
     gp.combo = 4;
@@ -139,7 +141,7 @@ static int selftest(void) {
         "paddle bounce must reverse vertical velocity and reset the combo");
 
     /* angle-based paddle physics: centre hit is vertical, edge hit sends sideways */
-    BreakoutGame ge;
+    BreakoutGame ge = BreakoutGame();
     ge.reset(321);
     ge.launched = 1;
     ge.ball_x = ge.paddle_x + 50.0f;
@@ -151,7 +153,7 @@ static int selftest(void) {
         "paddle edge hit deflects the ball sideways (rel = 50/59, ang = rel * 1.05)");
 
     /* walls: left, right and top bounce */
-    BreakoutGame gw;
+    BreakoutGame gw = BreakoutGame();
     gw.reset(11);
     gw.launched = 1;
     gw.ball_x = 14.0f;
@@ -175,7 +177,7 @@ static int selftest(void) {
     chk(left_ok && right_ok && top_ok, "walls: left, right and top reflect the ball inside the arena");
 
     /* missing the ball costs a life, then ends the game on the last life */
-    BreakoutGame gm;
+    BreakoutGame gm = BreakoutGame();
     gm.reset(22);
     gm.launched = 1;
     gm.ball_y = (float)NB_H + 20.0f;
@@ -194,22 +196,22 @@ static int selftest(void) {
         "missed ball: lives 3 -> 2 -> 1 -> 0, GAME OVER on the last life");
 
     /* clearing the board advances the level, resets bricks and raises ball speed */
-    BreakoutGame gl;
+    BreakoutGame gl = BreakoutGame();
     gl.reset(33);
     gl.launched = 1;
-    for (int i = 0; i < NB_BRICKS - 1; i++) gl.bricks[i].hp = 0;
+    for (int i = 0; i < NB_BRICKS - 1; i++) gl.set_brick_hp(i, 0);
     gl.remaining_bricks = 1;
-    gl.ball_x = gl.bricks[59].x + gl.bricks[59].w * 0.5f;
-    gl.ball_y = gl.bricks[59].y + gl.bricks[59].h + gl.ball_r - 1.0f;
+    gl.ball_x = gl.brick(59).x + gl.brick(59).w * 0.5f;
+    gl.ball_y = gl.brick(59).y + gl.brick(59).h + gl.ball_r - 1.0f;
     gl.ball_vx = 0.0f;
     gl.ball_vy = -100.0f;
     gl.step(0.016f, 0.0f, 0);
-    chk(gl.level == 2 && gl.score == 550 && gl.remaining_bricks == 60 && gl.bricks[0].hp == 2 &&
+    chk(gl.level == 2 && gl.score == 550 && gl.remaining_bricks == 60 && gl.brick(0).hp == 2 &&
         !gl.launched && fabsf(gl.ball_vx - 226.3f) < 0.1f && fabsf(gl.ball_vy + 284.7f) < 0.1f,
         "level clear: +500 bonus, level 2, fresh 60-brick grid, ball speed 365 (226.3, -284.7)");
 
     /* demo AI tracks the ball */
-    BreakoutGame gd;
+    BreakoutGame gd = BreakoutGame();
     gd.reset(44);
     gd.launched = 1;
     gd.ball_x = 200.0f;
@@ -222,11 +224,11 @@ static int selftest(void) {
         "demo AI moves the paddle towards the ball");
 
     /* deterministic 600-frame demo run: same seed -> same state and frame hash */
-    uint32_t hashes[2];
-    int scores[2];
-    int bricks_left[2];
+    vector<uint32_t> hashes;
+    vector<int> scores;
+    vector<int> bricks_left;
     for (int run = 0; run < 2; run++) {
-        BreakoutGame run_g;
+        BreakoutGame run_g = BreakoutGame();
         run_g.reset(123);
         run_g.launched = 1;
         for (int i = 0; i < 600; i++) {
@@ -234,29 +236,37 @@ static int selftest(void) {
             run_g.render(&fb);
             run_g.draw_hud(&fb);
         }
-        hashes[run] = fb_hash(&fb);
-        scores[run] = run_g.score;
-        bricks_left[run] = run_g.remaining_bricks;
+        hashes.push(fb_hash(&fb));
+        scores.push(run_g.score);
+        bricks_left.push(run_g.remaining_bricks);
+        run_g.drop();
     }
-    chk(hashes[0] != 0 && hashes[0] == hashes[1] && scores[0] == scores[1] &&
-        bricks_left[0] == bricks_left[1] && scores[0] > 0,
+    chk(hashes.at(0) != 0 && hashes.at(0) == hashes.at(1) && scores.at(0) == scores.at(1) &&
+        bricks_left.at(0) == bricks_left.at(1) && scores.at(0) > 0,
         "scripted 600-frame demo run is deterministic and breaks bricks");
+    hashes.drop();
+    scores.drop();
+    bricks_left.drop();
 
     /* renderer: full quad batch and a colourful frame */
-    BreakoutGame gr;
+    BreakoutGame gr = BreakoutGame();
     setup_demo(&gr, 777);
     int quads = gr.render(&fb);
     gr.draw_hud(&fb);
-    uint8_t seen[8192];
-    memset(seen, 0, sizeof(seen));
+    vector<unsigned char> seen;
+    for (int i = 0; i < 8192; i++) {
+        unsigned char zero = 0;
+        seen.push(zero);
+    }
     int colors = 0;
     for (int i = 0; i < NB_W * NB_H; i++) {
-        uint32_t c = fb.px[i];
+        uint32_t c = fb.pixels()[i];
         uint32_t k = ((c >> 16) & 255u) * 64u + ((c >> 8) & 255u);
-        if (k < 8192 && !seen[k]) { seen[k] = 1; colors++; }
+        if (k < 8192 && seen.at(k) == 0) { seen.set(k, 1); colors++; }
     }
     chk(quads > 100 && quads <= 8192 / 6, "vertex batch size valid (quad count in range)");
     chk(colors > 8, "renderer produces a colourful non-empty framebuffer");
+    seen.drop();
 
     fb_free(&fb);
     if (g_fails == 0) printf("SELFTEST PASSED (%d checks)\n", g_checks);
@@ -264,29 +274,28 @@ static int selftest(void) {
 }
 
 static int run_bench(int n) {
-    Framebuffer *fb = (Framebuffer *)malloc(sizeof(Framebuffer));
-    if (!fb || !fb_init(fb, NB_W, NB_H)) return 1;
-    BreakoutGame g;
+    Framebuffer fb;
+    if (!fb_init(&fb, NB_W, NB_H)) return 1;
+    BreakoutGame g = BreakoutGame();
     setup_demo(&g, 777);
     double t0 = nb_now();
     for (int i = 0; i < n; i++) {
         g.step(1.0f / 60.0f, 0.0f, 1);
-        g.render(fb);
-        g.draw_hud(fb);
+        g.render(&fb);
+        g.draw_hud(&fb);
     }
     double ms = (nb_now() - t0) * 1000.0 / (double)n;
     printf("{\"frames\": %d, \"ms_per_frame\": %.3f, \"fps\": %.1f, \"hash\": \"%08x\", "
            "\"score\": %d, \"level\": %d, \"lives\": %d, \"bricks\": %d}\n",
-           n, ms, 1000.0 / ms, fb_hash(fb), g.score, g.level, g.lives, g.remaining_bricks);
-    fb_free(fb);
-    free(fb);
+           n, ms, 1000.0 / ms, fb_hash(&fb), g.score, g.level, g.lives, g.remaining_bricks);
+    fb_free(&fb);
     return 0;
 }
 
 static int run_shot(const char *path, int frames, int demo, unsigned held, unsigned pressed, uint64_t seed) {
     Framebuffer fb;
     if (!fb_init(&fb, NB_W, NB_H)) return 1;
-    BreakoutGame g;
+    BreakoutGame g = BreakoutGame();
     if (demo) setup_demo(&g, seed);
     else g.reset(seed);
     for (int i = 0; i < frames; i++) {
@@ -367,7 +376,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "neon-breakout: out of memory\n");
         return 1;
     }
-    BreakoutGame game;
+    BreakoutGame game = BreakoutGame();
     if (!seed_set) seed = (uint64_t)time(NULL) ^ 0x5bd1e995u;
     if (demo) setup_demo(&game, seed);
     else game.reset(seed);
@@ -410,7 +419,7 @@ int main(int argc, char **argv) {
         game.step(dt, move_dir, demo);
         game.render(&fb);
         game.draw_hud(&fb);
-        ui.present(fb.px);
+        ui.present(fb.pixels());
         if (ui.is_closed()) running = 0;
         if (!demo) SDL_Delay(6);
     }

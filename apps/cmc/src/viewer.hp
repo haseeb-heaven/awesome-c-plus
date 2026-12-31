@@ -8,7 +8,8 @@
 #define VIEW_MAX_BYTES ((size_t)16 * 1024 * 1024)
 #define VIEW_MAX_MATCHES 2000
 
-typedef struct {
+class Viewer {
+public:
     char title[CMC_PATH_MAX];
     char path[CMC_PATH_MAX];
     Buf data;
@@ -28,10 +29,10 @@ typedef struct {
     int search_active;
     int rows;
     int cols;
-} Viewer;
+};
 
 static void viewer_free(Viewer *v) {
-    buf_drop(&v->data);
+    v->data.drop();
     if (v->line_off != (long long *)0) stdlib_release(v->line_off);
     if (v->matches != (long long *)0) stdlib_release(v->matches);
     v->line_off = (long long *)0;
@@ -45,8 +46,8 @@ static void viewer_index(Viewer *v) {
     size_t i;
     long long cap = 1024;
     int n = 0;
-    unsigned char *d = buf_bytes(&v->data);
-    size_t len = buf_size(&v->data);
+    unsigned char *d = v->data.bytes();
+    size_t len = v->data.size();
     v->binary = 0;
     for (i = 0; i < len && i < 8192u; i++) {
         if (d[i] == 0) {
@@ -79,11 +80,11 @@ static void viewer_index(Viewer *v) {
 
 static void viewer_load_data(Viewer *v, const char *title, const char *path, Buf *data, int truncated) {
     memset(v, 0, sizeof(Viewer));
-    buf_init(&v->data);
-    buf_append(&v->data, buf_bytes(data), buf_size(data));
+    v->data.init();
+    v->data.append( data->bytes(), data->size());
     cmc_str_copy(v->title, sizeof(v->title), title);
     cmc_str_copy(v->path, sizeof(v->path), path);
-    v->size = (long long)buf_size(data);
+    v->size = (long long)data->size();
     v->truncated = truncated;
     viewer_index(v);
     v->hex = v->binary ? 1 : 0;
@@ -95,26 +96,26 @@ static int viewer_load_file(Viewer *v, const char *path, char *err, size_t errca
     int rc;
     struct stat sb;
     int truncated = 0;
-    buf_init(&b);
+    b.init();
     if (stat(path, &sb) != 0) {
         if (errcap > 0u) snprintf(err, errcap, "cannot open %s: %s", path, strerror(errno));
-        buf_drop(&b);
+        b.drop();
         return -1;
     }
     if (S_ISDIR(sb.st_mode)) {
         if (errcap > 0u) snprintf(err, errcap, "%s is a directory", path);
-        buf_drop(&b);
+        b.drop();
         return -1;
     }
     rc = cmc_file_read(path, &b, VIEW_MAX_BYTES);
     if (rc != 0) {
         if (errcap > 0u) snprintf(err, errcap, "cannot read %s: %s", path, strerror(errno));
-        buf_drop(&b);
+        b.drop();
         return -1;
     }
-    if ((long long)sb.st_size > (long long)buf_size(&b)) truncated = 1;
+    if ((long long)sb.st_size > (long long)b.size()) truncated = 1;
     viewer_load_data(v, path, path, &b, truncated);
-    buf_drop(&b);
+    b.drop();
     return 0;
 }
 
@@ -128,8 +129,8 @@ static void viewer_clear_matches(Viewer *v) {
 /* Case-insensitive search for `needle` in the viewer data. */
 static int viewer_search(Viewer *v, const char *needle) {
     size_t nlen = strlen(needle);
-    unsigned char *d = buf_bytes(&v->data);
-    size_t len = buf_size(&v->data);
+    unsigned char *d = v->data.bytes();
+    size_t len = v->data.size();
     size_t i;
     int cap = 16;
     viewer_clear_matches(v);
@@ -232,7 +233,7 @@ static void viewer_render(Viewer *v, Screen *s) {
         return;
     }
     if (v->hex) {
-        unsigned char *d = buf_bytes(&v->data);
+        unsigned char *d = v->data.bytes();
         for (r = 0; r < body; r++) {
             long long row = v->hex_top + r;
             long long off = row * 16;
@@ -273,14 +274,14 @@ static void viewer_render(Viewer *v, Screen *s) {
         long long base_col = 0;
         if (idx >= v->nlines) break;
         start = v->line_off[idx];
-        end = idx + 1 < v->nlines ? v->line_off[idx + 1] : (long long)buf_size(&v->data);
-        if (end > start && buf_bytes(&v->data)[end - 1] == '\n') end--;
-        if (end > start && buf_bytes(&v->data)[end - 1] == '\r') end--;
+        end = idx + 1 < v->nlines ? v->line_off[idx + 1] : (long long)v->data.size();
+        if (end > start && v->data.bytes()[end - 1] == '\n') end--;
+        if (end > start && v->data.bytes()[end - 1] == '\r') end--;
         for (i = start; i < end; i++) {
             uint32_t cp = 0;
             int n;
             int cw;
-            unsigned char c = buf_bytes(&v->data)[i];
+            unsigned char c = v->data.bytes()[i];
             if (c == '\t') {
                 int spaces = 8 - (tabcol % 8);
                 int k;
@@ -294,7 +295,7 @@ static void viewer_render(Viewer *v, Screen *s) {
                 }
                 continue;
             }
-            n = cmc_utf8_next((const char *)(buf_bytes(&v->data) + i), &cp);
+            n = cmc_utf8_next((const char *)(v->data.bytes() + i), &cp);
             if (cp < 0x20u || cp == 0x7fu) {
                 cp = 0x00B7u;
             }
@@ -318,8 +319,8 @@ static void viewer_render(Viewer *v, Screen *s) {
                     if (cw == 1) {
                         s->set(col, 1 + r, cp, use);
                     } else {
-                        s->text(col, 1 + r, cw, (const char *)(buf_bytes(&v->data) + i), use);
-                        if (i + (size_t)n < buf_size(&v->data)) s->set(col + 1, 1 + r, cp, st_bga(st_plain().fg, st_plain().bg, 0));
+                        s->text(col, 1 + r, cw, (const char *)(v->data.bytes() + i), use);
+                        if (i + (size_t)n < v->data.size()) s->set(col + 1, 1 + r, cp, st_bga(st_plain().fg, st_plain().bg, 0));
                         s->set(col, 1 + r, cp, use);
                     }
                     if (cw == 2) s->set(col + 1, 1 + r, ' ', use);

@@ -28,7 +28,12 @@
 #define MODE_LONG 2
 #define MODE_STOPWATCH 3
 
-typedef struct {
+#define CHIME_RATE 48000
+#define CHIME_SAMPLES 24000
+
+/* The focus timer / stopwatch state machine. */
+class PomodoroTimer {
+public:
     int mode;
     int running;
     double remaining;
@@ -36,74 +41,43 @@ typedef struct {
     double elapsed;
     int sessions;
     int just_finished;
-} TimerState;
 
-static double mode_duration(int mode) {
-    if (mode == MODE_FOCUS) return 25.0 * 60.0;
-    if (mode == MODE_SHORT) return 5.0 * 60.0;
-    if (mode == MODE_LONG) return 15.0 * 60.0;
+    PomodoroTimer();
+    double mode_duration(int which);
+    const char *mode_name(int which);
+    void fmt_mmss(double secs_f, char *out, int out_sz);
+    void set_mode(int which);
+    void reset_timer(void);
+    void add_minute(void);
+    void tick(double dt);
+    double clock_seconds(void);
+};
+
+PomodoroTimer::PomodoroTimer() {
+    this->mode = MODE_FOCUS;
+    this->running = 0;
+    this->remaining = 25.0 * 60.0;
+    this->duration = 25.0 * 60.0;
+    this->elapsed = 0.0;
+    this->sessions = 0;
+    this->just_finished = 0;
+}
+
+double PomodoroTimer::mode_duration(int which) {
+    if (which == MODE_FOCUS) return 25.0 * 60.0;
+    if (which == MODE_SHORT) return 5.0 * 60.0;
+    if (which == MODE_LONG) return 15.0 * 60.0;
     return 0.0;
 }
 
-static const char *mode_name(int mode) {
-    if (mode == MODE_FOCUS) return "DEEP FOCUS";
-    if (mode == MODE_SHORT) return "SHORT BREAK";
-    if (mode == MODE_LONG) return "LONG BREAK";
+const char *PomodoroTimer::mode_name(int which) {
+    if (which == MODE_FOCUS) return "DEEP FOCUS";
+    if (which == MODE_SHORT) return "SHORT BREAK";
+    if (which == MODE_LONG) return "LONG BREAK";
     return "STOPWATCH";
 }
 
-static void set_mode(TimerState *st, int mode) {
-    st->mode = mode;
-    st->running = 0;
-    st->just_finished = 0;
-    st->duration = mode_duration(mode);
-    st->remaining = st->duration;
-    st->elapsed = 0.0;
-}
-
-static void reset_timer(TimerState *st) {
-    st->running = 0;
-    st->just_finished = 0;
-    st->remaining = st->duration;
-    st->elapsed = 0.0;
-}
-
-static void add_minute(TimerState *st) {
-    if (st->mode == MODE_STOPWATCH)
-        return;
-    st->remaining += 60.0;
-    if (st->remaining > st->duration)
-        st->duration = st->remaining;
-}
-
-static void tick_timer(TimerState *st, double dt) {
-    st->just_finished = 0;
-    if (!st->running || dt <= 0.0)
-        return;
-    if (st->mode == MODE_STOPWATCH) {
-        st->elapsed += dt;
-        return;
-    }
-    st->remaining -= dt;
-    if (st->remaining <= 0.0) {
-        st->remaining = 0.0;
-        st->running = 0;
-        st->just_finished = 1;
-        if (st->mode == MODE_FOCUS) {
-            st->sessions++;
-            if (st->sessions % 4 == 0)
-                set_mode(st, MODE_LONG);
-            else
-                set_mode(st, MODE_SHORT);
-            st->just_finished = 1;
-        } else {
-            set_mode(st, MODE_FOCUS);
-            st->just_finished = 1;
-        }
-    }
-}
-
-static void fmt_mmss(double secs_f, char *out, int out_sz) {
+void PomodoroTimer::fmt_mmss(double secs_f, char *out, int out_sz) {
     long total = (long)ceil(secs_f);
     if (total < 0) total = 0;
     long mins = total / 60;
@@ -111,12 +85,82 @@ static void fmt_mmss(double secs_f, char *out, int out_sz) {
     snprintf(out, (size_t)out_sz, "%02ld:%02ld", mins, secs);
 }
 
-/* ---------------- chime synthesis ---------------- */
+void PomodoroTimer::set_mode(int which) {
+    this->mode = which;
+    this->running = 0;
+    this->just_finished = 0;
+    this->duration = this->mode_duration(which);
+    this->remaining = this->duration;
+    this->elapsed = 0.0;
+}
 
-#define CHIME_RATE 48000
-#define CHIME_SAMPLES 24000
+void PomodoroTimer::reset_timer(void) {
+    this->running = 0;
+    this->just_finished = 0;
+    this->remaining = this->duration;
+    this->elapsed = 0.0;
+}
 
-static void build_chime(float *pcm) {
+void PomodoroTimer::add_minute(void) {
+    if (this->mode == MODE_STOPWATCH)
+        return;
+    this->remaining += 60.0;
+    if (this->remaining > this->duration)
+        this->duration = this->remaining;
+}
+
+void PomodoroTimer::tick(double dt) {
+    this->just_finished = 0;
+    if (!this->running || dt <= 0.0)
+        return;
+    if (this->mode == MODE_STOPWATCH) {
+        this->elapsed += dt;
+        return;
+    }
+    this->remaining -= dt;
+    if (this->remaining <= 0.0) {
+        this->remaining = 0.0;
+        this->running = 0;
+        this->just_finished = 1;
+        if (this->mode == MODE_FOCUS) {
+            this->sessions++;
+            if (this->sessions % 4 == 0)
+                this->set_mode(MODE_LONG);
+            else
+                this->set_mode(MODE_SHORT);
+            this->just_finished = 1;
+        } else {
+            this->set_mode(MODE_FOCUS);
+            this->just_finished = 1;
+        }
+    }
+}
+
+double PomodoroTimer::clock_seconds(void) {
+    if (this->mode == MODE_STOPWATCH)
+        return this->elapsed;
+    return this->remaining;
+}
+
+/* Completion chime: a fading three-note sine chord on an SDL3 audio stream. */
+class Chime {
+public:
+    SDL_AudioStream *stream;
+    int ok;
+
+    Chime();
+    void synthesize(float *pcm);
+    void open(void);
+    void play(void);
+    void close(void);
+};
+
+Chime::Chime() {
+    this->stream = NULL;
+    this->ok = 0;
+}
+
+void Chime::synthesize(float *pcm) {
     for (int i = 0; i < CHIME_SAMPLES; i++) {
         double t = (double)i / (double)CHIME_RATE;
         double u = (double)i / (double)CHIME_SAMPLES;
@@ -127,14 +171,9 @@ static void build_chime(float *pcm) {
     }
 }
 
-typedef struct {
-    SDL_AudioStream *stream;
-    int ok;
-} ChimeOut;
-
-static void chime_open(ChimeOut *o) {
-    o->stream = NULL;
-    o->ok = 0;
+void Chime::open(void) {
+    this->stream = NULL;
+    this->ok = 0;
     if (!SDL_InitSubSystem(SDL_INIT_AUDIO))
         return;
     SDL_AudioSpec spec;
@@ -142,27 +181,27 @@ static void chime_open(ChimeOut *o) {
     spec.format = SDL_AUDIO_F32;
     spec.channels = 1;
     spec.freq = CHIME_RATE;
-    o->stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
-    if (o->stream == NULL)
+    this->stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
+    if (this->stream == NULL)
         return;
-    SDL_ResumeAudioStreamDevice(o->stream);
-    o->ok = 1;
+    SDL_ResumeAudioStreamDevice(this->stream);
+    this->ok = 1;
 }
 
-static void chime_play(ChimeOut *o) {
-    if (!o->ok || o->stream == NULL)
+void Chime::play(void) {
+    if (!this->ok || this->stream == NULL)
         return;
     float pcm[CHIME_SAMPLES];
-    build_chime(pcm);
-    SDL_PutAudioStreamData(o->stream, pcm, (int)sizeof(pcm));
+    this->synthesize(pcm);
+    SDL_PutAudioStreamData(this->stream, pcm, (int)sizeof(pcm));
 }
 
-static void chime_close(ChimeOut *o) {
-    if (o->stream != NULL) {
-        SDL_DestroyAudioStream(o->stream);
-        o->stream = NULL;
+void Chime::close(void) {
+    if (this->stream != NULL) {
+        SDL_DestroyAudioStream(this->stream);
+        this->stream = NULL;
     }
-    o->ok = 0;
+    this->ok = 0;
 }
 
 /* ---------------- selftest ---------------- */
@@ -180,49 +219,49 @@ static void check(int ok, const char *name) {
 }
 
 static int run_selftest(void) {
-    TimerState t;
-    memset(&t, 0, sizeof(t));
-    set_mode(&t, MODE_FOCUS);
+    PomodoroTimer t;
+    t.set_mode(MODE_FOCUS);
     char buf[32];
 
-    fmt_mmss(1500.0, buf, sizeof(buf));
+    t.fmt_mmss(1500.0, buf, sizeof(buf));
     check(strcmp(buf, "25:00") == 0, "fmt 1500 -> 25:00");
-    fmt_mmss(65.0, buf, sizeof(buf));
+    t.fmt_mmss(65.0, buf, sizeof(buf));
     check(strcmp(buf, "01:05") == 0, "fmt 65 -> 01:05");
-    fmt_mmss(0.0, buf, sizeof(buf));
+    t.fmt_mmss(0.0, buf, sizeof(buf));
     check(strcmp(buf, "00:00") == 0, "fmt 0 -> 00:00");
 
     t.running = 1;
-    tick_timer(&t, 1500.0);
+    t.tick(1500.0);
     check(t.just_finished && t.sessions == 1 && t.mode == MODE_SHORT,
           "focus completion increments sessions and enters short break");
 
     for (int i = 0; i < 3; i++)
         t.sessions = i + 1;
-    set_mode(&t, MODE_FOCUS);
+    t.set_mode(MODE_FOCUS);
     t.sessions = 3;
     t.running = 1;
-    tick_timer(&t, 1500.0);
+    t.tick(1500.0);
     check(t.sessions == 4 && t.mode == MODE_LONG, "fourth focus enters long break");
 
-    set_mode(&t, MODE_LONG);
+    t.set_mode(MODE_LONG);
     t.running = 1;
-    tick_timer(&t, t.duration + 1.0);
+    t.tick(t.duration + 1.0);
     check(t.mode == MODE_FOCUS, "long break returns to focus");
 
-    set_mode(&t, MODE_FOCUS);
-    add_minute(&t);
+    t.set_mode(MODE_FOCUS);
+    t.add_minute();
     check(fabs(t.remaining - 1560.0) < 1e-6, "add_minute adds 60s");
-    reset_timer(&t);
+    t.reset_timer();
     check(fabs(t.remaining - t.duration) < 1e-6 && fabs(t.duration - 1560.0) < 1e-6 && !t.running, "reset restores duration");
 
-    set_mode(&t, MODE_STOPWATCH);
+    t.set_mode(MODE_STOPWATCH);
     t.running = 1;
-    tick_timer(&t, 12.5);
+    t.tick(12.5);
     check(fabs(t.elapsed - 12.5) < 1e-6, "stopwatch tick");
 
+    Chime probe;
     float pcm[CHIME_SAMPLES];
-    build_chime(pcm);
+    probe.synthesize(pcm);
     double peak = 0.0;
     for (int i = 0; i < CHIME_SAMPLES; i++) {
         double a = fabs((double)pcm[i]);
@@ -235,50 +274,64 @@ static int run_selftest(void) {
     return g_fail == 0 ? 0 : 1;
 }
 
-/* ---------------- UI ---------------- */
+/* ---------------- app ---------------- */
 
-typedef struct {
-    TimerState timer;
+class PomodoroApp {
+public:
+    PomodoroTimer timer;
     int demo;
     double dt;
-} PomApp;
 
-static void pom_cmd(void *ctx, char **tok, int nt) {
-    PomApp *app = (PomApp *)ctx;
+    PomodoroApp();
+    void command(char **tok, int nt);
+    void update(double delta);
+    int ui(Cui *c, Chime *chime);
+};
+
+PomodoroApp::PomodoroApp() {
+    this->demo = 0;
+    this->dt = 0.0;
+    this->timer = PomodoroTimer();
+    this->timer.set_mode(MODE_FOCUS);
+}
+
+void PomodoroApp::command(char **tok, int nt) {
     if (nt >= 1 && strcmp(tok[0], "state") == 0) {
         char buf[32];
-        if (app->timer.mode == MODE_STOPWATCH)
-            fmt_mmss(app->timer.elapsed, buf, sizeof(buf));
-        else
-            fmt_mmss(app->timer.remaining, buf, sizeof(buf));
+        this->timer.fmt_mmss(this->timer.clock_seconds(), buf, sizeof(buf));
         printf("STATE {\"mode\":\"%s\",\"time\":\"%s\",\"running\":%s,\"sessions\":%d,\"remaining\":%.3f}\n",
-               mode_name(app->timer.mode), buf, app->timer.running ? "true" : "false",
-               app->timer.sessions, app->timer.remaining);
+               this->timer.mode_name(this->timer.mode), buf, this->timer.running ? "true" : "false",
+               this->timer.sessions, this->timer.remaining);
         fflush(stdout);
     }
 }
 
-static void pom_update(PomApp *app, double dt) {
-    if (app->demo)
+void PomodoroApp::update(double delta) {
+    if (this->demo)
         return;
-    tick_timer(&app->timer, dt > 0.25 ? 0.25 : dt);
+    this->timer.tick(delta > 0.25 ? 0.25 : delta);
 }
 
-static int ui_run(PomApp *app, Cui *c, ChimeOut *chime) {
-    CuiBtn tab_idle = cui_btn_make(cui_rgb(35, 42, 56), cui_rgb(48, 57, 76), cui_rgb(28, 33, 44),
-                                   cui_rgb(152, 168, 190), cui_rgb(255, 255, 255));
-    CuiBtn tab_active = cui_btn_make(cui_rgb(62, 78, 108), cui_rgb(78, 96, 130), cui_rgb(52, 66, 92),
-                                     cui_rgb(248, 250, 252), cui_rgb(255, 255, 255));
-    CuiBtn start_btn = cui_btn_make(cui_rgb(16, 165, 114), cui_rgb(24, 192, 134), cui_rgb(12, 135, 92),
-                                    cui_rgb(248, 250, 252), cui_rgb(255, 255, 255));
-    CuiBtn pause_btn = cui_btn_make(cui_rgb(217, 119, 6), cui_rgb(245, 158, 11), cui_rgb(180, 83, 9),
-                                    cui_rgb(248, 250, 252), cui_rgb(255, 255, 255));
-    CuiBtn sec_btn = cui_btn_make(cui_rgb(48, 56, 74), cui_rgb(64, 74, 96), cui_rgb(36, 42, 56),
-                                  cui_rgb(248, 250, 252), cui_rgb(255, 255, 255));
-    CuColor white = cui_rgb(248, 250, 252);
-    CuColor dim = cui_rgb(152, 168, 190);
+int PomodoroApp::ui(Cui *c, Chime *chime) {
+    CuiButtonStyle tab_idle;
+    tab_idle.set(cui_rgb(35, 42, 56), cui_rgb(48, 57, 76), cui_rgb(28, 33, 44),
+                 cui_rgb(152, 168, 190), cui_rgb(255, 255, 255));
+    CuiButtonStyle tab_active;
+    tab_active.set(cui_rgb(62, 78, 108), cui_rgb(78, 96, 130), cui_rgb(52, 66, 92),
+                   cui_rgb(248, 250, 252), cui_rgb(255, 255, 255));
+    CuiButtonStyle start_btn;
+    start_btn.set(cui_rgb(16, 165, 114), cui_rgb(24, 192, 134), cui_rgb(12, 135, 92),
+                  cui_rgb(248, 250, 252), cui_rgb(255, 255, 255));
+    CuiButtonStyle pause_btn;
+    pause_btn.set(cui_rgb(217, 119, 6), cui_rgb(245, 158, 11), cui_rgb(180, 83, 9),
+                  cui_rgb(248, 250, 252), cui_rgb(255, 255, 255));
+    CuiButtonStyle sec_btn;
+    sec_btn.set(cui_rgb(48, 56, 74), cui_rgb(64, 74, 96), cui_rgb(36, 42, 56),
+                cui_rgb(248, 250, 252), cui_rgb(255, 255, 255));
+    CuiColor white = cui_rgb(248, 250, 252);
+    CuiColor dim = cui_rgb(152, 168, 190);
 
-    cui_clear(c, cui_rgb(18, 22, 31));
+    c->clear(cui_rgb(18, 22, 31));
 
     double px = 16.0, py = 14.0, gapx = 8.0, gapy = 10.0;
     double w = (double)c->lw - px * 2.0;
@@ -288,27 +341,34 @@ static int ui_run(PomApp *app, Cui *c, ChimeOut *chime) {
     /* Mode selector */
     double tab_w = (w - gapx * 3.0) / 4.0;
     double tab_h = 36.0;
-    const char *tabs[4] = {"Focus", "Short", "Long", "Watch"};
-    CuColor tab_ring[4] = {cui_rgb(244, 94, 94), cui_rgb(52, 211, 153), cui_rgb(96, 165, 250), cui_rgb(250, 204, 21)};
+    const char *tabs[4];
+    tabs[0] = "Focus";
+    tabs[1] = "Short";
+    tabs[2] = "Long";
+    tabs[3] = "Watch";
+    CuiColor tab_ring[4];
+    tab_ring[0] = cui_rgb(244, 94, 94);
+    tab_ring[1] = cui_rgb(52, 211, 153);
+    tab_ring[2] = cui_rgb(96, 165, 250);
+    tab_ring[3] = cui_rgb(250, 204, 21);
     for (int i = 0; i < 4; i++) {
-        const CuiBtn *bst = app->timer.mode == i ? &tab_active : &tab_idle;
-        if (cui_button(c, px + (double)i * (tab_w + gapx), y, tab_w, tab_h, tabs[i], 16, bst)) {
-            set_mode(&app->timer, i);
-        }
+        CuiButtonStyle *bst = this->timer.mode == i ? &tab_active : &tab_idle;
+        if (c->button(px + (double)i * (tab_w + gapx), y, tab_w, tab_h, tabs[i], 16, bst))
+            this->timer.set_mode(i);
     }
     /* active mode underline accent */
-    cui_rrect(c, px + (double)app->timer.mode * (tab_w + gapx), y + tab_h - 3.0, tab_w, 3.0, 1.5,
-              tab_ring[app->timer.mode], 255);
+    c->rrect(px + (double)this->timer.mode * (tab_w + gapx), y + tab_h - 3.0, tab_w, 3.0, 1.5,
+             tab_ring[this->timer.mode], 255);
     y += tab_h + gapy;
 
-    CuColor accent = tab_ring[app->timer.mode];
+    CuiColor accent = tab_ring[this->timer.mode];
 
     /* Status header */
     double head_h = 28.0;
-    cui_text(c, (int)px, (int)(y + 5.0), 16, mode_name(app->timer.mode), accent);
+    c->text((int)px, (int)(y + 5.0), 16, this->timer.mode_name(this->timer.mode), accent);
     char sess[48];
-    snprintf(sess, sizeof(sess), "Sessions: %d", app->timer.sessions);
-    cui_text_r(c, (int)(px + w), (int)(y + 5.0), 16, sess, dim);
+    snprintf(sess, sizeof(sess), "Sessions: %d", this->timer.sessions);
+    c->text_r((int)(px + w), (int)(y + 5.0), 16, sess, dim);
     y += head_h + gapy;
 
     /* Ring canvas */
@@ -318,78 +378,78 @@ static int ui_run(PomApp *app, Cui *c, ChimeOut *chime) {
     double cy = y + ring_h * 0.5;
     double radius = (w < ring_h ? w : ring_h) * 0.36;
     if (radius > 130.0) radius = 130.0;
-    cui_circle(c, cx, cy, radius, cui_rgb(24, 29, 41), 255);
-    cui_arc(c, cx, cy, radius, 10.0, 0.0, 2.0 * M_PI, cui_rgb(42, 50, 68), 255);
+    c->circle(cx, cy, radius, cui_rgb(24, 29, 41), 255);
+    c->arc(cx, cy, radius, 10.0, 0.0, 2.0 * M_PI, cui_rgb(42, 50, 68), 255);
 
     double frac = 0.0;
-    if (app->timer.mode == MODE_STOPWATCH) {
-        frac = fmod(app->timer.elapsed / 60.0, 1.0);
+    if (this->timer.mode == MODE_STOPWATCH) {
+        frac = fmod(this->timer.elapsed / 60.0, 1.0);
         if (frac < 0.0) frac = 0.0;
-    } else if (app->timer.duration > 0.0) {
-        frac = (app->timer.duration - app->timer.remaining) / app->timer.duration;
+    } else if (this->timer.duration > 0.0) {
+        frac = (this->timer.duration - this->timer.remaining) / this->timer.duration;
         if (frac < 0.0) frac = 0.0;
         if (frac > 1.0) frac = 1.0;
     }
     double start_ang = -M_PI * 0.5;
     if (frac > 0.005)
-        cui_arc(c, cx, cy, radius, 10.0, start_ang, start_ang + 2.0 * M_PI * frac, accent, 255);
+        c->arc(cx, cy, radius, 10.0, start_ang, start_ang + 2.0 * M_PI * frac, accent, 255);
 
     char tbuf[32];
-    if (app->timer.mode == MODE_STOPWATCH)
-        fmt_mmss(app->timer.elapsed, tbuf, sizeof(tbuf));
-    else
-        fmt_mmss(app->timer.remaining, tbuf, sizeof(tbuf));
+    this->timer.fmt_mmss(this->timer.clock_seconds(), tbuf, sizeof(tbuf));
     int time_px = (int)(radius * 0.42);
     if (time_px < 28) time_px = 28;
     if (time_px > 48) time_px = 48;
-    cui_text_c(c, (int)cx, (int)(cy - (double)time_px * 0.62), time_px, tbuf, white);
-    cui_text_c(c, (int)cx, (int)(cy + radius * 0.22), 14, app->timer.running ? "RUNNING" : "PAUSED", accent);
+    c->text_c((int)cx, (int)(cy - (double)time_px * 0.62), time_px, tbuf, white);
+    c->text_c((int)cx, (int)(cy + radius * 0.22), 14, this->timer.running ? "RUNNING" : "PAUSED", accent);
 
     y += ring_h + gapy;
 
     /* Controls */
     double bw = (w - gapx) / 2.0;
     double bh = 44.0;
-    if (app->timer.running) {
-        if (cui_button(c, px, y, bw, bh, "Pause", 18, &pause_btn))
-            app->timer.running = 0;
+    if (this->timer.running) {
+        if (c->button(px, y, bw, bh, "Pause", 18, &pause_btn))
+            this->timer.running = 0;
     } else {
-        if (cui_button(c, px, y, bw, bh, "Start", 18, &start_btn))
-            app->timer.running = 1;
+        if (c->button(px, y, bw, bh, "Start", 18, &start_btn))
+            this->timer.running = 1;
     }
-    if (cui_button(c, px + bw + gapx, y, bw, bh, "Reset", 18, &sec_btn))
-        reset_timer(&app->timer);
+    if (c->button(px + bw + gapx, y, bw, bh, "Reset", 18, &sec_btn))
+        this->timer.reset_timer();
     y += bh + gapy;
 
     double bh2 = 38.0;
-    if (cui_button(c, px, y, bw, bh2, "+1 Min", 16, &sec_btn))
-        add_minute(&app->timer);
-    if (cui_button(c, px + bw + gapx, y, bw, bh2, "Next Mode", 16, &sec_btn)) {
-        set_mode(&app->timer, (app->timer.mode + 1) % 4);
-    }
+    if (c->button(px, y, bw, bh2, "+1 Min", 16, &sec_btn))
+        this->timer.add_minute();
+    if (c->button(px + bw + gapx, y, bw, bh2, "Next Mode", 16, &sec_btn))
+        this->timer.set_mode((this->timer.mode + 1) % 4);
 
     /* Keyboard shortcuts */
-    if (cui_key_pressed(c, SDLK_ESCAPE))
+    if (c->key_pressed(SDLK_ESCAPE))
         c->quit = 1;
-    if (cui_key_pressed(c, SDLK_SPACE))
-        app->timer.running = !app->timer.running;
-    if (cui_key_pressed(c, SDLK_R))
-        reset_timer(&app->timer);
+    if (c->key_pressed(SDLK_SPACE))
+        this->timer.running = !this->timer.running;
+    if (c->key_pressed(SDLK_R))
+        this->timer.reset_timer();
 
     /* Tick with wall-clock dt (clamped) */
-    if (app->dt > 0.0) {
-        int was_running = app->timer.running;
-        pom_update(app, app->dt);
-        if (was_running && app->timer.just_finished && chime != NULL)
-            chime_play(chime);
+    if (this->dt > 0.0) {
+        int was_running = this->timer.running;
+        this->update(this->dt);
+        if (was_running && this->timer.just_finished && chime != NULL)
+            chime->play();
     }
     return 0;
 }
 
+static void pom_cmd(void *ctx, char **tok, int nt) {
+    PomodoroApp *app = (PomodoroApp *)ctx;
+    app->command(tok, nt);
+}
+
 int main(int argc, char **argv) {
-    PomApp app;
-    memset(&app, 0, sizeof(app));
-    set_mode(&app.timer, MODE_FOCUS);
+    PomodoroApp app;
+    app.timer.set_mode(MODE_FOCUS);
 
     int selftest = 0;
     CPLUS_NULLABLE const char *shot = nullptr;
@@ -427,8 +487,8 @@ int main(int argc, char **argv) {
         app.timer.running = 1;
     }
 
-    Cui c;
-    if (!cui_open_mode(&c, "C+ Pomodoro", 420, 520, 1, bench > 0 ? 0 : 1)) {
+    Cui c = Cui();
+    if (!c.open_mode("C+ Pomodoro", 420, 520, 1, bench > 0 ? 0 : 1)) {
         fprintf(stderr, "pomodoro: failed to open the SDL3 window\n");
         return 1;
     }
@@ -439,28 +499,26 @@ int main(int argc, char **argv) {
     if (shot != nullptr)
         snprintf(c.shot_path, sizeof(c.shot_path), "%s", shot);
     if (script != nullptr)
-        cui_script_load(&c, script);
+        c.script_load(script);
 
-    ChimeOut chime;
-    chime.stream = NULL;
-    chime.ok = 0;
+    Chime chime;
     if (!shot && !script && !mute && !bench)
-        chime_open(&chime);
+        chime.open();
 
     Uint64 bench_start = SDL_GetPerformanceCounter();
     double prev_time = 0.0;
     while (!c.quit) {
-        cui_begin_frame(&c);
+        c.begin_frame();
         if (c.script_active)
-            cui_script_step(&c);
-        cui_pump(&c);
-        cui_sync_size(&c);
+            c.script_step();
+        c.pump();
+        c.sync_size();
         app.dt = c.now - prev_time;
         prev_time = c.now;
-        ui_run(&app, &c, &chime);
+        app.ui(&c, &chime);
         if (shot != nullptr && !c.script_active && c.frame_count == c.frames_limit - 1)
             c.shot_pending = 1;
-        cui_end_frame(&c);
+        c.end_frame();
         if (c.frames_limit > 0 && c.frame_count >= c.frames_limit)
             break;
     }
@@ -470,7 +528,7 @@ int main(int argc, char **argv) {
         double ms = bench_sec * 1000.0 / (double)rendered;
         printf("{\"frames\":%d,\"ms_per_frame\":%.4f,\"fps\":%.2f}\n", rendered, ms, 1000.0 / ms);
     }
-    chime_close(&chime);
-    cui_close(&c);
+    chime.close();
+    c.close();
     return 0;
 }

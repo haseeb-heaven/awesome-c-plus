@@ -5,6 +5,8 @@
  * Sound ids: 1 brick hit, 2 paddle bounce, 3 wall bounce, 4 game over,
  * 5 level clear.
  */
+#include "../src/types.hp"
+#include "stdlib/ctl/vector.hp"
 #include "../src/game.hp"
 
 /* Key bit masks mirroring web/wasm_shim/game_keys.h (the wrapper passes the
@@ -38,7 +40,7 @@ static int g_last_over = 0;
 
 static void nb_core_flush(void) {
     for (int i = 0; i < NB_W * NB_H; i++) {
-        uint32_t c = g_fb.px[i];
+        uint32_t c = g_fb.pixels()[i];
         g_rgba[i * 4 + 0] = (uint8_t)((c >> 16) & 255);
         g_rgba[i * 4 + 1] = (uint8_t)((c >> 8) & 255);
         g_rgba[i * 4 + 2] = (uint8_t)(c & 255);
@@ -51,6 +53,7 @@ int nb_core_init(void) {
         return NB_W * NB_H;
     if (!fb_init(&g_fb, NB_W, NB_H))
         return 0;
+    g_game = BreakoutGame();
     g_game.reset(g_seed);
     g_last_level = g_game.level;
     g_last_over = 0;

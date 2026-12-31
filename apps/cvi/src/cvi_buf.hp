@@ -1,7 +1,7 @@
 /*
  * cvi_buf.hp — line-based text buffer with snapshot undo/redo, marks and
- * file load/save. All storage is plain malloc'ed memory managed by these
- * helpers; every index is bounds-checked before use.
+ * file load/save. Modern C+: Line, Snapshot, Mark and Buffer are classes
+ * that own their storage; every index is bounds-checked before use.
  */
 #ifndef CVI_BUF_HP
 #define CVI_BUF_HP
@@ -11,27 +11,123 @@
 #define UNDO_MAX_ENTRIES 400
 #define UNDO_MAX_BYTES (64LL * 1024LL * 1024LL)
 
-typedef struct {
+static int syn_line(int syn, int state, const char *s, int len, unsigned char *out);
+
+/* ------------------------------------------------------------------ lines */
+
+class Line {
     CPLUS_NULLABLE char *t;
     int len;
     int cap;
-} Line;
 
-typedef struct {
+    void init(void) {
+        this->t = NULL;
+        this->len = 0;
+        this->cap = 0;
+    }
+
+    void drop(void) {
+        if (this->t != NULL) free(this->t);
+        this->t = NULL;
+        this->len = 0;
+        this->cap = 0;
+    }
+
+    void reserve(int need) {
+        if (need + 1 <= this->cap) return;
+        int ncap = this->cap > 0 ? this->cap : 16;
+        while (ncap < need + 1) ncap = ncap * 2;
+        CPLUS_NULLABLE char *np = (CPLUS_NULLABLE char *)malloc((size_t)ncap);
+        if (np == NULL) {
+            fprintf(stderr, "cvi: out of memory\n");
+            exit(1);
+        }
+        if (this->t != NULL) {
+            memcpy(np, this->t, (size_t)this->len);
+            free(this->t);
+        }
+        np[this->len] = '\0';
+        this->t = np;
+        this->cap = ncap;
+    }
+
+    void set(const char *s, int n) {
+        if (n < 0) n = 0;
+        this->reserve(n);
+        CPLUS_NULLABLE char *p = this->t;
+        if (p == NULL) return;
+        if (n > 0 && s != NULL) memcpy(p, s, (size_t)n);
+        p[n] = '\0';
+        this->len = n;
+    }
+
+    const char *str(void) {
+        return this->t != NULL ? this->t : "";
+    }
+
+    void insert(int at, const char *s, int n) {
+        if (n <= 0) return;
+        if (at < 0) at = 0;
+        if (at > this->len) at = this->len;
+        this->reserve(this->len + n);
+        CPLUS_NULLABLE char *p = this->t;
+        if (p == NULL) return;
+        if (at < this->len) memmove(p + at + n, p + at, (size_t)(this->len - at));
+        memcpy(p + at, s, (size_t)n);
+        this->len += n;
+        p[this->len] = '\0';
+    }
+
+    void erase(int at, int n) {
+        if (n <= 0) return;
+        if (at < 0) at = 0;
+        if (at >= this->len) return;
+        if (at + n > this->len) n = this->len - at;
+        CPLUS_NULLABLE char *p = this->t;
+        if (p == NULL) return;
+        if (at + n < this->len) memmove(p + at, p + at + n, (size_t)(this->len - at - n));
+        this->len -= n;
+        p[this->len] = '\0';
+    }
+};
+
+class Snapshot {
     CPLUS_NULLABLE char *text;
     int len;
     int cy;
     int cx;
     int modified;
-} Snapshot;
 
-typedef struct {
+    void init(void) {
+        this->text = NULL;
+        this->len = 0;
+        this->cy = 0;
+        this->cx = 0;
+        this->modified = 0;
+    }
+
+    void drop(void) {
+        if (this->text != NULL) free(this->text);
+        this->text = NULL;
+        this->len = 0;
+    }
+};
+
+class Mark {
     int y;
     int x;
     int set;
-} Mark;
 
-typedef struct {
+    void init(void) {
+        this->y = 0;
+        this->x = 0;
+        this->set = 0;
+    }
+};
+
+/* ----------------------------------------------------------------- buffer */
+
+class Buffer {
     Line *lines;
     int nlines;
     int lcap;
@@ -51,220 +147,193 @@ typedef struct {
     int nredo;
     int rsize;
     long long undo_bytes;
-} Buffer;
 
-/* ------------------------------------------------------------------ lines */
+    void init(void);
+    void drop(void);
+    void lines_reserve(int need);
+    void clear_lines(void);
+    void append_line_raw(const char *s, int n);
+    void free_undo(void);
+    void set_path(const char *path);
+    void to_text(BStr *out);
+    void set_from_text(const char *text, int len);
+    int load_file(const char *path);
+    int write_file(const char *path);
+    void touch(void);
+    void insert_line_at(int at);
+    void remove_line_at(int at);
+    int line_len(int y);
+    void insert(int y, int x, const char *s, int n, int *oy, int *ox);
+    void split_line(int y, int x, int *oy, int *ox);
+    void erase(int sy, int sx, int ey, int ex);
+    void erase_lines(int y1, int y2);
+    void join_lines(int y, int count);
+    void extract(int sy, int sx, int ey, int ex, int linewise, BStr *out);
+    void erase_range(int sy, int sx, int ey, int ex, int linewise);
+    void make_snapshot(int cy, int cx, Snapshot *s);
+    void snap_push(Snapshot **arr, int *n, int *cap, long long *bytes, Snapshot *s);
+    void snap_drop_oldest(Snapshot *arr, int *n, long long *bytes);
+    void clear_redo(void);
+    void undo_push(int cy, int cx);
+    void restore_snapshot(Snapshot *s);
+    int undo(int *cy, int *cx);
+    int redo(int *cy, int *cx);
+    int syn_state_at(int y);
+    int first_nonblank(int y);
+    int line_is_blank(int y);
+    int at_end(int y, int x);
+    void step(int *y, int *x);
+    int prev(int *y, int *x);
+    int char_class(int y, int x, int big);
+    int find_char(int y, int from_x, int ch, int forward);
+    int bracket_match(int y, int x, int *oy, int *ox, int *found);
+};
 
-static void line_init(Line *l) {
-    l->t = NULL;
-    l->len = 0;
-    l->cap = 0;
-}
-
-static void line_free(Line *l) {
-    if (l->t != NULL) free(l->t);
-    l->t = NULL;
-    l->len = 0;
-    l->cap = 0;
-}
-
-static void line_reserve(Line *l, int need) {
-    if (need + 1 <= l->cap) return;
-    int ncap = l->cap > 0 ? l->cap : 16;
-    while (ncap < need + 1) ncap = ncap * 2;
-    CPLUS_NULLABLE char *np = (CPLUS_NULLABLE char *)malloc((size_t)ncap);
-    if (np == NULL) {
-        fprintf(stderr, "cvi: out of memory\n");
-        exit(1);
-    }
-    if (l->t != NULL) {
-        memcpy(np, l->t, (size_t)l->len);
-        free(l->t);
-    }
-    np[l->len] = '\0';
-    l->t = np;
-    l->cap = ncap;
-}
-
-static void line_set(Line *l, const char *s, int n) {
-    if (n < 0) n = 0;
-    line_reserve(l, n);
-    CPLUS_NULLABLE char *p = l->t;
-    if (p == NULL) return;
-    if (n > 0 && s != NULL) memcpy(p, s, (size_t)n);
-    p[n] = '\0';
-    l->len = n;
-}
-
-static const char *line_str(const Line *l) {
-    return l->t != NULL ? l->t : "";
-}
-
-static void line_insert(Line *l, int at, const char *s, int n) {
-    if (n <= 0) return;
-    if (at < 0) at = 0;
-    if (at > l->len) at = l->len;
-    line_reserve(l, l->len + n);
-    CPLUS_NULLABLE char *p = l->t;
-    if (p == NULL) return;
-    if (at < l->len) memmove(p + at + n, p + at, (size_t)(l->len - at));
-    memcpy(p + at, s, (size_t)n);
-    l->len += n;
-    p[l->len] = '\0';
-}
-
-static void line_erase(Line *l, int at, int n) {
-    if (n <= 0) return;
-    if (at < 0) at = 0;
-    if (at >= l->len) return;
-    if (at + n > l->len) n = l->len - at;
-    CPLUS_NULLABLE char *p = l->t;
-    if (p == NULL) return;
-    if (at + n < l->len) memmove(p + at, p + at + n, (size_t)(l->len - at - n));
-    l->len -= n;
-    p[l->len] = '\0';
-}
-
-/* ----------------------------------------------------------------- buffer */
-
-static void buf_lines_reserve(Buffer *b, int need) {
-    if (need <= b->lcap) return;
-    int ncap = b->lcap > 0 ? b->lcap : 32;
+void Buffer::lines_reserve(int need) {
+    if (need <= this->lcap) return;
+    int ncap = this->lcap > 0 ? this->lcap : 32;
     while (ncap < need) ncap = ncap * 2;
     Line *nl = (Line *)xmalloc(sizeof(Line) * (size_t)ncap);
-    for (int i = 0; i < b->nlines; i++) nl[i] = b->lines[i];
-    if (b->lines != NULL) free(b->lines);
-    b->lines = nl;
-    b->lcap = ncap;
+    for (int i = 0; i < this->nlines; i++) nl[i] = this->lines[i];
+    if (this->lines != NULL) free(this->lines);
+    this->lines = nl;
+    this->lcap = ncap;
 }
 
-static void buf_clear_lines(Buffer *b) {
-    if (b->lines != NULL) {
-        for (int i = 0; i < b->nlines; i++) line_free(&b->lines[i]);
-        free(b->lines);
+void Buffer::clear_lines(void) {
+    if (this->lines != NULL) {
+        for (int i = 0; i < this->nlines; i++) this->lines[i].drop();
+        free(this->lines);
     }
-    b->lines = NULL;
-    b->nlines = 0;
-    b->lcap = 0;
+    this->lines = NULL;
+    this->nlines = 0;
+    this->lcap = 0;
 }
 
-static void buf_append_line_raw(Buffer *b, const char *s, int n) {
-    buf_lines_reserve(b, b->nlines + 1);
-    Line *l = &b->lines[b->nlines];
-    line_init(l);
-    line_set(l, s, n);
-    b->nlines++;
+void Buffer::append_line_raw(const char *s, int n) {
+    this->lines_reserve(this->nlines + 1);
+    Line *l = &this->lines[this->nlines];
+    l->init();
+    l->set(s, n);
+    this->nlines++;
 }
 
-static void buf_init(Buffer *b) {
-    memset(b, 0, sizeof(*b));
-    b->syntax = 0;
-    b->version = 0;
-    b->syn_state = NULL;
-    b->syn_cap = 0;
-    b->syn_valid = 0;
-    buf_lines_reserve(b, 4);
-    b->nlines = 1;
-    line_init(&b->lines[0]);
-    line_set(&b->lines[0], "", 0);
+void Buffer::init(void) {
+    this->lines = NULL;
+    this->nlines = 0;
+    this->lcap = 0;
+    this->path[0] = '\0';
+    this->named = 0;
+    this->modified = 0;
+    this->syntax = 0;
+    this->version = 0;
+    this->syn_state = NULL;
+    this->syn_cap = 0;
+    this->syn_valid = 0;
+    for (int i = 0; i < 26; i++) this->marks[i].init();
+    this->undo = NULL;
+    this->nundo = 0;
+    this->usize = 0;
+    this->redo = NULL;
+    this->nredo = 0;
+    this->rsize = 0;
+    this->undo_bytes = 0;
+    this->lines_reserve(4);
+    this->nlines = 1;
+    this->lines[0].init();
+    this->lines[0].set("", 0);
 }
 
-static void snap_free(Snapshot *s) {
-    if (s->text != NULL) free(s->text);
-    s->text = NULL;
-    s->len = 0;
+void Buffer::free_undo(void) {
+    for (int i = 0; i < this->nundo; i++) this->undo[i].drop();
+    for (int i = 0; i < this->nredo; i++) this->redo[i].drop();
+    if (this->undo != NULL) free(this->undo);
+    if (this->redo != NULL) free(this->redo);
+    this->undo = NULL;
+    this->redo = NULL;
+    this->nundo = 0;
+    this->nredo = 0;
+    this->usize = 0;
+    this->rsize = 0;
+    this->undo_bytes = 0;
 }
 
-static void buf_free_undo(Buffer *b) {
-    for (int i = 0; i < b->nundo; i++) snap_free(&b->undo[i]);
-    for (int i = 0; i < b->nredo; i++) snap_free(&b->redo[i]);
-    if (b->undo != NULL) free(b->undo);
-    if (b->redo != NULL) free(b->redo);
-    b->undo = NULL;
-    b->redo = NULL;
-    b->nundo = 0;
-    b->nredo = 0;
-    b->usize = 0;
-    b->rsize = 0;
-    b->undo_bytes = 0;
+void Buffer::drop(void) {
+    this->clear_lines();
+    this->free_undo();
+    if (this->syn_state != NULL) free(this->syn_state);
+    this->syn_state = NULL;
+    this->syn_cap = 0;
+    this->syn_valid = 0;
+    this->path[0] = '\0';
+    this->named = 0;
+    this->modified = 0;
 }
 
-static void buf_free(Buffer *b) {
-    buf_clear_lines(b);
-    buf_free_undo(b);
-    if (b->syn_state != NULL) free(b->syn_state);
-    b->syn_state = NULL;
-    b->syn_cap = 0;
-    b->syn_valid = 0;
-    memset(b->path, 0, sizeof(b->path));
-    b->named = 0;
-    b->modified = 0;
+void Buffer::set_path(const char *path) {
+    cvi_snprintf(this->path, MAX_PATH, "%s", path != NULL ? path : "");
+    this->named = strlen(this->path) > 0 ? 1 : 0;
 }
 
-static void buf_set_path(Buffer *b, const char *path) {
-    cvi_snprintf(b->path, MAX_PATH, "%s", path != NULL ? path : "");
-    b->named = strlen(b->path) > 0 ? 1 : 0;
-}
-
-static void buf_to_text(const Buffer *b, BStr *out) {
-    bstr_clear(out);
-    for (int i = 0; i < b->nlines; i++) {
-        const Line *l = &b->lines[i];
+void Buffer::to_text(BStr *out) {
+    out->clear();
+    for (int i = 0; i < this->nlines; i++) {
+        const Line *l = &this->lines[i];
         char *p = l->t;
-        if (p != NULL && l->len > 0) bstr_addn(out, p, l->len);
-        bstr_addc(out, '\n');
+        if (p != NULL && l->len > 0) out->addn(p, l->len);
+        out->addc('\n');
     }
 }
 
 /* Split text into lines; strips CR of CRLF pairs. Leaves at least one line. */
-static void buf_set_from_text(Buffer *b, const char *text, int len) {
-    buf_clear_lines(b);
+void Buffer::set_from_text(const char *text, int len) {
+    this->clear_lines();
     int ls = 0;
     for (int i = 0; i < len; i++) {
         if (text[i] == '\n') {
             int end = i;
             if (end > ls && text[end - 1] == '\r') end--;
-            buf_append_line_raw(b, text != NULL ? text + ls : "", end - ls);
+            this->append_line_raw(text != NULL ? text + ls : "", end - ls);
             ls = i + 1;
         }
     }
     if (ls < len) {
         int end = len;
         if (end > ls && text[end - 1] == '\r') end--;
-        buf_append_line_raw(b, text + ls, end - ls);
+        this->append_line_raw(text + ls, end - ls);
     }
-    if (b->nlines == 0) buf_append_line_raw(b, "", 0);
-    b->syn_valid = 0;
+    if (this->nlines == 0) this->append_line_raw("", 0);
+    this->syn_valid = 0;
 }
 
-static int buf_load_file(Buffer *b, const char *path) {
+int Buffer::load_file(const char *path) {
     FILE *f = fopen(path, "rb");
     if (f == NULL) return -1;
     BStr data;
-    bstr_init(&data);
+    data.init();
     char chunk[8192];
     for (;;) {
         size_t nr = fread(chunk, 1, sizeof(chunk), f);
-        if (nr > 0) bstr_addn(&data, chunk, (int)nr);
+        if (nr > 0) data.addn(chunk, (int)nr);
         if (nr < sizeof(chunk)) break;
     }
     int bad = ferror(f);
     fclose(f);
     if (bad) {
-        bstr_free(&data);
+        data.drop();
         return -1;
     }
-    buf_set_from_text(b, bstr_c(&data), data.len);
-    bstr_free(&data);
+    this->set_from_text(data.c(), data.len);
+    data.drop();
     return 0;
 }
 
-static int buf_write_file(const Buffer *b, const char *path) {
+int Buffer::write_file(const char *path) {
     FILE *f = fopen(path, "wb");
     if (f == NULL) return -1;
     int bad = 0;
-    for (int i = 0; i < b->nlines && !bad; i++) {
-        const Line *l = &b->lines[i];
+    for (int i = 0; i < this->nlines && !bad; i++) {
+        const Line *l = &this->lines[i];
         if (l->len > 0 && l->t != NULL) {
             if (fwrite(l->t, 1, (size_t)l->len, f) != (size_t)l->len) bad = 1;
         }
@@ -276,45 +345,45 @@ static int buf_write_file(const Buffer *b, const char *path) {
 
 /* --------------------------------------------------------------- editing */
 
-static void buf_touch(Buffer *b) {
-    b->modified = 1;
-    b->version++;
-    b->syn_valid = 0;
+void Buffer::touch(void) {
+    this->modified = 1;
+    this->version++;
+    this->syn_valid = 0;
 }
 
-static void buf_insert_line_at(Buffer *b, int at) {
+void Buffer::insert_line_at(int at) {
     if (at < 0) at = 0;
-    if (at > b->nlines) at = b->nlines;
-    buf_lines_reserve(b, b->nlines + 1);
-    for (int i = b->nlines; i > at; i--) b->lines[i] = b->lines[i - 1];
-    line_init(&b->lines[at]);
-    line_set(&b->lines[at], "", 0);
-    b->nlines++;
+    if (at > this->nlines) at = this->nlines;
+    this->lines_reserve(this->nlines + 1);
+    for (int i = this->nlines; i > at; i--) this->lines[i] = this->lines[i - 1];
+    this->lines[at].init();
+    this->lines[at].set("", 0);
+    this->nlines++;
 }
 
-static void buf_remove_line_at(Buffer *b, int at) {
-    if (at < 0 || at >= b->nlines) return;
-    line_free(&b->lines[at]);
-    for (int i = at; i + 1 < b->nlines; i++) b->lines[i] = b->lines[i + 1];
-    b->nlines--;
-    if (b->nlines == 0) {
-        buf_lines_reserve(b, 1);
-        b->nlines = 1;
-        line_init(&b->lines[0]);
-        line_set(&b->lines[0], "", 0);
+void Buffer::remove_line_at(int at) {
+    if (at < 0 || at >= this->nlines) return;
+    this->lines[at].drop();
+    for (int i = at; i + 1 < this->nlines; i++) this->lines[i] = this->lines[i + 1];
+    this->nlines--;
+    if (this->nlines == 0) {
+        this->lines_reserve(1);
+        this->nlines = 1;
+        this->lines[0].init();
+        this->lines[0].set("", 0);
     }
 }
 
-static int buf_line_len(const Buffer *b, int y) {
-    if (y < 0 || y >= b->nlines) return 0;
-    return b->lines[y].len;
+int Buffer::line_len(int y) {
+    if (y < 0 || y >= this->nlines) return 0;
+    return this->lines[y].len;
 }
 
 /* Insert text (may contain newlines) at (y, x). New cursor in *oy, *ox. */
-static void buf_insert(Buffer *b, int y, int x, const char *s, int n, int *oy, int *ox) {
-    if (y < 0 || y >= b->nlines) return;
+void Buffer::insert(int y, int x, const char *s, int n, int *oy, int *ox) {
+    if (y < 0 || y >= this->nlines) return;
     if (x < 0) x = 0;
-    if (x > b->lines[y].len) x = b->lines[y].len;
+    if (x > this->lines[y].len) x = this->lines[y].len;
     if (n < 0) n = 0;
     if (n == 0) {
         *oy = y;
@@ -324,18 +393,18 @@ static void buf_insert(Buffer *b, int y, int x, const char *s, int n, int *oy, i
     int nl = 0;
     for (int i = 0; i < n; i++) if (s[i] == '\n') nl++;
     if (nl == 0) {
-        line_insert(&b->lines[y], x, s, n);
+        this->lines[y].insert(x, s, n);
         *oy = y;
         *ox = x + n;
-        buf_touch(b);
+        this->touch();
         return;
     }
     /* Split the line at x, then rebuild it from segments. */
-    int tail_len = b->lines[y].len - x;
+    int tail_len = this->lines[y].len - x;
     BStr tail;
-    bstr_init(&tail);
-    if (tail_len > 0) bstr_addn(&tail, line_str(&b->lines[y]) + x, tail_len);
-    line_erase(&b->lines[y], x, tail_len);
+    tail.init();
+    if (tail_len > 0) tail.addn(this->lines[y].str() + x, tail_len);
+    this->lines[y].erase(x, tail_len);
 
     int seg_start = 0;
     int cur_y = y;
@@ -344,57 +413,57 @@ static void buf_insert(Buffer *b, int y, int x, const char *s, int n, int *oy, i
         if (i == n || s[i] == '\n') {
             int seg_len = i - seg_start;
             if (cur_y == y) {
-                line_insert(&b->lines[cur_y], b->lines[cur_y].len, s + seg_start, seg_len);
-                last_seg_len = b->lines[cur_y].len - x;
+                this->lines[cur_y].insert(this->lines[cur_y].len, s + seg_start, seg_len);
+                last_seg_len = this->lines[cur_y].len - x;
             } else {
-                line_insert(&b->lines[cur_y], b->lines[cur_y].len, s + seg_start, seg_len);
+                this->lines[cur_y].insert(this->lines[cur_y].len, s + seg_start, seg_len);
                 last_seg_len = seg_len;
             }
             if (i < n) {
-                buf_insert_line_at(b, cur_y + 1);
+                this->insert_line_at(cur_y + 1);
                 cur_y = cur_y + 1;
             }
             seg_start = i + 1;
         }
     }
     /* append the old tail to the final line */
-    line_insert(&b->lines[cur_y], b->lines[cur_y].len, bstr_c(&tail), tail.len);
+    this->lines[cur_y].insert(this->lines[cur_y].len, tail.c(), tail.len);
     int cur_x = last_seg_len;
-    bstr_free(&tail);
-    buf_touch(b);
+    tail.drop();
+    this->touch();
     *oy = cur_y;
     *ox = cur_x;
 }
 
 /* Split line y at x into two lines. Cursor lands at (y+1, 0). */
-static void buf_split_line(Buffer *b, int y, int x, int *oy, int *ox) {
-    if (y < 0 || y >= b->nlines) {
+void Buffer::split_line(int y, int x, int *oy, int *ox) {
+    if (y < 0 || y >= this->nlines) {
         *oy = y;
         *ox = 0;
         return;
     }
-    int len = b->lines[y].len;
+    int len = this->lines[y].len;
     if (x < 0) x = 0;
     if (x > len) x = len;
     int tail_len = len - x;
     BStr tail;
-    bstr_init(&tail);
-    if (tail_len > 0) bstr_addn(&tail, line_str(&b->lines[y]) + x, tail_len);
-    line_erase(&b->lines[y], x, tail_len);
-    buf_insert_line_at(b, y + 1);
-    line_set(&b->lines[y + 1], bstr_c(&tail), tail.len);
-    bstr_free(&tail);
-    buf_touch(b);
+    tail.init();
+    if (tail_len > 0) tail.addn(this->lines[y].str() + x, tail_len);
+    this->lines[y].erase(x, tail_len);
+    this->insert_line_at(y + 1);
+    this->lines[y + 1].set(tail.c(), tail.len);
+    tail.drop();
+    this->touch();
     *oy = y + 1;
     *ox = 0;
 }
 
 /* Delete charwise range [ (sy,sx), (ey,ex) ) across lines. */
-static void buf_delete(Buffer *b, int sy, int sx, int ey, int ex) {
+void Buffer::erase(int sy, int sx, int ey, int ex) {
     if (sy < 0) sy = 0;
-    if (sy >= b->nlines) return;
+    if (sy >= this->nlines) return;
     if (ey < 0) ey = 0;
-    if (ey >= b->nlines) ey = b->nlines - 1;
+    if (ey >= this->nlines) ey = this->nlines - 1;
     if (ey < sy) {
         int ty = sy;
         sy = ey;
@@ -404,73 +473,73 @@ static void buf_delete(Buffer *b, int sy, int sx, int ey, int ex) {
         ex = tx;
     }
     if (sy == ey) {
-        int len = b->lines[sy].len;
+        int len = this->lines[sy].len;
         if (sx < 0) sx = 0;
         if (sx > len) sx = len;
         if (ex > len) ex = len;
-        if (ex > sx) line_erase(&b->lines[sy], sx, ex - sx);
-        buf_touch(b);
+        if (ex > sx) this->lines[sy].erase(sx, ex - sx);
+        this->touch();
         return;
     }
-    int lsy = b->lines[sy].len;
+    int lsy = this->lines[sy].len;
     if (sx < 0) sx = 0;
     if (sx > lsy) sx = lsy;
-    line_erase(&b->lines[sy], sx, lsy - sx);
-    int ley = b->lines[ey].len;
+    this->lines[sy].erase(sx, lsy - sx);
+    int ley = this->lines[ey].len;
     if (ex < 0) ex = 0;
     if (ex > ley) ex = ley;
-    if (ley - ex > 0) line_insert(&b->lines[sy], b->lines[sy].len, line_str(&b->lines[ey]) + ex, ley - ex);
-    for (int i = ey; i > sy; i--) buf_remove_line_at(b, i);
-    buf_touch(b);
+    if (ley - ex > 0) this->lines[sy].insert(this->lines[sy].len, this->lines[ey].str() + ex, ley - ex);
+    for (int i = ey; i > sy; i--) this->remove_line_at(i);
+    this->touch();
 }
 
 /* Delete whole lines y1..y2 inclusive (keeps at least one line). */
-static void buf_delete_lines(Buffer *b, int y1, int y2) {
+void Buffer::erase_lines(int y1, int y2) {
     if (y1 > y2) {
         int t = y1;
         y1 = y2;
         y2 = t;
     }
     if (y1 < 0) y1 = 0;
-    if (y2 >= b->nlines) y2 = b->nlines - 1;
+    if (y2 >= this->nlines) y2 = this->nlines - 1;
     if (y1 > y2) return;
     int count = y2 - y1 + 1;
-    if (count >= b->nlines) {
-        for (int i = 0; i < b->nlines; i++) line_free(&b->lines[i]);
-        b->nlines = 1;
-        line_init(&b->lines[0]);
-        line_set(&b->lines[0], "", 0);
-        buf_touch(b);
+    if (count >= this->nlines) {
+        for (int i = 0; i < this->nlines; i++) this->lines[i].drop();
+        this->nlines = 1;
+        this->lines[0].init();
+        this->lines[0].set("", 0);
+        this->touch();
         return;
     }
     for (int i = 0; i < count; i++) {
-        line_free(&b->lines[y1 + i]);
+        this->lines[y1 + i].drop();
     }
-    for (int i = y1 + count; i < b->nlines; i++) b->lines[i - count] = b->lines[i];
-    b->nlines -= count;
-    buf_touch(b);
+    for (int i = y1 + count; i < this->nlines; i++) this->lines[i - count] = this->lines[i];
+    this->nlines -= count;
+    this->touch();
 }
 
 /* Join `count` lines starting at y into one. */
-static void buf_join_lines(Buffer *b, int y, int count) {
-    if (y < 0 || y >= b->nlines) return;
+void Buffer::join_lines(int y, int count) {
+    if (y < 0 || y >= this->nlines) return;
     if (count < 2) return;
     int last = y + count - 1;
-    if (last >= b->nlines) last = b->nlines - 1;
+    if (last >= this->nlines) last = this->nlines - 1;
     for (int i = y + 1; i <= last; i++) {
-        int len = b->lines[i].len;
-        if (len > 0) line_insert(&b->lines[y], b->lines[y].len, line_str(&b->lines[i]), len);
+        int len = this->lines[i].len;
+        if (len > 0) this->lines[y].insert(this->lines[y].len, this->lines[i].str(), len);
     }
-    for (int i = last; i > y; i--) buf_remove_line_at(b, i);
-    buf_touch(b);
+    for (int i = last; i > y; i--) this->remove_line_at(i);
+    this->touch();
 }
 
 /* Extract range text. Linewise includes a trailing newline per line. */
-static void buf_extract(const Buffer *b, int sy, int sx, int ey, int ex, int linewise, BStr *out) {
-    bstr_clear(out);
-    if (b->nlines <= 0) return;
+void Buffer::extract(int sy, int sx, int ey, int ex, int linewise, BStr *out) {
+    out->clear();
+    if (this->nlines <= 0) return;
     if (sy < 0) sy = 0;
-    if (ey >= b->nlines) ey = b->nlines - 1;
+    if (ey >= this->nlines) ey = this->nlines - 1;
     if (sy > ey) {
         int ty = sy;
         sy = ey;
@@ -480,45 +549,45 @@ static void buf_extract(const Buffer *b, int sy, int sx, int ey, int ex, int lin
         ex = tx;
     }
     if (linewise) {
-        for (int y = sy; y <= ey && y < b->nlines; y++) {
-            const Line *l = &b->lines[y];
-            if (l->len > 0 && l->t != NULL) bstr_addn(out, l->t, l->len);
-            bstr_addc(out, '\n');
+        for (int y = sy; y <= ey && y < this->nlines; y++) {
+            const Line *l = &this->lines[y];
+            if (l->len > 0 && l->t != NULL) out->addn(l->t, l->len);
+            out->addc('\n');
         }
         return;
     }
-    for (int y = sy; y <= ey && y < b->nlines; y++) {
-        const Line *l = &b->lines[y];
+    for (int y = sy; y <= ey && y < this->nlines; y++) {
+        const Line *l = &this->lines[y];
         int a = 0;
         int e = l->len;
         if (y == sy) a = cvi_clamp(sx, 0, l->len);
         if (y == ey) e = cvi_clamp(ex, 0, l->len);
-        if (e > a && l->t != NULL) bstr_addn(out, l->t + a, e - a);
-        if (y < ey) bstr_addc(out, '\n');
+        if (e > a && l->t != NULL) out->addn(l->t + a, e - a);
+        if (y < ey) out->addc('\n');
     }
 }
 
-static void buf_delete_range(Buffer *b, int sy, int sx, int ey, int ex, int linewise) {
-    if (linewise) buf_delete_lines(b, sy, ey);
-    else buf_delete(b, sy, sx, ey, ex);
+void Buffer::erase_range(int sy, int sx, int ey, int ex, int linewise) {
+    if (linewise) this->erase_lines(sy, ey);
+    else this->erase(sy, sx, ey, ex);
 }
 
 /* ------------------------------------------------------------------ undo */
 
-static void snap_make(const Buffer *b, int cy, int cx, Snapshot *s) {
+void Buffer::make_snapshot(int cy, int cx, Snapshot *s) {
     BStr t;
-    bstr_init(&t);
-    buf_to_text(b, &t);
+    t.init();
+    this->to_text(&t);
     s->len = t.len;
     s->text = t.p;
     s->cy = cy;
     s->cx = cx;
-    s->modified = b->modified;
+    s->modified = this->modified;
     t.p = NULL;
-    bstr_free(&t);
+    t.drop();
 }
 
-static void snap_push(Snapshot **arr, int *n, int *cap, long long *bytes, Snapshot *s) {
+void Buffer::snap_push(Snapshot **arr, int *n, int *cap, long long *bytes, Snapshot *s) {
     if (*n == *cap) {
         int ncap = *cap > 0 ? *cap * 2 : 16;
         Snapshot *na = (Snapshot *)xmalloc(sizeof(Snapshot) * (size_t)ncap);
@@ -532,66 +601,240 @@ static void snap_push(Snapshot **arr, int *n, int *cap, long long *bytes, Snapsh
     *bytes += (long long)s->len;
 }
 
-static void snap_drop_oldest(Snapshot *arr, int *n, long long *bytes) {
+void Buffer::snap_drop_oldest(Snapshot *arr, int *n, long long *bytes) {
     if (*n <= 0) return;
     *bytes -= (long long)arr[0].len;
-    snap_free(&arr[0]);
+    arr[0].drop();
     for (int i = 1; i < *n; i++) arr[i - 1] = arr[i];
     (*n)--;
 }
 
-static void buf_clear_redo(Buffer *b) {
-    for (int i = 0; i < b->nredo; i++) {
-        b->undo_bytes -= (long long)b->redo[i].len;
-        snap_free(&b->redo[i]);
+void Buffer::clear_redo(void) {
+    for (int i = 0; i < this->nredo; i++) {
+        this->undo_bytes -= (long long)this->redo[i].len;
+        this->redo[i].drop();
     }
-    b->nredo = 0;
+    this->nredo = 0;
 }
 
-static void buf_undo_push(Buffer *b, int cy, int cx) {
+void Buffer::undo_push(int cy, int cx) {
     Snapshot s;
-    snap_make(b, cy, cx, &s);
-    snap_push(&b->undo, &b->nundo, &b->usize, &b->undo_bytes, &s);
-    buf_clear_redo(b);
-    while ((b->nundo > UNDO_MAX_ENTRIES || b->undo_bytes > UNDO_MAX_BYTES) && b->nundo > 1) {
-        snap_drop_oldest(b->undo, &b->nundo, &b->undo_bytes);
+    this->make_snapshot(cy, cx, &s);
+    this->snap_push(&this->undo, &this->nundo, &this->usize, &this->undo_bytes, &s);
+    this->clear_redo();
+    while ((this->nundo > UNDO_MAX_ENTRIES || this->undo_bytes > UNDO_MAX_BYTES) && this->nundo > 1) {
+        this->snap_drop_oldest(this->undo, &this->nundo, &this->undo_bytes);
     }
 }
 
-static void buf_restore_snapshot(Buffer *b, Snapshot *s) {
-    buf_set_from_text(b, s->text != NULL ? s->text : "", s->len);
-    b->modified = s->modified;
-    b->version++;
+void Buffer::restore_snapshot(Snapshot *s) {
+    this->set_from_text(s->text != NULL ? s->text : "", s->len);
+    this->modified = s->modified;
+    this->version++;
 }
 
-static int buf_undo(Buffer *b, int *cy, int *cx) {
-    if (b->nundo <= 0) return 0;
+int Buffer::undo(int *cy, int *cx) {
+    if (this->nundo <= 0) return 0;
     Snapshot cur;
-    snap_make(b, *cy, *cx, &cur);
-    snap_push(&b->redo, &b->nredo, &b->rsize, &b->undo_bytes, &cur);
-    Snapshot s = b->undo[b->nundo - 1];
-    b->nundo--;
-    b->undo_bytes -= (long long)s.len;
-    buf_restore_snapshot(b, &s);
+    this->make_snapshot(*cy, *cx, &cur);
+    this->snap_push(&this->redo, &this->nredo, &this->rsize, &this->undo_bytes, &cur);
+    Snapshot s = this->undo[this->nundo - 1];
+    this->nundo--;
+    this->undo_bytes -= (long long)s.len;
+    this->restore_snapshot(&s);
     *cy = s.cy;
     *cx = s.cx;
-    snap_free(&s);
+    s.drop();
     return 1;
 }
 
-static int buf_redo(Buffer *b, int *cy, int *cx) {
-    if (b->nredo <= 0) return 0;
+int Buffer::redo(int *cy, int *cx) {
+    if (this->nredo <= 0) return 0;
     Snapshot cur;
-    snap_make(b, *cy, *cx, &cur);
-    snap_push(&b->undo, &b->nundo, &b->usize, &b->undo_bytes, &cur);
-    Snapshot s = b->redo[b->nredo - 1];
-    b->nredo--;
-    b->undo_bytes -= (long long)s.len;
-    buf_restore_snapshot(b, &s);
+    this->make_snapshot(*cy, *cx, &cur);
+    this->snap_push(&this->undo, &this->nundo, &this->usize, &this->undo_bytes, &cur);
+    Snapshot s = this->redo[this->nredo - 1];
+    this->nredo--;
+    this->undo_bytes -= (long long)s.len;
+    this->restore_snapshot(&s);
     *cy = s.cy;
     *cx = s.cx;
-    snap_free(&s);
+    s.drop();
     return 1;
+}
+
+/*
+ * Return the syntax state entering line y, computing and caching states for
+ * intermediate lines as needed. States are invalidated by Buffer::touch().
+ */
+int Buffer::syn_state_at(int y) {
+    if (y < 0) return 0;
+    if (y >= this->nlines) y = this->nlines - 1;
+    if (this->syn_cap < this->nlines) {
+        int ncap = this->nlines + 32;
+        CPLUS_NULLABLE unsigned char *ns = (CPLUS_NULLABLE unsigned char *)malloc((size_t)ncap);
+        if (ns == NULL) return 0;
+        if (this->syn_state != NULL) {
+            int keep = this->syn_cap < this->syn_valid ? this->syn_cap : this->syn_valid;
+            memcpy(ns, this->syn_state, (size_t)keep);
+            free(this->syn_state);
+        }
+        this->syn_state = ns;
+        this->syn_cap = ncap;
+    }
+    if (this->syn_state == NULL) return 0;
+    if (this->syn_valid < 1) {
+        this->syn_state[0] = 0;
+        this->syn_valid = 1;
+    }
+    if (y < this->syn_valid) return this->syn_state[y];
+    int maxlen = 1;
+    for (int i = this->syn_valid - 1; i < y; i++) {
+        if (i >= 0 && i < this->nlines && this->lines[i].len > maxlen) maxlen = this->lines[i].len;
+    }
+    CPLUS_NULLABLE unsigned char *tok = (CPLUS_NULLABLE unsigned char *)malloc((size_t)maxlen + 1);
+    if (tok == NULL) return 0;
+    for (int i = this->syn_valid - 1; i < y; i++) {
+        int ns = syn_line(this->syntax, this->syn_state[i], this->lines[i].str(), this->lines[i].len, tok);
+        this->syn_state[i + 1] = (unsigned char)ns;
+    }
+    this->syn_valid = y + 1;
+    free(tok);
+    return this->syn_state[y];
+}
+
+int Buffer::first_nonblank(int y) {
+    if (y < 0 || y >= this->nlines) return 0;
+    const Line *l = &this->lines[y];
+    if (l->t == NULL) return 0;
+    int x = 0;
+    while (x < l->len && (l->t[x] == ' ' || l->t[x] == '\t')) x++;
+    if (x >= l->len) {
+        /* caret on an all-blank line lands on the last character */
+        return l->len > 0 ? l->len - 1 : 0;
+    }
+    return x;
+}
+
+int Buffer::line_is_blank(int y) {
+    if (y < 0 || y >= this->nlines) return 1;
+    const Line *l = &this->lines[y];
+    if (l->t == NULL) return 1;
+    for (int i = 0; i < l->len; i++) {
+        if (l->t[i] != ' ' && l->t[i] != '\t') return 0;
+    }
+    return 1;
+}
+
+int Buffer::at_end(int y, int x) {
+    if (y >= this->nlines - 1 && x >= this->lines[y].len) return 1;
+    return 0;
+}
+
+void Buffer::step(int *y, int *x) {
+    if (*x < this->lines[*y].len) {
+        *x += 1;
+        return;
+    }
+    if (*y + 1 < this->nlines) {
+        *y += 1;
+        *x = 0;
+    }
+}
+
+int Buffer::prev(int *y, int *x) {
+    if (*x > 0) {
+        *x -= 1;
+        return 1;
+    }
+    if (*y > 0) {
+        *y -= 1;
+        *x = this->lines[*y].len;
+        return 1;
+    }
+    return 0;
+}
+
+int Buffer::char_class(int y, int x, int big) {
+    if (y < 0 || y >= this->nlines) return 0;
+    const Line *l = &this->lines[y];
+    if (x >= l->len || l->t == NULL) return 0;
+    unsigned char c = (unsigned char)l->t[x];
+    if (big) return (c == ' ' || c == '\t') ? 0 : 1;
+    return cvi_char_class(c);
+}
+
+int Buffer::find_char(int y, int from_x, int ch, int forward) {
+    const Line *l = &this->lines[y];
+    if (l->t == NULL) return -1;
+    if (forward) {
+        for (int x = from_x; x < l->len; x++) {
+            if ((unsigned char)l->t[x] == (unsigned char)ch) return x;
+        }
+    } else {
+        for (int x = from_x; x >= 0 && x < l->len; x--) {
+            if ((unsigned char)l->t[x] == (unsigned char)ch) return x;
+        }
+    }
+    return -1;
+}
+
+int Buffer::bracket_match(int y, int x, int *oy, int *ox, int *found) {
+    const Line *l = &this->lines[y];
+    if (l->t == NULL || x >= l->len) return 0;
+    unsigned char c = (unsigned char)l->t[x];
+    int open = 0, close = 0;
+    int dir = 1;
+    if (c == '(') { open = '('; close = ')'; dir = 1; }
+    else if (c == ')') { open = '('; close = ')'; dir = -1; }
+    else if (c == '[') { open = '['; close = ']'; dir = 1; }
+    else if (c == ']') { open = '['; close = ']'; dir = -1; }
+    else if (c == '{') { open = '{'; close = '}'; dir = 1; }
+    else if (c == '}') { open = '{'; close = '}'; dir = -1; }
+    else return 0;
+    *found = 1;
+    int depth = 1;
+    int cy = y;
+    int cx = x + dir;
+    for (;;) {
+        const Line *cl = &this->lines[cy];
+        if (cx < 0 || cx >= cl->len) {
+            if (dir > 0) {
+                cy++;
+                if (cy >= this->nlines) break;
+                cx = 0;
+            } else {
+                cy--;
+                if (cy < 0) break;
+                cx = this->lines[cy].len - 1;
+            }
+            continue;
+        }
+        unsigned char cc = cl->t != NULL ? (unsigned char)cl->t[cx] : 0;
+        if (cc == (unsigned char)open) {
+            if (dir > 0) depth++;
+            else {
+                depth--;
+                if (depth == 0) {
+                    *oy = cy;
+                    *ox = cx;
+                    return 1;
+                }
+            }
+        } else if (cc == (unsigned char)close) {
+            if (dir < 0) depth++;
+            else {
+                depth--;
+                if (depth == 0) {
+                    *oy = cy;
+                    *ox = cx;
+                    return 1;
+                }
+            }
+        }
+        cx += dir;
+    }
+    return 0;
 }
 
 #endif

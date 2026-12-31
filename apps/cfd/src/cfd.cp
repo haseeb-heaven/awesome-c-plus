@@ -86,7 +86,8 @@ class GrowBuf {
     }
 
     void drop(void) {
-        free(this->bytes);
+        if (this->bytes != (char *)0)
+            cplus_release(this->bytes);
         this->bytes = (char *)0;
         this->len = 0;
         this->cap = 0;
@@ -103,12 +104,12 @@ class GrowBuf {
             char *grown;
             while (next < this->len + n)
                 next *= 2u;
-            grown = (char *)malloc(next);
+            grown = (char *)cplus_alloc(next);
             if (grown == (char *)0)
                 return -1;
             if (this->bytes != (char *)0) {
                 memcpy(grown, this->bytes, this->len);
-                free(this->bytes);
+                cplus_release(this->bytes);
             }
             this->bytes = grown;
             this->cap = next;
@@ -121,14 +122,14 @@ class GrowBuf {
     int append_c(char c) { return this->append(&c, 1u); }
 };
 
-typedef struct bfd_par_arg {
+class ParArg {
     void *finder;
     const char *root;
     char **names;
     GrowBuf *bufs;
     size_t count;
     size_t *next;
-} bfd_par_arg;
+};
 
 static void *bfd_par_proc(void *p);
 
@@ -654,19 +655,23 @@ class BfdFinder {
                 return -1;
             next *= 2u;
         }
-        nd = (dev_t *)calloc(next, sizeof(dev_t));
-        ni = (ino_t *)calloc(next, sizeof(ino_t));
+        nd = (dev_t *)cplus_alloc_array(next, sizeof(dev_t));
+        ni = (ino_t *)cplus_alloc_array(next, sizeof(ino_t));
         if (nd == (dev_t *)0 || ni == (ino_t *)0) {
-            free(nd);
-            free(ni);
+            if (nd != (dev_t *)0)
+                cplus_release(nd);
+            if (ni != (ino_t *)0)
+                cplus_release(ni);
             return -1;
         }
+        memset(nd, 0, next * sizeof(dev_t));
+        memset(ni, 0, next * sizeof(ino_t));
         for (i = 0; i < this->anc_cap; i++) {
             nd[i] = this->anc_dev[i];
             ni[i] = this->anc_ino[i];
         }
-        free(this->anc_dev);
-        free(this->anc_ino);
+        cplus_release(this->anc_dev);
+        cplus_release(this->anc_ino);
         this->anc_dev = nd;
         this->anc_ino = ni;
         this->anc_cap = next;
@@ -677,8 +682,10 @@ class BfdFinder {
     void cleanup(void) {
         this->matcher.drop();
         this->rules.drop();
-        free(this->anc_dev);
-        free(this->anc_ino);
+        if (this->anc_dev != (dev_t *)0)
+            cplus_release(this->anc_dev);
+        if (this->anc_ino != (ino_t *)0)
+            cplus_release(this->anc_ino);
         this->anc_dev = (dev_t *)0;
         this->anc_ino = (ino_t *)0;
         this->anc_cap = 0;
@@ -1104,7 +1111,7 @@ class BfdFinder {
                 cli_perror_path("bfd", root);
             return -1;
         }
-        names = (char **)malloc(cap * sizeof(char *));
+        names = (char **)cplus_alloc_array(cap, sizeof(char *));
         if (names == (char **)0) {
             closedir(d);
             return this->walk_dir(root, "", 1, 1, (GrowBuf *)0);
@@ -1118,14 +1125,15 @@ class BfdFinder {
                 continue;
             if (count == cap) {
                 size_t ncap = cap * 2u;
-                char **grown = (char **)realloc(names, ncap * sizeof(char *));
+                char **grown =
+                    (char **)cplus_realloc(names, ncap * sizeof(char *));
                 if (grown == (char **)0)
                     break;
                 names = grown;
                 cap = ncap;
             }
             nl = strlen(nm);
-            names[count] = (char *)malloc(nl + 1u);
+            names[count] = (char *)cplus_alloc(nl + 1u);
             if (names[count] == (char *)0)
                 break;
             memcpy(names[count], nm, nl + 1u);
@@ -1139,15 +1147,15 @@ class BfdFinder {
                                           (GrowBuf *)0, 0);
             this->parallel = 0;
             for (i = 0; i < count; i++)
-                free(names[i]);
-            free(names);
+                cplus_release(names[i]);
+            cplus_release(names);
             return 0;
         }
-        bufs = (GrowBuf *)malloc(count * sizeof(GrowBuf));
+        bufs = (GrowBuf *)cplus_alloc_array(count, sizeof(GrowBuf));
         if (bufs == (GrowBuf *)0) {
             for (i = 0; i < count; i++)
-                free(names[i]);
-            free(names);
+                cplus_release(names[i]);
+            cplus_release(names);
             return this->walk_dir(root, "", 1, 1, (GrowBuf *)0);
         }
         for (i = 0; i < count; i++) {
@@ -1164,7 +1172,7 @@ class BfdFinder {
         this->parallel_error = 0;
         {
             pthread_t tids[8];
-            bfd_par_arg args[8];
+            ParArg args[8];
             size_t next = 0;
             for (t = 0; t < threads; t++) {
                 args[t].finder = this;
@@ -1186,10 +1194,10 @@ class BfdFinder {
             if (bufs[i].size() > 0u)
                 (void)fwrite(bufs[i].data(), 1, bufs[i].size(), stdout);
             bufs[i].drop();
-            free(names[i]);
+            cplus_release(names[i]);
         }
-        free(names);
-        free(bufs);
+        cplus_release(names);
+        cplus_release(bufs);
         return this->parallel_error != 0 ? -1 : 0;
     }
 
@@ -1496,7 +1504,7 @@ static int bfd_parse_args(BfdOptions *o, int argc, char **argv) {
 }
 
 static void *bfd_par_proc(void *p) {
-    bfd_par_arg *arg = (bfd_par_arg *)p;
+    ParArg *arg = (ParArg *)p;
     BfdFinder *f = (BfdFinder *)arg->finder;
     for (;;) {
         size_t i = __atomic_fetch_add(arg->next, 1u, __ATOMIC_RELAXED);

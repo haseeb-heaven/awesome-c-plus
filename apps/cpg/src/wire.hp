@@ -87,23 +87,24 @@ static AuthUser *auth_find_user(AuthConfig *ac, const char *name) {
 
 /* ---------------- connection buffering ---------------- */
 
-typedef struct {
+class Conn {
+public:
     int fd;
     unsigned char buf[8192];
     int len;
     int pos;
     Buf out;
     int closed;
-} Conn;
+};
 
 static void conn_init(Conn *c, int fd) {
     memset(c, 0, sizeof(Conn));
     c->fd = fd;
-    buf_init(&c->out);
+    c->out.init();
 }
 
 static void conn_free(Conn *c) {
-    buf_free(&c->out);
+    c->out.free();
 }
 
 static int conn_read_exact(Conn *c, unsigned char *dst, int n) {
@@ -129,9 +130,9 @@ static int conn_read_exact(Conn *c, unsigned char *dst, int n) {
 }
 
 static void conn_put_msg(Conn *c, char type, const unsigned char *payload, int len) {
-    buf_addc(&c->out, type);
+    c->out.addc(type);
     buf_add_u32(&c->out, (uint32_t)(len + 4));
-    if (len > 0) buf_add(&c->out, payload, (size_t)len);
+    if (len > 0) c->out.add(payload, (size_t)len);
 }
 
 static int conn_flush(Conn *c) {
@@ -152,22 +153,22 @@ static int conn_flush(Conn *c) {
 
 static void send_error_payload(Conn *c, const char *severity, const char *code, const char *msg) {
     Buf b;
-    buf_init(&b);
-    buf_addc(&b, 'S');
-    buf_adds(&b, severity);
-    buf_addc(&b, '\0');
-    buf_addc(&b, 'V');
-    buf_adds(&b, severity);
-    buf_addc(&b, '\0');
-    buf_addc(&b, 'C');
-    buf_adds(&b, code);
-    buf_addc(&b, '\0');
-    buf_addc(&b, 'M');
-    buf_adds(&b, msg);
-    buf_addc(&b, '\0');
-    buf_addc(&b, '\0');
+    b.init();
+    b.addc('S');
+    b.adds(severity);
+    b.addc('\0');
+    b.addc('V');
+    b.adds(severity);
+    b.addc('\0');
+    b.addc('C');
+    b.adds(code);
+    b.addc('\0');
+    b.addc('M');
+    b.adds(msg);
+    b.addc('\0');
+    b.addc('\0');
     conn_put_msg(c, 'E', (const unsigned char *)b.data, (int)b.len);
-    buf_free(&b);
+    b.free();
 }
 
 static void send_error(Conn *c, const char *code, const char *msg) {
@@ -185,21 +186,21 @@ static void send_fatal(Conn *c, const char *code, const char *msg) {
 
 static void send_auth_ok(Conn *c) {
     Buf b;
-    buf_init(&b);
+    b.init();
     buf_add_u32(&b, 0);
     conn_put_msg(c, 'R', (const unsigned char *)b.data, (int)b.len);
-    buf_free(&b);
+    b.free();
 }
 
 static void send_param_status(Conn *c, const char *k, const char *v) {
     Buf b;
-    buf_init(&b);
-    buf_adds(&b, k);
-    buf_addc(&b, '\0');
-    buf_adds(&b, v);
-    buf_addc(&b, '\0');
+    b.init();
+    b.adds(k);
+    b.addc('\0');
+    b.adds(v);
+    b.addc('\0');
     conn_put_msg(c, 'S', (const unsigned char *)b.data, (int)b.len);
-    buf_free(&b);
+    b.free();
 }
 
 static void send_ready(Conn *c, Session *S) {
@@ -210,11 +211,11 @@ static void send_ready(Conn *c, Session *S) {
 
 static void send_command_complete(Conn *c, const char *tag) {
     Buf b;
-    buf_init(&b);
-    buf_adds(&b, tag);
-    buf_addc(&b, '\0');
+    b.init();
+    b.adds(tag);
+    b.addc('\0');
     conn_put_msg(c, 'C', (const unsigned char *)b.data, (int)b.len);
-    buf_free(&b);
+    b.free();
 }
 
 static void send_empty_query(Conn *c) {
@@ -249,17 +250,17 @@ static void oid_for_coltype(ColType t, uint32_t *oid, int *size) {
 
 static void send_row_description(Conn *c, Result *cols) {
     Buf b;
-    buf_init(&b);
+    b.init();
     unsigned char n[2];
     n[0] = (unsigned char)((cols->ncols >> 8) & 0xff);
     n[1] = (unsigned char)(cols->ncols & 0xff);
-    buf_add(&b, n, 2);
+    b.add(n, 2);
     for (int i = 0; i < cols->ncols; i++) {
-        buf_adds(&b, cols->colnames[i]);
-        buf_addc(&b, '\0');
+        b.adds(cols->colnames[i]);
+        b.addc('\0');
         buf_add_u32(&b, 0); /* table oid */
         unsigned char attn[2] = {0, 0};
-        buf_add(&b, attn, 2);
+        b.add(attn, 2);
         uint32_t oid = 0;
         int size = 0;
         oid_for_coltype(cols->coltypes[i], &oid, &size);
@@ -267,25 +268,25 @@ static void send_row_description(Conn *c, Result *cols) {
         unsigned char sz[2];
         sz[0] = (unsigned char)((size >> 8) & 0xff);
         sz[1] = (unsigned char)(size & 0xff);
-        buf_add(&b, sz, 2);
+        b.add(sz, 2);
         buf_add_i32(&b, -1); /* typmod */
         unsigned char fmt[2] = {0, 0};
-        buf_add(&b, fmt, 2); /* text format */
+        b.add(fmt, 2); /* text format */
     }
     conn_put_msg(c, 'T', (const unsigned char *)b.data, (int)b.len);
-    buf_free(&b);
+    b.free();
 }
 
 static void send_parameter_description(Conn *c, int nparams) {
     Buf b;
-    buf_init(&b);
+    b.init();
     unsigned char n[2];
     n[0] = (unsigned char)((nparams >> 8) & 0xff);
     n[1] = (unsigned char)(nparams & 0xff);
-    buf_add(&b, n, 2);
+    b.add(n, 2);
     for (int i = 0; i < nparams; i++) buf_add_u32(&b, 0); /* unspecified oid */
     conn_put_msg(c, 't', (const unsigned char *)b.data, (int)b.len);
-    buf_free(&b);
+    b.free();
 }
 
 static void send_result(Conn *c, Result *r) {
@@ -293,26 +294,26 @@ static void send_result(Conn *c, Result *r) {
         send_row_description(c, r);
         for (int ri = 0; ri < r->nrows; ri++) {
             Buf b;
-            buf_init(&b);
+            b.init();
             unsigned char n[2];
             n[0] = (unsigned char)((r->ncols >> 8) & 0xff);
             n[1] = (unsigned char)(r->ncols & 0xff);
-            buf_add(&b, n, 2);
+            b.add(n, 2);
             for (int ci = 0; ci < r->ncols; ci++) {
                 Value *v = &r->rows[ri][ci];
                 if (v->type == VAL_NULL) {
                     buf_add_i32(&b, -1);
                 } else {
                     Buf vb;
-                    buf_init(&vb);
+                    vb.init();
                     val_render(v, &vb);
                     buf_add_i32(&b, (int)vb.len);
-                    if (vb.len > 0) buf_add(&b, vb.data, vb.len);
-                    buf_free(&vb);
+                    if (vb.len > 0) b.add(vb.data, vb.len);
+                    vb.free();
                 }
             }
             conn_put_msg(c, 'D', (const unsigned char *)b.data, (int)b.len);
-            buf_free(&b);
+            b.free();
         }
     }
     send_command_complete(c, r->tag);
@@ -331,7 +332,7 @@ static int conn_read_message(Conn *c, char *type, Buf *body) {
         return -1;
     }
     int blen = len - 4;
-    buf_reserve(body, (size_t)blen);
+    body->reserve((size_t)blen);
     body->len = 0;
     if (blen > 0 && conn_read_exact(c, (unsigned char *)body->data, blen) != 0) return -1;
     body->len = (size_t)blen;
@@ -362,17 +363,17 @@ static int do_auth(Conn *c, AuthConfig *ac, const char *user) {
         unsigned char salt[4];
         random_bytes(salt, 4);
         Buf b;
-        buf_init(&b);
+        b.init();
         buf_add_u32(&b, 5);
-        buf_add(&b, salt, 4);
+        b.add(salt, 4);
         conn_put_msg(c, 'R', (const unsigned char *)b.data, (int)b.len);
-        buf_free(&b);
+        b.free();
         if (conn_flush(c) != 0) return -1;
         char type = 0;
         Buf body;
-        buf_init(&body);
+        body.init();
         if (conn_read_message(c, &type, &body) != 0 || type != 'p') {
-            buf_free(&body);
+            body.free();
             return -1;
         }
         /* PostgreSQL md5: md5(md5(password || user) hex || raw 4-byte salt) */
@@ -388,7 +389,7 @@ static int do_auth(Conn *c, AuthConfig *ac, const char *user) {
         snprintf(full, sizeof(full), "md5%s", expect);
         const char *got = body.data ? body.data : "";
         int ok = strcmp(got, full) == 0;
-        buf_free(&body);
+        body.free();
         if (!ok) {
             char msg[128];
             snprintf(msg, sizeof(msg), "password authentication failed for user \"%s\"", user);
@@ -401,19 +402,19 @@ static int do_auth(Conn *c, AuthConfig *ac, const char *user) {
     /* SCRAM-SHA-256 */
     {
         Buf b;
-        buf_init(&b);
+        b.init();
         buf_add_u32(&b, 10);
-        buf_adds(&b, "SCRAM-SHA-256");
-        buf_addc(&b, '\0');
-        buf_addc(&b, '\0');
+        b.adds("SCRAM-SHA-256");
+        b.addc('\0');
+        b.addc('\0');
         conn_put_msg(c, 'R', (const unsigned char *)b.data, (int)b.len);
-        buf_free(&b);
+        b.free();
         if (conn_flush(c) != 0) return -1;
         char type = 0;
         Buf body;
-        buf_init(&body);
+        body.init();
         if (conn_read_message(c, &type, &body) != 0 || type != 'p') {
-            buf_free(&body);
+            body.free();
             return -1;
         }
         /* SASLInitialResponse: mechanism cstring, i32 len, response */
@@ -421,19 +422,19 @@ static int do_auth(Conn *c, AuthConfig *ac, const char *user) {
         const char *mech = body.data ? body.data : "";
         off = (int)strlen(mech) + 1;
         if (off + 4 > (int)body.len) {
-            buf_free(&body);
+            body.free();
             send_fatal(c, "08P01", "malformed SASL initial response");
             return -1;
         }
         int rlen = read_i32((const unsigned char *)body.data + off);
         off += 4;
         if (rlen < 0 || off + rlen > (int)body.len) {
-            buf_free(&body);
+            body.free();
             send_fatal(c, "08P01", "malformed SASL initial response");
             return -1;
         }
         char *client_first = xstrndup(body.data + off, (size_t)rlen);
-        buf_free(&body);
+        body.free();
         if (strncmp(client_first, "n,,", 3) != 0) {
             free(client_first);
             send_fatal(c, "28P01", "unsupported SCRAM channel binding");
@@ -461,37 +462,37 @@ static int do_auth(Conn *c, AuthConfig *ac, const char *user) {
         unsigned char snonce_raw[18];
         random_bytes(snonce_raw, 18);
         Buf snb;
-        buf_init(&snb);
+        snb.init();
         base64_encode(snonce_raw, 18, &snb);
         char combined[512];
         snprintf(combined, sizeof(combined), "%s%s", cnonce, snb.data ? snb.data : "");
-        buf_free(&snb);
+        snb.free();
         Buf saltb64;
-        buf_init(&saltb64);
+        saltb64.init();
         base64_encode(au->salt, 16, &saltb64);
         char server_first[1024];
         snprintf(server_first, sizeof(server_first), "r=%s,s=%s,i=%d", combined, saltb64.data ? saltb64.data : "", au->iterations);
-        buf_free(&saltb64);
+        saltb64.free();
         Buf sb;
-        buf_init(&sb);
+        sb.init();
         buf_add_u32(&sb, 11);
-        buf_adds(&sb, server_first);
+        sb.adds(server_first);
         conn_put_msg(c, 'R', (const unsigned char *)sb.data, (int)sb.len);
-        buf_free(&sb);
+        sb.free();
         if (conn_flush(c) != 0) {
             free(client_first);
             return -1;
         }
         /* read SASLResponse (client-final) */
         Buf body2;
-        buf_init(&body2);
+        body2.init();
         if (conn_read_message(c, &type, &body2) != 0 || type != 'p') {
-            buf_free(&body2);
+            body2.free();
             free(client_first);
             return -1;
         }
         char *client_final = xstrndup(body2.data ? body2.data : "", body2.len);
-        buf_free(&body2);
+        body2.free();
         /* strip proof: p=... is last attribute */
         char *pp = strstr(client_final, ",p=");
         if (!pp) {
@@ -517,12 +518,12 @@ static int do_auth(Conn *c, AuthConfig *ac, const char *user) {
             nonce_ok = strcmp(got_nonce, combined) == 0;
         }
         Buf authmsg;
-        buf_init(&authmsg);
-        buf_adds(&authmsg, first_bare);
-        buf_addc(&authmsg, ',');
-        buf_adds(&authmsg, server_first);
-        buf_addc(&authmsg, ',');
-        buf_adds(&authmsg, final_no_proof);
+        authmsg.init();
+        authmsg.adds(first_bare);
+        authmsg.addc(',');
+        authmsg.adds(server_first);
+        authmsg.addc(',');
+        authmsg.adds(final_no_proof);
         unsigned char client_sig[32];
         hmac_sha256(au->stored_key, 32, (const unsigned char *)authmsg.data, authmsg.len, client_sig);
         unsigned char got_proof[64];
@@ -544,7 +545,7 @@ static int do_auth(Conn *c, AuthConfig *ac, const char *user) {
         free(client_first);
         (void)got_proof;
         if (!ok) {
-            buf_free(&authmsg);
+            authmsg.free();
             char msg[128];
             snprintf(msg, sizeof(msg), "password authentication failed for user \"%s\"", user);
             send_fatal(c, "28P01", msg);
@@ -553,18 +554,18 @@ static int do_auth(Conn *c, AuthConfig *ac, const char *user) {
         /* ServerSignature */
         unsigned char ssig[32];
         hmac_sha256(au->server_key, 32, (const unsigned char *)authmsg.data, authmsg.len, ssig);
-        buf_free(&authmsg);
+        authmsg.free();
         Buf s64;
-        buf_init(&s64);
+        s64.init();
         base64_encode(ssig, 32, &s64);
         Buf fin;
-        buf_init(&fin);
+        fin.init();
         buf_add_u32(&fin, 12);
-        buf_adds(&fin, "v=");
-        buf_adds(&fin, s64.data ? s64.data : "");
+        fin.adds("v=");
+        fin.adds(s64.data ? s64.data : "");
         conn_put_msg(c, 'R', (const unsigned char *)fin.data, (int)fin.len);
-        buf_free(&fin);
-        buf_free(&s64);
+        fin.free();
+        s64.free();
         send_auth_ok(c);
         return 0;
     }
@@ -927,26 +928,26 @@ static int extended_execute(Conn *c, Session *S, PortalSet *ps, const unsigned c
     if (res.is_rows) {
         for (int ri = 0; ri < res.nrows; ri++) {
             Buf b;
-            buf_init(&b);
+            b.init();
             unsigned char n[2];
             n[0] = (unsigned char)((res.ncols >> 8) & 0xff);
             n[1] = (unsigned char)(res.ncols & 0xff);
-            buf_add(&b, n, 2);
+            b.add(n, 2);
             for (int ci = 0; ci < res.ncols; ci++) {
                 Value *v = &res.rows[ri][ci];
                 if (v->type == VAL_NULL) {
                     buf_add_i32(&b, -1);
                 } else {
                     Buf vb;
-                    buf_init(&vb);
+                    vb.init();
                     val_render(v, &vb);
                     buf_add_i32(&b, (int)vb.len);
-                    if (vb.len > 0) buf_add(&b, vb.data, vb.len);
-                    buf_free(&vb);
+                    if (vb.len > 0) b.add(vb.data, vb.len);
+                    vb.free();
                 }
             }
             conn_put_msg(c, 'D', (const unsigned char *)b.data, (int)b.len);
-            buf_free(&b);
+            b.free();
         }
     }
     send_command_complete(c, res.tag);
@@ -1034,11 +1035,11 @@ static void *connection_thread(void *arg) {
     send_param_status(&c, "cpg_version", vbuf);
     {
         Buf k;
-        buf_init(&k);
+        k.init();
         buf_add_u32(&k, (uint32_t)(getpid() & 0x7fffffff));
         buf_add_u32(&k, (uint32_t)(ca->conn_id & 0xffffffff));
         conn_put_msg(&c, 'K', (const unsigned char *)k.data, (int)k.len);
-        buf_free(&k);
+        k.free();
     }
     S = (Session *)calloc(1, sizeof(Session));
     session_init(S, E);
@@ -1062,17 +1063,17 @@ static void *connection_thread(void *arg) {
     for (;;) {
         char type = 0;
         Buf msg;
-        buf_init(&msg);
+        msg.init();
         if (conn_read_message(&c, &type, &msg) != 0) {
-            buf_free(&msg);
+            msg.free();
             break;
         }
         if (type == 'X') {
-            buf_free(&msg);
+            msg.free();
             break;
         }
         if (S->ext_failed && type != 'S') {
-            buf_free(&msg);
+            msg.free();
             continue;
         }
         if (type == 'Q') {
@@ -1133,11 +1134,11 @@ static void *connection_thread(void *arg) {
             S->ext_failed = 1;
         }
         if (c.closed) {
-            buf_free(&msg);
+            msg.free();
             break;
         }
         if (c.out.len > 65536) conn_flush(&c);
-        buf_free(&msg);
+        msg.free();
     }
     conn_flush(&c);
     portals_drop_all(&portals);

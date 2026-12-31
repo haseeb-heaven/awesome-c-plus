@@ -137,65 +137,84 @@ static void clear_err(void) { g_err[0] = 0; }
 /* growable byte buffer                                                */
 /* ------------------------------------------------------------------ */
 
-typedef struct Sb {
+class Sb {
     char *p;
     int n;
     int cap;
     int persistent;
-} Sb;
 
-static void sb_init(Sb *b) { b->p = nullptr; b->n = 0; b->cap = 0; b->persistent = 0; }
-static void sb_init_q(Sb *b) { b->p = nullptr; b->n = 0; b->cap = 0; b->persistent = 1; }
-
-static void sb_reserve(Sb *b, int extra) {
-    int need = b->n + extra + 1;
-    if (need <= b->cap) return;
-    int ncap = b->cap ? b->cap : 32;
-    while (ncap < need) ncap = ncap * 2;
-    if (b->persistent) {
-        b->p = (char *)qm_realloc((void *)b->p, (size_t)ncap);
-    } else {
-        b->p = (char *)tmp_realloc((void *)b->p, (size_t)ncap);
+    void init(void) {
+        this->p = nullptr;
+        this->n = 0;
+        this->cap = 0;
+        this->persistent = 0;
     }
-    b->cap = ncap;
-}
 
-static void sb_putn(Sb *b, const char *s, int n) {
-    if (n <= 0) return;
-    sb_reserve(b, n);
-    memcpy(b->p + b->n, s, (size_t)n);
-    b->n += n;
-    b->p[b->n] = 0;
-}
-
-static void sb_puts(Sb *b, const char *s) {
-    if (s == nullptr) return;
-    sb_putn(b, s, (int)strlen(s));
-}
-
-static void sb_putc(Sb *b, char c) {
-    sb_reserve(b, 1);
-    b->p[b->n++] = c;
-    b->p[b->n] = 0;
-}
-
-static void sb_printf(Sb *b, const char *fmt, ...) {
-    char tmp[512];
-    va_list ap;
-    va_start(ap, fmt);
-    int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
-    va_end(ap);
-    if (n < 0) return;
-    if (n < (int)sizeof(tmp)) {
-        sb_putn(b, tmp, n);
-        return;
+    void init_q(void) {
+        this->p = nullptr;
+        this->n = 0;
+        this->cap = 0;
+        this->persistent = 1;
     }
-    sb_reserve(b, n);
-    va_start(ap, fmt);
-    vsnprintf(b->p + b->n, (size_t)n + 1, fmt, ap);
-    va_end(ap);
-    b->n += n;
-}
+
+    void reserve(int extra) {
+        int need = this->n + extra + 1;
+        if (need <= this->cap) return;
+        int ncap = this->cap ? this->cap : 32;
+        while (ncap < need) ncap = ncap * 2;
+        if (this->persistent) {
+            this->p = (char *)qm_realloc((void *)this->p, (size_t)ncap);
+        } else {
+            this->p = (char *)tmp_realloc((void *)this->p, (size_t)ncap);
+        }
+        this->cap = ncap;
+    }
+
+    void putn(const char *s, int n) {
+        if (n <= 0) return;
+        this->reserve(n);
+        memcpy(this->p + this->n, s, (size_t)n);
+        this->n += n;
+        this->p[this->n] = 0;
+    }
+
+    void puts(const char *s) {
+        if (s == nullptr) return;
+        this->putn(s, (int)strlen(s));
+    }
+
+    void putc(char c) {
+        this->reserve(1);
+        this->p[this->n++] = c;
+        this->p[this->n] = 0;
+    }
+
+    void printf(const char *fmt, ...) {
+        char tmp[512];
+        va_list ap;
+        va_start(ap, fmt);
+        int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+        va_end(ap);
+        if (n < 0) return;
+        if (n < (int)sizeof(tmp)) {
+            this->putn(tmp, n);
+            return;
+        }
+        this->reserve(n);
+        va_start(ap, fmt);
+        vsnprintf(this->p + this->n, (size_t)n + 1, fmt, ap);
+        va_end(ap);
+        this->n += n;
+    }
+
+    char *detach(void) {
+        char *p = this->p;
+        this->p = nullptr;
+        this->n = 0;
+        this->cap = 0;
+        return p;
+    }
+};
 
 /* ------------------------------------------------------------------ */
 /* values                                                              */

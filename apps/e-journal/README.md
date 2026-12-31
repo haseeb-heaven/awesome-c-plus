@@ -131,10 +131,11 @@ quoted. Details in `benchmarks/e-journal/results.md`.
 
 ## Port notes
 
-`ThemePalette`, `get_palette`, `theme_from_name`, `split_tags`,
-`normalize_tags_text`, `entry_has_tag`, `collect_all_tags`, `contains_icase`,
-`count_words`, `format_ts`, `truncate_ellipsis`, the JSON encode/decode
-schema and the demo seed entries mirror the Goose originals. The Goose
-`ui::edit_buffer` text editor is replaced by the shared `CuiEdit` from
-`apps/common/cui.hp` (wrapped multi-line drawing, caret placement by click,
-undo snapshots). Persistence still uses a temp-file + `rename()` atomic write.
+`Palette` (the four themes), `TagList` (split / dedupe / normalize),
+`Entry`, `JsonOut`, `JournalStore` (JSON encode/decode, atomic save, demo
+seed), `JournalButtons` and `JournalApp` (store, editors, prompts and the
+`ui()` frame) are Modern C+ classes carrying the same behaviour as the Goose
+originals. The Goose `ui::edit_buffer` text editor is replaced by the shared
+`CuiEdit` from `apps/common/cui.hp` (wrapped multi-line drawing, caret
+placement by click, undo snapshots). Persistence still uses a temp-file +
+`rename()` atomic write.

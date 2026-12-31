@@ -44,10 +44,10 @@ int main(int argc, char **argv) {
                    first->a->nv ? first->a->v[0]->text.p : "", first->nv);
         }
     }
-    OutBuf out;
-    ob_init(&out);
+    OutBuf out = OutBuf();
+    out.init();
     emit_pretty(script, &out);
-    tb_putc(&out, '\n');
+    out.putc('\n');
     if (fwrite(out.p, 1, (size_t)out.n, stdout) != (size_t)out.n) return 2;
     return 0;
 }
