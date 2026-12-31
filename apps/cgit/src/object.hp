@@ -20,43 +20,50 @@
 #define CGIT_MODE_LINK 0120000u
 #define CGIT_MODE_GITLINK 0160000u
 
-struct Oid {
+/* A 20-byte SHA-1 object id. */
+class Oid {
     unsigned char b[20];
+
+  public:
+    Oid() { memset(this->b, 0, 20u); }
+
+    void clear(void) { memset(this->b, 0, 20u); }
+
+    int is_zero(void) {
+        int i;
+        for (i = 0; i < 20; i++)
+            if (this->b[i] != 0u)
+                return 0;
+        return 1;
+    }
+
+    int eq(const Oid *o) { return memcmp(this->b, o->b, 20u) == 0; }
+
+    int cmp(const Oid *o) { return memcmp(this->b, o->b, 20u); }
+
+    void hex(char out[41]) { sha1_hex(this->b, out); }
+
+    char *hex_dup(void) {
+        char h[41];
+        sha1_hex(this->b, h);
+        return cg_strdup(h);
+    }
+
+    int from_hex(const char *hex) {
+        int i;
+        for (i = 0; i < 20; i++) {
+            int hi = cg_hexval((unsigned char)hex[i * 2]);
+            int lo = cg_hexval((unsigned char)hex[i * 2 + 1]);
+            if (hi < 0 || lo < 0)
+                return -1;
+            this->b[i] = (unsigned char)((hi << 4) | lo);
+        }
+        return 0;
+    }
 };
 
-static void oid_clear(struct Oid *o) { memset(o->b, 0, 20u); }
-
-static int oid_is_zero(const struct Oid *o) {
-    int i;
-    for (i = 0; i < 20; i++)
-        if (o->b[i] != 0u)
-            return 0;
-    return 1;
-}
-
-static int oid_eq(const struct Oid *a, const struct Oid *b) { return memcmp(a->b, b->b, 20u) == 0; }
-
-static int oid_cmp(const struct Oid *a, const struct Oid *b) { return memcmp(a->b, b->b, 20u); }
-
-static void oid_hex(const struct Oid *o, char out[41]) { sha1_hex(o->b, out); }
-
-static char *oid_hex_dup(const struct Oid *o) {
-    char h[41];
-    sha1_hex(o->b, h);
-    return cg_strdup(h);
-}
-
-static int oid_from_hex(const char *hex, struct Oid *out) {
-    int i;
-    for (i = 0; i < 20; i++) {
-        int hi = cg_hexval((unsigned char)hex[i * 2]);
-        int lo = cg_hexval((unsigned char)hex[i * 2 + 1]);
-        if (hi < 0 || lo < 0)
-            return -1;
-        out->b[i] = (unsigned char)((hi << 4) | lo);
-    }
-    return 0;
-}
+/* Compares two object ids through pointers (for indexed entries). */
+static int oid_same(const Oid *a, const Oid *b) { return memcmp(a->b, b->b, 20u) == 0; }
 
 static const char *obj_type_name(int type) {
     switch (type) {
@@ -87,31 +94,6 @@ static int obj_type_from_name(const char *name) {
 
 /* ------------------------------------------------------------- Repo ------ */
 
-struct Repo {
-    char *workdir;
-    char *gitdir;
-    int bare;
-};
-
-static void repo_close(struct Repo *r) {
-    cg_free(r->workdir);
-    cg_free(r->gitdir);
-    r->workdir = (char *)0;
-    r->gitdir = (char *)0;
-}
-
-static char *repo_gitpath(const struct Repo *r, const char *rel) {
-    return cg_fmt("%s/%s", r->gitdir, rel);
-}
-
-static char *repo_workpath(const struct Repo *r, const char *rel) {
-    if (r->workdir[0] == '\0')
-        return cg_fmt("%s/%s", r->gitdir, rel);
-    if (rel[0] == '\0')
-        return cg_strdup(r->workdir);
-    return cg_fmt("%s/%s", r->workdir, rel);
-}
-
 static int repo_is_bare_dir(const char *path) {
     char *head = cg_fmt("%s/HEAD", path);
     char *objs = cg_fmt("%s/objects", path);
@@ -121,98 +103,131 @@ static int repo_is_bare_dir(const char *path) {
     return ok;
 }
 
-/* Opens the repository containing `start`. `must_exist` rejects non-repos. */
-static int repo_open_at(struct Repo *r, const char *start, int must_exist) {
-    char *cur = cg_abs_path(start);
-    r->workdir = (char *)0;
-    r->gitdir = (char *)0;
-    r->bare = 0;
-    for (;;) {
-        char *dotgit = cg_fmt("%s/.git", cur);
-        if (cg_is_dir(dotgit)) {
-            r->workdir = cg_strdup(cur);
-            r->gitdir = dotgit;
-            cg_free(cur);
-            return 0;
-        }
-        if (cg_is_file(dotgit)) {
-            struct Buf fb;
-            buf_init(&fb);
-            if (cg_read_file(dotgit, &fb) == 0) {
-                const char *txt = buf_cstr(&fb);
-                if (cg_startswith(txt, "gitdir:")) {
-                    const char *p = txt + 7;
-                    while (*p == ' ' || *p == '\t')
-                        p++;
-                    while (p[0] != '\0' && (p[strlen(p) - 1u] == '\n' || p[strlen(p) - 1u] == '\r'))
-                        ((char *)p)[strlen(p) - 1u] = '\0';
-                    if (p[0] == '/')
-                        r->gitdir = cg_strdup(p);
-                    else
-                        r->gitdir = cg_fmt("%s/%s", cur, p);
-                    r->workdir = cg_strdup(cur);
-                    buf_free(&fb);
-                    cg_free(dotgit);
-                    cg_free(cur);
-                    return 0;
-                }
-            }
-            buf_free(&fb);
-        }
-        cg_free(dotgit);
-        if (repo_is_bare_dir(cur)) {
-            r->gitdir = cg_strdup(cur);
-            r->workdir = cg_strdup("");
-            r->bare = 1;
-            cg_free(cur);
-            return 0;
-        }
-        {
-            char *parent = cg_dirname(cur);
-            if (cg_streq(parent, cur) || cg_streq(parent, "/")) {
-                cg_free(parent);
-                break;
-            }
-            cg_free(cur);
-            cur = parent;
-        }
+/* An open repository: working directory, git directory and bare flag. */
+class Repo {
+    char *workdir;
+    char *gitdir;
+    int bare;
+
+  public:
+    Repo() {
+        this->workdir = (char *)0;
+        this->gitdir = (char *)0;
+        this->bare = 0;
     }
-    cg_free(cur);
-    if (must_exist) {
-        fprintf(stderr, "fatal: not a git repository (or any of the parent directories): .git\n");
+
+    void close(void) {
+        cg_free(this->workdir);
+        cg_free(this->gitdir);
+        this->workdir = (char *)0;
+        this->gitdir = (char *)0;
+        this->bare = 0;
+    }
+
+    char *gitpath(const char *rel) { return cg_fmt("%s/%s", this->gitdir, rel); }
+
+    char *workpath(const char *rel) {
+        if (this->workdir[0] == '\0')
+            return cg_fmt("%s/%s", this->gitdir, rel);
+        if (rel[0] == '\0')
+            return cg_strdup(this->workdir);
+        return cg_fmt("%s/%s", this->workdir, rel);
+    }
+
+    int is_bare(void) { return this->bare; }
+
+    /* Opens the repository containing `start`. `must_exist` rejects non-repos. */
+    int open_at(const char *start, int must_exist) {
+        char *cur = cg_abs_path(start);
+        this->workdir = (char *)0;
+        this->gitdir = (char *)0;
+        this->bare = 0;
+        for (;;) {
+            char *dotgit = cg_fmt("%s/.git", cur);
+            if (cg_is_dir(dotgit)) {
+                this->workdir = cg_strdup(cur);
+                this->gitdir = dotgit;
+                cg_free(cur);
+                return 0;
+            }
+            if (cg_is_file(dotgit)) {
+                Buf fb = Buf();
+                if (cg_read_file(dotgit, &fb) == 0) {
+                    const char *txt = fb.cstr();
+                    if (cg_startswith(txt, "gitdir:")) {
+                        const char *p = txt + 7;
+                        while (*p == ' ' || *p == '\t')
+                            p++;
+                        while (p[0] != '\0' && (p[strlen(p) - 1u] == '\n' || p[strlen(p) - 1u] == '\r'))
+                            ((char *)p)[strlen(p) - 1u] = '\0';
+                        if (p[0] == '/')
+                            this->gitdir = cg_strdup(p);
+                        else
+                            this->gitdir = cg_fmt("%s/%s", cur, p);
+                        this->workdir = cg_strdup(cur);
+                        fb.drop();
+                        cg_free(dotgit);
+                        cg_free(cur);
+                        return 0;
+                    }
+                }
+                fb.drop();
+            }
+            cg_free(dotgit);
+            if (repo_is_bare_dir(cur)) {
+                this->gitdir = cg_strdup(cur);
+                this->workdir = cg_strdup("");
+                this->bare = 1;
+                cg_free(cur);
+                return 0;
+            }
+            {
+                char *parent = cg_dirname(cur);
+                if (cg_streq(parent, cur) || cg_streq(parent, "/")) {
+                    cg_free(parent);
+                    break;
+                }
+                cg_free(cur);
+                cur = parent;
+            }
+        }
+        cg_free(cur);
+        if (must_exist) {
+            fprintf(stderr, "fatal: not a git repository (or any of the parent directories): .git\n");
+            return -1;
+        }
         return -1;
     }
-    return -1;
-}
 
-static int repo_open(struct Repo *r, int must_exist) {
-    const char *env = getenv("CGIT_DIR");
-    if (env != (const char *)0 && env[0] != '\0')
-        return repo_open_at(r, env, must_exist);
-    return repo_open_at(r, ".", must_exist);
-}
+    int open(int must_exist) {
+        const char *env = getenv("CGIT_DIR");
+        if (env != (const char *)0 && env[0] != '\0')
+            return this->open_at(env, must_exist);
+        return this->open_at(".", must_exist);
+    }
+};
 
 /* ---------------------------------------------------------- hashing ------ */
 
 /* Computes the object id of `data` as an object of `type` (no write). */
-static int obj_hash(int type, const unsigned char *data, size_t len, struct Oid *out) {
-    struct Sha1 c;
+static int obj_hash(int type, const unsigned char *data, size_t len, Oid *out) {
+    Sha1 c;
     char hdr[64];
     int n;
     unsigned char d[20];
     n = snprintf(hdr, sizeof(hdr), "%s %lu", obj_type_name(type), (unsigned long)len);
     if (n <= 0 || (size_t)n + 1u > sizeof(hdr))
         return -1;
-    sha1_init(&c);
-    sha1_update(&c, hdr, (size_t)n + 1u);
+    c.init();
+    c.update(hdr, (size_t)n + 1u);
     if (len > 0u)
-        sha1_update(&c, data, len);
-    sha1_final(&c, d);
+        c.update(data, len);
+    c.finish(d);
     memcpy(out->b, d, 20u);
     return 0;
 }
 
-static char *obj_loose_path(const struct Repo *r, const struct Oid *o) {
+static char *obj_loose_path(const Repo *r, const Oid *o) {
     char hex[41];
     sha1_hex(o->b, hex);
     return cg_fmt("%s/objects/%.2s/%s", r->gitdir, hex, hex + 2);
@@ -239,7 +254,7 @@ static int delta_read_varint(const unsigned char *p, size_t len, size_t *pos, ui
 }
 
 static int delta_apply(const unsigned char *base, size_t baselen, const unsigned char *delta, size_t deltalen,
-                       struct Buf *out) {
+                       Buf *out) {
     size_t pos = 0u;
     uint64_t srcsize = 0u;
     uint64_t dstsize = 0u;
@@ -249,8 +264,8 @@ static int delta_apply(const unsigned char *base, size_t baselen, const unsigned
         return -1;
     if (srcsize != (uint64_t)baselen)
         return -1;
-    buf_clear(out);
-    if (buf_reserve(out, (size_t)dstsize + 1u) != 0)
+    out->clear();
+    if (out->reserve((size_t)dstsize + 1u) != 0)
         return -1;
     out->len = 0u;
     while (pos < deltalen) {
@@ -291,12 +306,12 @@ static int delta_apply(const unsigned char *base, size_t baselen, const unsigned
                 cp_size = 0x10000u;
             if (cp_off + cp_size > (uint64_t)baselen)
                 return -1;
-            if (buf_add(out, base + (size_t)cp_off, (size_t)cp_size) != 0)
+            if (out->add(base + (size_t)cp_off, (size_t)cp_size) != 0)
                 return -1;
         } else if (cmd != 0u) {
             if (pos + cmd > deltalen)
                 return -1;
-            if (buf_add(out, delta + pos, (size_t)cmd) != 0)
+            if (out->add(delta + pos, (size_t)cmd) != 0)
                 return -1;
             pos += (size_t)cmd;
         } else {
@@ -310,45 +325,59 @@ static int delta_apply(const unsigned char *base, size_t baselen, const unsigned
 
 /* --------------------------------------------------------- pack files ---- */
 
-struct PackCache {
+/* One-entry cache of the last packfile read from disk. */
+class PackCache {
     char *path;
     unsigned char *data;
     size_t len;
-};
 
-static struct PackCache g_pack_cache = {0};
+  public:
+    PackCache() {
+        this->path = (char *)0;
+        this->data = (unsigned char *)0;
+        this->len = 0u;
+    }
 
-static void pack_cache_clear(void) {
-    cg_free(g_pack_cache.path);
-    cg_free(g_pack_cache.data);
-    g_pack_cache.path = (char *)0;
-    g_pack_cache.data = (unsigned char *)0;
-    g_pack_cache.len = 0u;
-}
+    void clear(void) {
+        cg_free(this->path);
+        cg_free(this->data);
+        this->path = (char *)0;
+        this->data = (unsigned char *)0;
+        this->len = 0u;
+    }
 
-static int pack_cache_load(const char *path, const unsigned char **data, size_t *len) {
-    struct Buf b;
-    if (g_pack_cache.path != (char *)0 && cg_streq(g_pack_cache.path, path)) {
-        *data = g_pack_cache.data;
-        *len = g_pack_cache.len;
+    int load(const char *want, const unsigned char **data, size_t *len_out) {
+        Buf b = Buf();
+        if (this->path != (char *)0 && cg_streq(this->path, want)) {
+            *data = this->data;
+            *len_out = this->len;
+            return 0;
+        }
+        if (cg_read_file(want, &b) != 0) {
+            b.drop();
+            return -1;
+        }
+        this->clear();
+        this->path = cg_strdup(want);
+        this->data = b.data;
+        this->len = b.len;
+        *data = this->data;
+        *len_out = this->len;
         return 0;
     }
-    buf_init(&b);
-    if (cg_read_file(path, &b) != 0) {
-        buf_free(&b);
-        return -1;
-    }
-    pack_cache_clear();
-    g_pack_cache.path = cg_strdup(path);
-    g_pack_cache.data = b.data;
-    g_pack_cache.len = b.len;
-    *data = g_pack_cache.data;
-    *len = g_pack_cache.len;
-    return 0;
+};
+
+static PackCache g_pack_cache;
+
+/* Releases the cached packfile (the global's constructor does not run, so the
+ * class methods are reached through a pointer). */
+static void pack_cache_clear(void) {
+    PackCache *pc = &g_pack_cache;
+    pc->clear();
 }
 
 /* Locates `oid` in a pack .idx (version 2 or v1). Returns pack offset. */
-static int pack_idx_find(const unsigned char *idx, size_t idxlen, const struct Oid *oid, uint64_t *offset_out) {
+static int pack_idx_find(const unsigned char *idx, size_t idxlen, const Oid *oid, uint64_t *offset_out) {
     uint32_t n;
     uint32_t lo, hi;
     int version = 1;
@@ -410,11 +439,11 @@ static int pack_idx_find(const unsigned char *idx, size_t idxlen, const struct O
     return -1;
 }
 
-static int obj_read_loose(const struct Repo *r, const struct Oid *oid, int *type, struct Buf *out);
-static int obj_read_packed(const struct Repo *r, const struct Oid *oid, int *type, struct Buf *out, int depth);
+static int obj_read_loose(const Repo *r, const Oid *oid, int *type, Buf *out);
+static int obj_read_packed(const Repo *r, const Oid *oid, int *type, Buf *out, int depth);
 
-static int pack_read_entry(const struct Repo *r, const unsigned char *pack, size_t packlen, uint64_t offset,
-                           int *type, struct Buf *out, int depth) {
+static int pack_read_entry(const Repo *r, const unsigned char *pack, size_t packlen, uint64_t offset,
+                           int *type, Buf *out, int depth) {
     size_t pos;
     unsigned char c;
     uint64_t size;
@@ -441,7 +470,7 @@ static int pack_read_entry(const struct Repo *r, const unsigned char *pack, size
     if (otype == CGIT_OBJ_OFS_DELTA) {
         uint64_t ofs;
         uint64_t baseoff;
-        struct Buf base;
+        Buf base;
         int btype = CGIT_OBJ_NONE;
         int rc;
         if (pos >= packlen)
@@ -459,58 +488,58 @@ static int pack_read_entry(const struct Repo *r, const unsigned char *pack, size
         if (ofs > offset)
             return -1;
         baseoff = offset - ofs;
-        buf_init(&base);
+        base.init();
         rc = pack_read_entry(r, pack, packlen, baseoff, &btype, &base, depth + 1);
         if (rc != 0) {
-            buf_free(&base);
+            base.drop();
             return -1;
         }
         {
-            struct Buf deltabuf;
+            Buf deltabuf;
             size_t consumed = 0u;
-            buf_init(&deltabuf);
+            deltabuf.init();
             if (cg_zinflate_ex(pack + pos, packlen - pos, &deltabuf, &consumed) != 0) {
-                buf_free(&deltabuf);
-                buf_free(&base);
+                deltabuf.drop();
+                base.drop();
                 return -1;
             }
             rc = delta_apply(base.data, base.len, deltabuf.data, deltabuf.len, out);
-            buf_free(&deltabuf);
+            deltabuf.drop();
         }
-        buf_free(&base);
+        base.drop();
         if (rc != 0)
             return -1;
         *type = btype;
         return 0;
     }
     if (otype == CGIT_OBJ_REF_DELTA) {
-        struct Oid baseid;
-        struct Buf base;
+        Oid baseid;
+        Buf base;
         int btype = CGIT_OBJ_NONE;
         int rc;
         if (pos + 20u > packlen)
             return -1;
         memcpy(baseid.b, pack + pos, 20u);
         pos += 20u;
-        buf_init(&base);
+        base.init();
         rc = obj_read_packed(r, &baseid, &btype, &base, depth + 1);
         if (rc != 0) {
-            buf_free(&base);
+            base.drop();
             return -1;
         }
         {
-            struct Buf deltabuf;
+            Buf deltabuf;
             size_t consumed = 0u;
-            buf_init(&deltabuf);
+            deltabuf.init();
             if (cg_zinflate_ex(pack + pos, packlen - pos, &deltabuf, &consumed) != 0) {
-                buf_free(&deltabuf);
-                buf_free(&base);
+                deltabuf.drop();
+                base.drop();
                 return -1;
             }
             rc = delta_apply(base.data, base.len, deltabuf.data, deltabuf.len, out);
-            buf_free(&deltabuf);
+            deltabuf.drop();
         }
-        buf_free(&base);
+        base.drop();
         if (rc != 0)
             return -1;
         *type = btype;
@@ -518,7 +547,7 @@ static int pack_read_entry(const struct Repo *r, const unsigned char *pack, size
     }
     if (otype < CGIT_OBJ_COMMIT || otype > CGIT_OBJ_TAG)
         return -1;
-    buf_clear(out);
+    out->clear();
     if (cg_zinflate(pack + pos, packlen - pos, out) != 0)
         return -1;
     if ((uint64_t)out->len != size)
@@ -527,31 +556,32 @@ static int pack_read_entry(const struct Repo *r, const unsigned char *pack, size
     return 0;
 }
 
-static int obj_read_packed(const struct Repo *r, const struct Oid *oid, int *type, struct Buf *out, int depth) {
+static int obj_read_packed(const Repo *r, const Oid *oid, int *type, Buf *out, int depth) {
     char *packdir;
-    struct StrVec names;
+    StrVec names;
     size_t i;
     int found = 0;
     if (depth > 64)
         return -1;
-    packdir = repo_gitpath(r, "objects/pack");
-    sv_init(&names);
+    packdir = r->gitpath("objects/pack");
+    names.init();
     if (cg_list_dir(packdir, &names) == 0) {
         for (i = 0; i < names.count && !found; i++) {
             const char *name = names.items[i];
             char *idxpath;
-            struct Buf idx;
+            Buf idx;
             uint64_t off = 0;
             if (!cg_endswith(name, ".idx"))
                 continue;
             idxpath = cg_fmt("%s/%s", packdir, name);
-            buf_init(&idx);
+            idx.init();
             if (cg_read_file(idxpath, &idx) == 0) {
                 if (pack_idx_find(idx.data, idx.len, oid, &off) == 0) {
                     char *packpath = cg_fmt("%s/%.*s.pack", packdir, (int)(strlen(name) - 4u), name);
-                    const unsigned char *pack = (const unsigned char *)0;
+                            const unsigned char *pack = (const unsigned char *)0;
                     size_t packlen = 0u;
-                    if (pack_cache_load(packpath, &pack, &packlen) == 0) {
+                    PackCache *pc = &g_pack_cache;
+                    if (pc->load(packpath, &pack, &packlen) == 0) {
                         if (packlen >= 12u && memcmp(pack, "PACK", 4u) == 0) {
                             if (pack_read_entry(r, pack, packlen, off, type, out, depth) == 0)
                                 found = 1;
@@ -560,24 +590,24 @@ static int obj_read_packed(const struct Repo *r, const struct Oid *oid, int *typ
                     cg_free(packpath);
                 }
             }
-            buf_free(&idx);
+            idx.drop();
             cg_free(idxpath);
         }
     }
-    sv_free(&names);
+    names.drop();
     cg_free(packdir);
     return found ? 0 : -1;
 }
 
-static int obj_read_loose(const struct Repo *r, const struct Oid *oid, int *type, struct Buf *out) {
+static int obj_read_loose(const Repo *r, const Oid *oid, int *type, Buf *out) {
     char *path = obj_loose_path(r, oid);
-    struct Buf raw;
-    struct Buf full;
+    Buf raw;
+    Buf full;
     size_t i;
     int rc = -1;
     int t = CGIT_OBJ_NONE;
-    buf_init(&raw);
-    buf_init(&full);
+    raw.init();
+    full.init();
     if (cg_read_file(path, &raw) == 0) {
         if (cg_zinflate(raw.data, raw.len, &full) == 0) {
             /* header: "<type> <size>\0" */
@@ -596,8 +626,8 @@ static int obj_read_loose(const struct Repo *r, const struct Oid *oid, int *type
                             t = obj_type_from_name(hdr);
                             expect = (size_t)strtoul(sp + 1, (char **)0, 10);
                             if (t != CGIT_OBJ_NONE && expect == full.len - (hlen + 1u)) {
-                                buf_clear(out);
-                                buf_add(out, full.data + hlen + 1u, full.len - hlen - 1u);
+                                out->clear();
+                                out->add(full.data + hlen + 1u, full.len - hlen - 1u);
                                 *type = t;
                                 rc = 0;
                             }
@@ -608,20 +638,20 @@ static int obj_read_loose(const struct Repo *r, const struct Oid *oid, int *type
             }
         }
     }
-    buf_free(&raw);
-    buf_free(&full);
+    raw.drop();
+    full.drop();
     cg_free(path);
     return rc;
 }
 
 /* Reads any object (loose or packed). Appends the payload to `out`. */
-static int obj_read(const struct Repo *r, const struct Oid *oid, int *type, struct Buf *out) {
+static int obj_read(const Repo *r, const Oid *oid, int *type, Buf *out) {
     if (obj_read_loose(r, oid, type, out) == 0)
         return 0;
     return obj_read_packed(r, oid, type, out, 0);
 }
 
-static int obj_exists(const struct Repo *r, const struct Oid *oid) {
+static int obj_exists(const Repo *r, const Oid *oid) {
     char *path = obj_loose_path(r, oid);
     int ok = cg_is_file(path);
     cg_free(path);
@@ -629,22 +659,22 @@ static int obj_exists(const struct Repo *r, const struct Oid *oid) {
         return 1;
     {
         int t = CGIT_OBJ_NONE;
-        struct Buf tmp;
+        Buf tmp;
         int rc;
-        buf_init(&tmp);
+        tmp.init();
         rc = obj_read_packed(r, oid, &t, &tmp, 0);
-        buf_free(&tmp);
+        tmp.drop();
         return rc == 0 ? 1 : 0;
     }
 }
 
 /* Writes a loose object; returns its id. */
-static int obj_write(const struct Repo *r, int type, const unsigned char *data, size_t len, struct Oid *out) {
+static int obj_write(const Repo *r, int type, const unsigned char *data, size_t len, Oid *out) {
     char *path;
     char hdr[64];
     int hn;
-    struct Buf payload;
-    struct Buf comp;
+    Buf payload;
+    Buf comp;
     int rc = 0;
     if (obj_hash(type, data, len, out) != 0)
         return -1;
@@ -653,15 +683,15 @@ static int obj_write(const struct Repo *r, int type, const unsigned char *data, 
         cg_free(path);
         return 0;
     }
-    buf_init(&payload);
-    buf_init(&comp);
+    payload.init();
+    comp.init();
     hn = snprintf(hdr, sizeof(hdr), "%s %lu", obj_type_name(type), (unsigned long)len);
     if (hn <= 0 || (size_t)hn + 1u > sizeof(hdr)) {
         cg_free(path);
         return -1;
     }
-    buf_add(&payload, hdr, (size_t)hn + 1u);
-    buf_add(&payload, data, len);
+    payload.add(hdr, (size_t)hn + 1u);
+    payload.add(data, len);
     if (cg_zdeflate(payload.data, payload.len, &comp) != 0) {
         rc = -1;
     } else {
@@ -670,119 +700,38 @@ static int obj_write(const struct Repo *r, int type, const unsigned char *data, 
             rc = -1;
         cg_free(tmp);
     }
-    buf_free(&payload);
-    buf_free(&comp);
+    payload.drop();
+    comp.drop();
     cg_free(path);
     return rc;
 }
 
 /* ------------------------------------------------------------- trees ----- */
 
-struct TreeEnt {
+/* One entry in a git tree: mode, name and object id. */
+class TreeEnt {
     uint32_t mode;
     char *name;
-    struct Oid oid;
+    Oid oid;
+
+  public:
+    TreeEnt() {
+        this->mode = 0u;
+        this->name = (char *)0;
+    }
+
+    int is_dir(void) { return (this->mode & 0170000u) == 0040000u; }
 };
-
-struct Tree {
-    struct TreeEnt *ents;
-    size_t count;
-    size_t cap;
-};
-
-static void tree_init(struct Tree *t) {
-    t->ents = (struct TreeEnt *)0;
-    t->count = 0u;
-    t->cap = 0u;
-}
-
-static void tree_free(struct Tree *t) {
-    size_t i;
-    for (i = 0; i < t->count; i++)
-        cg_free(t->ents[i].name);
-    cg_free(t->ents);
-    t->ents = (struct TreeEnt *)0;
-    t->count = 0u;
-    t->cap = 0u;
-}
-
-static int tree_push(struct Tree *t, uint32_t mode, const char *name, size_t namelen, const struct Oid *oid) {
-    if (t->count == t->cap) {
-        size_t next = t->cap == 0u ? 16u : t->cap * 2u;
-        t->ents = (struct TreeEnt *)cg_realloc(t->ents, next * sizeof(struct TreeEnt));
-        t->cap = next;
-    }
-    t->ents[t->count].mode = mode;
-    t->ents[t->count].name = cg_strndup(name, namelen);
-    t->ents[t->count].oid = *oid;
-    t->count += 1u;
-    return 0;
-}
-
-static int tree_parse(const unsigned char *data, size_t len, struct Tree *t) {
-    size_t pos = 0u;
-    tree_init(t);
-    while (pos < len) {
-        uint32_t mode = 0u;
-        size_t nstart;
-        size_t nlen;
-        struct Oid oid;
-        while (pos < len && data[pos] != ' ') {
-            if (data[pos] < '0' || data[pos] > '7') {
-                tree_free(t);
-                return -1;
-            }
-            mode = (mode << 3) | (uint32_t)(data[pos] - '0');
-            pos++;
-        }
-        if (pos >= len) {
-            tree_free(t);
-            return -1;
-        }
-        pos++;
-        nstart = pos;
-        while (pos < len && data[pos] != 0u)
-            pos++;
-        if (pos >= len || pos - nstart == 0u) {
-            tree_free(t);
-            return -1;
-        }
-        nlen = pos - nstart;
-        pos++;
-        if (pos + 20u > len) {
-            tree_free(t);
-            return -1;
-        }
-        memcpy(oid.b, data + pos, 20u);
-        pos += 20u;
-        tree_push(t, mode, (const char *)(data + nstart), nlen, &oid);
-    }
-    return 0;
-}
-
-static int tree_entry_is_dir(const struct TreeEnt *e) { return (e->mode & 0170000u) == 0040000u; }
-
-static int tree_lookup(const struct Tree *t, const char *name, struct TreeEnt *out) {
-    size_t i;
-    for (i = 0; i < t->count; i++) {
-        if (cg_streq(t->ents[i].name, name)) {
-            if (out != (struct TreeEnt *)0)
-                *out = t->ents[i];
-            return 0;
-        }
-    }
-    return -1;
-}
 
 /* git sorts tree entries with directories compared as if they ended in '/'. */
 static int tree_cmp_ent(const void *a, const void *b) {
-    const struct TreeEnt *x = (const struct TreeEnt *)a;
-    const struct TreeEnt *y = (const struct TreeEnt *)b;
+    const TreeEnt *x = (const TreeEnt *)a;
+    const TreeEnt *y = (const TreeEnt *)b;
     const unsigned char *nx = (const unsigned char *)x->name;
     const unsigned char *ny = (const unsigned char *)y->name;
     size_t i = 0u;
-    int dx = tree_entry_is_dir(x);
-    int dy = tree_entry_is_dir(y);
+    int dx = x->is_dir();
+    int dy = y->is_dir();
     for (;;) {
         unsigned char cx = nx[i];
         unsigned char cy = ny[i];
@@ -798,180 +747,289 @@ static int tree_cmp_ent(const void *a, const void *b) {
     }
 }
 
-static void tree_sort(struct Tree *t) {
-    if (t->count > 1u)
-        qsort(t->ents, t->count, sizeof(struct TreeEnt), tree_cmp_ent);
-}
+/* Parsed contents of a tree object. */
+class Tree {
+    TreeEnt *ents;
+    size_t count;
+    size_t cap;
 
-static int tree_write(struct Repo *r, struct Tree *t, struct Oid *out) {
-    struct Buf raw;
-    size_t i;
-    int rc;
-    tree_sort(t);
-    buf_init(&raw);
-    for (i = 0; i < t->count; i++) {
-        buf_addf(&raw, "%o %s", (unsigned)t->ents[i].mode, t->ents[i].name);
-        buf_addc(&raw, 0);
-        buf_add(&raw, t->ents[i].oid.b, 20u);
+  public:
+    Tree() {
+        this->ents = (TreeEnt *)0;
+        this->count = 0u;
+        this->cap = 0u;
     }
-    rc = obj_write(r, CGIT_OBJ_TREE, raw.data, raw.len, out);
-    buf_free(&raw);
-    return rc;
-}
 
-static int obj_read_tree(struct Repo *r, const struct Oid *oid, struct Tree *t) {
-    struct Buf raw;
+    void init(void) {
+        this->ents = (TreeEnt *)0;
+        this->count = 0u;
+        this->cap = 0u;
+    }
+
+    void drop(void) {
+        size_t i;
+        for (i = 0; i < this->count; i++)
+            cg_free(this->ents[i].name);
+        cg_free(this->ents);
+        this->ents = (TreeEnt *)0;
+        this->count = 0u;
+        this->cap = 0u;
+    }
+
+    int push(uint32_t mode, const char *name, size_t namelen, const Oid *oid) {
+        if (this->count == this->cap) {
+            size_t next = this->cap == 0u ? 16u : this->cap * 2u;
+            this->ents = (TreeEnt *)cg_realloc(this->ents, next * sizeof(TreeEnt));
+            this->cap = next;
+        }
+        this->ents[this->count].mode = mode;
+        this->ents[this->count].name = cg_strndup(name, namelen);
+        this->ents[this->count].oid = *oid;
+        this->count += 1u;
+        return 0;
+    }
+
+    int parse(const unsigned char *data, size_t len) {
+        size_t pos = 0u;
+        this->init();
+        while (pos < len) {
+            uint32_t mode = 0u;
+            size_t nstart;
+            size_t nlen;
+            Oid oid;
+            while (pos < len && data[pos] != ' ') {
+                if (data[pos] < '0' || data[pos] > '7') {
+                    this->drop();
+                    return -1;
+                }
+                mode = (mode << 3) | (uint32_t)(data[pos] - '0');
+                pos++;
+            }
+            if (pos >= len) {
+                this->drop();
+                return -1;
+            }
+            pos++;
+            nstart = pos;
+            while (pos < len && data[pos] != 0u)
+                pos++;
+            if (pos >= len || pos - nstart == 0u) {
+                this->drop();
+                return -1;
+            }
+            nlen = pos - nstart;
+            pos++;
+            if (pos + 20u > len) {
+                this->drop();
+                return -1;
+            }
+            memcpy(oid.b, data + pos, 20u);
+            pos += 20u;
+            this->push(mode, (const char *)(data + nstart), nlen, &oid);
+        }
+        return 0;
+    }
+
+    int lookup(const char *name, TreeEnt *out) {
+        size_t i;
+        for (i = 0; i < this->count; i++) {
+            if (cg_streq(this->ents[i].name, name)) {
+                if (out != (TreeEnt *)0)
+                    *out = this->ents[i];
+                return 0;
+            }
+        }
+        return -1;
+    }
+
+    void sort(void) {
+        if (this->count > 1u)
+            qsort(this->ents, this->count, sizeof(TreeEnt), tree_cmp_ent);
+    }
+
+    int write(Repo *r, Oid *out) {
+        size_t i;
+        int rc;
+        Buf raw = Buf();
+        this->sort();
+        for (i = 0; i < this->count; i++) {
+            raw.addf("%o %s", (unsigned)this->ents[i].mode, this->ents[i].name);
+            raw.addc(0);
+            raw.add(this->ents[i].oid.b, 20u);
+        }
+        rc = obj_write(r, CGIT_OBJ_TREE, raw.data, raw.len, out);
+        raw.drop();
+        return rc;
+    }
+};
+
+static int obj_read_tree(Repo *r, const Oid *oid, Tree *t) {
+    Buf raw = Buf();
     int type = CGIT_OBJ_NONE;
     int rc;
-    buf_init(&raw);
     rc = obj_read(r, oid, &type, &raw);
     if (rc == 0 && type != CGIT_OBJ_TREE)
         rc = -1;
     if (rc == 0)
-        rc = tree_parse(raw.data, raw.len, t);
-    buf_free(&raw);
+        rc = t->parse(raw.data, raw.len);
+    raw.drop();
     return rc;
 }
 
 /* Looks up "a/b/c" in a tree object; `out` receives the leaf entry. */
-static int tree_lookup_path(struct Repo *r, const struct Oid *treeoid, const char *path, struct TreeEnt *out) {
-    struct Tree t;
+static int tree_lookup_path(Repo *r, const Oid *treeoid, const char *path, TreeEnt *out) {
+    Tree t = Tree();
     const char *slash = strchr(path, '/');
     int rc;
     if (obj_read_tree(r, treeoid, &t) != 0)
         return -1;
     if (slash == (const char *)0) {
-        rc = tree_lookup(&t, path, out);
+        rc = t.lookup(path, out);
     } else {
-        struct TreeEnt sub;
+        TreeEnt sub = TreeEnt();
         char *name = cg_strndup(path, (size_t)(slash - path));
-        rc = tree_lookup(&t, name, &sub);
+        rc = t.lookup(name, &sub);
         cg_free(name);
-        if (rc == 0 && tree_entry_is_dir(&sub))
+        if (rc == 0 && sub.is_dir())
             rc = tree_lookup_path(r, &sub.oid, slash + 1, out);
         else
             rc = -1;
     }
-    tree_free(&t);
+    t.drop();
     return rc;
 }
 
 /* ----------------------------------------------------------- commits ----- */
 
-struct Commit {
-    struct Oid tree;
-    struct Oid *parents;
+/* A parsed commit object. */
+class Commit {
+    Oid tree;
+    Oid *parents;
     size_t nparents;
     char *author;
     char *committer;
     char *message;
+
+  public:
+    Commit() {
+        this->tree.clear();
+        this->parents = (Oid *)0;
+        this->nparents = 0u;
+        this->author = (char *)0;
+        this->committer = (char *)0;
+        this->message = (char *)0;
+    }
+
+    void init(void) {
+        this->tree.clear();
+        this->parents = (Oid *)0;
+        this->nparents = 0u;
+        this->author = (char *)0;
+        this->committer = (char *)0;
+        this->message = (char *)0;
+    }
+
+    void drop(void) {
+        cg_free(this->parents);
+        cg_free(this->author);
+        cg_free(this->committer);
+        cg_free(this->message);
+        this->init();
+    }
+
+    int parse(const unsigned char *data, size_t len) {
+        size_t pos = 0u;
+        this->init();
+        this->message = cg_strdup("");
+        while (pos < len) {
+            size_t line_end = pos;
+            while (line_end < len && data[line_end] != '\n')
+                line_end++;
+            if (line_end == pos) {
+                /* blank line: rest is the message */
+                size_t mstart = line_end + 1u;
+                cg_free(this->message);
+                this->message = cg_strndup((const char *)data + (mstart <= len ? mstart : len), len - (mstart <= len ? mstart : len));
+                return 0;
+            }
+            if (line_end - pos > 5u && memcmp(data + pos, "tree ", 5u) == 0) {
+                char hex[41];
+                if (line_end - pos < 5u + 40u)
+                    goto fail;
+                memcpy(hex, data + pos + 5u, 40u);
+                hex[40] = '\0';
+                if (this->tree.from_hex(hex) != 0)
+                    goto fail;
+            } else if (line_end - pos > 7u && memcmp(data + pos, "parent ", 7u) == 0) {
+                char hex[41];
+                Oid pid = Oid();
+                if (line_end - pos < 7u + 40u)
+                    goto fail;
+                memcpy(hex, data + pos + 7u, 40u);
+                hex[40] = '\0';
+                if (pid.from_hex(hex) != 0)
+                    goto fail;
+                {
+                    Oid *grown = (Oid *)cg_realloc(this->parents, (this->nparents + 1u) * sizeof(Oid));
+                    this->parents = grown;
+                    grown[this->nparents] = pid;
+                }
+                this->nparents += 1u;
+            } else if (line_end - pos > 7u && memcmp(data + pos, "author ", 7u) == 0) {
+                cg_free(this->author);
+                this->author = cg_strndup((const char *)data + pos + 7u, line_end - pos - 7u);
+            } else if (line_end - pos > 10u && memcmp(data + pos, "committer ", 10u) == 0) {
+                cg_free(this->committer);
+                this->committer = cg_strndup((const char *)data + pos + 10u, line_end - pos - 10u);
+            }
+            pos = line_end + 1u;
+        }
+        if (this->author == (char *)0)
+            this->author = cg_strdup("");
+        if (this->committer == (char *)0)
+            this->committer = cg_strdup("");
+        return this->tree.is_zero() ? -1 : 0;
+    fail:
+        this->drop();
+        return -1;
+    }
 };
 
-static void commit_init(struct Commit *c) {
-    oid_clear(&c->tree);
-    c->parents = (struct Oid *)0;
-    c->nparents = 0u;
-    c->author = (char *)0;
-    c->committer = (char *)0;
-    c->message = (char *)0;
-}
-
-static void commit_free(struct Commit *c) {
-    cg_free(c->parents);
-    cg_free(c->author);
-    cg_free(c->committer);
-    cg_free(c->message);
-    commit_init(c);
-}
-
-static int commit_parse(const unsigned char *data, size_t len, struct Commit *c) {
-    size_t pos = 0u;
-    commit_init(c);
-    c->message = cg_strdup("");
-    while (pos < len) {
-        size_t line_end = pos;
-        while (line_end < len && data[line_end] != '\n')
-            line_end++;
-        if (line_end == pos) {
-            /* blank line: rest is the message */
-            size_t mstart = line_end + 1u;
-            cg_free(c->message);
-            c->message = cg_strndup((const char *)data + (mstart <= len ? mstart : len), len - (mstart <= len ? mstart : len));
-            return 0;
-        }
-        if (line_end - pos > 5u && memcmp(data + pos, "tree ", 5u) == 0) {
-            char hex[41];
-            if (line_end - pos < 5u + 40u)
-                goto fail;
-            memcpy(hex, data + pos + 5u, 40u);
-            hex[40] = '\0';
-            if (oid_from_hex(hex, &c->tree) != 0)
-                goto fail;
-        } else if (line_end - pos > 7u && memcmp(data + pos, "parent ", 7u) == 0) {
-            char hex[41];
-            struct Oid pid;
-            if (line_end - pos < 7u + 40u)
-                goto fail;
-            memcpy(hex, data + pos + 7u, 40u);
-            hex[40] = '\0';
-            if (oid_from_hex(hex, &pid) != 0)
-                goto fail;
-            c->parents = (struct Oid *)cg_realloc(c->parents, (c->nparents + 1u) * sizeof(struct Oid));
-            c->parents[c->nparents] = pid;
-            c->nparents += 1u;
-        } else if (line_end - pos > 7u && memcmp(data + pos, "author ", 7u) == 0) {
-            cg_free(c->author);
-            c->author = cg_strndup((const char *)data + pos + 7u, line_end - pos - 7u);
-        } else if (line_end - pos > 10u && memcmp(data + pos, "committer ", 10u) == 0) {
-            cg_free(c->committer);
-            c->committer = cg_strndup((const char *)data + pos + 10u, line_end - pos - 10u);
-        }
-        pos = line_end + 1u;
-    }
-    if (c->author == (char *)0)
-        c->author = cg_strdup("");
-    if (c->committer == (char *)0)
-        c->committer = cg_strdup("");
-    return oid_is_zero(&c->tree) ? -1 : 0;
-fail:
-    commit_free(c);
-    return -1;
-}
-
-static int obj_read_commit(struct Repo *r, const struct Oid *oid, struct Commit *c) {
-    struct Buf raw;
+static int obj_read_commit(Repo *r, const Oid *oid, Commit *c) {
+    Buf raw;
     int type = CGIT_OBJ_NONE;
     int rc;
-    buf_init(&raw);
+    raw.init();
     rc = obj_read(r, oid, &type, &raw);
     if (rc == 0 && type != CGIT_OBJ_COMMIT)
         rc = -1;
     if (rc == 0)
-        rc = commit_parse(raw.data, raw.len, c);
-    buf_free(&raw);
+        rc = c->parse(raw.data, raw.len);
+    raw.drop();
     return rc;
 }
 
 /* Creates and writes a commit object. */
-static int commit_write(struct Repo *r, const struct Oid *tree, const struct Oid *parents, size_t nparents,
-                        const char *author, const char *committer, const char *message, struct Oid *out) {
-    struct Buf raw;
+static int commit_write(Repo *r, const Oid *tree, const Oid *parents, size_t nparents,
+                        const char *author, const char *committer, const char *message, Oid *out) {
+    Buf raw;
     char hex[41];
     size_t i;
     int rc;
-    buf_init(&raw);
-    oid_hex(tree, hex);
-    buf_addf(&raw, "tree %s\n", hex);
+    raw.init();
+    tree->hex(hex);
+    raw.addf("tree %s\n", hex);
     for (i = 0; i < nparents; i++) {
-        oid_hex(&parents[i], hex);
-        buf_addf(&raw, "parent %s\n", hex);
+        Oid poid = parents[i];
+        poid.hex(hex);
+        raw.addf("parent %s\n", hex);
     }
-    buf_addf(&raw, "author %s\n", author);
-    buf_addf(&raw, "committer %s\n", committer);
-    buf_addc(&raw, '\n');
-    buf_adds(&raw, message);
+    raw.addf("author %s\n", author);
+    raw.addf("committer %s\n", committer);
+    raw.addc('\n');
+    raw.adds(message);
     rc = obj_write(r, CGIT_OBJ_COMMIT, raw.data, raw.len, out);
-    buf_free(&raw);
+    raw.drop();
     return rc;
 }
 
@@ -1001,16 +1059,16 @@ static char *ident_name(const char *ident) {
 
 /* ------------------------------------------------------------- tags ------ */
 
-static int obj_peel(struct Repo *r, const struct Oid *oid, int *type_out, struct Oid *out) {
-    struct Oid cur = *oid;
+static int obj_peel(Repo *r, const Oid *oid, int *type_out, Oid *out) {
+    Oid cur = *oid;
     int type = CGIT_OBJ_NONE;
-    struct Buf raw;
+    Buf raw;
     int depth = 0;
-    buf_init(&raw);
+    raw.init();
     for (;;) {
         int t = CGIT_OBJ_NONE;
         if (obj_read(r, &cur, &t, &raw) != 0) {
-            buf_free(&raw);
+            raw.drop();
             return -1;
         }
         type = t;
@@ -1018,28 +1076,28 @@ static int obj_peel(struct Repo *r, const struct Oid *oid, int *type_out, struct
             break;
         /* "object <hex>\n" */
         if (raw.len < 48u || memcmp(raw.data, "object ", 7u) != 0) {
-            buf_free(&raw);
+            raw.drop();
             return -1;
         }
         {
             char hex[41];
             memcpy(hex, raw.data + 7u, 40u);
             hex[40] = '\0';
-            if (oid_from_hex(hex, &cur) != 0) {
-                buf_free(&raw);
+            if (cur.from_hex(hex) != 0) {
+                raw.drop();
                 return -1;
             }
         }
         depth++;
         if (depth > 16) {
-            buf_free(&raw);
+            raw.drop();
             return -1;
         }
     }
-    buf_free(&raw);
+    raw.drop();
     if (type_out != (int *)0)
         *type_out = type;
-    if (out != (struct Oid *)0)
+    if (out != (Oid *)0)
         *out = cur;
     return 0;
 }
@@ -1048,11 +1106,11 @@ static int obj_peel(struct Repo *r, const struct Oid *oid, int *type_out, struct
 
 /* Appends a new object built from `pack` (a complete packfile) into the
  * repository as loose objects. Used by clone/fetch over HTTP and file://. */
-static int pack_unpack(struct Repo *r, const unsigned char *pack, size_t len, int *count_out) {
+static int pack_unpack(Repo *r, const unsigned char *pack, size_t len, int *count_out) {
     uint32_t count;
     size_t pos;
     uint64_t *offsets;
-    struct Oid *oids;
+    Oid *oids;
     uint32_t i;
     unsigned char digest[20];
     if (len < 32u || memcmp(pack, "PACK", 4u) != 0)
@@ -1062,15 +1120,15 @@ static int pack_unpack(struct Repo *r, const unsigned char *pack, size_t len, in
     count = cg_be32(pack + 8u);
     /* verify trailing checksum */
     {
-        struct Sha1 c;
-        sha1_init(&c);
-        sha1_update(&c, pack, len - 20u);
-        sha1_final(&c, digest);
+        Sha1 c;
+        c.init();
+        c.update(pack, len - 20u);
+        c.finish(digest);
         if (memcmp(digest, pack + len - 20u, 20u) != 0)
             return -1;
     }
     offsets = (uint64_t *)cg_alloc(((size_t)count + 1u) * sizeof(uint64_t));
-    oids = (struct Oid *)cg_alloc(((size_t)count + 1u) * sizeof(struct Oid));
+    oids = (Oid *)cg_alloc(((size_t)count + 1u) * sizeof(Oid));
     pos = 12u;
     for (i = 0; i < count; i++) {
         size_t entry_start = pos;
@@ -1079,12 +1137,12 @@ static int pack_unpack(struct Repo *r, const unsigned char *pack, size_t len, in
         int shift = 4;
         int otype;
         size_t consumed = 0u;
-        struct Buf data;
-        struct Buf base;
+        Buf data;
+        Buf base;
         int btype = CGIT_OBJ_NONE;
         int final_type;
         size_t inflated_len = 0u;
-        struct Oid id;
+        Oid id;
         if (pos >= len - 20u)
             goto fail;
         c = pack[pos];
@@ -1101,8 +1159,8 @@ static int pack_unpack(struct Repo *r, const unsigned char *pack, size_t len, in
             if (shift > 63)
                 goto fail;
         }
-        buf_init(&data);
-        buf_init(&base);
+        data.init();
+        base.init();
         final_type = otype;
         if (otype == CGIT_OBJ_OFS_DELTA) {
             uint64_t ofs;
@@ -1110,7 +1168,7 @@ static int pack_unpack(struct Repo *r, const unsigned char *pack, size_t len, in
             uint32_t j;
             int found = 0;
             if (pos >= len - 20u) {
-                buf_free(&data);
+                data.drop();
                 goto fail;
             }
             c = pack[pos];
@@ -1118,7 +1176,7 @@ static int pack_unpack(struct Repo *r, const unsigned char *pack, size_t len, in
             ofs = (uint64_t)(c & 0x7fu);
             while ((c & 0x80u) != 0u) {
                 if (pos >= len - 20u) {
-                    buf_free(&data);
+                    data.drop();
                     goto fail;
                 }
                 c = pack[pos];
@@ -1126,7 +1184,7 @@ static int pack_unpack(struct Repo *r, const unsigned char *pack, size_t len, in
                 ofs = ((ofs + 1u) << 7) | (uint64_t)(c & 0x7fu);
             }
             if (ofs > entry_start) {
-                buf_free(&data);
+                data.drop();
                 goto fail;
             }
             baseoff = (uint64_t)entry_start - ofs;
@@ -1137,83 +1195,83 @@ static int pack_unpack(struct Repo *r, const unsigned char *pack, size_t len, in
                 }
             }
             if (!found || obj_read(r, &oids[j], &btype, &base) != 0) {
-                buf_free(&data);
-                buf_free(&base);
+                data.drop();
+                base.drop();
                 goto fail;
             }
             if (cg_zinflate_ex(pack + pos, len - 20u - pos, &data, &consumed) != 0) {
-                buf_free(&data);
-                buf_free(&base);
+                data.drop();
+                base.drop();
                 goto fail;
             }
             pos += consumed;
             inflated_len = data.len;
             {
-                struct Buf merged;
-                buf_init(&merged);
+                Buf merged;
+                merged.init();
                 if (delta_apply(base.data, base.len, data.data, data.len, &merged) != 0) {
-                    buf_free(&merged);
-                    buf_free(&data);
-                    buf_free(&base);
+                    merged.drop();
+                    data.drop();
+                    base.drop();
                     goto fail;
                 }
-                buf_free(&data);
-                data = merged;
+                data.drop();
+                data.take_from(&merged);
                 final_type = btype;
             }
         } else if (otype == CGIT_OBJ_REF_DELTA) {
-            struct Oid baseid;
+            Oid baseid;
             if (pos + 20u > len - 20u) {
-                buf_free(&data);
+                data.drop();
                 goto fail;
             }
             memcpy(baseid.b, pack + pos, 20u);
             pos += 20u;
             if (cg_zinflate_ex(pack + pos, len - 20u - pos, &data, &consumed) != 0 || obj_read(r, &baseid, &btype, &base) != 0) {
-                buf_free(&data);
-                buf_free(&base);
+                data.drop();
+                base.drop();
                 goto fail;
             }
             pos += consumed;
             inflated_len = data.len;
             {
-                struct Buf merged;
-                buf_init(&merged);
+                Buf merged;
+                merged.init();
                 if (delta_apply(base.data, base.len, data.data, data.len, &merged) != 0) {
-                    buf_free(&merged);
-                    buf_free(&data);
-                    buf_free(&base);
+                    merged.drop();
+                    data.drop();
+                    base.drop();
                     goto fail;
                 }
-                buf_free(&data);
-                data = merged;
+                data.drop();
+                data.take_from(&merged);
                 final_type = btype;
             }
         } else {
             if (cg_zinflate_ex(pack + pos, len - 20u - pos, &data, &consumed) != 0) {
-                buf_free(&data);
+                data.drop();
                 goto fail;
             }
             pos += consumed;
             inflated_len = data.len;
         }
-        buf_free(&base);
+        base.drop();
         if ((uint64_t)inflated_len != size || final_type < CGIT_OBJ_COMMIT || final_type > CGIT_OBJ_TAG) {
-            buf_free(&data);
+            data.drop();
             goto fail;
         }
         if (obj_write(r, final_type, data.data, data.len, &id) != 0) {
-            buf_free(&data);
+            data.drop();
             goto fail;
         }
-        buf_free(&data);
+        data.drop();
         offsets[i] = (uint64_t)entry_start;
         oids[i] = id;
     }
     cg_free(offsets);
     cg_free(oids);
     offsets = (uint64_t *)0;
-    oids = (struct Oid *)0;
+    oids = (Oid *)0;
     if (count_out != (int *)0)
         *count_out = (int)count;
     return 0;
@@ -1224,29 +1282,29 @@ fail:
 }
 
 /* Serialises a list of objects as a packfile (no deltas). */
-static int pack_build(struct Repo *r, const struct Oid *ids, size_t count, struct Buf *out) {
-    struct Buf body;
-    struct Sha1 c;
+static int pack_build(Repo *r, const Oid *ids, size_t count, Buf *out) {
+    Buf body;
+    Sha1 c;
     unsigned char digest[20];
     size_t i;
-    buf_clear(out);
-    buf_init(&body);
-    buf_add(&body, "PACK", 4u);
-    buf_add_be32(&body, 2u);
-    buf_add_be32(&body, (uint32_t)count);
+    out->clear();
+    body.init();
+    body.add("PACK", 4u);
+    body.add_be32(2u);
+    body.add_be32((uint32_t)count);
     for (i = 0; i < count; i++) {
         int type = CGIT_OBJ_NONE;
-        struct Buf data;
-        struct Buf comp;
+        Buf data;
+        Buf comp;
         unsigned char hdr[16];
         size_t hpos = 0u;
         uint64_t size;
-        buf_init(&data);
-        buf_init(&comp);
+        data.init();
+        comp.init();
         if (obj_read(r, &ids[i], &type, &data) != 0) {
-            buf_free(&data);
-            buf_free(&comp);
-            buf_free(&body);
+            data.drop();
+            comp.drop();
+            body.drop();
             return -1;
         }
         size = (uint64_t)data.len;
@@ -1261,23 +1319,23 @@ static int pack_build(struct Repo *r, const struct Oid *ids, size_t count, struc
             hpos++;
             size >>= 7;
         }
-        buf_add(&body, hdr, hpos);
+        body.add(hdr, hpos);
         if (cg_zdeflate(data.data, data.len, &comp) != 0) {
-            buf_free(&data);
-            buf_free(&comp);
-            buf_free(&body);
+            data.drop();
+            comp.drop();
+            body.drop();
             return -1;
         }
-        buf_add(&body, comp.data, comp.len);
-        buf_free(&data);
-        buf_free(&comp);
+        body.add(comp.data, comp.len);
+        data.drop();
+        comp.drop();
     }
-    sha1_init(&c);
-    sha1_update(&c, body.data, body.len);
-    sha1_final(&c, digest);
-    buf_add(&body, digest, 20u);
-    buf_add(out, body.data, body.len);
-    buf_free(&body);
+    c.init();
+    c.update(body.data, body.len);
+    c.finish(digest);
+    body.add(digest, 20u);
+    out->add(body.data, body.len);
+    body.drop();
     return 0;
 }
 

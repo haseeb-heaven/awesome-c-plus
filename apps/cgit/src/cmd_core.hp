@@ -24,7 +24,7 @@ static int path_matches_any(char **specs, int nspecs, const char *path) {
     return 0;
 }
 
-static char *oid_short(const struct Oid *o) {
+static char *oid_short(const Oid *o) {
     char hex[41];
     sha1_hex(o->b, hex);
     return cg_strndup(hex, 7);
@@ -51,8 +51,8 @@ static char *ident_email(const char *ident) {
     return cg_strndup(lt + 1, (size_t)(gt - lt - 1));
 }
 
-static int commit_subject(struct Repo *r, const struct Oid *oid, char **subject_out) {
-    struct Commit c;
+static int commit_subject(Repo *r, const Oid *oid, char **subject_out) {
+    Commit c;
     char *nl;
     if (obj_read_commit(r, oid, &c) != 0) {
         *subject_out = cg_strdup("");
@@ -62,28 +62,28 @@ static int commit_subject(struct Repo *r, const struct Oid *oid, char **subject_
     if (nl != (char *)0)
         *nl = '\0';
     *subject_out = cg_strdup(c.message);
-    commit_free(&c);
+    c.drop();
     return 0;
 }
 
 /* Resolves a rev to a commit and its tree. */
-static int rev_tree(struct Repo *r, const char *spec, struct Oid *tree_out, struct Oid *commit_out) {
-    struct Oid cid;
-    struct Commit c;
+static int rev_tree(Repo *r, const char *spec, Oid *tree_out, Oid *commit_out) {
+    Oid cid;
+    Commit c;
     if (rev_resolve_commit(r, spec, &cid) != 0)
         return -1;
     if (obj_read_commit(r, &cid, &c) != 0)
         return -1;
     *tree_out = c.tree;
-    if (commit_out != (struct Oid *)0)
+    if (commit_out != (Oid *)0)
         *commit_out = cid;
-    commit_free(&c);
+    c.drop();
     return 0;
 }
 
 /* HEAD's commit oid; returns -1 on an unborn branch. */
-static int head_commit_oid(struct Repo *r, struct Oid *out) {
-    struct Oid oid;
+static int head_commit_oid(Repo *r, Oid *out) {
+    Oid oid;
     if (head_oid(r, &oid) != 0)
         return -1;
     if (obj_peel(r, &oid, (int *)0, out) != 0)
@@ -94,7 +94,7 @@ static int head_commit_oid(struct Repo *r, struct Oid *out) {
 static int repo_create_at(const char *dir, const char *branch, int bare) {
     char *abs = cg_abs_path(dir);
     char *gitdir = bare ? cg_strdup(abs) : cg_fmt("%s/.git", abs);
-    struct Repo r;
+    Repo r;
     char *p;
     char *content;
     r.gitdir = gitdir;
@@ -107,36 +107,36 @@ static int repo_create_at(const char *dir, const char *branch, int bare) {
         cg_free(r.workdir);
         return -1;
     }
-    p = repo_gitpath(&r, "objects/info");
+    p = r.gitpath("objects/info");
     cg_mkdir_p(p);
     cg_free(p);
-    p = repo_gitpath(&r, "objects/pack");
+    p = r.gitpath("objects/pack");
     cg_mkdir_p(p);
     cg_free(p);
-    p = repo_gitpath(&r, "refs/heads");
+    p = r.gitpath("refs/heads");
     cg_mkdir_p(p);
     cg_free(p);
-    p = repo_gitpath(&r, "refs/tags");
+    p = r.gitpath("refs/tags");
     cg_mkdir_p(p);
     cg_free(p);
-    p = repo_gitpath(&r, "info");
+    p = r.gitpath("info");
     cg_mkdir_p(p);
     cg_free(p);
     content = cg_fmt("ref: refs/heads/%s\n", branch);
-    p = repo_gitpath(&r, "HEAD");
+    p = r.gitpath("HEAD");
     cg_write_text(p, content);
     cg_free(p);
     cg_free(content);
     content = cg_fmt("[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = %s\n\tlogallrefupdates = true\n",
                      bare ? "true" : "false");
-    p = repo_gitpath(&r, "config");
+    p = r.gitpath("config");
     cg_write_text(p, content);
     cg_free(p);
     cg_free(content);
-    p = repo_gitpath(&r, "description");
+    p = r.gitpath("description");
     cg_write_text(p, "Unnamed repository; edit this file 'description' to name the repository.\n");
     cg_free(p);
-    repo_close(&r);
+    r.close();
     cg_free(abs);
     return 0;
 }
@@ -178,11 +178,11 @@ static int cmd_init(int argc, char **argv) {
 }
 
 /* Stages a worktree file: hashes it, writes the blob, updates the index. */
-static int git_add_file(struct Repo *r, struct Index *ix, const char *rel) {
-    char *full = repo_workpath(r, rel);
+static int git_add_file(Repo *r, Index *ix, const char *rel) {
+    char *full = r->workpath(rel);
     struct stat st;
-    struct IndexEnt e;
-    memset(&e, 0, sizeof(struct IndexEnt));
+    IndexEnt e;
+    memset(&e, 0, sizeof(IndexEnt));
     if (lstat(full, &st) != 0) {
         cg_free(full);
         return -1;
@@ -190,7 +190,7 @@ static int git_add_file(struct Repo *r, struct Index *ix, const char *rel) {
     if (S_ISLNK(st.st_mode)) {
         char linkbuf[4096];
         ssize_t n = readlink(full, linkbuf, sizeof(linkbuf));
-        struct Oid id;
+        Oid id;
         if (n < 0) {
             cg_free(full);
             return -1;
@@ -211,17 +211,17 @@ static int git_add_file(struct Repo *r, struct Index *ix, const char *rel) {
         e.mode = CGIT_MODE_LINK;
         e.oid = id;
     } else {
-        struct Buf data;
-        struct Oid id;
+        Buf data;
+        Oid id;
         int rc;
-        buf_init(&data);
+        data.init();
         if (cg_read_file(full, &data) != 0) {
-            buf_free(&data);
+            data.drop();
             cg_free(full);
             return -1;
         }
         rc = obj_write(r, CGIT_OBJ_BLOB, data.data, data.len, &id);
-        buf_free(&data);
+        data.drop();
         if (rc != 0) {
             cg_free(full);
             return -1;
@@ -239,26 +239,26 @@ static int git_add_file(struct Repo *r, struct Index *ix, const char *rel) {
         e.oid = id;
     }
     e.path = (char *)rel;
-    index_put(ix, &e);
+    ix->put(&e);
     cg_free(full);
     return 0;
 }
 
 static int cmd_add(int argc, char **argv) {
-    struct Repo r;
-    struct Index ix;
-    struct Ignores ig;
-    struct StrVec tracked;
+    Repo r;
+    Index ix;
+    Ignores ig;
+    StrVec tracked;
     int add_all = 0;
     int update_only = 0;
     int verbose = 0;
-    struct StrVec specs;
+    StrVec specs;
     int i;
     int rc = 0;
     int staged = 0;
-    if (repo_open(&r, 1) != 0)
+    if (r.open(1) != 0)
         return 128;
-    sv_init(&specs);
+    specs.init();
     for (i = 0; i < argc; i++) {
         if (cg_streq(argv[i], "-A") || cg_streq(argv[i], "--all") || cg_streq(argv[i], "--no-ignore-removal")) {
             add_all = 1;
@@ -268,38 +268,38 @@ static int cmd_add(int argc, char **argv) {
             verbose = 1;
         } else if (cg_streq(argv[i], "--")) {
             for (i++; i < argc; i++)
-                sv_push(&specs, argv[i]);
+                specs.push(argv[i]);
             break;
         } else if (argv[i][0] == '-' && argv[i][1] != '\0') {
             fprintf(stderr, "fatal: unknown option: %s\n", argv[i]);
-            sv_free(&specs);
-            repo_close(&r);
+            specs.drop();
+            r.close();
             return 129;
         } else {
-            sv_push(&specs, argv[i]);
+            specs.push(argv[i]);
         }
     }
     if (index_read(&r, &ix) != 0) {
-        sv_free(&specs);
-        repo_close(&r);
+        specs.drop();
+        r.close();
         return 128;
     }
-    ignores_load(&r, &ig);
-    sv_init(&tracked);
+    ig.load(&r);
+    tracked.init();
     for (i = 0; i < (int)ix.count; i++)
         if (ix.ents[i].stage == 0)
-            sv_push(&tracked, ix.ents[i].path);
+            tracked.push(ix.ents[i].path);
 
     {
         int nspecs = (int)specs.count;
         char **specarr = specs.items;
-        struct StrVec files;
-        sv_init(&files);
+        StrVec files;
+        files.init();
         cg_walk_files(r.workdir, &files);
         if (add_all || update_only) {
             /* ensure "." matches everything */
             if (nspecs == 0) {
-                sv_push(&specs, ".");
+                specs.push(".");
                 nspecs = 1;
                 specarr = specs.items;
             }
@@ -307,20 +307,20 @@ static int cmd_add(int argc, char **argv) {
         if (nspecs == 0) {
             fprintf(stderr, "Nothing specified, nothing added.\n");
             fprintf(stderr, "hint: Maybe you wanted to say 'cgit add .'?\n");
-            sv_free(&files);
-            sv_free(&tracked);
-            ignores_free(&ig);
-            index_free(&ix);
-            sv_free(&specs);
-            repo_close(&r);
+            files.drop();
+            tracked.drop();
+            ig.drop();
+            ix.drop();
+            specs.drop();
+            r.close();
             return 0;
         }
         for (i = 0; i < (int)files.count; i++) {
             const char *rel = files.items[i];
-            int is_tracked = sv_find(&tracked, rel) >= 0;
+            int is_tracked = tracked.find(rel) >= 0;
             if (!path_matches_any(specarr, nspecs, rel))
                 continue;
-            if (!is_tracked && ignore_match(&ig, rel, 0))
+            if (!is_tracked && ig.match(rel, 0))
                 continue;
             if (git_add_file(&r, &ix, rel) != 0) {
                 fprintf(stderr, "error: unable to add '%s'\n", rel);
@@ -337,11 +337,11 @@ static int cmd_add(int argc, char **argv) {
             size_t k;
             for (k = 0; k < tracked.count; k++) {
                 const char *rel = tracked.items[k];
-                char *full = repo_workpath(&r, rel);
+                char *full = r.workpath(rel);
                 int matches = path_matches_any(specarr, nspecs, rel);
                 if (add_all && !update_only ? (add_all) : matches) {
                     if (!cg_is_file(full) && !cg_is_symlink(full) && matches) {
-                        index_remove_path(&ix, rel);
+                        ix.remove_path(rel);
                         if (verbose)
                             printf("remove '%s'\n", rel);
                         staged++;
@@ -364,7 +364,7 @@ static int cmd_add(int argc, char **argv) {
                 }
             }
             if (!matched) {
-                char *full = repo_workpath(&r, spec);
+                char *full = r.workpath(spec);
                 if (cg_is_file(full) || cg_is_symlink(full) || cg_is_dir(full))
                     matched = 1;
                 cg_free(full);
@@ -382,7 +382,7 @@ static int cmd_add(int argc, char **argv) {
                 rc = 128;
             }
         }
-        sv_free(&files);
+        files.drop();
     }
     if (rc == 0) {
         if (index_write(&r, &ix) != 0) {
@@ -391,22 +391,22 @@ static int cmd_add(int argc, char **argv) {
         }
     }
     (void)staged;
-    sv_free(&tracked);
-    ignores_free(&ig);
-    index_free(&ix);
-    sv_free(&specs);
-    repo_close(&r);
+    tracked.drop();
+    ig.drop();
+    ix.drop();
+    specs.drop();
+    r.close();
     return rc;
 }
 
 /* ------------------------------------------------------------- status ---- */
 
-static void status_staged_compare(struct Index *headix, struct Index *ix, const char *path, char *x_out, int *is_conflict) {
-    int hi = index_find(headix, path);
-    int ii = index_find(ix, path);
+static void status_staged_compare(Index *headix, Index *ix, const char *path, char *x_out, int *is_conflict) {
+    int hi = headix->find(path);
+    int ii = ix->find(path);
     *is_conflict = 0;
     *x_out = ' ';
-    if (index_is_conflicted(ix, path)) {
+    if (ix->is_conflicted(path)) {
         *x_out = 'U';
         *is_conflict = 1;
         return;
@@ -416,7 +416,7 @@ static void status_staged_compare(struct Index *headix, struct Index *ix, const 
     else if (hi >= 0 && ii < 0)
         *x_out = 'D';
     else if (hi >= 0 && ii >= 0 &&
-             (headix->ents[hi].mode != ix->ents[ii].mode || !oid_eq(&headix->ents[hi].oid, &ix->ents[ii].oid)))
+             (headix->ents[hi].mode != ix->ents[ii].mode || !oid_same(&headix->ents[hi].oid, &ix->ents[ii].oid)))
         *x_out = 'M';
 }
 
@@ -437,56 +437,56 @@ static const char *status_long_label(char x, char y) {
 }
 
 /* Counts commits in a that are not in b (ahead) and vice versa (behind). */
-static void count_ahead_behind(struct Repo *r, const struct Oid *a, const struct Oid *b, int *ahead, int *behind) {
-    struct StrVec av;
-    struct StrVec bv;
-    sv_init(&av);
-    sv_init(&bv);
+static void count_ahead_behind(Repo *r, const Oid *a, const Oid *b, int *ahead, int *behind) {
+    StrVec av;
+    StrVec bv;
+    av.init();
+    bv.init();
     if (ahead != (int *)0)
         *ahead = 0;
     if (behind != (int *)0)
         *behind = 0;
     {
         /* walk ancestors of a */
-        struct Oid *queue = (struct Oid *)cg_alloc(4096u * sizeof(struct Oid));
+        Oid *queue = (Oid *)cg_alloc(4096u * sizeof(Oid));
         int qn = 0;
         int qi = 0;
         queue[qn++] = *a;
         while (qi < qn && qn < 4096) {
-            struct Oid cur = queue[qi++];
-            char *hx = oid_hex_dup(&cur);
-            struct Commit c;
-            if (sv_find(&av, hx) >= 0) {
+            Oid cur = queue[qi++];
+            char *hx = cur.hex_dup();
+            Commit c;
+            if (av.find(hx) >= 0) {
                 cg_free(hx);
                 continue;
             }
-            sv_push(&av, hx);
+            av.push(hx);
             cg_free(hx);
             if (obj_read_commit(r, &cur, &c) == 0) {
                 size_t k;
                 for (k = 0; k < c.nparents && qn < 4096; k++)
                     queue[qn++] = c.parents[k];
-                commit_free(&c);
+                c.drop();
             }
         }
         qn = 1;
         qi = 0;
         queue[0] = *b;
         while (qi < qn && qn < 4096) {
-            struct Oid cur = queue[qi++];
-            char *hx = oid_hex_dup(&cur);
-            struct Commit c;
-            if (sv_find(&bv, hx) >= 0) {
+            Oid cur = queue[qi++];
+            char *hx = cur.hex_dup();
+            Commit c;
+            if (bv.find(hx) >= 0) {
                 cg_free(hx);
                 continue;
             }
-            sv_push(&bv, hx);
+            bv.push(hx);
             cg_free(hx);
             if (obj_read_commit(r, &cur, &c) == 0) {
                 size_t k;
                 for (k = 0; k < c.nparents && qn < 4096; k++)
                     queue[qn++] = c.parents[k];
-                commit_free(&c);
+                c.drop();
             }
         }
         cg_free(queue);
@@ -494,38 +494,38 @@ static void count_ahead_behind(struct Repo *r, const struct Oid *a, const struct
     {
         size_t i;
         for (i = 0; i < av.count; i++) {
-            if (sv_find(&bv, av.items[i]) < 0) {
+            if (bv.find(av.items[i]) < 0) {
                 if (ahead != (int *)0)
                     (*ahead)++;
             }
         }
         for (i = 0; i < bv.count; i++) {
-            if (sv_find(&av, bv.items[i]) < 0) {
+            if (av.find(bv.items[i]) < 0) {
                 if (behind != (int *)0)
                     (*behind)++;
             }
         }
     }
-    sv_free(&av);
-    sv_free(&bv);
+    av.drop();
+    bv.drop();
 }
 
 static int cmd_status(int argc, char **argv) {
-    struct Repo r;
-    struct Index ix;
-    struct Index headix;
-    struct Ignores ig;
+    Repo r;
+    Index ix;
+    Index headix;
+    Ignores ig;
     int short_mode = 0;
     int i;
-    struct Oid headid;
+    Oid headid;
     int has_head;
-    struct StrVec all_paths;
-    struct StrVec untracked;
+    StrVec all_paths;
+    StrVec untracked;
     int staged_count = 0;
     int unstaged_count = 0;
     int conflict_count = 0;
     char *branch = (char *)0;
-    if (repo_open(&r, 1) != 0)
+    if (r.open(1) != 0)
         return 128;
     for (i = 0; i < argc; i++) {
         if (cg_streq(argv[i], "-s") || cg_streq(argv[i], "--short") || cg_streq(argv[i], "--porcelain"))
@@ -536,48 +536,48 @@ static int cmd_status(int argc, char **argv) {
             short_mode = 2;
         } else {
             fprintf(stderr, "fatal: unknown option: %s\n", argv[i]);
-            repo_close(&r);
+            r.close();
             return 129;
         }
     }
     if (index_read(&r, &ix) != 0) {
-        repo_close(&r);
+        r.close();
         return 128;
     }
     has_head = head_commit_oid(&r, &headid) == 0 ? 1 : 0;
-    index_init(&headix);
+    headix.init();
     if (has_head) {
-        struct Commit hc;
+        Commit hc;
         if (obj_read_commit(&r, &headid, &hc) == 0) {
             index_from_tree(&r, &hc.tree, &headix);
-            commit_free(&hc);
+            hc.drop();
         }
     }
-    ignores_load(&r, &ig);
-    sv_init(&all_paths);
-    sv_init(&untracked);
+    ig.load(&r);
+    all_paths.init();
+    untracked.init();
     for (i = 0; i < (int)ix.count; i++)
-        if (sv_find(&all_paths, ix.ents[i].path) < 0)
-            sv_push(&all_paths, ix.ents[i].path);
+        if (all_paths.find(ix.ents[i].path) < 0)
+            all_paths.push(ix.ents[i].path);
     for (i = 0; i < (int)headix.count; i++)
-        if (sv_find(&all_paths, headix.ents[i].path) < 0)
-            sv_push(&all_paths, headix.ents[i].path);
-    sv_sort(&all_paths);
+        if (all_paths.find(headix.ents[i].path) < 0)
+            all_paths.push(headix.ents[i].path);
+    all_paths.sort();
     {
-        struct StrVec files;
-        sv_init(&files);
+        StrVec files;
+        files.init();
         cg_walk_files(r.workdir, &files);
         for (i = 0; i < (int)files.count; i++) {
             const char *rel = files.items[i];
-            if (sv_find(&all_paths, rel) >= 0)
+            if (all_paths.find(rel) >= 0)
                 continue;
-            if (index_is_conflicted(&ix, rel))
+            if (ix.is_conflicted(rel))
                 continue;
-            if (ignore_match(&ig, rel, 0))
+            if (ig.match(rel, 0))
                 continue;
-            sv_push(&untracked, rel);
+            untracked.push(rel);
         }
-        sv_free(&files);
+        files.drop();
     }
     branch = head_branch_short(&r);
     if (short_mode == 2) {
@@ -588,14 +588,14 @@ static int cmd_status(int argc, char **argv) {
         char x = ' ';
         int conflict = 0;
         char y = ' ';
-        int ii = index_find(&ix, path);
+        int ii = ix.find(path);
         status_staged_compare(&headix, &ix, path, &x, &conflict);
         if (conflict) {
             conflict_count++;
             y = 'U';
         } else if (ii >= 0) {
             if (index_worktree_differs(&r, &ix.ents[ii])) {
-                char *full = repo_workpath(&r, path);
+                char *full = r.workpath(path);
                 int missing = !(cg_is_file(full) || cg_is_symlink(full));
                 y = missing ? 'D' : 'M';
                 cg_free(full);
@@ -613,13 +613,13 @@ static int cmd_status(int argc, char **argv) {
     if (short_mode >= 1) {
         for (i = 0; i < (int)untracked.count; i++)
             printf("?? %s\n", untracked.items[i]);
-        index_free(&headix);
-        index_free(&ix);
-        ignores_free(&ig);
-        sv_free(&all_paths);
-        sv_free(&untracked);
+        headix.drop();
+        ix.drop();
+        ig.drop();
+        all_paths.drop();
+        untracked.drop();
         cg_free(branch);
-        repo_close(&r);
+        r.close();
         return 0;
     }
     if (branch != (char *)0)
@@ -641,13 +641,13 @@ static int cmd_status(int argc, char **argv) {
             upstream = cg_fmt("refs/remotes/%s/%s", remote, shortm);
         } else if (has_head) {
             char *cand = cg_fmt("refs/remotes/origin/%s", branch);
-            struct Oid upid;
+            Oid upid;
             if (ref_resolve_exact(&r, cand, &upid) == 0)
                 upstream = cg_strdup(cand);
             cg_free(cand);
         }
         if (upstream != (char *)0) {
-            struct Oid upid;
+            Oid upid;
             if (ref_resolve_exact(&r, upstream, &upid) == 0 && has_head) {
                 int ahead = 0;
                 int behind = 0;
@@ -690,12 +690,12 @@ static int cmd_status(int argc, char **argv) {
             const char *path = all_paths.items[i];
             char x = ' ';
             int conflict = 0;
-            int ii = index_find(&ix, path);
+            int ii = ix.find(path);
             status_staged_compare(&headix, &ix, path, &x, &conflict);
             if (conflict || ii < 0)
                 continue;
             if (index_worktree_differs(&r, &ix.ents[ii])) {
-                char *full = repo_workpath(&r, path);
+                char *full = r.workpath(path);
                 const char *lab = (cg_is_file(full) || cg_is_symlink(full)) ? "modified:" : "deleted:";
                 printf("\t%-12s%s\n", lab, path);
                 cg_free(full);
@@ -714,44 +714,44 @@ static int cmd_status(int argc, char **argv) {
         printf("nothing to commit, working tree clean\n");
     else if (staged_count == 0 && conflict_count == 0 && (unstaged_count > 0 || untracked.count > 0))
         printf("\nno changes added to commit (use \"cgit add\" and/or \"cgit commit -a\")\n");
-    index_free(&headix);
-    index_free(&ix);
-    ignores_free(&ig);
-    sv_free(&all_paths);
-    sv_free(&untracked);
+    headix.drop();
+    ix.drop();
+    ig.drop();
+    all_paths.drop();
+    untracked.drop();
     cg_free(branch);
-    repo_close(&r);
+    r.close();
     return 0;
 }
 
 /* ------------------------------------------------------------- commit ---- */
 
 static int cmd_commit(int argc, char **argv) {
-    struct Repo r;
-    struct Index ix;
-    struct Buf msg;
+    Repo r;
+    Index ix;
+    Buf msg;
     int has_msg = 0;
     int all = 0;
     int allow_empty = 0;
     int i;
     const char *author_spec = (const char *)0;
-    struct Oid parent;
+    Oid parent;
     int has_parent = 0;
-    struct Oid tree;
-    struct Oid commit;
+    Oid tree;
+    Oid commit;
     char *author;
     char *committer;
     char *branch;
     int rc = 0;
-    struct Oid parents[2];
+    Oid parents[2];
     size_t nparents = 0;
-    struct Buf merge_msg;
+    Buf merge_msg;
     int merging = 0;
     char *message;
-    if (repo_open(&r, 1) != 0)
+    if (r.open(1) != 0)
         return 128;
-    buf_init(&msg);
-    buf_init(&merge_msg);
+    msg.init();
+    merge_msg.init();
     for (i = 0; i < argc; i++) {
         if (cg_streq(argv[i], "-m") || cg_streq(argv[i], "--message")) {
             if (i + 1 >= argc) {
@@ -760,8 +760,8 @@ static int cmd_commit(int argc, char **argv) {
             }
             i++;
             if (has_msg)
-                buf_addc(&msg, '\n');
-            buf_adds(&msg, argv[i]);
+                msg.addc('\n');
+            msg.adds(argv[i]);
             has_msg = 1;
         } else if (cg_streq(argv[i], "-a") || cg_streq(argv[i], "--all")) {
             all = 1;
@@ -791,24 +791,24 @@ static int cmd_commit(int argc, char **argv) {
         goto usage_err;
     if (all) {
         size_t k;
-        struct StrVec tracked;
-        sv_init(&tracked);
+        StrVec tracked;
+        tracked.init();
         for (k = 0; k < ix.count; k++)
             if (ix.ents[k].stage == 0)
-                sv_push(&tracked, ix.ents[k].path);
+                tracked.push(ix.ents[k].path);
         for (k = 0; k < tracked.count; k++) {
-            char *full = repo_workpath(&r, tracked.items[k]);
+            char *full = r.workpath(tracked.items[k]);
             if (cg_is_file(full) || cg_is_symlink(full)) {
                 if (git_add_file(&r, &ix, tracked.items[k]) != 0)
                     rc = 1;
             } else {
-                index_remove_path(&ix, tracked.items[k]);
+                ix.remove_path(tracked.items[k]);
             }
             cg_free(full);
         }
-        sv_free(&tracked);
+        tracked.drop();
         if (rc != 0) {
-            index_free(&ix);
+            ix.drop();
             goto usage_err;
         }
     }
@@ -818,97 +818,97 @@ static int cmd_commit(int argc, char **argv) {
             if (ix.ents[k].stage != 0) {
                 fprintf(stderr, "error: Committing is not possible because you have unmerged files.\n");
                 fprintf(stderr, "hint: fix them up in the work tree, then use 'cgit add <file>'.\n");
-                index_free(&ix);
+                ix.drop();
                 goto usage_err;
             }
         }
     }
     if (ix.count == 0 && !allow_empty) {
         fprintf(stderr, "nothing to commit (create/copy files and use \"cgit add\" to track)\n");
-        index_free(&ix);
-        buf_free(&msg);
-        buf_free(&merge_msg);
-        repo_close(&r);
+        ix.drop();
+        msg.drop();
+        merge_msg.drop();
+        r.close();
         return 1;
     }
     if (all) {
         if (index_write(&r, &ix) != 0) {
             fprintf(stderr, "error: failed to write index\n");
-            index_free(&ix);
+            ix.drop();
             goto usage_err;
         }
     }
     if (tree_from_index(&r, &ix, &tree) != 0) {
         fprintf(stderr, "error: failed to build tree\n");
-        index_free(&ix);
+        ix.drop();
         goto usage_err;
     }
     if (head_commit_oid(&r, &parent) == 0) {
-        struct Commit pc;
+        Commit pc;
         has_parent = 1;
         if (obj_read_commit(&r, &parent, &pc) == 0) {
-            int same = oid_eq(&pc.tree, &tree);
-            commit_free(&pc);
+            int same = pc.tree.eq(&tree);
+            pc.drop();
             if (same && !allow_empty) {
                 char *br = head_branch_short(&r);
                 fprintf(stderr, "On branch %s\nnothing to commit, working tree clean\n", br != (char *)0 ? br : "HEAD");
                 cg_free(br);
-                index_free(&ix);
-                buf_free(&msg);
-                buf_free(&merge_msg);
-                repo_close(&r);
+                ix.drop();
+                msg.drop();
+                merge_msg.drop();
+                r.close();
                 return 1;
             }
         }
     }
     if (ix.count == 0 && !allow_empty) {
         fprintf(stderr, "nothing to commit\n");
-        index_free(&ix);
-        buf_free(&msg);
-        buf_free(&merge_msg);
-        repo_close(&r);
+        ix.drop();
+        msg.drop();
+        merge_msg.drop();
+        r.close();
         return 1;
     }
     /* MERGE_HEAD present: create a merge commit */
     {
-        char *mpath = repo_gitpath(&r, "MERGE_HEAD");
-        struct Buf mb;
-        buf_init(&mb);
+        char *mpath = r.gitpath("MERGE_HEAD");
+        Buf mb;
+        mb.init();
         if (cg_read_file(mpath, &mb) == 0) {
-            const char *txt = buf_cstr(&mb);
-            struct Oid mid;
+            const char *txt = mb.cstr();
+            Oid mid;
             char hex[41];
             snprintf(hex, sizeof(hex), "%.40s", txt);
-            if (oid_from_hex(hex, &mid) == 0) {
+            if (mid.from_hex(hex) == 0) {
                 merging = 1;
-                char *mmsg = repo_gitpath(&r, "MERGE_MSG");
-                struct Buf mmb;
-                buf_init(&mmb);
+                char *mmsg = r.gitpath("MERGE_MSG");
+                Buf mmb;
+                mmb.init();
                 if (!has_msg && cg_read_file(mmsg, &mmb) == 0) {
-                    buf_adds(&msg, buf_cstr(&mmb));
+                    msg.adds(mmb.cstr());
                     has_msg = 1;
                 }
-                buf_free(&mmb);
+                mmb.drop();
                 cg_free(mmsg);
                 if (!has_msg) {
-                    buf_adds(&msg, "Merge commit\n");
+                    msg.adds("Merge commit\n");
                     has_msg = 1;
                 }
                 parents[nparents++] = mid;
             }
         }
-        buf_free(&mb);
+        mb.drop();
         cg_free(mpath);
     }
     if (!has_msg) {
         fprintf(stderr, "error: empty commit message\n");
-        index_free(&ix);
-        buf_free(&msg);
-        buf_free(&merge_msg);
-        repo_close(&r);
+        ix.drop();
+        msg.drop();
+        merge_msg.drop();
+        r.close();
         return 1;
     }
-    message = cg_strdup(buf_cstr(&msg));
+    message = cg_strdup(msg.cstr());
     if (strlen(message) == 0 || message[strlen(message) - 1u] != '\n') {
         char *with_nl = cg_fmt("%s\n", message);
         cg_free(message);
@@ -922,10 +922,10 @@ static int cmd_commit(int argc, char **argv) {
                 fprintf(stderr, "fatal: --author '%s' is not 'Name <email>' and matches no existing author\n",
                         author_spec);
                 cg_free(message);
-                index_free(&ix);
-                buf_free(&msg);
-                buf_free(&merge_msg);
-                repo_close(&r);
+                ix.drop();
+                msg.drop();
+                merge_msg.drop();
+                r.close();
                 return 128;
             }
             author = cg_strdup(buf);
@@ -941,7 +941,7 @@ static int cmd_commit(int argc, char **argv) {
         committer = cg_strdup(buf);
     }
     if (has_parent) {
-        struct Oid parr[2];
+        Oid parr[2];
         parr[0] = parent;
         if (merging) {
             parr[1] = parents[0];
@@ -950,17 +950,17 @@ static int cmd_commit(int argc, char **argv) {
             rc = commit_write(&r, &tree, parr, 1u, author, committer, message, &commit);
         }
     } else {
-        rc = commit_write(&r, &tree, (struct Oid *)0, 0u, author, committer, message, &commit);
+        rc = commit_write(&r, &tree, (Oid *)0, 0u, author, committer, message, &commit);
     }
     if (rc != 0) {
         fprintf(stderr, "error: failed to write commit object\n");
         cg_free(author);
         cg_free(committer);
         cg_free(message);
-        index_free(&ix);
-        buf_free(&msg);
-        buf_free(&merge_msg);
-        repo_close(&r);
+        ix.drop();
+        msg.drop();
+        merge_msg.drop();
+        r.close();
         return 128;
     }
     branch = head_ref(&r);
@@ -982,9 +982,9 @@ static int cmd_commit(int argc, char **argv) {
         cg_free(sh);
     }
     if (merging) {
-        char *m1path = repo_gitpath(&r, "MERGE_HEAD");
-        char *m1msg = repo_gitpath(&r, "MERGE_MSG");
-        char *m1or = repo_gitpath(&r, "MERGE_MODE");
+        char *m1path = r.gitpath("MERGE_HEAD");
+        char *m1msg = r.gitpath("MERGE_MSG");
+        char *m1or = r.gitpath("MERGE_MODE");
         unlink(m1path);
         unlink(m1msg);
         unlink(m1or);
@@ -996,97 +996,109 @@ static int cmd_commit(int argc, char **argv) {
     cg_free(author);
     cg_free(committer);
     cg_free(message);
-    index_free(&ix);
-    buf_free(&msg);
-    buf_free(&merge_msg);
-    repo_close(&r);
+    ix.drop();
+    msg.drop();
+    merge_msg.drop();
+    r.close();
     return 0;
 usage_err:
-    buf_free(&msg);
-    buf_free(&merge_msg);
-    repo_close(&r);
+    msg.drop();
+    merge_msg.drop();
+    r.close();
     return 128;
 }
 
 /* ---------------------------------------------------------------- log ---- */
 
-struct CommitList {
-    struct Oid *ids;
+/* Commit ids collected for history walks, with their committer timestamps. */
+class CommitList {
+    Oid *ids;
     long long *times;
     size_t count;
     size_t cap;
+
+  public:
+    CommitList() {
+        this->ids = (Oid *)0;
+        this->times = (long long *)0;
+        this->count = 0u;
+        this->cap = 0u;
+    }
+
+    void push(const Oid *id, long long t) {
+        if (this->count == this->cap) {
+            size_t next = this->cap == 0u ? 64u : this->cap * 2u;
+            this->ids = (Oid *)cg_realloc(this->ids, next * sizeof(Oid));
+            this->times = (long long *)cg_realloc(this->times, next * sizeof(long long));
+            this->cap = next;
+        }
+        this->ids[this->count] = *id;
+        this->times[this->count] = t;
+        this->count += 1u;
+    }
+
+    /* Simple insertion sort by time desc, preserving order for ties. */
+    void sort_by_time(void) {
+        size_t i;
+        for (i = 1u; i < this->count; i++) {
+            Oid tid = this->ids[i];
+            long long ttime = this->times[i];
+            size_t j = i;
+            while (j > 0u && this->times[j - 1u] < ttime) {
+                this->ids[j] = this->ids[j - 1u];
+                this->times[j] = this->times[j - 1u];
+                j--;
+            }
+            this->ids[j] = tid;
+            this->times[j] = ttime;
+        }
+    }
+
+    void drop(void) {
+        cg_free(this->ids);
+        cg_free(this->times);
+        this->ids = (Oid *)0;
+        this->times = (long long *)0;
+        this->count = 0u;
+        this->cap = 0u;
+    }
 };
 
-static void commitlist_push(struct CommitList *cl, const struct Oid *id, long long t) {
-    if (cl->count == cl->cap) {
-        size_t next = cl->cap == 0u ? 64u : cl->cap * 2u;
-        cl->ids = (struct Oid *)cg_realloc(cl->ids, next * sizeof(struct Oid));
-        cl->times = (long long *)cg_realloc(cl->times, next * sizeof(long long));
-        cl->cap = next;
-    }
-    cl->ids[cl->count] = *id;
-    cl->times[cl->count] = t;
-    cl->count += 1u;
-}
-
-static int commitlist_cmp(const void *a, const void *b) {
-    const long long *x = (const long long *)a;
-    const long long *y = (const long long *)b;
-    if (*x < *y)
-        return 1;
-    if (*x > *y)
-        return -1;
-    return 0;
-}
-
 /* Collects all commits reachable from the given tips, newest first. */
-static void collect_commits(struct Repo *r, struct Oid *tips, size_t ntips, struct CommitList *out) {
-    struct StrVec seen;
-    struct Oid *queue = (struct Oid *)cg_alloc(65536u * sizeof(struct Oid));
+static void collect_commits(Repo *r, Oid *tips, size_t ntips, CommitList *out) {
+    StrVec seen;
+    Oid *queue = (Oid *)cg_alloc(65536u * sizeof(Oid));
     size_t qn = 0u;
     size_t qi = 0u;
     size_t i;
-    sv_init(&seen);
-    out->ids = (struct Oid *)0;
+    seen.init();
+    out->ids = (Oid *)0;
     out->times = (long long *)0;
     out->count = 0u;
     out->cap = 0u;
     for (i = 0; i < ntips; i++)
         queue[qn++] = tips[i];
     while (qi < qn && qn < 65536u) {
-        struct Oid cur = queue[qi++];
-        char *hx = oid_hex_dup(&cur);
-        struct Commit c;
-        if (sv_find(&seen, hx) >= 0) {
+        Oid cur = queue[qi++];
+        char *hx = cur.hex_dup();
+        Commit c;
+        if (seen.find(hx) >= 0) {
             cg_free(hx);
             continue;
         }
-        sv_push(&seen, hx);
+        seen.push(hx);
         cg_free(hx);
         if (obj_read_commit(r, &cur, &c) == 0) {
             size_t k;
-            commitlist_push(out, &cur, ident_time(c.committer));
+            out->push(&cur, ident_time(c.committer));
             for (k = 0; k < c.nparents && qn < 65536u; k++)
                 queue[qn++] = c.parents[k];
-            commit_free(&c);
+            c.drop();
         }
     }
     cg_free(queue);
-    sv_free(&seen);
-    /* simple insertion sort by time desc, preserving order for ties */
-    for (i = 1u; i < out->count; i++) {
-        struct Oid tid = out->ids[i];
-        long long ttime = out->times[i];
-        size_t j = i;
-        while (j > 0u && out->times[j - 1u] < ttime) {
-            out->ids[j] = out->ids[j - 1u];
-            out->times[j] = out->times[j - 1u];
-            j--;
-        }
-        out->ids[j] = tid;
-        out->times[j] = ttime;
-    }
-    (void)commitlist_cmp;
+    seen.drop();
+    out->sort_by_time();
 }
 
 static void print_diff_stat_line(const char *path, int added, int deleted) {
@@ -1103,15 +1115,22 @@ static void print_diff_stat_line(const char *path, int added, int deleted) {
 /* Diff two in-memory trees/contents for --stat or unified output.
  * `left_ix`/`right_ix` are index-like maps (stage 0 only). Worktree diffs pass
  * right_data == NULL and let the helper read files. */
-struct DiffSide {
+/* One side of a path diff: presence, mode and blob id. */
+class DiffSide {
     int present;
     uint32_t mode;
-    struct Oid oid;
+    Oid oid;
+
+  public:
+    DiffSide() {
+        this->present = 0;
+        this->mode = 0u;
+    }
 };
 
-static void read_side_data(struct Repo *r, const struct DiffSide *s, struct Buf *out, int *is_binary) {
+static void read_side_data(Repo *r, const DiffSide *s, Buf *out, int *is_binary) {
     int type = CGIT_OBJ_NONE;
-    buf_clear(out);
+    out->clear();
     *is_binary = 0;
     if (!s->present)
         return;
@@ -1123,24 +1142,24 @@ static void read_side_data(struct Repo *r, const struct DiffSide *s, struct Buf 
 
 /* Emits a unified diff entry for one path between two sides (from trees or
  * blobs; worktree changes are materialised as blobs before calling). */
-static void diff_emit_entry(struct Repo *r, const char *path, const struct DiffSide *a, const struct DiffSide *b,
+static void diff_emit_entry(Repo *r, const char *path, const DiffSide *a, const DiffSide *b,
                             int stat_only, int name_only, int name_status, int *added_lines, int *deleted_lines) {
-    struct Buf ad;
-    struct Buf bd;
+    Buf ad;
+    Buf bd;
     int abin = 0;
     int bbin = 0;
     char *alabel;
     char *blabel;
     int a_lines_added = 0;
     int a_lines_deleted = 0;
-    buf_init(&ad);
-    buf_init(&bd);
+    ad.init();
+    bd.init();
     read_side_data(r, a, &ad, &abin);
     read_side_data(r, b, &bd, &bbin);
     if (name_only) {
         printf("%s\n", path);
-        buf_free(&ad);
-        buf_free(&bd);
+        ad.drop();
+        bd.drop();
         return;
     }
     if (name_status) {
@@ -1149,17 +1168,17 @@ static void diff_emit_entry(struct Repo *r, const char *path, const struct DiffS
             st = 'A';
         else if (a->present && !b->present)
             st = 'D';
-        else if (a->present && b->present && a->mode != b->mode && oid_eq(&a->oid, &b->oid))
+        else if (a->present && b->present && a->mode != b->mode && a->oid.eq(&b->oid))
             st = 'T';
         printf("%c\t%s\n", st, path);
-        buf_free(&ad);
-        buf_free(&bd);
+        ad.drop();
+        bd.drop();
         return;
     }
     if (stat_only) {
-        struct Buf out;
+        Buf out;
         int changed;
-        buf_init(&out);
+        out.init();
         if (abin || bbin) {
             printf(" %s | Bin\n", path);
         } else {
@@ -1185,9 +1204,9 @@ static void diff_emit_entry(struct Repo *r, const char *path, const struct DiffS
         print_diff_stat_line(path, a_lines_added, a_lines_deleted);
         *added_lines += a_lines_added;
         *deleted_lines += a_lines_deleted;
-        buf_free(&out);
-        buf_free(&ad);
-        buf_free(&bd);
+        out.drop();
+        ad.drop();
+        bd.drop();
         return;
     }
     printf("diff --git a/%s b/%s\n", path, path);
@@ -1200,18 +1219,18 @@ static void diff_emit_entry(struct Repo *r, const char *path, const struct DiffS
         printf("deleted file mode %o\n", (unsigned)a->mode);
     if (abin || bbin) {
         printf("Binary files a/%s and b/%s differ\n", path, path);
-        buf_free(&ad);
-        buf_free(&bd);
+        ad.drop();
+        bd.drop();
         return;
     }
-    if (a->present && b->present && oid_eq(&a->oid, &b->oid))
+    if (a->present && b->present && a->oid.eq(&b->oid))
         goto done;
     alabel = a->present ? cg_fmt("a/%s", path) : cg_strdup("/dev/null");
     blabel = b->present ? cg_fmt("b/%s", path) : cg_strdup("/dev/null");
     {
-        struct Buf out;
+        Buf out;
         int changed;
-        buf_init(&out);
+        out.init();
         changed = diff_unified(ad.data, ad.len, bd.data, bd.len, alabel, blabel, &out);
         if (changed) {
             size_t k;
@@ -1244,33 +1263,33 @@ static void diff_emit_entry(struct Repo *r, const char *path, const struct DiffS
         }
         *added_lines += a_lines_added;
         *deleted_lines += a_lines_deleted;
-        buf_free(&out);
+        out.drop();
     }
     cg_free(alabel);
     cg_free(blabel);
 done:
-    buf_free(&ad);
-    buf_free(&bd);
+    ad.drop();
+    bd.drop();
 }
 
 /* Builds a map of path -> DiffSide from an index. */
-static void sides_from_index(struct Index *ix, struct StrVec *paths) {
+static void sides_from_index(Index *ix, StrVec *paths) {
     size_t i;
     for (i = 0; i < ix->count; i++) {
         if (ix->ents[i].stage != 0)
             continue;
-        if (sv_find(paths, ix->ents[i].path) < 0)
-            sv_push(paths, ix->ents[i].path);
+        if (paths->find(ix->ents[i].path) < 0)
+            paths->push(ix->ents[i].path);
     }
-    sv_sort(paths);
+    paths->sort();
 }
 
-static int side_from_index_lookup(struct Index *ix, const char *path, struct DiffSide *out) {
-    int idx = index_find(ix, path);
+static int side_from_index_lookup(Index *ix, const char *path, DiffSide *out) {
+    int idx = ix->find(path);
     if (idx < 0) {
         out->present = 0;
         out->mode = 0u;
-        oid_clear(&out->oid);
+        out->oid.clear();
         return 0;
     }
     out->present = 1;
@@ -1280,9 +1299,9 @@ static int side_from_index_lookup(struct Index *ix, const char *path, struct Dif
 }
 
 /* Worktree side of a diff: stats and hashes the file (as blob). */
-static void side_from_worktree(struct Repo *r, const char *path, struct DiffSide *out) {
-    struct IndexEnt e;
-    oid_clear(&out->oid);
+static void side_from_worktree(Repo *r, const char *path, DiffSide *out) {
+    IndexEnt e;
+    out->oid.clear();
     out->mode = 0u;
     out->present = 0;
     if (index_stat_file(r, path, &e) == 0) {
@@ -1290,43 +1309,43 @@ static void side_from_worktree(struct Repo *r, const char *path, struct DiffSide
         out->mode = e.mode;
         out->oid = e.oid;
         if (!obj_exists(r, &e.oid) && (e.mode & 0170000u) != 0120000u) {
-            char *full = repo_workpath(r, path);
-            struct Buf data;
-            buf_init(&data);
+            char *full = r->workpath(path);
+            Buf data;
+            data.init();
             if (cg_read_file(full, &data) == 0) {
-                struct Oid id;
+                Oid id;
                 obj_write(r, CGIT_OBJ_BLOB, data.data, data.len, &id);
                 out->oid = id;
             }
-            buf_free(&data);
+            data.drop();
             cg_free(full);
         }
     }
 }
 
 /* Diffs two indexes (stage-0 only). Returns number of differing paths. */
-static int diff_indexes(struct Repo *r, struct Index *left, struct Index *right, int stat_only, int name_only,
+static int diff_indexes(Repo *r, Index *left, Index *right, int stat_only, int name_only,
                         int name_status, int *total_added, int *total_deleted) {
-    struct StrVec paths;
+    StrVec paths;
     size_t i;
     int changed = 0;
     int added = 0;
     int deleted = 0;
-    sv_init(&paths);
+    paths.init();
     sides_from_index(left, &paths);
     sides_from_index(right, &paths);
     for (i = 0; i < paths.count; i++) {
         const char *path = paths.items[i];
-        struct DiffSide a;
-        struct DiffSide b;
+        DiffSide a;
+        DiffSide b;
         side_from_index_lookup(left, path, &a);
         side_from_index_lookup(right, path, &b);
-        if (a.present && b.present && a.mode == b.mode && oid_eq(&a.oid, &b.oid))
+        if (a.present && b.present && a.mode == b.mode && a.oid.eq(&b.oid))
             continue;
         changed++;
         diff_emit_entry(r, path, &a, &b, stat_only, name_only, name_status, &added, &deleted);
     }
-    sv_free(&paths);
+    paths.drop();
     if (total_added != (int *)0)
         *total_added += added;
     if (total_deleted != (int *)0)
@@ -1336,21 +1355,21 @@ static int diff_indexes(struct Repo *r, struct Index *left, struct Index *right,
 
 /* Diffs `left` (a tree/materialised index) against the worktree, restricted
  * to paths known to `tracked` (the current index). */
-static int diff_index_worktree2(struct Repo *r, struct Index *left, struct Index *tracked, int stat_only,
+static int diff_index_worktree2(Repo *r, Index *left, Index *tracked, int stat_only,
                                 int name_only, int name_status, int *total_added, int *total_deleted) {
-    struct StrVec paths;
+    StrVec paths;
     size_t i;
     int changed = 0;
     int added = 0;
     int deleted = 0;
-    sv_init(&paths);
+    paths.init();
     sides_from_index(left, &paths);
     sides_from_index(tracked, &paths);
     for (i = 0; i < paths.count; i++) {
         const char *path = paths.items[i];
-        struct DiffSide a;
-        struct DiffSide b;
-        int is_tracked = index_find(tracked, path) >= 0;
+        DiffSide a;
+        DiffSide b;
+        int is_tracked = tracked->find(path) >= 0;
         side_from_index_lookup(left, path, &a);
         side_from_worktree(r, path, &b);
         if (!is_tracked) {
@@ -1359,12 +1378,12 @@ static int diff_index_worktree2(struct Repo *r, struct Index *left, struct Index
         }
         if (!a.present && !b.present)
             continue;
-        if (a.present && b.present && a.mode == b.mode && oid_eq(&a.oid, &b.oid))
+        if (a.present && b.present && a.mode == b.mode && a.oid.eq(&b.oid))
             continue;
         changed++;
         diff_emit_entry(r, path, &a, &b, stat_only, name_only, name_status, &added, &deleted);
     }
-    sv_free(&paths);
+    paths.drop();
     if (total_added != (int *)0)
         *total_added += added;
     if (total_deleted != (int *)0)
@@ -1373,7 +1392,7 @@ static int diff_index_worktree2(struct Repo *r, struct Index *left, struct Index
 }
 
 static int cmd_log(int argc, char **argv) {
-    struct Repo r;
+    Repo r;
     int oneline = 0;
     int all = 0;
     int parents = 0;
@@ -1381,11 +1400,11 @@ static int cmd_log(int argc, char **argv) {
     long max_count = -1;
     const char *rev = (const char *)0;
     int i;
-    struct Oid tips[64];
+    Oid tips[64];
     size_t ntips = 0u;
-    struct CommitList cl;
+    CommitList cl;
     size_t k;
-    if (repo_open(&r, 1) != 0)
+    if (r.open(1) != 0)
         return 128;
     for (i = 0; i < argc; i++) {
         if (cg_streq(argv[i], "--oneline")) {
@@ -1399,7 +1418,7 @@ static int cmd_log(int argc, char **argv) {
         } else if (cg_streq(argv[i], "-n") || cg_streq(argv[i], "--max-count")) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "fatal: option '%s' requires a value\n", argv[i]);
-                repo_close(&r);
+                r.close();
                 return 129;
             }
             max_count = atol(argv[++i]);
@@ -1410,47 +1429,47 @@ static int cmd_log(int argc, char **argv) {
         } else if (cg_streq(argv[i], "--reverse")) {
             /* not supported ordering; accepted for linear histories by reversing later */
             fprintf(stderr, "fatal: --reverse is not supported\n");
-            repo_close(&r);
+            r.close();
             return 129;
         } else if (argv[i][0] == '-' && argv[i][1] != '\0') {
             fprintf(stderr, "fatal: unknown option: %s\n", argv[i]);
-            repo_close(&r);
+            r.close();
             return 129;
         } else {
             rev = argv[i];
         }
     }
     if (all) {
-        struct StrVec heads;
-        struct StrVec tags;
+        StrVec heads;
+        StrVec tags;
         size_t j;
-        sv_init(&heads);
-        sv_init(&tags);
+        heads.init();
+        tags.init();
         ref_list(&r, "refs/heads/", &heads);
         ref_list(&r, "refs/tags/", &tags);
         for (j = 0; j < heads.count && ntips < 64u; j++) {
-            struct Oid o;
+            Oid o;
             if (ref_resolve_exact(&r, heads.items[j], &o) == 0)
                 tips[ntips++] = o;
         }
         for (j = 0; j < tags.count && ntips < 64u; j++) {
-            struct Oid o;
+            Oid o;
             if (ref_resolve_exact(&r, tags.items[j], &o) == 0 && obj_peel(&r, &o, (int *)0, &o) == 0)
                 tips[ntips++] = o;
         }
-        sv_free(&heads);
-        sv_free(&tags);
+        heads.drop();
+        tags.drop();
     } else {
-        struct Oid start;
+        Oid start;
         if (rev != (const char *)0) {
             if (rev_resolve_commit(&r, rev, &start) != 0) {
                 fprintf(stderr, "fatal: ambiguous argument '%s': unknown revision\n", rev);
-                repo_close(&r);
+                r.close();
                 return 128;
             }
         } else if (head_commit_oid(&r, &start) != 0) {
             fprintf(stderr, "fatal: your current branch does not have any commits yet\n");
-            repo_close(&r);
+            r.close();
             return 128;
         }
         tips[ntips++] = start;
@@ -1459,7 +1478,7 @@ static int cmd_log(int argc, char **argv) {
     if (max_count < 0)
         max_count = (long)cl.count;
     for (k = 0; k < cl.count && (long)k < max_count; k++) {
-        struct Commit c;
+        Commit c;
         char *sh;
         if (obj_read_commit(&r, &cl.ids[k], &c) != 0)
             continue;
@@ -1485,13 +1504,15 @@ static int cmd_log(int argc, char **argv) {
             name = ident_name(c.author);
             {
                 char hx[41];
-                oid_hex(&cl.ids[k], hx);
+                Oid cid = cl.ids[k];
+                cid.hex(hx);
                 printf("commit %s", hx);
                 if (parents) {
                     size_t pk;
                     for (pk = 0; pk < c.nparents; pk++) {
                         char phx[41];
-                        oid_hex(&c.parents[pk], phx);
+                        Oid poid = c.parents[pk];
+                        poid.hex(phx);
                         printf(" %s", phx);
                     }
                 }
@@ -1521,43 +1542,42 @@ static int cmd_log(int argc, char **argv) {
             cg_free(name);
         }
         if (stat_mode) {
-            struct Index pt;
-            struct Index ct;
-            struct Tree tr;
-            struct Commit c2;
+            Index pt;
+            Index ct;
+            Tree tr;
+            Commit c2;
             if (obj_read_commit(&r, &cl.ids[k], &c2) == 0) {
                 int total_a = 0;
                 int total_d = 0;
-                index_init(&pt);
-                index_init(&ct);
+                pt.init();
+                ct.init();
                 if (c2.nparents > 0u) {
-                    struct Commit p;
+                    Commit p;
                     if (obj_read_commit(&r, &c2.parents[0], &p) == 0) {
                         index_from_tree(&r, &p.tree, &pt);
-                        commit_free(&p);
+                        p.drop();
                     }
                 }
                 index_from_tree(&r, &c2.tree, &ct);
                 diff_indexes(&r, &pt, &ct, 1, 0, 0, &total_a, &total_d);
                 printf(" %d file(s) changed, %d insertions(+), %d deletions(-)\n\n", (int)ct.count, total_a, total_d);
-                index_free(&pt);
-                index_free(&ct);
-                commit_free(&c2);
+                pt.drop();
+                ct.drop();
+                c2.drop();
             }
             (void)tr;
         }
         cg_free(sh);
-        commit_free(&c);
+        c.drop();
     }
-    cg_free(cl.ids);
-    cg_free(cl.times);
+    cl.drop();
     (void)stat_mode;
-    repo_close(&r);
+    r.close();
     return 0;
 }
 
 static int cmd_diff(int argc, char **argv) {
-    struct Repo r;
+    Repo r;
     int staged = 0;
     int stat_only = 0;
     int name_only = 0;
@@ -1565,16 +1585,16 @@ static int cmd_diff(int argc, char **argv) {
     int exit_code = 0;
     const char *rev1 = (const char *)0;
     const char *rev2 = (const char *)0;
-    struct StrVec pathspecs;
+    StrVec pathspecs;
     int i;
-    struct StrVec ondisk;
+    StrVec ondisk;
     size_t k;
     int total_added = 0;
     int total_deleted = 0;
     int changed = 0;
-    if (repo_open(&r, 1) != 0)
+    if (r.open(1) != 0)
         return 128;
-    sv_init(&pathspecs);
+    pathspecs.init();
     for (i = 0; i < argc; i++) {
         if (cg_streq(argv[i], "--staged") || cg_streq(argv[i], "--cached")) {
             staged = 1;
@@ -1588,125 +1608,125 @@ static int cmd_diff(int argc, char **argv) {
             exit_code = 1;
         } else if (cg_streq(argv[i], "--")) {
             for (i++; i < argc; i++)
-                sv_push(&pathspecs, argv[i]);
+                pathspecs.push(argv[i]);
             break;
         } else if (argv[i][0] == '-' && argv[i][1] != '\0') {
             fprintf(stderr, "fatal: unknown option: %s\n", argv[i]);
-            sv_free(&pathspecs);
-            repo_close(&r);
+            pathspecs.drop();
+            r.close();
             return 129;
         } else if (rev1 == (const char *)0) {
             rev1 = argv[i];
         } else if (rev2 == (const char *)0) {
             rev2 = argv[i];
         } else {
-            sv_push(&pathspecs, argv[i]);
+            pathspecs.push(argv[i]);
         }
     }
-    sv_init(&ondisk);
+    ondisk.init();
     if (rev1 != (const char *)0 && rev2 != (const char *)0) {
-        struct Oid t1;
-        struct Oid t2;
-        struct Index ix1;
-        struct Index ix2;
-        if (rev_tree(&r, rev1, &t1, (struct Oid *)0) != 0 || rev_tree(&r, rev2, &t2, (struct Oid *)0) != 0) {
+        Oid t1;
+        Oid t2;
+        Index ix1;
+        Index ix2;
+        if (rev_tree(&r, rev1, &t1, (Oid *)0) != 0 || rev_tree(&r, rev2, &t2, (Oid *)0) != 0) {
             fprintf(stderr, "fatal: unknown revision\n");
-            sv_free(&pathspecs);
-            sv_free(&ondisk);
-            repo_close(&r);
+            pathspecs.drop();
+            ondisk.drop();
+            r.close();
             return 128;
         }
         index_from_tree(&r, &t1, &ix1);
         index_from_tree(&r, &t2, &ix2);
         changed = diff_indexes(&r, &ix1, &ix2, stat_only, name_only, name_status, &total_added, &total_deleted);
-        index_free(&ix1);
-        index_free(&ix2);
+        ix1.drop();
+        ix2.drop();
     } else if (staged) {
-        struct Index ix1;
-        struct Index ix2;
-        struct Oid headid;
-        index_init(&ix1);
+        Index ix1;
+        Index ix2;
+        Oid headid;
+        ix1.init();
         if (head_commit_oid(&r, &headid) == 0) {
-            struct Commit hc;
+            Commit hc;
             if (obj_read_commit(&r, &headid, &hc) == 0) {
                 index_from_tree(&r, &hc.tree, &ix1);
-                commit_free(&hc);
+                hc.drop();
             }
         }
         if (index_read(&r, &ix2) != 0) {
-            index_free(&ix1);
-            sv_free(&pathspecs);
-            sv_free(&ondisk);
-            repo_close(&r);
+            ix1.drop();
+            pathspecs.drop();
+            ondisk.drop();
+            r.close();
             return 128;
         }
         changed = diff_indexes(&r, &ix1, &ix2, stat_only, name_only, name_status, &total_added, &total_deleted);
-        index_free(&ix1);
-        index_free(&ix2);
+        ix1.drop();
+        ix2.drop();
     } else if (rev1 != (const char *)0) {
-        struct Oid t1;
-        struct Index ix1;
-        struct Index ix2;
-        if (rev_tree(&r, rev1, &t1, (struct Oid *)0) != 0) {
+        Oid t1;
+        Index ix1;
+        Index ix2;
+        if (rev_tree(&r, rev1, &t1, (Oid *)0) != 0) {
             fprintf(stderr, "fatal: unknown revision '%s'\n", rev1);
-            sv_free(&pathspecs);
-            sv_free(&ondisk);
-            repo_close(&r);
+            pathspecs.drop();
+            ondisk.drop();
+            r.close();
             return 128;
         }
         index_from_tree(&r, &t1, &ix1);
         if (index_read(&r, &ix2) != 0) {
-            index_free(&ix1);
-            sv_free(&pathspecs);
-            sv_free(&ondisk);
-            repo_close(&r);
+            ix1.drop();
+            pathspecs.drop();
+            ondisk.drop();
+            r.close();
             return 128;
         }
         changed = diff_index_worktree2(&r, &ix1, &ix2, stat_only, name_only, name_status, &total_added, &total_deleted);
-        index_free(&ix1);
-        index_free(&ix2);
+        ix1.drop();
+        ix2.drop();
     } else {
-        struct Index ix;
+        Index ix;
         if (index_read(&r, &ix) != 0) {
-            sv_free(&pathspecs);
-            sv_free(&ondisk);
-            repo_close(&r);
+            pathspecs.drop();
+            ondisk.drop();
+            r.close();
             return 128;
         }
         changed = diff_index_worktree2(&r, &ix, &ix, stat_only, name_only, name_status, &total_added, &total_deleted);
-        index_free(&ix);
+        ix.drop();
     }
     (void)ondisk;
     if (stat_only && changed > 0 && !name_only && !name_status) {
         printf(" %d file(s) changed, %d insertions(+), %d deletions(-)\n", changed, total_added, total_deleted);
     }
     (void)k;
-    sv_free(&pathspecs);
-    sv_free(&ondisk);
-    repo_close(&r);
+    pathspecs.drop();
+    ondisk.drop();
+    r.close();
     return (exit_code && changed > 0) ? 1 : 0;
 }
 
 /* -------------------------------------------------------------- show ----- */
 
 static int cmd_show(int argc, char **argv) {
-    struct Repo r;
+    Repo r;
     const char *spec = "HEAD";
     const char *p = (const char *)0;
-    struct Oid cid;
-    struct Commit c;
+    Oid cid;
+    Commit c;
     char hx[41];
     char *sh;
     int i;
     int stat_only = 0;
-    if (repo_open(&r, 1) != 0)
+    if (r.open(1) != 0)
         return 128;
     for (i = 0; i < argc; i++) {
         if (cg_streq(argv[i], "--stat"))
             stat_only = 1;
         else if (argv[i][0] == '-' && argv[i][1] != '\0') {
             fprintf(stderr, "fatal: unknown option: %s\n", argv[i]);
-            repo_close(&r);
+            r.close();
             return 129;
         } else {
             spec = argv[i];
@@ -1714,15 +1734,15 @@ static int cmd_show(int argc, char **argv) {
     }
     if (rev_resolve_commit(&r, spec, &cid) != 0) {
         fprintf(stderr, "fatal: bad revision '%s'\n", spec);
-        repo_close(&r);
+        r.close();
         return 128;
     }
     if (obj_read_commit(&r, &cid, &c) != 0) {
         fprintf(stderr, "fatal: cannot read commit\n");
-        repo_close(&r);
+        r.close();
         return 128;
     }
-    oid_hex(&cid, hx);
+    cid.hex(hx);
     sh = oid_short(&cid);
     printf("commit %s\n", hx);
     printf("Author: %s\n", c.author);
@@ -1739,16 +1759,16 @@ static int cmd_show(int argc, char **argv) {
     }
     printf("\n");
     {
-        struct Index pt;
-        struct Index ct;
-        struct Commit pc;
+        Index pt;
+        Index ct;
+        Commit pc;
         int total_a = 0;
         int total_d = 0;
-        index_init(&pt);
-        index_init(&ct);
+        pt.init();
+        ct.init();
         if (c.nparents > 0u && obj_read_commit(&r, &c.parents[0], &pc) == 0) {
             index_from_tree(&r, &pc.tree, &pt);
-            commit_free(&pc);
+            pc.drop();
         }
         index_from_tree(&r, &c.tree, &ct);
         {
@@ -1756,29 +1776,29 @@ static int cmd_show(int argc, char **argv) {
             if (stat_only && changed > 0)
                 printf(" %d file(s) changed, %d insertions(+), %d deletions(-)\n", changed, total_a, total_d);
         }
-        index_free(&pt);
-        index_free(&ct);
+        pt.drop();
+        ct.drop();
     }
     cg_free(sh);
-    commit_free(&c);
-    repo_close(&r);
+    c.drop();
+    r.close();
     return 0;
 }
 
 /* ----------------------------------------------------------- plumbing ---- */
 
-static int resolve_any_object(struct Repo *r, const char *spec, struct Oid *out) {
+static int resolve_any_object(Repo *r, const char *spec, Oid *out) {
     const char *colon = strchr(spec, ':');
     if (colon != (const char *)0) {
         char *rev = cg_strndup(spec, (size_t)(colon - spec));
-        struct Oid tree;
-        struct TreeEnt ent;
+        Oid tree;
+        TreeEnt ent;
         int rc;
         if (rev[0] == '\0') {
             cg_free(rev);
             rev = cg_strdup("HEAD");
         }
-        rc = rev_tree(r, rev, &tree, (struct Oid *)0);
+        rc = rev_tree(r, rev, &tree, (Oid *)0);
         cg_free(rev);
         if (rc != 0)
             return -1;
@@ -1793,22 +1813,22 @@ static int resolve_any_object(struct Repo *r, const char *spec, struct Oid *out)
 }
 
 static int cmd_cat_file(int argc, char **argv) {
-    struct Repo r;
+    Repo r;
     const char *mode = (const char *)0;
     const char *spec = (const char *)0;
-    struct Oid oid;
+    Oid oid;
     int type = CGIT_OBJ_NONE;
-    struct Buf data;
+    Buf data;
     int i;
     int rc = 0;
-    if (repo_open(&r, 1) != 0)
+    if (r.open(1) != 0)
         return 128;
     for (i = 0; i < argc; i++) {
         if (cg_streq(argv[i], "-t") || cg_streq(argv[i], "-s") || cg_streq(argv[i], "-p") || cg_streq(argv[i], "-e"))
             mode = argv[i];
         else if (argv[i][0] == '-' && argv[i][1] != '\0') {
             fprintf(stderr, "fatal: unknown option: %s\n", argv[i]);
-            repo_close(&r);
+            r.close();
             return 129;
         } else {
             spec = argv[i];
@@ -1816,18 +1836,18 @@ static int cmd_cat_file(int argc, char **argv) {
     }
     if (mode == (const char *)0 || spec == (const char *)0) {
         fprintf(stderr, "usage: cgit cat-file (-t | -s | -p | -e) <object>\n");
-        repo_close(&r);
+        r.close();
         return 129;
     }
     if (resolve_any_object(&r, spec, &oid) != 0) {
         fprintf(stderr, "fatal: Not a valid object name %s\n", spec ? spec : "");
-        repo_close(&r);
+        r.close();
         return 128;
     }
-    buf_init(&data);
+    data.init();
     if (obj_read(&r, &oid, &type, &data) != 0) {
         fprintf(stderr, "fatal: Not a valid object name %s\n", spec ? spec : "");
-        repo_close(&r);
+        r.close();
         return 128;
     }
     if (cg_streq(mode, "-t"))
@@ -1844,18 +1864,18 @@ static int cmd_cat_file(int argc, char **argv) {
             printf("(tree raw bytes: %lu)\n", (unsigned long)data.len);
         }
     }
-    buf_free(&data);
-    repo_close(&r);
+    data.drop();
+    r.close();
     return rc;
 }
 
 static int cmd_rev_parse(int argc, char **argv) {
-    struct Repo r;
-    struct Oid oid;
+    Repo r;
+    Oid oid;
     int i;
     int short_len = 0;
     const char *spec = (const char *)0;
-    if (repo_open(&r, 1) != 0)
+    if (r.open(1) != 0)
         return 128;
     for (i = 0; i < argc; i++) {
         if (cg_streq(argv[i], "--short")) {
@@ -1864,7 +1884,7 @@ static int cmd_rev_parse(int argc, char **argv) {
             short_len = atoi(argv[i] + 8);
         } else if (argv[i][0] == '-' && argv[i][1] != '\0') {
             fprintf(stderr, "fatal: unknown option: %s\n", argv[i]);
-            repo_close(&r);
+            r.close();
             return 129;
         } else {
             spec = argv[i];
@@ -1872,90 +1892,91 @@ static int cmd_rev_parse(int argc, char **argv) {
     }
     if (spec == (const char *)0) {
         fprintf(stderr, "usage: cgit rev-parse [--short[=N]] <rev>\n");
-        repo_close(&r);
+        r.close();
         return 129;
     }
     if (rev_resolve_commit(&r, spec, &oid) != 0) {
         if (ref_resolve(&r, spec, &oid) != 0) {
             fprintf(stderr, "fatal: ambiguous argument '%s': unknown revision\n", spec);
-            repo_close(&r);
+            r.close();
             return 128;
         }
     }
     {
         char hx[41];
-        oid_hex(&oid, hx);
+        oid.hex(hx);
         if (short_len > 0 && short_len < 40)
             printf("%.*s\n", short_len, hx);
         else
             printf("%s\n", hx);
     }
-    repo_close(&r);
+    r.close();
     return 0;
 }
 
 static int cmd_ls_files(int argc, char **argv) {
-    struct Repo r;
-    struct Index ix;
+    Repo r;
+    Index ix;
     int stage_mode = 0;
     int i;
-    if (repo_open(&r, 1) != 0)
+    if (r.open(1) != 0)
         return 128;
     for (i = 0; i < argc; i++) {
         if (cg_streq(argv[i], "-s") || cg_streq(argv[i], "--stage"))
             stage_mode = 1;
         else {
             fprintf(stderr, "fatal: unknown option: %s\n", argv[i]);
-            repo_close(&r);
+            r.close();
             return 129;
         }
     }
     if (index_read(&r, &ix) != 0) {
-        repo_close(&r);
+        r.close();
         return 128;
     }
     for (i = 0; i < (int)ix.count; i++) {
         if (stage_mode) {
             char hx[41];
-            oid_hex(&ix.ents[i].oid, hx);
+            Oid eoid = ix.ents[i].oid;
+            eoid.hex(hx);
             printf("%06o %s %d\t%s\n", (unsigned)ix.ents[i].mode, hx, ix.ents[i].stage, ix.ents[i].path);
         } else if (ix.ents[i].stage == 0) {
             printf("%s\n", ix.ents[i].path);
         }
     }
-    index_free(&ix);
-    repo_close(&r);
+    ix.drop();
+    r.close();
     return 0;
 }
 
 static int cmd_hash_object(int argc, char **argv) {
-    struct Repo r;
+    Repo r;
     int write_it = 0;
     const char *type_name = "blob";
     const char *path = (const char *)0;
     int i;
-    struct Buf data;
-    struct Oid oid;
+    Buf data;
+    Oid oid;
     int type;
-    int r_open = repo_open(&r, 0);
-    buf_init(&data);
+    int r_open = r.open(0);
+    data.init();
     for (i = 0; i < argc; i++) {
         if (cg_streq(argv[i], "-w")) {
             write_it = 1;
         } else if (cg_streq(argv[i], "-t")) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "fatal: option '-t' requires a value\n");
-                buf_free(&data);
+                data.drop();
                 if (r_open == 0)
-                    repo_close(&r);
+                    r.close();
                 return 129;
             }
             type_name = argv[++i];
         } else if (argv[i][0] == '-' && argv[i][1] != '\0') {
             fprintf(stderr, "fatal: unknown option: %s\n", argv[i]);
-            buf_free(&data);
+            data.drop();
             if (r_open == 0)
-                repo_close(&r);
+                r.close();
             return 129;
         } else {
             path = argv[i];
@@ -1963,36 +1984,36 @@ static int cmd_hash_object(int argc, char **argv) {
     }
     if (path == (const char *)0) {
         fprintf(stderr, "usage: cgit hash-object [-t type] [-w] <file>\n");
-        buf_free(&data);
+        data.drop();
         if (r_open == 0)
-            repo_close(&r);
+            r.close();
         return 129;
     }
     if (cg_read_file(path, &data) != 0) {
         fprintf(stderr, "fatal: could not open '%s'\n", path);
-        buf_free(&data);
+        data.drop();
         if (r_open == 0)
-            repo_close(&r);
+            r.close();
         return 128;
     }
     type = obj_type_from_name(type_name);
     if (type == CGIT_OBJ_NONE) {
         fprintf(stderr, "fatal: invalid object type '%s'\n", type_name);
-        buf_free(&data);
+        data.drop();
         if (r_open == 0)
-            repo_close(&r);
+            r.close();
         return 128;
     }
     if (write_it) {
         if (r_open != 0) {
             fprintf(stderr, "fatal: not a git repository\n");
-            buf_free(&data);
+            data.drop();
             return 128;
         }
         if (obj_write(&r, type, data.data, data.len, &oid) != 0) {
             fprintf(stderr, "error: failed to write object\n");
-            buf_free(&data);
-            repo_close(&r);
+            data.drop();
+            r.close();
             return 128;
         }
     } else {
@@ -2000,22 +2021,22 @@ static int cmd_hash_object(int argc, char **argv) {
     }
     {
         char hx[41];
-        oid_hex(&oid, hx);
+        oid.hex(hx);
         printf("%s\n", hx);
     }
-    buf_free(&data);
+    data.drop();
     if (r_open == 0)
-        repo_close(&r);
+        r.close();
     return 0;
 }
 
 static int cmd_rm(int argc, char **argv) {
-    struct Repo r;
-    struct Index ix;
+    Repo r;
+    Index ix;
     int cached = 0;
     int i;
     int rc = 0;
-    if (repo_open(&r, 1) != 0)
+    if (r.open(1) != 0)
         return 128;
     for (i = 0; i < argc; i++) {
         if (cg_streq(argv[i], "--cached"))
@@ -2024,12 +2045,12 @@ static int cmd_rm(int argc, char **argv) {
             continue;
         else if (argv[i][0] == '-' && argv[i][1] != '\0') {
             fprintf(stderr, "fatal: unknown option: %s\n", argv[i]);
-            repo_close(&r);
+            r.close();
             return 129;
         }
     }
     if (index_read(&r, &ix) != 0) {
-        repo_close(&r);
+        r.close();
         return 128;
     }
     for (i = 0; i < argc; i++) {
@@ -2044,7 +2065,7 @@ static int cmd_rm(int argc, char **argv) {
                     worktree_remove(&r, ix.ents[k].path);
                 printf("rm '%s'\n", ix.ents[k].path);
                 cg_free(ix.ents[k].path);
-                memmove(&ix.ents[k], &ix.ents[k + 1u], (ix.count - k - 1u) * sizeof(struct IndexEnt));
+                memmove(&ix.ents[k], &ix.ents[k + 1u], (ix.count - k - 1u) * sizeof(IndexEnt));
                 ix.count -= 1u;
                 matched = 1;
             } else {
@@ -2058,25 +2079,25 @@ static int cmd_rm(int argc, char **argv) {
     }
     if (rc == 0)
         index_write(&r, &ix);
-    index_free(&ix);
-    repo_close(&r);
+    ix.drop();
+    r.close();
     return rc;
 }
 
 static int cmd_fsck(int argc, char **argv) {
-    struct Repo r;
-    struct StrVec errors;
+    Repo r;
+    StrVec errors;
     int loose = 0;
     int i;
     (void)argc;
     (void)argv;
-    if (repo_open(&r, 1) != 0)
+    if (r.open(1) != 0)
         return 128;
-    sv_init(&errors);
+    errors.init();
     {
-        char *objdir = repo_gitpath(&r, "objects");
-        struct StrVec dirs;
-        sv_init(&dirs);
+        char *objdir = r.gitpath("objects");
+        StrVec dirs;
+        dirs.init();
         if (cg_list_dir(objdir, &dirs) == 0) {
             for (i = 0; i < (int)dirs.count; i++) {
                 const char *d = dirs.items[i];
@@ -2084,36 +2105,36 @@ static int cmd_fsck(int argc, char **argv) {
                     continue;
                 {
                     char *sub = cg_fmt("%s/%s", objdir, d);
-                    struct StrVec files;
+                    StrVec files;
                     size_t k;
-                    sv_init(&files);
+                    files.init();
                     if (cg_list_dir(sub, &files) == 0) {
                         for (k = 0; k < files.count; k++) {
                             char hex[64];
-                            struct Oid oid;
-                            struct Oid calc;
-                            struct Buf raw;
-                            struct Buf full;
-                            struct Sha1 sc;
+                            Oid oid;
+                            Oid calc;
+                            Buf raw;
+                            Buf full;
+                            Sha1 sc;
                             unsigned char dig[20];
                             snprintf(hex, sizeof(hex), "%s%s", d, files.items[k]);
-                            if (strlen(hex) != 40 || oid_from_hex(hex, &oid) != 0)
+                            if (strlen(hex) != 40 || oid.from_hex(hex) != 0)
                                 continue;
-                            buf_init(&raw);
-                            buf_init(&full);
+                            raw.init();
+                            full.init();
                             {
                                 char *fp = cg_fmt("%s/%s", sub, files.items[k]);
                                 if (cg_read_file(fp, &raw) != 0 || cg_zinflate(raw.data, raw.len, &full) != 0) {
                                     char *msg = cg_fmt("corrupt loose object %s", hex);
-                                    sv_push(&errors, msg);
+                                    errors.push(msg);
                                     cg_free(msg);
                                 } else {
-                                    sha1_init(&sc);
-                                    sha1_update(&sc, full.data, full.len);
-                                    sha1_final(&sc, dig);
+                                    sc.init();
+                                    sc.update(full.data, full.len);
+                                    sc.finish(dig);
                                     if (memcmp(dig, oid.b, 20u) != 0) {
                                         char *msg = cg_fmt("object %s does not match its content hash", hex);
-                                        sv_push(&errors, msg);
+                                        errors.push(msg);
                                         cg_free(msg);
                                     } else {
                                         loose++;
@@ -2121,24 +2142,24 @@ static int cmd_fsck(int argc, char **argv) {
                                 }
                                 cg_free(fp);
                             }
-                            buf_free(&raw);
-                            buf_free(&full);
+                            raw.drop();
+                            full.drop();
                         }
                     }
-                    sv_free(&files);
+                    files.drop();
                     cg_free(sub);
                 }
             }
         }
-        sv_free(&dirs);
+        dirs.drop();
         cg_free(objdir);
     }
     for (i = 0; i < (int)errors.count; i++)
         fprintf(stderr, "error: %s\n", errors.items[i]);
     printf("Checking object directory: %d loose objects ok, %d errors\n", loose, (int)errors.count);
     i = errors.count == 0 ? 0 : 1;
-    sv_free(&errors);
-    repo_close(&r);
+    errors.drop();
+    r.close();
     return i;
 }
 
