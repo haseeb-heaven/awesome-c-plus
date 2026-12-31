@@ -1,96 +1,43 @@
 /* csh_line.hp: interactive line editing, history and completion. */
 #ifndef CSH_LINE_HP
 #define CSH_LINE_HP
-#include "csh_builtin.hp"
+#include "csh_exec.hp"
 
-typedef struct {
+class HistoryBuf {
+public:
     char **items;
     int count;
     int cap;
-} HistoryBuf;
 
-static HistoryBuf g_hist;
-static int g_hist_loaded = 0;
-static int g_line_raw = 0;
-static struct termios g_line_orig;
-
-static void hist_init(void) {
-    memset(&g_hist, 0, sizeof(g_hist));
-}
-
-static void hist_push(const char *line) {
-    if (!line || !line[0]) return;
-    if (g_hist.count > 0 && strcmp(g_hist.items[g_hist.count - 1], line) == 0) return;
-    if (g_hist.count >= g_hist.cap) {
-        int ncap = g_hist.cap ? g_hist.cap * 2 : 64;
-        g_hist.items = (char **)csh_xrealloc(g_hist.items, (size_t)ncap * sizeof(char *));
-        g_hist.cap = ncap;
+    void init(void) {
+        this->items = (char **)0;
+        this->count = 0;
+        this->cap = 0;
     }
-    g_hist.items[g_hist.count++] = csh_strdup(line);
-}
 
-static char *hist_file_path(Shell *sh) {
-    const char *hf = var_get(sh, "HISTFILE");
-    if (hf && hf[0]) return csh_strdup(hf);
-    const char *home = var_get(sh, "HOME");
-    if (!home || !home[0]) return (char *)0;
-    return csh_asprintf("%s/.csh_history", home);
-}
-
-static void hist_load(Shell *sh) {
-    if (g_hist_loaded) return;
-    g_hist_loaded = 1;
-    char *path = hist_file_path(sh);
-    if (!path) return;
-    FILE *fp = fopen(path, "r");
-    free(path);
-    if (!fp) return;
-    char buf[4096];
-    while (fgets(buf, sizeof(buf), fp)) {
-        size_t n = strlen(buf);
-        while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) buf[--n] = '\0';
-        if (n > 0) hist_push(buf);
+    void push(const char *line) {
+        if (!line || !line[0]) return;
+        if (this->count > 0 && strcmp(this->items[this->count - 1], line) == 0) return;
+        if (this->count >= this->cap) {
+            int ncap = this->cap ? this->cap * 2 : 64;
+            this->items = (char **)csh_xrealloc(this->items, (size_t)ncap * sizeof(char *));
+            this->cap = ncap;
+        }
+        this->items[this->count++] = csh_strdup(line);
     }
-    fclose(fp);
-    if (g_hist.count > 500) {
-        int drop = g_hist.count - 500;
-        for (int i = 0; i < drop; i++) free(g_hist.items[i]);
-        for (int i = drop; i < g_hist.count; i++) g_hist.items[i - drop] = g_hist.items[i];
-        g_hist.count -= drop;
+
+    char *at(int i) {
+        return this->items[i];
     }
-}
 
-static void hist_save(Shell *sh) {
-    char *path = hist_file_path(sh);
-    if (!path) return;
-    FILE *fp = fopen(path, "w");
-    free(path);
-    if (!fp) return;
-    int start = g_hist.count > 500 ? g_hist.count - 500 : 0;
-    for (int i = start; i < g_hist.count; i++) {
-        fputs(g_hist.items[i], fp);
-        fputc('\n', fp);
+    void release(void) {
+        for (int i = 0; i < this->count; i++) free(this->items[i]);
+        free(this->items);
+        this->items = (char **)0;
+        this->count = 0;
+        this->cap = 0;
     }
-    fclose(fp);
-}
-
-/* ---- terminal raw mode ---- */
-static void line_raw_on(void) {
-    if (g_line_raw) return;
-    if (tcgetattr(0, &g_line_orig) != 0) return;
-    struct termios t = g_line_orig;
-    t.c_lflag &= (tcflag_t)~(ICANON | ECHO | ISIG | IEXTEN);
-    t.c_iflag &= (tcflag_t)~(IXON | ICRNL);
-    t.c_cc[VMIN] = 1;
-    t.c_cc[VTIME] = 0;
-    if (tcsetattr(0, TCSANOW, &t) == 0) g_line_raw = 1;
-}
-
-static void line_raw_off(void) {
-    if (!g_line_raw) return;
-    tcsetattr(0, TCSANOW, &g_line_orig);
-    g_line_raw = 0;
-}
+};
 
 static void line_write(const char *s) {
     if (s) {
@@ -104,102 +51,35 @@ static void line_write(const char *s) {
     }
 }
 
-static char *expand_prompt(Shell *sh, const char *raw) {
-    StrBuf b;
-    sb_init(&b);
-    for (const char *p = raw; *p; p++) {
-        if (*p != '\\') { sb_fc(&b, *p); continue; }
-        p++;
-        if (!*p) { sb_fc(&b, '\\'); break; }
-        switch (*p) {
-            case 'u': {
-                struct passwd *pw = getpwuid(getuid());
-                sb_add(&b, pw && pw->pw_name ? pw->pw_name : "user");
-                break;
-            }
-            case 'h': {
-                char host[256];
-                if (gethostname(host, sizeof(host)) == 0) host[sizeof(host) - 1] = '\0';
-                else snprintf(host, sizeof(host), "localhost");
-                char *dot = strchr(host, '.');
-                if (dot) *dot = '\0';
-                sb_add(&b, host);
-                break;
-            }
-            case 'H': {
-                char host[256];
-                if (gethostname(host, sizeof(host)) == 0) host[sizeof(host) - 1] = '\0';
-                else snprintf(host, sizeof(host), "localhost");
-                sb_add(&b, host);
-                break;
-            }
-            case 'w': {
-                const char *pwd = var_get(sh, "PWD");
-                if (!pwd) pwd = "?";
-                const char *home = var_get(sh, "HOME");
-                if (home && home[0] && strncmp(pwd, home, strlen(home)) == 0) {
-                    sb_fc(&b, '~');
-                    sb_add(&b, pwd + strlen(home));
-                } else sb_add(&b, pwd);
-                break;
-            }
-            case '$':
-                sb_fc(&b, getuid() == 0 ? '#' : '$');
-                break;
-            case 'n': sb_fc(&b, '\n'); break;
-            case 't': {
-                time_t now = time((time_t *)0);
-                struct tm *tmv = localtime(&now);
-                char tb[16];
-                snprintf(tb, sizeof(tb), "%02d:%02d:%02d", tmv ? tmv->tm_hour : 0, tmv ? tmv->tm_min : 0, tmv ? tmv->tm_sec : 0);
-                sb_add(&b, tb);
-                break;
-            }
-            case '\\': sb_fc(&b, '\\'); break;
-            default: sb_fc(&b, '\\'); sb_fc(&b, *p); break;
-        }
-    }
-    return sb_detach(&b);
-}
-
-static void line_render(const char *prompt, const char *buf, size_t len, size_t pos) {
-    line_write("\r");
-    line_write(prompt);
-    line_write(buf);
-    line_write("\x1b[K");
-    if (len > pos) {
-        char seq[32];
-        snprintf(seq, sizeof(seq), "\x1b[%dD", (int)(len - pos));
-        line_write(seq);
-    }
-}
-
-static int key_is_word_char(char c) {
-    return isalnum((unsigned char)c) || c == '_' || c == '-' || c == '.' || c == '/';
-}
-
-typedef struct {
+class NameList {
+public:
     char **items;
     int count;
     int cap;
-} NameList;
 
-static void nl_push(NameList *l, const char *s) {
-    if (l->count >= l->cap) {
-        int ncap = l->cap ? l->cap * 2 : 32;
-        l->items = (char **)csh_xrealloc(l->items, (size_t)ncap * sizeof(char *));
-        l->cap = ncap;
+    void init(void) {
+        this->items = (char **)0;
+        this->count = 0;
+        this->cap = 0;
     }
-    l->items[l->count++] = csh_strdup(s);
-}
 
-static void nl_free(NameList *l) {
-    for (int i = 0; i < l->count; i++) free(l->items[i]);
-    free(l->items);
-    l->items = (char **)0;
-    l->count = 0;
-    l->cap = 0;
-}
+    void push(const char *s) {
+        if (this->count >= this->cap) {
+            int ncap = this->cap ? this->cap * 2 : 32;
+            this->items = (char **)csh_xrealloc(this->items, (size_t)ncap * sizeof(char *));
+            this->cap = ncap;
+        }
+        this->items[this->count++] = csh_strdup(s);
+    }
+
+    void release(void) {
+        for (int i = 0; i < this->count; i++) free(this->items[i]);
+        free(this->items);
+        this->items = (char **)0;
+        this->count = 0;
+        this->cap = 0;
+    }
+};
 
 static int cmp_names(const void *a, const void *b) {
     const char *sa = *(const char *const *)a;
@@ -207,325 +87,459 @@ static int cmp_names(const void *a, const void *b) {
     return strcmp(sa, sb);
 }
 
-static void add_path_executables(Shell *sh, NameList *l, const char *prefix) {
-    const char *path = var_get(sh, "PATH");
-    if (!path) path = "/usr/local/bin:/usr/bin:/bin";
-    const char *p = path;
-    while (1) {
-        const char *colon = strchr(p, ':');
-        size_t dl = colon ? (size_t)(colon - p) : strlen(p);
-        char *dir = dl == 0 ? csh_strdup(".") : csh_strndup(p, dl);
-        DIR *d = opendir(dir);
+class LineEditor {
+public:
+    HistoryBuf hist;
+    int hist_loaded;
+    int raw_active;
+    struct termios orig;
+
+    void init(void) {
+        this->hist.init();
+        this->hist_loaded = 0;
+        this->raw_active = 0;
+    }
+
+    void release(void) {
+        this->raw_off();
+        this->hist.release();
+    }
+
+    char *hist_file_path(Shell *v_Shell_sh) {
+        const char *hf = v_Shell_sh->var_get("HISTFILE");
+        if (hf && hf[0]) return csh_strdup(hf);
+        const char *home = v_Shell_sh->var_get("HOME");
+        if (!home || !home[0]) return (char *)0;
+        return csh_asprintf("%s/.csh_history", home);
+    }
+
+    void hist_load(Shell *v_Shell_sh) {
+        if (this->hist_loaded) return;
+        this->hist_loaded = 1;
+        char *path = this->hist_file_path(v_Shell_sh);
+        if (!path) return;
+        FILE *fp = fopen(path, "r");
+        free(path);
+        if (!fp) return;
+        char buf[4096];
+        while (fgets(buf, sizeof(buf), fp)) {
+            size_t n = strlen(buf);
+            while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) buf[--n] = '\0';
+            if (n > 0) this->hist.push(buf);
+        }
+        fclose(fp);
+        if (this->hist.count > 500) {
+            int drop = this->hist.count - 500;
+            for (int i = 0; i < drop; i++) free(this->hist.items[i]);
+            for (int i = drop; i < this->hist.count; i++) this->hist.items[i - drop] = this->hist.items[i];
+            this->hist.count -= drop;
+        }
+    }
+
+    void hist_save(Shell *v_Shell_sh) {
+        char *path = this->hist_file_path(v_Shell_sh);
+        if (!path) return;
+        FILE *fp = fopen(path, "w");
+        free(path);
+        if (!fp) return;
+        int start = this->hist.count > 500 ? this->hist.count - 500 : 0;
+        for (int i = start; i < this->hist.count; i++) {
+            fputs(this->hist.items[i], fp);
+            fputc('\n', fp);
+        }
+        fclose(fp);
+    }
+
+    void raw_on(void) {
+        if (this->raw_active) return;
+        if (tcgetattr(0, &this->orig) != 0) return;
+        struct termios t = this->orig;
+        t.c_lflag &= (tcflag_t)~(ICANON | ECHO | ISIG | IEXTEN);
+        t.c_iflag &= (tcflag_t)~(IXON | ICRNL);
+        t.c_cc[VMIN] = 1;
+        t.c_cc[VTIME] = 0;
+        if (tcsetattr(0, TCSANOW, &t) == 0) this->raw_active = 1;
+    }
+
+    void raw_off(void) {
+        if (!this->raw_active) return;
+        tcsetattr(0, TCSANOW, &this->orig);
+        this->raw_active = 0;
+    }
+
+    char *expand_prompt(Shell *v_Shell_sh, const char *raw) {
+        StrBuf v_StrBuf_b;
+        v_StrBuf_b.init();
+        for (const char *p = raw; *p; p++) {
+            if (*p != '\\') { v_StrBuf_b.fc(*p); continue; }
+            p++;
+            if (!*p) { v_StrBuf_b.fc('\\'); break; }
+            switch (*p) {
+                case 'u': {
+                    struct passwd *pw = getpwuid(getuid());
+                    v_StrBuf_b.add(pw && pw->pw_name ? pw->pw_name : "user");
+                    break;
+                }
+                case 'h': {
+                    char host[256];
+                    if (gethostname(host, sizeof(host)) == 0) host[sizeof(host) - 1] = '\0';
+                    else snprintf(host, sizeof(host), "localhost");
+                    char *dot = strchr(host, '.');
+                    if (dot) *dot = '\0';
+                    v_StrBuf_b.add(host);
+                    break;
+                }
+                case 'H': {
+                    char host[256];
+                    if (gethostname(host, sizeof(host)) == 0) host[sizeof(host) - 1] = '\0';
+                    else snprintf(host, sizeof(host), "localhost");
+                    v_StrBuf_b.add(host);
+                    break;
+                }
+                case 'w': {
+                    const char *cwd = v_Shell_sh->var_get("PWD");
+                    if (!cwd) cwd = "?";
+                    const char *home = v_Shell_sh->var_get("HOME");
+                    if (home && home[0] && strncmp(cwd, home, strlen(home)) == 0) {
+                        v_StrBuf_b.fc('~');
+                        v_StrBuf_b.add(cwd + strlen(home));
+                    } else v_StrBuf_b.add(cwd);
+                    break;
+                }
+                case '$':
+                    v_StrBuf_b.fc(getuid() == 0 ? '#' : '$');
+                    break;
+                case 'n': v_StrBuf_b.fc('\n'); break;
+                case 't': {
+                    time_t now = time((time_t *)0);
+                    struct tm *tmv = localtime(&now);
+                    char tb[16];
+                    snprintf(tb, sizeof(tb), "%02d:%02d:%02d", tmv ? tmv->tm_hour : 0, tmv ? tmv->tm_min : 0, tmv ? tmv->tm_sec : 0);
+                    v_StrBuf_b.add(tb);
+                    break;
+                }
+                case '\\': v_StrBuf_b.fc('\\'); break;
+                default: v_StrBuf_b.fc('\\'); v_StrBuf_b.fc(*p); break;
+            }
+        }
+        return v_StrBuf_b.detach();
+    }
+
+    void render(const char *prompt, const char *buf, size_t len, size_t pos) {
+        line_write("\r");
+        line_write(prompt);
+        line_write(buf);
+        line_write("\x1b[K");
+        if (len > pos) {
+            char seq[32];
+            snprintf(seq, sizeof(seq), "\x1b[%dD", (int)(len - pos));
+            line_write(seq);
+        }
+    }
+
+    int key_is_word_char(char c) {
+        return isalnum((unsigned char)c) || c == '_' || c == '-' || c == '.' || c == '/';
+    }
+
+    void add_path_executables(Shell *v_Shell_sh, NameList *v_NameList_l, const char *prefix) {
+        const char *path = v_Shell_sh->var_get("PATH");
+        if (!path) path = "/usr/local/bin:/usr/bin:/bin";
+        const char *p = path;
+        while (1) {
+            const char *colon = strchr(p, ':');
+            size_t dl = colon ? (size_t)(colon - p) : strlen(p);
+            char *dir = dl == 0 ? csh_strdup(".") : csh_strndup(p, dl);
+            DIR *d = opendir(dir);
+            if (d) {
+                struct dirent *de;
+                while ((de = readdir(d)) != (struct dirent *)0) {
+                    if (strncmp(de->d_name, prefix, strlen(prefix)) != 0) continue;
+                    char *full = csh_asprintf("%s/%s", dir, de->d_name);
+                    if (access(full, X_OK) == 0) {
+                        int dup = 0;
+                        for (int k = 0; k < v_NameList_l->count; k++) if (strcmp(v_NameList_l->items[k], de->d_name) == 0) { dup = 1; break; }
+                        if (!dup) v_NameList_l->push(de->d_name);
+                    }
+                    free(full);
+                }
+                closedir(d);
+            }
+            free(dir);
+            if (!colon) break;
+            p = colon + 1;
+        }
+    }
+
+    void file_complete_candidates(const char *word, NameList *v_NameList_l) {
+        const char *slash = strrchr(word, '/');
+        char *dir = (char *)0;
+        const char *prefix;
+        if (slash) {
+            dir = csh_strndup(word, (size_t)(slash - word + 1));
+            prefix = slash + 1;
+        } else {
+            dir = csh_strdup("");
+            prefix = word;
+        }
+        if (dir == (char *)0)
+            return;
+        const char *opendir_path = dir[0] ? dir : ".";
+        DIR *d = opendir(opendir_path);
         if (d) {
             struct dirent *de;
             while ((de = readdir(d)) != (struct dirent *)0) {
+                if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
                 if (strncmp(de->d_name, prefix, strlen(prefix)) != 0) continue;
-                char *full = csh_asprintf("%s/%s", dir, de->d_name);
-                if (access(full, X_OK) == 0) {
-                    int dup = 0;
-                    for (int k = 0; k < l->count; k++) if (strcmp(l->items[k], de->d_name) == 0) { dup = 1; break; }
-                    if (!dup) nl_push(l, de->d_name);
-                }
+                char *full = csh_asprintf("%s%s", dir, de->d_name);
+                struct stat st;
+                int isdir = (stat(full, &st) == 0 && S_ISDIR(st.st_mode));
+                char *disp = csh_asprintf("%s%s%s", dir, de->d_name, isdir ? "/" : "");
+                v_NameList_l->push(disp);
+                free(disp);
                 free(full);
             }
             closedir(d);
         }
         free(dir);
-        if (!colon) break;
-        p = colon + 1;
     }
-}
 
-static void file_complete_candidates(const char *word, NameList *l) {
-    const char *slash = strrchr(word, '/');
-    char *dir = (char *)0;
-    const char *prefix;
-    if (slash) {
-        dir = csh_strndup(word, (size_t)(slash - word + 1));
-        prefix = slash + 1;
-    } else {
-        dir = csh_strdup("");
-        prefix = word;
-    }
-    if (dir == (char *)0)
-        return;
-    const char *opendir_path = dir[0] ? dir : ".";
-    DIR *d = opendir(opendir_path);
-    if (d) {
-        struct dirent *de;
-        while ((de = readdir(d)) != (struct dirent *)0) {
-            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
-            if (strncmp(de->d_name, prefix, strlen(prefix)) != 0) continue;
-            char *full = csh_asprintf("%s%s", dir, de->d_name);
-            struct stat st;
-            int isdir = (stat(full, &st) == 0 && S_ISDIR(st.st_mode));
-            char *disp = csh_asprintf("%s%s%s", dir, de->d_name, isdir ? "/" : "");
-            nl_push(l, disp);
-            free(disp);
-            free(full);
+    /* Attempt tab completion on buf at pos; returns 1 if modified. */
+    int complete(Shell *v_Shell_sh, StrBuf *v_StrBuf_buf, size_t *pos, int *twice) {
+        size_t ws = *pos;
+        while (ws > 0 && v_StrBuf_buf->chars()[ws - 1] != ' ' && v_StrBuf_buf->chars()[ws - 1] != '\t') ws--;
+        int at_cmd = 1;
+        for (size_t k = 0; k < ws; k++) {
+            if (v_StrBuf_buf->chars()[k] != ' ' && v_StrBuf_buf->chars()[k] != '\t') { at_cmd = 0; break; }
         }
-        closedir(d);
-    }
-    free(dir);
-}
-
-/* Attempt tab completion on buf at pos; returns 1 if modified. */
-static int line_complete(Shell *sh, StrBuf *buf, size_t *pos, int *twice) {
-    size_t ws = *pos;
-    while (ws > 0 && buf->data[ws - 1] != ' ' && buf->data[ws - 1] != '\t') ws--;
-    int at_cmd = 1;
-    for (size_t k = 0; k < ws; k++) {
-        if (buf->data[k] != ' ' && buf->data[k] != '\t') { at_cmd = 0; break; }
-    }
-    char *word = csh_strndup(buf->data + ws, *pos - ws);
-    NameList cand;
-    memset(&cand, 0, sizeof(cand));
-    if (at_cmd && !strchr(word, '/')) {
-        for (int i = 0; csh_builtin_names[i]; i++) {
-            if (strncmp(csh_builtin_names[i], word, strlen(word)) == 0) nl_push(&cand, csh_builtin_names[i]);
+        char *word = csh_strndup(v_StrBuf_buf->chars() + ws, *pos - ws);
+        NameList v_NameList_cand;
+        v_NameList_cand.init();
+        if (at_cmd && !strchr(word, '/')) {
+            for (int i = 0; csh_builtin_names[i]; i++) {
+                if (strncmp(csh_builtin_names[i], word, strlen(word)) == 0) v_NameList_cand.push(csh_builtin_names[i]);
+            }
+            for (Func *v_Func_f = v_Shell_sh->funcs; v_Func_f; v_Func_f = v_Func_f->next) {
+                if (strncmp(v_Func_f->name, word, strlen(word)) == 0) v_NameList_cand.push(v_Func_f->name);
+            }
+            for (Alias *v_Alias_a = v_Shell_sh->aliases; v_Alias_a; v_Alias_a = v_Alias_a->next) {
+                if (strncmp(v_Alias_a->name, word, strlen(word)) == 0) v_NameList_cand.push(v_Alias_a->name);
+            }
+            if (word[0]) this->add_path_executables(v_Shell_sh, &v_NameList_cand, word);
         }
-        for (Func *f = sh->funcs; f; f = f->next) {
-            if (strncmp(f->name, word, strlen(word)) == 0) nl_push(&cand, f->name);
+        if (!at_cmd || strchr(word, '/')) {
+            this->file_complete_candidates(word, &v_NameList_cand);
         }
-        for (Alias *a = sh->aliases; a; a = a->next) {
-            if (strncmp(a->name, word, strlen(word)) == 0) nl_push(&cand, a->name);
-        }
-        if (word[0]) add_path_executables(sh, &cand, word);
-    }
-    if (!at_cmd || strchr(word, '/')) {
-        file_complete_candidates(word, &cand);
-    }
-    int changed = 0;
-    if (cand.count == 1) {
-        char *ins = csh_strdup(cand.items[0]);
-        size_t il = strlen(ins);
-        int isdir = il > 0 && ins[il - 1] == '/';
-        /* replace word with candidate */
-        size_t tail_len = buf->len - *pos;
-        size_t newlen = ws + il + (isdir ? 0 : 1) + tail_len;
-        char *nb = (char *)csh_xmalloc(newlen + 1);
-        memcpy(nb, buf->data, ws);
-        memcpy(nb + ws, ins, il);
-        size_t np = ws + il;
-        if (!isdir) nb[np++] = ' ';
-        memcpy(nb + np, buf->data + *pos, tail_len);
-        nb[newlen] = '\0';
-        sb_free(buf);
-        buf->data = nb;
-        buf->len = newlen;
-        buf->cap = newlen + 1;
-        *pos = np;
-        changed = 1;
-        free(ins);
-    } else if (cand.count > 1) {
-        qsort(cand.items, (size_t)cand.count, sizeof(char *), cmp_names);
-        size_t common = strlen(cand.items[0]);
-        for (int i = 1; i < cand.count; i++) {
-            size_t k = 0;
-            while (k < common && cand.items[0][k] == cand.items[i][k]) k++;
-            common = k;
-        }
-        if (common > strlen(word)) {
-            size_t add = common - strlen(word);
-            char *nb = (char *)csh_xmalloc(buf->len + add + 1);
-            memcpy(nb, buf->data, *pos);
-            memcpy(nb + *pos, cand.items[0] + strlen(word), add);
-            memcpy(nb + *pos + add, buf->data + *pos, buf->len - *pos);
-            nb[buf->len + add] = '\0';
-            sb_free(buf);
-            buf->data = nb;
-            buf->len += add;
-            buf->cap = buf->len + 1;
-            *pos += add;
+        int changed = 0;
+        if (v_NameList_cand.count == 1) {
+            char *ins = csh_strdup(v_NameList_cand.items[0]);
+            size_t il = strlen(ins);
+            int isdir = il > 0 && ins[il - 1] == '/';
+            size_t tail_len = v_StrBuf_buf->len() - *pos;
+            char *nb = (char *)csh_xmalloc(v_StrBuf_buf->len() + il + 2 + tail_len);
+            size_t nlen = 0;
+            memcpy(nb, v_StrBuf_buf->chars(), ws);
+            nlen = ws;
+            memcpy(nb + nlen, ins, il);
+            nlen += il;
+            size_t np = ws + il;
+            if (!isdir) nb[nlen++] = ' ';
+            memcpy(nb + nlen, v_StrBuf_buf->chars() + *pos, tail_len);
+            nlen += tail_len;
+            nb[nlen] = '\0';
+            v_StrBuf_buf->set(nb);
+            free(nb);
+            *pos = np;
             changed = 1;
-        } else if (*twice) {
-            line_write("\r\n");
-            for (int i = 0; i < cand.count; i++) {
-                line_write(cand.items[i]);
-                line_write("  ");
+            free(ins);
+        } else if (v_NameList_cand.count > 1) {
+            qsort(v_NameList_cand.items, (size_t)v_NameList_cand.count, sizeof(char *), cmp_names);
+            size_t common = strlen(v_NameList_cand.items[0]);
+            for (int i = 1; i < v_NameList_cand.count; i++) {
+                size_t k = 0;
+                while (k < common && v_NameList_cand.items[0][k] == v_NameList_cand.items[i][k]) k++;
+                common = k;
             }
-            line_write("\r\n");
-            changed = 1;
-            *twice = 0;
+            if (common > strlen(word)) {
+                size_t add = common - strlen(word);
+                char *nb = (char *)csh_xmalloc(v_StrBuf_buf->len() + add + 1);
+                memcpy(nb, v_StrBuf_buf->chars(), *pos);
+                memcpy(nb + *pos, v_NameList_cand.items[0] + strlen(word), add);
+                memcpy(nb + *pos + add, v_StrBuf_buf->chars() + *pos, v_StrBuf_buf->len() - *pos);
+                nb[v_StrBuf_buf->len() + add] = '\0';
+                v_StrBuf_buf->set(nb);
+                free(nb);
+                *pos += add;
+                changed = 1;
+            } else if (*twice) {
+                line_write("\r\n");
+                for (int i = 0; i < v_NameList_cand.count; i++) {
+                    line_write(v_NameList_cand.items[i]);
+                    line_write("  ");
+                }
+                line_write("\r\n");
+                changed = 1;
+                *twice = 0;
+            }
         }
+        v_NameList_cand.release();
+        free(word);
+        return changed;
     }
-    nl_free(&cand);
-    free(word);
-    return changed;
-}
 
-/* Read one line interactively. Returns NULL on EOF; sets *cancelled for Ctrl-C. */
-static char *line_edit(Shell *sh, const char *prompt_raw, int *cancelled, int *eof) {
-    *cancelled = 0;
-    *eof = 0;
-    hist_load(sh);
-    char *prompt = expand_prompt(sh, prompt_raw);
-    StrBuf buf;
-    sb_init(&buf);
-    sb_reserve(&buf, 128);
-    buf.data[0] = '\0';
-    buf.len = 0;
-    size_t pos = 0;
-    int hindex = g_hist.count;
-    char *saved_line = (char *)0;
-    int twice_tab = 0;
-    line_raw_on();
-    line_render(prompt, buf.data, buf.len, pos);
-    for (;;) {
-        unsigned char c = 0;
-        ssize_t n = read(0, &c, 1);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (n == 0) {
-            if (buf.len == 0) { *eof = 1; break; }
-            break;
-        }
-        int redraw = 1;
-        if (c == '\r' || c == '\n') {
-            line_write("\n");
-            break;
-        } else if (c == 3) { /* Ctrl-C */
-            line_write("^C\n");
-            buf.len = 0;
-            buf.data[0] = '\0';
-            pos = 0;
-            *cancelled = 1;
-            break;
-        } else if (c == 4) { /* Ctrl-D */
-            if (buf.len == 0) { *eof = 1; break; }
-            if (pos < buf.len) {
-                memmove(buf.data + pos, buf.data + pos + 1, buf.len - pos);
-                buf.len--;
-                buf.data[buf.len] = '\0';
+    /* Read one line interactively. Returns NULL on EOF; sets *cancelled for Ctrl-C. */
+    char *read_line(Shell *v_Shell_sh, const char *prompt_raw, int *cancelled, int *eof) {
+        *cancelled = 0;
+        *eof = 0;
+        this->hist_load(v_Shell_sh);
+        char *prompt = this->expand_prompt(v_Shell_sh, prompt_raw);
+        StrBuf v_StrBuf_buf;
+        v_StrBuf_buf.init();
+        v_StrBuf_buf.reserve(128);
+        size_t pos = 0;
+        int hindex = this->hist.count;
+        char *saved_line = (char *)0;
+        int twice_tab = 0;
+        this->raw_on();
+        this->render(prompt, v_StrBuf_buf.chars(), v_StrBuf_buf.len(), pos);
+        for (;;) {
+            unsigned char c = 0;
+            ssize_t n = read(0, &c, 1);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                break;
             }
-        } else if (c == 127 || c == 8) {
-            if (pos > 0) {
-                memmove(buf.data + pos - 1, buf.data + pos, buf.len - pos + 1);
-                buf.len--;
-                pos--;
+            if (n == 0) {
+                if (v_StrBuf_buf.len() == 0) { *eof = 1; break; }
+                break;
             }
-        } else if (c == 1) { pos = 0; }
-        else if (c == 5) { pos = buf.len; }
-        else if (c == 2) { if (pos > 0) pos--; }
-        else if (c == 6) { if (pos < buf.len) pos++; }
-        else if (c == 11) {
-            buf.len = pos;
-            buf.data[pos] = '\0';
-        } else if (c == 21) {
-            memmove(buf.data, buf.data + pos, buf.len - pos + 1);
-            buf.len -= pos;
-            pos = 0;
-        } else if (c == 23) {
-            size_t p = pos;
-            while (p > 0 && buf.data[p - 1] == ' ') p--;
-            while (p > 0 && key_is_word_char(buf.data[p - 1])) p--;
-            memmove(buf.data + p, buf.data + pos, buf.len - pos + 1);
-            buf.len -= pos - p;
-            pos = p;
-        } else if (c == 12) {
-            line_write("\x1b[2J\x1b[H");
-        } else if (c == 9) {
-            twice_tab = !twice_tab;
-            if (line_complete(sh, &buf, &pos, &twice_tab)) {
-                /* completion printed or changed */
-            }
-        } else if (c == 27) {
-            /* escape sequence */
-            unsigned char seq[8];
-            int sl = 0;
-            unsigned char last_seq = 0;
-            fd_set rfds;
-            struct timeval tv;
-            FD_ZERO(&rfds);
-            FD_SET(0, &rfds);
-            tv.tv_sec = 0;
-            tv.tv_usec = 80000;
-            while (sl < 6 && select(1, &rfds, (fd_set *)0, (fd_set *)0, &tv) > 0) {
-                if (read(0, &seq[sl], 1) != 1) break;
-                last_seq = seq[sl];
-                sl++;
-                if (last_seq >= 'A' && last_seq <= 'Z' && sl >= 2) break;
-                if (last_seq == '~') break;
+            int redraw = 1;
+            if (c == '\r' || c == '\n') {
+                line_write("\n");
+                break;
+            } else if (c == 3) {
+                line_write("^C\n");
+                v_StrBuf_buf.clear();
+                pos = 0;
+                *cancelled = 1;
+                break;
+            } else if (c == 4) {
+                if (v_StrBuf_buf.len() == 0) { *eof = 1; break; }
+                if (pos < v_StrBuf_buf.len()) {
+                    v_StrBuf_buf.erase_range(pos, 1);
+                }
+            } else if (c == 127 || c == 8) {
+                if (pos > 0) {
+                    v_StrBuf_buf.erase_range(pos - 1, 1);
+                    pos--;
+                }
+            } else if (c == 1) { pos = 0; }
+            else if (c == 5) { pos = v_StrBuf_buf.len(); }
+            else if (c == 2) { if (pos > 0) pos--; }
+            else if (c == 6) { if (pos < v_StrBuf_buf.len()) pos++; }
+            else if (c == 11) {
+                v_StrBuf_buf.truncate(pos);
+            } else if (c == 21) {
+                v_StrBuf_buf.erase_range(0, pos);
+                pos = 0;
+            } else if (c == 23) {
+                size_t p = pos;
+                while (p > 0 && v_StrBuf_buf.chars()[p - 1] == ' ') p--;
+                while (p > 0 && this->key_is_word_char(v_StrBuf_buf.chars()[p - 1])) p--;
+                v_StrBuf_buf.erase_range(p, pos - p);
+                pos = p;
+            } else if (c == 12) {
+                line_write("\x1b[2J\x1b[H");
+            } else if (c == 9) {
+                twice_tab = !twice_tab;
+                this->complete(v_Shell_sh, &v_StrBuf_buf, &pos, &twice_tab);
+            } else if (c == 27) {
+                unsigned char seq[8];
+                int sl = 0;
+                unsigned char last_seq = 0;
+                fd_set rfds;
+                struct timeval tv;
                 FD_ZERO(&rfds);
                 FD_SET(0, &rfds);
                 tv.tv_sec = 0;
-                tv.tv_usec = 50000;
-            }
-            if (sl >= 2 && seq[0] == '[') {
-                char fin = (char)last_seq;
-                if (fin == 'A') { /* up */
-                    if (g_hist.count > 0 && hindex > 0) {
-                        if (hindex == g_hist.count) {
-                            free(saved_line);
-                            saved_line = csh_strdup(buf.data);
+                tv.tv_usec = 80000;
+                while (sl < 6 && select(1, &rfds, (fd_set *)0, (fd_set *)0, &tv) > 0) {
+                    if (read(0, &seq[sl], 1) != 1) break;
+                    last_seq = seq[sl];
+                    sl++;
+                    if (last_seq >= 'A' && last_seq <= 'Z' && sl >= 2) break;
+                    if (last_seq == '~') break;
+                    FD_ZERO(&rfds);
+                    FD_SET(0, &rfds);
+                    tv.tv_sec = 0;
+                    tv.tv_usec = 50000;
+                }
+                if (sl >= 2 && seq[0] == '[') {
+                    char fin = (char)last_seq;
+                    if (fin == 'A') {
+                        if (this->hist.count > 0 && hindex > 0) {
+                            if (hindex == this->hist.count) {
+                                free(saved_line);
+                                saved_line = csh_strdup(v_StrBuf_buf.chars());
+                            }
+                            hindex--;
+                            v_StrBuf_buf.clear();
+                            v_StrBuf_buf.add(this->hist.at(hindex));
+                            pos = v_StrBuf_buf.len();
                         }
-                        hindex--;
-                        sb_free(&buf);
-                        sb_init(&buf);
-                        sb_add(&buf, g_hist.items[hindex]);
-                        pos = buf.len;
-                    }
-                } else if (fin == 'B') { /* down */
-                    if (hindex < g_hist.count) {
-                        hindex++;
-                        sb_free(&buf);
-                        sb_init(&buf);
-                        if (hindex == g_hist.count) sb_add(&buf, saved_line ? saved_line : "");
-                        else sb_add(&buf, g_hist.items[hindex]);
-                        pos = buf.len;
-                    }
-                } else if (fin == 'C') { if (pos < buf.len) pos++; }
-                else if (fin == 'D') { if (pos > 0) pos--; }
-                else if (fin == 'H' || (sl >= 3 && seq[1] == '1' && fin == '~')) { pos = 0; }
-                else if (fin == 'F' || (sl >= 3 && seq[1] == '4' && fin == '~')) { pos = buf.len; }
-                else if (sl >= 3 && seq[1] == '3' && fin == '~') {
-                    if (pos < buf.len) {
-                        memmove(buf.data + pos, buf.data + pos + 1, buf.len - pos);
-                        buf.len--;
-                        buf.data[buf.len] = '\0';
+                    } else if (fin == 'B') {
+                        if (hindex < this->hist.count) {
+                            hindex++;
+                            v_StrBuf_buf.clear();
+                            if (hindex == this->hist.count) v_StrBuf_buf.add(saved_line ? saved_line : "");
+                            else v_StrBuf_buf.add(this->hist.at(hindex));
+                            pos = v_StrBuf_buf.len();
+                        }
+                    } else if (fin == 'C') { if (pos < v_StrBuf_buf.len()) pos++; }
+                    else if (fin == 'D') { if (pos > 0) pos--; }
+                    else if (fin == 'H' || (sl >= 3 && seq[1] == '1' && fin == '~')) { pos = 0; }
+                    else if (fin == 'F' || (sl >= 3 && seq[1] == '4' && fin == '~')) { pos = v_StrBuf_buf.len(); }
+                    else if (sl >= 3 && seq[1] == '3' && fin == '~') {
+                        if (pos < v_StrBuf_buf.len()) {
+                            v_StrBuf_buf.erase_range(pos, 1);
+                        }
                     }
                 }
+            } else if (c >= 32 && c < 127) {
+                v_StrBuf_buf.insert_at(pos, (char)c);
+                pos++;
+                twice_tab = 0;
+            } else {
+                redraw = 0;
             }
-        } else if (c >= 32 && c < 127) {
-            sb_reserve(&buf, 1);
-            memmove(buf.data + pos + 1, buf.data + pos, buf.len - pos + 1);
-            buf.data[pos] = (char)c;
-            buf.len++;
-            pos++;
-            twice_tab = 0;
-        } else {
-            redraw = 0;
+            if (redraw) this->render(prompt, v_StrBuf_buf.chars(), v_StrBuf_buf.len(), pos);
         }
-        if (redraw) line_render(prompt, buf.data, buf.len, pos);
+        this->raw_off();
+        free(prompt);
+        free(saved_line);
+        if (*eof || *cancelled) {
+            v_StrBuf_buf.release();
+            return (char *)0;
+        }
+        return v_StrBuf_buf.detach();
     }
-    line_raw_off();
-    free(prompt);
-    free(saved_line);
-    if (*eof || *cancelled) {
-        sb_free(&buf);
-        return (char *)0;
-    }
-    return sb_detach(&buf);
-}
 
-/* Non-interactive line reading from an fd. */
-static char *line_read_plain(void) {
-    StrBuf b;
-    sb_init(&b);
-    int c;
-    int got = 0;
-    while ((c = getchar()) != EOF) {
-        got = 1;
-        if (c == '\n') break;
-        sb_fc(&b, (char)c);
+    /* Non-interactive line reading from stdin. */
+    char *read_plain(void) {
+        StrBuf v_StrBuf_b;
+        v_StrBuf_b.init();
+        int c;
+        int got = 0;
+        while ((c = getchar()) != EOF) {
+            got = 1;
+            if (c == '\n') break;
+            v_StrBuf_b.fc((char)c);
+        }
+        if (!got) {
+            v_StrBuf_b.release();
+            return (char *)0;
+        }
+        return v_StrBuf_b.detach();
     }
-    if (!got) {
-        sb_free(&b);
-        return (char *)0;
-    }
-    return sb_detach(&b);
-}
+};
 
 #endif

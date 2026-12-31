@@ -1,12 +1,13 @@
 /* csh — a POSIX-compatible shell in C+.
  *
- * csh_base.hp: portability includes, string/vector utilities, the persistent
- * shell state (variables, functions, aliases, jobs) and the control-flow
- * frame used by break/continue/return/exit.
+ * csh_base.hp: portability includes, the C+ stdlib byte buffer and string
+ * vector classes, persistent shell state (variables, functions, aliases,
+ * jobs) and the control-flow frame used by break/continue/return/exit.
  */
 #ifndef CSH_BASE_HP
 #define CSH_BASE_HP
 
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,10 +32,22 @@
 #include <sys/times.h>
 #include <sys/resource.h>
 
+#include "cplus/cplus.h"
+
 #define CSH_VERSION "1.0.0"
 
 typedef struct Node Node;
 typedef struct Shell Shell;
+typedef struct LocalScope LocalScope;
+typedef struct Var Var;
+typedef struct Func Func;
+typedef struct Alias Alias;
+typedef struct Job Job;
+typedef struct FlowFrame FlowFrame;
+
+
+
+static Shell *g_sh = (Shell *)0;
 
 static void csh_fatal(const char *msg) {
     fprintf(stderr, "csh: %s\n", msg);
@@ -91,151 +104,251 @@ static char *csh_asprintf(const char *fmt, ...) {
     return buf;
 }
 
+static void csh_free_strv_array(char **arr, int n) {
+    for (int i = 0; i < n; i++) free(arr[i]);
+    free(arr);
+}
+
 /* ---- Growable byte buffer ---- */
-typedef struct {
+class StrBuf {
     char *data;
     size_t len;
     size_t cap;
-} StrBuf;
 
-static void sb_init(StrBuf *b) {
-    b->data = (char *)0;
-    b->len = 0;
-    b->cap = 0;
-}
+public:
+    void init(void) {
+        this->data = (char *)0;
+        this->len = 0;
+        this->cap = 0;
+    }
 
-static void sb_reserve(StrBuf *b, size_t need) {
-    if (b->len + need + 1u <= b->cap) return;
-    size_t ncap = b->cap ? b->cap : 32u;
-    while (ncap < b->len + need + 1u) ncap *= 2u;
-    b->data = (char *)csh_xrealloc(b->data, ncap);
-    b->cap = ncap;
-}
+    size_t len(void) {
+        return this->len;
+    }
 
-static void sb_fc(StrBuf *b, char c) {
-    sb_reserve(b, 1u);
-    b->data[b->len++] = c;
-    b->data[b->len] = '\0';
-}
+    const char *chars(void) {
+        return this->data ? this->data : "";
+    }
 
-static void sb_addn(StrBuf *b, const char *s, size_t n) {
-    if (n == 0u) return;
-    sb_reserve(b, n);
-    memcpy(b->data + b->len, s, n);
-    b->len += n;
-    b->data[b->len] = '\0';
-}
+    char at(size_t i) {
+        return i < this->len ? this->data[i] : '\0';
+    }
 
-static void sb_add(StrBuf *b, const char *s) {
-    if (!s) return;
-    sb_addn(b, s, strlen(s));
-}
+    void reserve(size_t need) {
+        if (this->len + need + 1u <= this->cap) return;
+        size_t ncap = this->cap ? this->cap : 32u;
+        while (ncap < this->len + need + 1u) ncap *= 2u;
+        this->data = (char *)csh_xrealloc(this->data, ncap);
+        this->cap = ncap;
+    }
 
-static void sb_free(StrBuf *b) {
-    free(b->data);
-    b->data = (char *)0;
-    b->len = 0;
-    b->cap = 0;
-}
+    void fc(char c) {
+        this->reserve(1u);
+        this->data[this->len++] = c;
+        this->data[this->len] = '\0';
+    }
 
-static char *sb_detach(StrBuf *b) {
-    if (!b->data) return csh_strdup("");
-    char *r = b->data;
-    b->data = (char *)0;
-    b->len = 0;
-    b->cap = 0;
-    return r;
-}
+    void addn(const char *p, size_t n) {
+        if (n == 0u) return;
+        this->reserve(n);
+        memcpy(this->data + this->len, p, n);
+        this->len += n;
+        this->data[this->len] = '\0';
+    }
+
+    void add(const char *p) {
+        if (!p) return;
+        this->addn(p, strlen(p));
+    }
+
+    void clear(void) {
+        this->len = 0;
+        if (this->data) this->data[0] = '\0';
+    }
+
+    void release(void) {
+        free(this->data);
+        this->data = (char *)0;
+        this->len = 0;
+        this->cap = 0;
+    }
+
+    char *detach(void) {
+        if (!this->data) return csh_strdup("");
+        char *r = this->data;
+        this->data = (char *)0;
+        this->len = 0;
+        this->cap = 0;
+        return r;
+    }
+
+    void truncate(size_t n) {
+        if (n < this->len) this->len = n;
+        if (this->data) this->data[this->len] = '\0';
+    }
+
+    void erase_range(size_t pos, size_t count) {
+        if (pos >= this->len) return;
+        size_t end = pos + count;
+        if (end > this->len) end = this->len;
+        memmove(this->data + pos, this->data + end, this->len - end);
+        this->len -= end - pos;
+        this->data[this->len] = '\0';
+    }
+
+    void insert_at(size_t pos, char c) {
+        if (pos > this->len) pos = this->len;
+        this->reserve(1u);
+        memmove(this->data + pos + 1u, this->data + pos, this->len - pos);
+        this->data[pos] = c;
+        this->len++;
+        this->data[this->len] = '\0';
+    }
+
+    void set_at(size_t pos, char c) {
+        if (pos < this->len) this->data[pos] = c;
+    }
+
+    void set(const char *p) {
+        this->len = 0;
+        this->add(p);
+    }
+};
 
 /* ---- String vector ---- */
-typedef struct {
+class StrVec {
     char **items;
-    int count;
+    int n;
     int cap;
-} StrVec;
 
-static void sv_init(StrVec *v) {
-    v->items = (char **)0;
-    v->count = 0;
-    v->cap = 0;
-}
-
-static void sv_push(StrVec *v, char *s) {
-    if (v->count + 1 >= v->cap) {
-        int ncap = v->cap ? v->cap * 2 : 8;
-        v->items = (char **)csh_xrealloc(v->items, (size_t)ncap * sizeof(char *));
-        v->cap = ncap;
+public:
+    void init(void) {
+        this->items = (char **)0;
+        this->n = 0;
+        this->cap = 0;
     }
-    v->items[v->count++] = s;
-    v->items[v->count] = (char *)0;
-}
 
-static void sv_push_dup(StrVec *v, const char *s) {
-    sv_push(v, csh_strdup(s));
-}
+    int count(void) {
+        return this->n;
+    }
 
-static void sv_free(StrVec *v) {
-    for (int i = 0; i < v->count; i++) free(v->items[i]);
-    free(v->items);
-    v->items = (char **)0;
-    v->count = 0;
-    v->cap = 0;
-}
+    char *at(int i) {
+        return this->items[i];
+    }
 
-static void sv_clear(StrVec *v) {
-    for (int i = 0; i < v->count; i++) free(v->items[i]);
-    v->count = 0;
-}
+    void set(int i, char *p) {
+        this->items[i] = p;
+    }
+
+    void push(char *s) {
+        if (this->n + 1 >= this->cap) {
+            int ncap = this->cap ? this->cap * 2 : 8;
+            this->items = (char **)csh_xrealloc(this->items, (size_t)ncap * sizeof(char *));
+            this->cap = ncap;
+        }
+        this->items[this->n++] = s;
+        this->items[this->n] = (char *)0;
+    }
+
+    void push_dup(const char *s) {
+        this->push(csh_strdup(s));
+    }
+
+    void clear(void) {
+        for (int i = 0; i < this->n; i++) free(this->items[i]);
+        this->n = 0;
+    }
+
+    void release(void) {
+        for (int i = 0; i < this->n; i++) free(this->items[i]);
+        free(this->items);
+        this->items = (char **)0;
+        this->n = 0;
+        this->cap = 0;
+    }
+};
 
 /* ---- Persistent shell state ---- */
-typedef struct Var {
+class Var {
+public:
     char *name;
     char *value;
     int exported;
     int readonly;
-    struct Var *next;
-} Var;
+    Var *next;
 
-typedef struct Func {
+    int matches(const char *n) {
+        return strcmp(this->name, n) == 0;
+    }
+};
+
+class Func {
+public:
     char *name;
     Node *body;
     int has_body;
-    struct Func *next;
-} Func;
+    Func *next;
 
-typedef struct Alias {
+    int matches(const char *n) {
+        return strcmp(this->name, n) == 0;
+    }
+};
+
+class Alias {
+public:
     char *name;
     char *value;
-    struct Alias *next;
-} Alias;
+    Alias *next;
 
-typedef struct Job {
-    int id;
-    pid_t pgid;
-    pid_t pids[32];
-    int npids;
-    int state; /* JOB_RUNNING / JOB_STOPPED / JOB_DONE */
-    int status;
-    int notified;
-    char *cmd;
-    struct Job *next;
-} Job;
+    int matches(const char *n) {
+        return strcmp(this->name, n) == 0;
+    }
+};
 
 #define JOB_RUNNING 0
 #define JOB_STOPPED 1
 #define JOB_DONE 2
+
+class Job {
+public:
+    int id;
+    pid_t pgid;
+    pid_t pids[32];
+    int npids;
+    int state;
+    int status;
+    int notified;
+    char *cmd;
+    Job *next;
+
+    const char *state_text(void) {
+        if (this->state == JOB_RUNNING) return "Running";
+        if (this->state == JOB_STOPPED) return "Stopped";
+        return "Done";
+    }
+};
+
 
 #define CSH_FLOW_BREAK 1
 #define CSH_FLOW_CONTINUE 2
 #define CSH_FLOW_RETURN 3
 #define CSH_FLOW_EXIT 4
 
-typedef struct FlowFrame {
+class FlowFrame {
+public:
     jmp_buf jb;
-    struct FlowFrame *prev;
-} FlowFrame;
+    FlowFrame *prev;
+};
 
-struct Shell {
+typedef Var *VarPtr;
+typedef Func *FuncPtr;
+typedef Alias *AliasPtr;
+typedef Job *JobPtr;
+
+static void node_release(Node *n);
+
+class Shell {
+public:
     Var *vars;
     Func *funcs;
     Alias *aliases;
@@ -272,7 +385,7 @@ struct Shell {
     int cmd_subst_depth;
     int errexit_off;
     int expand_error;
-    void *cur_locals;
+    LocalScope *cur_locals;
 
     char *argv0;
     char **pos_args;
@@ -296,30 +409,406 @@ struct Shell {
     int source_depth;
     int in_subshell;
 
-    /* internal line-reader state for the current command (used by xtrace) */
     char *cmd_text;
+
+    const char *progname(void) {
+        if (this->argv0 && this->argv0[0]) return this->argv0;
+        return "csh";
+    }
+
+    void error(const char *fmt, ...) {
+        va_list ap;
+        fprintf(stderr, "%s: ", this->progname());
+        va_start(ap, fmt);
+        vfprintf(stderr, fmt, ap);
+        va_end(ap);
+        fputc('\n', stderr);
+    }
+
+    VarPtr var_find(const char *name) {
+        for (Var *v_Var_v = this->vars; v_Var_v; v_Var_v = v_Var_v->next) {
+            if (strcmp(v_Var_v->name, name) == 0) return v_Var_v;
+        }
+        return (Var *)0;
+    }
+
+    const char *var_get(const char *name) {
+        Var *v_Var_v = this->var_find(name);
+        return v_Var_v ? v_Var_v->value : (const char *)0;
+    }
+
+    char *var_get_dup(const char *name) {
+        const char *v = this->var_get(name);
+        return v ? csh_strdup(v) : (char *)0;
+    }
+
+    void env_push(const char *name, const char *value) {
+        setenv(name, value ? value : "", 1);
+    }
+
+    VarPtr var_create(const char *name) {
+        Var *v_Var_v = (Var *)csh_xmalloc(sizeof(Var));
+        memset(v_Var_v, 0, sizeof(Var));
+        v_Var_v->name = csh_strdup(name);
+        v_Var_v->value = csh_strdup("");
+        v_Var_v->next = this->vars;
+        this->vars = v_Var_v;
+        return v_Var_v;
+    }
+
+    void var_set(const char *name, const char *value) {
+        Var *v_Var_v = this->var_find(name);
+        if (!v_Var_v) v_Var_v = this->var_create(name);
+        else if (v_Var_v->readonly) {
+            this->error("%s: readonly variable", name);
+            return;
+        }
+        free(v_Var_v->value);
+        v_Var_v->value = csh_strdup(value ? value : "");
+        if (v_Var_v->exported) this->env_push(name, v_Var_v->value);
+    }
+
+    void var_force_set(const char *name, const char *value) {
+        Var *v_Var_v = this->var_find(name);
+        if (!v_Var_v) v_Var_v = this->var_create(name);
+        free(v_Var_v->value);
+        v_Var_v->value = csh_strdup(value ? value : "");
+        if (v_Var_v->exported) this->env_push(name, v_Var_v->value);
+    }
+
+    void var_unset(const char *name) {
+        Var **v_Var_pp = &this->vars;
+        while (*v_Var_pp) {
+            Var *v_Var_v = *v_Var_pp;
+            if (strcmp(v_Var_v->name, name) == 0) {
+                if (v_Var_v->readonly) {
+                    this->error("%s: readonly variable", name);
+                    return;
+                }
+                if (v_Var_v->exported) unsetenv(name);
+                *v_Var_pp = v_Var_v->next;
+                free(v_Var_v->name);
+                free(v_Var_v->value);
+                free(v_Var_v);
+                return;
+            }
+            v_Var_pp = &v_Var_v->next;
+        }
+    }
+
+    void var_export(const char *name) {
+        Var *v_Var_v = this->var_find(name);
+        if (!v_Var_v) return;
+        v_Var_v->exported = 1;
+        this->env_push(name, v_Var_v->value);
+    }
+
+    void var_mark_readonly(const char *name) {
+        Var *v_Var_v = this->var_find(name);
+        if (!v_Var_v) return;
+        v_Var_v->readonly = 1;
+    }
+
+    void env_import(void) {
+        extern char **environ;
+        for (char **e = environ; e && *e; e++) {
+            const char *eq = strchr(*e, '=');
+            if (!eq) continue;
+            size_t n = (size_t)(eq - *e);
+            if (n == 0) continue;
+            char *name = csh_strndup(*e, n);
+            Var *v_Var_v = this->var_create(name);
+            free(v_Var_v->value);
+            v_Var_v->value = csh_strdup(eq + 1);
+            v_Var_v->exported = 1;
+            free(name);
+        }
+    }
+
+    FuncPtr func_find(const char *name) {
+        for (Func *v_Func_f = this->funcs; v_Func_f; v_Func_f = v_Func_f->next) {
+            if (strcmp(v_Func_f->name, name) == 0) return v_Func_f;
+        }
+        return (Func *)0;
+    }
+
+    void func_define(const char *name, Node *v_Node_body) {
+        Func *v_Func_f = this->func_find(name);
+        if (!v_Func_f) {
+            v_Func_f = (Func *)csh_xmalloc(sizeof(Func));
+            memset(v_Func_f, 0, sizeof(Func));
+            v_Func_f->name = csh_strdup(name);
+            v_Func_f->next = this->funcs;
+            this->funcs = v_Func_f;
+        } else {
+            node_release(v_Func_f->body);
+        }
+        v_Func_f->body = v_Node_body;
+        v_Func_f->has_body = 1;
+    }
+
+    void func_undefine(const char *name) {
+        Func **v_Func_pp = &this->funcs;
+        while (*v_Func_pp) {
+            Func *v_Func_f = *v_Func_pp;
+            if (strcmp(v_Func_f->name, name) == 0) {
+                *v_Func_pp = v_Func_f->next;
+                free(v_Func_f->name);
+                node_release(v_Func_f->body);
+                free(v_Func_f);
+                return;
+            }
+            v_Func_pp = &v_Func_f->next;
+        }
+    }
+
+    AliasPtr alias_find(const char *name) {
+        for (Alias *v_Alias_a = this->aliases; v_Alias_a; v_Alias_a = v_Alias_a->next) {
+            if (strcmp(v_Alias_a->name, name) == 0) return v_Alias_a;
+        }
+        return (Alias *)0;
+    }
+
+    void alias_define(const char *name, const char *value) {
+        Alias *v_Alias_a = this->alias_find(name);
+        if (!v_Alias_a) {
+            v_Alias_a = (Alias *)csh_xmalloc(sizeof(Alias));
+            memset(v_Alias_a, 0, sizeof(Alias));
+            v_Alias_a->name = csh_strdup(name);
+            v_Alias_a->next = this->aliases;
+            this->aliases = v_Alias_a;
+        } else {
+            free(v_Alias_a->value);
+        }
+        v_Alias_a->value = csh_strdup(value);
+    }
+
+    void alias_undefine(const char *name) {
+        Alias **v_Alias_pp = &this->aliases;
+        while (*v_Alias_pp) {
+            Alias *v_Alias_a = *v_Alias_pp;
+            if (strcmp(v_Alias_a->name, name) == 0) {
+                *v_Alias_pp = v_Alias_a->next;
+                free(v_Alias_a->name);
+                free(v_Alias_a->value);
+                free(v_Alias_a);
+                return;
+            }
+            v_Alias_pp = &v_Alias_a->next;
+        }
+    }
+
+    void pos_set(char **args, int n) {
+        char **copy = (char **)csh_xmalloc((size_t)(n > 0 ? n : 1) * sizeof(char *));
+        for (int i = 0; i < n; i++) copy[i] = csh_strdup(args[i]);
+        csh_free_strv_array(this->pos_args, this->npos);
+        this->pos_args = copy;
+        this->npos = n;
+    }
+
+    void opt_set_named(const char *name, int on) {
+        if (strcmp(name, "e") == 0) this->opt_errexit = on;
+        else if (strcmp(name, "u") == 0) this->opt_nounset = on;
+        else if (strcmp(name, "x") == 0) this->opt_xtrace = on;
+        else if (strcmp(name, "v") == 0) this->opt_verbose = on;
+        else if (strcmp(name, "n") == 0) this->opt_noexec = on;
+        else if (strcmp(name, "f") == 0) this->opt_noglob = on;
+        else if (strcmp(name, "C") == 0) this->opt_noclobber = on;
+        else if (strcmp(name, "a") == 0) this->opt_allexport = on;
+    }
+
+    char *opt_flags_string(void) {
+        char buf[16];
+        int k = 0;
+        if (this->opt_allexport) buf[k++] = 'a';
+        if (this->opt_errexit) buf[k++] = 'e';
+        if (this->opt_noglob) buf[k++] = 'f';
+        if (this->interactive) buf[k++] = 'i';
+        if (this->opt_noexec) buf[k++] = 'n';
+        if (this->opt_nounset) buf[k++] = 'u';
+        if (this->opt_verbose) buf[k++] = 'v';
+        if (this->opt_xtrace) buf[k++] = 'x';
+        if (this->opt_noclobber) buf[k++] = 'C';
+        buf[k] = '\0';
+        return csh_strdup(buf);
+    }
+
+    void init(const char *argv0) {
+        memset(this, 0, sizeof(Shell));
+        g_sh = this;
+        this->shell_pid = getpid();
+        this->tty_fd = -1;
+        this->argv0 = csh_strdup(argv0 ? argv0 : "csh");
+        this->next_job_id = 1;
+        this->cur_job_id = 0;
+        this->prev_job_id = 0;
+        this->env_import();
+        if (!this->var_find("IFS")) this->var_set("IFS", " \t\n");
+        if (!this->var_find("PATH")) this->var_set("PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
+        char cwd[4096];
+        if (getcwd(cwd, sizeof(cwd))) {
+            this->var_force_set("PWD", cwd);
+            this->var_export("PWD");
+        }
+        if (!this->var_find("PS1")) this->var_set("PS1", "csh$ ");
+        if (!this->var_find("PS2")) this->var_set("PS2", "> ");
+        if (!this->var_find("PS4")) this->var_set("PS4", "+ ");
+        if (!this->var_find("OPTIND")) this->var_set("OPTIND", "1");
+    }
+
+    /* ---- job table ---- */
+    void job_remove(Job *v_Job_j) {
+        Job **v_Job_pp = &this->jobs;
+        while (*v_Job_pp) {
+            if (*v_Job_pp == v_Job_j) {
+                *v_Job_pp = v_Job_j->next;
+                if (this->cur_job_id == v_Job_j->id) this->cur_job_id = this->prev_job_id;
+                if (this->prev_job_id == v_Job_j->id) this->prev_job_id = 0;
+                free(v_Job_j->cmd);
+                free(v_Job_j);
+                return;
+            }
+            v_Job_pp = &(*v_Job_pp)->next;
+        }
+    }
+
+    JobPtr job_by_id(int id) {
+        for (Job *v_Job_j = this->jobs; v_Job_j; v_Job_j = v_Job_j->next) {
+            if (v_Job_j->id == id) return v_Job_j;
+        }
+        return (Job *)0;
+    }
+
+    JobPtr job_by_pid(pid_t pid) {
+        for (Job *v_Job_j = this->jobs; v_Job_j; v_Job_j = v_Job_j->next) {
+            if (v_Job_j->pgid == pid) return v_Job_j;
+            for (int i = 0; i < v_Job_j->npids; i++) if (v_Job_j->pids[i] == pid) return v_Job_j;
+        }
+        return (Job *)0;
+    }
+
+    JobPtr job_add(pid_t pgid, pid_t *pids, int npids, const char *cmd, int state) {
+        Job *v_Job_j = (Job *)csh_xmalloc(sizeof(Job));
+        memset(v_Job_j, 0, sizeof(Job));
+        v_Job_j->id = this->next_job_id++;
+        v_Job_j->pgid = pgid;
+        if (npids > 32) npids = 32;
+        v_Job_j->npids = npids;
+        for (int i = 0; i < npids; i++) v_Job_j->pids[i] = pids[i];
+        v_Job_j->state = state;
+        v_Job_j->cmd = csh_strdup(cmd ? cmd : "");
+        v_Job_j->status = 0;
+        v_Job_j->next = (Job *)0;
+        if (!this->jobs) this->jobs = v_Job_j;
+        else {
+            Job *v_Job_c = this->jobs;
+            while (v_Job_c->next) v_Job_c = v_Job_c->next;
+            v_Job_c->next = v_Job_j;
+        }
+        if (this->cur_job_id != 0) this->prev_job_id = this->cur_job_id;
+        this->cur_job_id = v_Job_j->id;
+        return v_Job_j;
+    }
+
+    void job_reap(int report) {
+        for (;;) {
+            int st = 0;
+            pid_t p = waitpid(-1, &st, WNOHANG | WUNTRACED);
+            if (p <= 0) break;
+            Job *v_Job_j = this->job_by_pid(p);
+            if (!v_Job_j) continue;
+            if (WIFSTOPPED(st)) {
+                v_Job_j->state = JOB_STOPPED;
+                v_Job_j->status = 128 + WSTOPSIG(st);
+            } else {
+                v_Job_j->status = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+                int alive = 0;
+                for (int i = 0; i < v_Job_j->npids; i++) {
+                    if (v_Job_j->pids[i] == p) continue;
+                    if (kill(v_Job_j->pids[i], 0) == 0) alive = 1;
+                }
+                if (!alive) v_Job_j->state = JOB_DONE;
+            }
+            if (report && v_Job_j->state == JOB_DONE && !v_Job_j->notified) {
+                v_Job_j->notified = 1;
+                fprintf(stderr, "[%d]+ Done                    %s\n", v_Job_j->id, v_Job_j->cmd);
+            }
+        }
+    }
+
+    void job_cull_done(void) {
+        Job **v_Job_pp = &this->jobs;
+        while (*v_Job_pp) {
+            Job *v_Job_j = *v_Job_pp;
+            if (v_Job_j->state == JOB_DONE && v_Job_j->notified) {
+                *v_Job_pp = v_Job_j->next;
+                if (this->cur_job_id == v_Job_j->id) this->cur_job_id = this->prev_job_id;
+                if (this->prev_job_id == v_Job_j->id) this->prev_job_id = 0;
+                free(v_Job_j->cmd);
+                free(v_Job_j);
+                continue;
+            }
+            v_Job_pp = &v_Job_j->next;
+        }
+    }
+
+    JobPtr job_lookup_spec(const char *spec) {
+        if (!spec || !spec[0]) {
+            if (this->cur_job_id) return this->job_by_id(this->cur_job_id);
+            return this->jobs;
+        }
+        if (spec[0] == '%') spec++;
+        if (strcmp(spec, "%") == 0 || strcmp(spec, "+") == 0) {
+            return this->cur_job_id ? this->job_by_id(this->cur_job_id) : this->jobs;
+        }
+        if (strcmp(spec, "-") == 0) {
+            return this->prev_job_id ? this->job_by_id(this->prev_job_id) : (Job *)0;
+        }
+        if (isdigit((unsigned char)spec[0])) {
+            int id = atoi(spec);
+            return this->job_by_id(id);
+        }
+        for (Job *v_Job_j = this->jobs; v_Job_j; v_Job_j = v_Job_j->next) {
+            if (strstr(v_Job_j->cmd, spec)) return v_Job_j;
+        }
+        return (Job *)0;
+    }
+
+    /* ---- control flow ---- */
+    void flow_throw(int kind, int status) {
+        this->flow_kind = kind;
+        this->flow_status = status;
+        if (!this->flow) {
+            this->exit_requested = 1;
+            this->exit_code = status;
+            if (this->exit_jmp_set) longjmp(this->exit_jmp, 1);
+            return;
+        }
+        longjmp(this->flow->jb, 1);
+    }
+
+    void flow_rethrow(void) {
+        if (!this->flow) {
+            if (this->exit_jmp_set) longjmp(this->exit_jmp, 1);
+            return;
+        }
+        longjmp(this->flow->jb, 1);
+    }
+
+    void flow_push(FlowFrame *f) {
+        f->prev = this->flow;
+        this->flow = f;
+    }
+
+    void flow_pop(FlowFrame *f) {
+        this->flow = f->prev;
+    }
+
+    void check_errexit(int st) {
+        if (this->opt_errexit && st != 0 && this->errexit_off == 0) {
+            this->flow_throw(CSH_FLOW_EXIT, st);
+        }
+    }
 };
-
-/* ---- Shell state helpers (implemented in csh_var.hp) ---- */
-static Shell *g_sh = (Shell *)0;
-
-static const char *csh_progname(void) {
-    if (g_sh && g_sh->argv0 && g_sh->argv0[0]) return g_sh->argv0;
-    return "csh";
-}
-
-static void csh_err_msg(const char *fmt, ...) {
-    va_list ap;
-    fprintf(stderr, "%s: ", csh_progname());
-    va_start(ap, fmt);
-    vfprintf(stderr, fmt, ap);
-    va_end(ap);
-    fputc('\n', stderr);
-}
-
-static void csh_free_strv_array(char **arr, int n) {
-    for (int i = 0; i < n; i++) free(arr[i]);
-    free(arr);
-}
 
 #endif
