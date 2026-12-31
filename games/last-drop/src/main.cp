@@ -139,8 +139,8 @@ static int selftest(void) {
     int fails = 0;
     Framebuffer fb;
     if (!fb_init(&fb, W, H)) { printf("FAIL framebuffer\n"); return 1; }
-    Game *g = (Game *)malloc(sizeof(Game));
-    if (!g) { printf("FAIL game alloc\n"); fb_free(&fb); return 1; }
+    Game game_obj = Game();
+    Game *g = &game_obj;
 
     /* 1. the port carries the original's stage tables */
     {
@@ -424,7 +424,7 @@ static int selftest(void) {
         int distinct = 0;
         uint32_t seen[512];
         for (int i = 0; i < W * H && distinct < 512; i += 97) {
-            uint32_t c = fb.px[i];
+            uint32_t c = fb.pixels()[i];
             int found = 0;
             for (int j = 0; j < distinct; j++) if (seen[j] == c) { found = 1; break; }
             if (!found) seen[distinct++] = c;
@@ -517,8 +517,6 @@ static int selftest(void) {
         if (sfx_ok) printf("PASS sfx palette generated (%d voices, hash=%08x)\n", LD_SFX_N, sh);
         else { printf("FAIL sfx palette\n"); fails++; }
     }
-
-    free(g);
     fb_free(&fb);
     printf("SELFTEST %s (%d failures)\n", fails ? "FAILED" : "PASSED", fails);
     return fails ? 1 : 0;
@@ -529,15 +527,14 @@ static int selftest(void) {
 static int bench(int frames) {
     Framebuffer fb;
     fb_init(&fb, W, H);
-    Game *g = (Game *)malloc(sizeof(Game));
-    if (!g) { fb_free(&fb); return 1; }
+    Game game_obj = Game();
+    Game *g = &game_obj;
     g->init();
     double t0 = now_sec();
     run_frames(g, &fb, frames, 1, 1);
     double dt = now_sec() - t0;
     printf("{\"mode\":\"bench\",\"frames\":%d,\"seconds\":%.4f,\"ms_per_frame\":%.3f,\"fps\":%.1f,\"hash\":\"%08x\"}\n",
            frames, dt, dt * 1000.0 / (double)frames, (double)frames / dt, fb_hash(&fb));
-    free(g);
     fb_free(&fb);
     return 0;
 }
@@ -545,14 +542,13 @@ static int bench(int frames) {
 static int windowed(const char *auto_spec, CPLUS_NULLABLE const char *shot, double seconds) {
     Framebuffer fb;
     fb_init(&fb, W, H);
-    Game *g = (Game *)malloc(sizeof(Game));
-    if (!g) { fb_free(&fb); return 1; }
+    Game game_obj = Game();
+    Game *g = &game_obj;
     g->init();
     int bot = auto_spec && strcmp(auto_spec, "0") != 0;
     Stage ui = Stage("last-drop - C+ slingshot of blood", W, H);
     if (!ui.ok()) {
         fprintf(stderr, "last-drop: cannot open window: %s\n", SDL_GetError());
-        free(g);
         fb_free(&fb);
         return 1;
     }
@@ -642,7 +638,7 @@ static int windowed(const char *auto_spec, CPLUS_NULLABLE const char *shot, doub
             g->event_count = 0;
         }
         g->render(&fb);
-        ui.present(fb.px);
+        ui.present(fb.pixels());
         frame++;
         if (ui.is_closed()) running = 0;
         if (shot && now - t0 >= seconds) {
@@ -657,7 +653,6 @@ static int windowed(const char *auto_spec, CPLUS_NULLABLE const char *shot, doub
     adev.drop();
     actx.drop();
     ui.drop();
-    free(g);
     fb_free(&fb);
     return 0;
 }
@@ -684,8 +679,8 @@ int main(int argc, char **argv) {
     if (frames >= 0) {
         Framebuffer fb;
         fb_init(&fb, W, H);
-        Game *g = (Game *)malloc(sizeof(Game));
-        if (!g) { fb_free(&fb); return 1; }
+        Game game_obj = Game();
+        Game *g = &game_obj;
         g->init();
         double t0 = now_sec();
         run_frames(g, &fb, frames, 1, 1);
@@ -700,7 +695,6 @@ int main(int argc, char **argv) {
                g->vol, g->state, g->kills, g->chain, g->chain_best, g->spill_litres,
                g->surge, g->pull, g->pool_max, g->pool_avg, g->pool_total,
                g->time, fb_hash(&fb), game_state_hash(g), dt > 0.0 ? (double)frames / dt : 0.0);
-        free(g);
         fb_free(&fb);
         return 0;
     }

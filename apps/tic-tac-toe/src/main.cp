@@ -14,6 +14,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <time.h>
+#include <cplus/vector.h>
 #include "game.hp"
 #include "../../../games/common/stage.hp"
 
@@ -32,77 +33,43 @@ static int ttt_map_key(int k) {
 
 /* ---- exhaustive perfect-AI proof ----------------------------------------- */
 
-static void ttt_exhaust(int *b, int player, long *games, long *xwins, long *owins, long *draws, CPLUS_NULLABLE long *nodes) {
-    if (player == TTT_X) {
-        for (int i = 0; i < 9; i++) {
-            if (b[i] != TTT_EMPTY) continue;
-            b[i] = TTT_X;
-            if (ttt_winner_line(b, NULL) == TTT_X) {
-                (*xwins)++;
-                (*games)++;
-            } else if (ttt_free_count(b) == 0) {
-                (*draws)++;
-                (*games)++;
-            } else {
-                ttt_exhaust(b, TTT_O, games, xwins, owins, draws, nodes);
-            }
-            b[i] = TTT_EMPTY;
-        }
-        return;
-    }
-    int mv = ttt_pick_move(b, TTT_IMPOSSIBLE, NULL, nodes);
-    if (mv < 0) return;
-    b[mv] = TTT_O;
-    if (ttt_winner_line(b, NULL) == TTT_O) {
-        (*owins)++;
-        (*games)++;
-    } else if (ttt_free_count(b) == 0) {
-        (*draws)++;
-        (*games)++;
-    } else {
-        ttt_exhaust(b, TTT_X, games, xwins, owins, draws, nodes);
-    }
-    b[mv] = TTT_EMPTY;
-}
-
 static int ttt_selftest(void) {
     int passed = 0, failed = 0;
+    TicTacToeGame rules = TicTacToeGame();
     char tag[48];
 
     /* 1. win detection on all 8 lines */
     for (int i = 0; i < 8; i++) {
-        int b[9];
-        memset(b, TTT_EMPTY, sizeof(b));
-        b[TTT_LINES[i][0]] = TTT_X;
-        b[TTT_LINES[i][1]] = TTT_X;
-        b[TTT_LINES[i][2]] = TTT_X;
+        TttBoard b = TttBoard();
+        b.set(TTT_LINES[i][0], TTT_X);
+        b.set(TTT_LINES[i][1], TTT_X);
+        b.set(TTT_LINES[i][2], TTT_X);
         int line = -1;
-        int w = ttt_winner_line(b, &line);
+        int w = rules.ttt_winner_line(b.vec(), &line);
         snprintf(tag, sizeof(tag), "win_line_%d", i);
         if (w == TTT_X && line == i) passed++; else { failed++; printf("  FAIL %s\n", tag); }
-        b[TTT_LINES[i][0]] = TTT_O;
-        b[TTT_LINES[i][1]] = TTT_O;
-        b[TTT_LINES[i][2]] = TTT_O;
-        w = ttt_winner_line(b, &line);
+        b.set(TTT_LINES[i][0], TTT_O);
+        b.set(TTT_LINES[i][1], TTT_O);
+        b.set(TTT_LINES[i][2], TTT_O);
+        w = rules.ttt_winner_line(b.vec(), &line);
         snprintf(tag, sizeof(tag), "win_line_o_%d", i);
         if (w == TTT_O && line == i) passed++; else { failed++; printf("  FAIL %s\n", tag); }
     }
 
     /* 2. draw detection */
     {
-        int b[9] = {1, 2, 1, 1, 2, 2, 2, 1, 1};
+        TttBoard b = TttBoard(); b.setup(1, 2, 1, 1, 2, 2, 2, 1, 1);
         int line = -2;
-        int w = ttt_winner_line(b, &line);
-        if (w == TTT_EMPTY && line == -1 && ttt_free_count(b) == 0) passed++;
+        int w = rules.ttt_winner_line(b.vec(), &line);
+        if (w == TTT_EMPTY && line == -1 && rules.ttt_free_count(b.vec()) == 0) passed++;
         else { failed++; printf("  FAIL draw_detection\n"); }
     }
 
     /* 3. Impossible minimax never loses, proven over every player line */
     {
-        int b[9];
-        memset(b, TTT_EMPTY, sizeof(b));
+        TttBoard b = TttBoard();
         long games = 0, xw = 0, ow = 0, dr = 0, nodes = 0;
-        ttt_exhaust(b, TTT_X, &games, &xw, &ow, &dr, &nodes);
+        rules.ttt_exhaust(b.vec(), TTT_X, &games, &xw, &ow, &dr, &nodes);
         if (xw == 0 && games > 0) passed++;
         else { failed++; printf("  FAIL minimax_never_loses xwins=%ld games=%ld\n", xw, games); }
         if (ow + dr == games && games > 100) passed++;
@@ -112,31 +79,30 @@ static int ttt_selftest(void) {
 
     /* 4. Medium takes an immediate win and blocks an immediate threat */
     {
-        int b[9] = {1, 1, 0, 2, 2, 0, 0, 0, 0};
+        TttBoard b = TttBoard(); b.setup(1, 1, 0, 2, 2, 0, 0, 0, 0);
         TicTacToeGame g = TicTacToeGame();
         int mv = -1;
-        g.test_board(b);
+        g.test_board(b.vec());
         mv = g.test_pick(TTT_MEDIUM, NULL, NULL);
         if (mv == 5) passed++; else { failed++; printf("  FAIL medium_takes_win got=%d\n", mv); }
-        int b2[9] = {1, 1, 0, 0, 2, 0, 0, 0, 0};
-        g.test_board(b2);
+        TttBoard b2 = TttBoard(); b2.setup(1, 1, 0, 0, 2, 0, 0, 0, 0);
+        g.test_board(b2.vec());
         mv = g.test_pick(TTT_MEDIUM, NULL, NULL);
         if (mv == 2) passed++; else { failed++; printf("  FAIL medium_blocks got=%d\n", mv); }
     }
 
     /* 5. deterministic seeded Easy AI */
     {
-        int b[9];
-        memset(b, TTT_EMPTY, sizeof(b));
+        TttBoard b = TttBoard();
         TicTacToeGame g = TicTacToeGame();
-        g.test_board(b);
+        g.test_board(b.vec());
         unsigned r1 = 0x12345678u, r2 = 0x12345678u;
         int m1 = g.test_pick(TTT_EASY, &r1, NULL);
         int m2 = g.test_pick(TTT_EASY, &r2, NULL);
         if (m1 == m2 && m1 >= 0 && m1 < 9) passed++; else { failed++; printf("  FAIL easy_deterministic %d %d\n", m1, m2); }
-        memset(b, TTT_EMPTY, sizeof(b));
-        b[0] = 1; b[1] = 1; b[2] = 1;
-        g.test_board(b);
+        b.clear();
+        b.set(0, 1); b.set(1, 1); b.set(2, 1);
+        g.test_board(b.vec());
         unsigned r3 = 0x12345678u;
         int m3 = g.test_pick(TTT_EASY, &r3, NULL);
         if (m3 >= 3 && m3 < 9) passed++; else { failed++; printf("  FAIL easy_respects_occupied got=%d\n", m3); }
@@ -144,35 +110,35 @@ static int ttt_selftest(void) {
 
     /* 6. perfect AI blocks a forced X win from a real position */
     {
-        int b[9] = {1, 1, 0, 0, 2, 0, 0, 0, 0};
+        TttBoard b = TttBoard(); b.setup(1, 1, 0, 0, 2, 0, 0, 0, 0);
         TicTacToeGame g = TicTacToeGame();
-        g.test_board(b);
+        g.test_board(b.vec());
         int mv = g.test_pick(TTT_IMPOSSIBLE, NULL, NULL);
         if (mv == 2) passed++; else { failed++; printf("  FAIL impossible_blocks got=%d\n", mv); }
     }
 
     /* 7. game flow: win, loss and draw scoring */
     {
-        int win_board[9] = {1, 1, 0, 2, 2, 0, 0, 0, 0};
+        TttBoard win_board = TttBoard(); win_board.setup(1, 1, 0, 2, 2, 0, 0, 0, 0);
         TicTacToeGame g = TicTacToeGame();
-        g.test_setup(win_board, TTT_MEDIUM, 0, 0, 0);
+        g.test_setup(win_board.vec(), TTT_MEDIUM, 0, 0, 0);
         int ok = g.player_move(2);
         if (ok && g.get_state() == TTT_X_WINS && g.get_win_line() == 0 && g.get_wins() == 1 && g.get_draws() == 0 && g.get_losses() == 0) passed++;
         else { failed++; printf("  FAIL flow_player_win state=%d line=%d w=%d\n", g.get_state(), g.get_win_line(), g.get_wins()); }
     }
     {
-        int lose_board[9] = {1, 0, 0, 2, 2, 0, 0, 0, 1};
+        TttBoard lose_board = TttBoard(); lose_board.setup(1, 0, 0, 2, 2, 0, 0, 0, 1);
         TicTacToeGame g = TicTacToeGame();
-        g.test_setup(lose_board, TTT_MEDIUM, 0, 0, 0);
+        g.test_setup(lose_board.vec(), TTT_MEDIUM, 0, 0, 0);
         g.player_move(1);
         for (int i = 0; i < 20; i++) g.step(0.05f);
         if (g.get_state() == TTT_O_WINS && g.get_win_line() == 1 && g.get_losses() == 1) passed++;
         else { failed++; printf("  FAIL flow_cpu_win state=%d line=%d l=%d\n", g.get_state(), g.get_win_line(), g.get_losses()); }
     }
     {
-        int draw_board[9] = {1, 2, 1, 1, 2, 2, 2, 0, 1};
+        TttBoard draw_board = TttBoard(); draw_board.setup(1, 2, 1, 1, 2, 2, 2, 0, 1);
         TicTacToeGame g = TicTacToeGame();
-        g.test_setup(draw_board, TTT_MEDIUM, 0, 0, 0);
+        g.test_setup(draw_board.vec(), TTT_MEDIUM, 0, 0, 0);
         g.player_move(7);
         if (g.get_state() == TTT_DRAW && g.get_draws() == 1) passed++;
         else { failed++; printf("  FAIL flow_draw state=%d d=%d\n", g.get_state(), g.get_draws()); }
@@ -196,7 +162,7 @@ static int ttt_selftest(void) {
         uint32_t h1 = fb_hash(&fb);
         int colors = 0;
         int alpha_ok = 1;
-        uint32_t *px = fb.px;
+        uint32_t *px = fb.pixels();
         for (int i = 0; i < TTT_W * TTT_H; i += 499) {
             uint32_t c = px[i];
             (void)c;
@@ -214,11 +180,6 @@ static int ttt_selftest(void) {
 
 /* ---- fixed demo boards for headless frames / screenshots ----------------- */
 
-static const int TTT_DEMO_PLAY[9] = {1, 2, 0, 0, 1, 2, 0, 0, 0};
-static const int TTT_DEMO_WIN[9]  = {1, 2, 0, 0, 1, 2, 2, 0, 1};
-static const int TTT_DEMO_LOSE[9] = {1, 0, 0, 2, 2, 2, 0, 0, 1};
-static const int TTT_DEMO_DRAW[9] = {1, 2, 1, 1, 2, 2, 2, 1, 1};
-
 static int run_frames(int frames, const char *scenario, const char *shot, int difficulty) {
     if (frames < 1) frames = 1;
     Framebuffer fb;
@@ -230,14 +191,19 @@ static int run_frames(int frames, const char *scenario, const char *shot, int di
     TicTacToeGame *g = &game;
     g->reset_match();
     g->set_difficulty(difficulty);
+    TttBoard demo_board = TttBoard();
     if (!strcmp(scenario, "win")) {
-        g->test_setup(TTT_DEMO_WIN, difficulty, 2, 1, 1);
+        demo_board.setup(1, 2, 0, 0, 1, 2, 2, 0, 1);
+        g->test_setup(demo_board.vec(), difficulty, 2, 1, 1);
     } else if (!strcmp(scenario, "lose")) {
-        g->test_setup(TTT_DEMO_LOSE, difficulty, 1, 1, 2);
+        demo_board.setup(1, 0, 0, 2, 2, 2, 0, 0, 1);
+        g->test_setup(demo_board.vec(), difficulty, 1, 1, 2);
     } else if (!strcmp(scenario, "draw")) {
-        g->test_setup(TTT_DEMO_DRAW, difficulty, 1, 2, 1);
+        demo_board.setup(1, 2, 1, 1, 2, 2, 2, 1, 1);
+        g->test_setup(demo_board.vec(), difficulty, 1, 2, 1);
     } else if (!strcmp(scenario, "mid")) {
-        g->test_setup(TTT_DEMO_PLAY, difficulty, 0, 0, 0);
+        demo_board.setup(1, 2, 0, 0, 1, 2, 0, 0, 0);
+        g->test_setup(demo_board.vec(), difficulty, 0, 0, 0);
     }
     uint32_t first = 0, last = 0;
     for (int f = 0; f < frames; f++) {
@@ -264,7 +230,7 @@ static int run_frames(int frames, const char *scenario, const char *shot, int di
     uint32_t palette[256];
     for (int i = 0; i < 256; i++) palette[i] = 0;
     for (int i = 0; i < TTT_W * TTT_H; i += 211) {
-        uint32_t c = fb.px[i] & 0x00ffffffu;
+        uint32_t c = fb.pixels()[i] & 0x00ffffffu;
         int found = 0;
         for (int k = 0; k < distinct; k++)
             if (palette[k] == c) { found = 1; break; }
@@ -286,24 +252,23 @@ static int run_bench(int n) {
     long total_moves = 0;
     unsigned prng = 0x1234abcdu;
     for (int k = 0; k < n; k++) {
-        int b[9];
-        memset(b, TTT_EMPTY, sizeof(b));
+        TttBoard b = TttBoard();
         int turn = TTT_X;
         for (;;) {
             if (turn == TTT_X) {
                 int freec[9], cnt = 0;
-                for (int i = 0; i < 9; i++) if (b[i] == TTT_EMPTY) freec[cnt++] = i;
+                for (int i = 0; i < 9; i++) if (b.at(i) == TTT_EMPTY) freec[cnt++] = i;
                 if (cnt == 0) break;
                 prng = ttt_next_rng(prng);
-                b[freec[(prng >> 16) % (unsigned)cnt]] = TTT_X;
+                b.set(freec[(prng >> 16) % (unsigned)cnt], TTT_X);
                 total_moves++;
             } else {
-                int mv = ttt_pick_move(b, TTT_IMPOSSIBLE, NULL, NULL);
+                int mv = g->ttt_pick_move(b.vec(), TTT_IMPOSSIBLE, NULL, NULL);
                 if (mv < 0) break;
-                b[mv] = TTT_O;
+                b.set(mv, TTT_O);
                 total_moves++;
             }
-            if (ttt_winner_line(b, NULL) != TTT_EMPTY) break;
+            if (g->ttt_winner_line(b.vec(), NULL) != TTT_EMPTY) break;
             turn = turn == TTT_X ? TTT_O : TTT_X;
         }
     }
@@ -387,7 +352,7 @@ static int run_window(void) {
         last = now;
         g->step(dt);
         g->render(&fb);
-        ui.present(fb.px);
+        ui.present(fb.pixels());
         if (ui.is_closed()) running = 0;
         SDL_Delay(6);
     }

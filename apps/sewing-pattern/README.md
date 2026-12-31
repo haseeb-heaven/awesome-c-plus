@@ -1,6 +1,6 @@
 # sewing-pattern — cloth constraint solver & pattern layout
 
-A cloth simulator and pattern layout tool written in C+: a **Structure-of-Arrays (SoA)** particle/constraint solver that lives entirely in a **fixed 2 MiB arena**, stepped at a **fixed 1/60 s timestep** with an accumulator, with a native mesh preview where you drag the gold control points. Patterns export to **SVG** and **JSON**.
+A cloth simulator and pattern layout tool written in C+: a **Cloth class** whose **Structure-of-Arrays (SoA)** particle and constraint state lives in **C+ std::vector containers**, stepped at a **fixed 1/60 s timestep** with an accumulator, with a native mesh preview where you drag the gold control points. Patterns export to **SVG** and **JSON**.
 
 | Settled cloth | After a gust (G) |
 | --- | --- |
@@ -8,16 +8,16 @@ A cloth simulator and pattern layout tool written in C+: a **Structure-of-Arrays
 
 ## Why C+?
 
-The solver, exporter, CLI and SDL3 mesh preview live in `src/cloth_core.cp` with its API declared in `src/cloth_core.h`, compiled by the C+ driver in default checked mode (`c+ build --release`) on the C+ stdlib SDL3 facade (`stdlib/gfx_sdl3.hp`, `stdlib/input.hp`).
+The `Cloth` and `SewPattern` classes, exporter, CLI and SDL3 mesh preview live in `src/cloth_core.cp` with shared constants in `src/cloth_core.h`, compiled by the C+ driver in default checked mode (`c+ build --release`) on the C+ stdlib SDL3 facade (`stdlib/gfx_sdl3.hp`, `stdlib/input.hp`).
 
 ## How it works
 
-* **Fixed arena** — one 2 MiB block is bump-allocated at init; there is no allocation inside the stepper. The selftest asserts the arena watermark is unchanged after hundreds of steps (`63,376 / 2,097,152` bytes used for the default mesh).
-* **SoA layout** — `px[], py[], ox[], oy[], pinx[], piny[], pinned[]` for particles; `ca[], cb[], crest[], cstiff[]` for constraints. Cache-friendly sweeps over each array; nothing is interleaved.
+* **Stdlib containers** — `Cloth` holds its particle and constraint state in C+ `std::vector` containers sized once in `Cloth::init`; the stepper never allocates. The selftest asserts the storage sizes are unchanged after hundreds of steps (`384` particle slots, `1418` constraint slots for the default mesh).
+* **SoA layout** — `px, py, ox, oy, pinx, piny, pinned` vectors for particles; `ca, cb, crest, cstiff` vectors for constraints. Cache-friendly sweeps over each array; nothing is interleaved.
 * **Pattern mesh** — `cols × rows` grid (default 24×16 = 384 particles) with horizontal + vertical structural constraints (stiffness 0.92) and diagonal shear constraints (stiffness 0.35). Default mesh: 1,418 constraints.
-* **Fixed timestep** — `sew_advance(frame_dt)` accumulates real time and steps `sew_step(1/60)` up to 6 times per frame; a 1/30 s frame performs exactly 2 steps.
+* **Fixed timestep** — `Cloth::advance(frame_dt)` accumulates real time and steps `Cloth::step(1/60)` up to 6 times per frame; a 1/30 s frame performs exactly 2 steps.
 * **Solver** — Verlet integration with damping and gravity (900 px/s²), sinusoidal wind + gust decays, 8 Gauss-Seidel constraint iterations per step (pinned handles have zero inverse mass), floor collision with friction.
-* **Control points** — the three top-row handles are pinned particles with targets; dragging calls `sew_move_handle`. The solver responds and settles.
+* **Control points** — the three top-row handles are pinned particles with targets; dragging calls `Cloth::move_handle`. The solver responds and settles.
 * **Export** — SVG draws layer polylines + vertical ribs + control handles; JSON stores meta stats, handles, all particles `[x, y, pinned]`, and all constraints `[a, b, rest, stiffness]`.
 
 ## Pattern pieces (jhsu/Clothing3D parity)

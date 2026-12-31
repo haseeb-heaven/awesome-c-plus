@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <cplus/cplus.h>
 #include "../../common/fb.hp"
 
 #define SNAKE_W 700
@@ -35,9 +36,8 @@
 #define SNAKE_KEY_P (1u << 21)
 
 class SnakeGame {
-    int snake_x[SNAKE_MAX];
-    int snake_y[SNAKE_MAX];
-    int snake_len;
+    std::vector<int> snake_x;
+    std::vector<int> snake_y;
     int dir_x;
     int dir_y;
     int next_x;
@@ -61,7 +61,7 @@ public:
     void render(Framebuffer *fb);
     int get_score(void) { return this->score; }
     int is_alive(void) { return this->alive; }
-    int get_len(void) { return this->snake_len; }
+    int get_len(void) { return (int)this->snake_x.size(); }
     int get_head_x(void) { return this->snake_x[0]; }
     int get_head_y(void) { return this->snake_y[0]; }
     int get_food_x(void) { return this->food_x; }
@@ -75,7 +75,7 @@ uint32_t SnakeGame::next_random(void) {
 }
 
 int SnakeGame::body_at(int x, int y) {
-    for (int i = 0; i < this->snake_len; i++)
+    for (int i = 0; i < (int)this->snake_x.size(); i++)
         if (this->snake_x[i] == x && this->snake_y[i] == y)
             return 1;
     return 0;
@@ -91,7 +91,8 @@ void SnakeGame::place_food(void) {
 }
 
 void SnakeGame::reset(void) {
-    this->snake_len = 4;
+    this->snake_x.clear();
+    this->snake_y.clear();
     this->dir_x = 1;
     this->dir_y = 0;
     this->next_x = 1;
@@ -101,14 +102,15 @@ void SnakeGame::reset(void) {
     this->paused = 0;
     this->acc = 0.0f;
     this->rng_state = 0x5eed1234u;
-    for (int i = 0; i < this->snake_len; i++) {
-        this->snake_x[i] = 6 - i;
-        this->snake_y[i] = SNAKE_ROWS / 2;
+    for (int i = 0; i < 4; i++) {
+        this->snake_x.push_back(6 - i);
+        this->snake_y.push_back(SNAKE_ROWS / 2);
     }
     this->place_food();
 }
 
 void SnakeGame::advance(int *sound) {
+    int len = (int)this->snake_x.size();
     if (!this->alive || this->paused)
         return;
     this->dir_x = this->next_x;
@@ -120,26 +122,25 @@ void SnakeGame::advance(int *sound) {
         if (sound) *sound = 2;
         return;
     }
-    for (int i = 0; i < this->snake_len - 1; i++) {
+    for (int i = 0; i < len - 1; i++) {
         if (this->snake_x[i] == head_x && this->snake_y[i] == head_y) {
             this->alive = 0;
             if (sound) *sound = 2;
             return;
         }
     }
-    for (int i = this->snake_len - 1; i > 0; i--) {
+    for (int i = len - 1; i > 0; i--) {
         int prev = i - 1;
         if (prev < 0) prev = 0;
-        this->snake_x[i] = this->snake_x[prev];
-        this->snake_y[i] = this->snake_y[prev];
+        this->snake_x.set((size_t)i, this->snake_x[prev]);
+        this->snake_y.set((size_t)i, this->snake_y[prev]);
     }
-    this->snake_x[0] = head_x;
-    this->snake_y[0] = head_y;
+    this->snake_x.set(0, head_x);
+    this->snake_y.set(0, head_y);
     if (head_x == this->food_x && head_y == this->food_y) {
-        if (this->snake_len < SNAKE_MAX - 1) {
-            this->snake_x[this->snake_len] = this->snake_x[this->snake_len - 1];
-            this->snake_y[this->snake_len] = this->snake_y[this->snake_len - 1];
-            this->snake_len++;
+        if (len < SNAKE_MAX - 1) {
+            this->snake_x.push_back(this->snake_x[len - 1]);
+            this->snake_y.push_back(this->snake_y[len - 1]);
         }
         this->score++;
         if (sound) *sound = 1;
@@ -176,11 +177,12 @@ void SnakeGame::step(float dt, unsigned held, unsigned pressed, int *sound) {
 
 void SnakeGame::render(Framebuffer *fb) {
     char hud[64];
+    uint32_t *pix = fb->pixels();
     for (int y = 0; y < SNAKE_H; y++) {
         float t = (float)y / (float)SNAKE_H;
         uint32_t row = mixc(rgb(10, 14, 26), rgb(22, 32, 58), t);
         for (int x = 0; x < SNAKE_W; x++)
-            fb->px[(size_t)y * (size_t)SNAKE_W + (size_t)x] = row;
+            pix[(size_t)y * (size_t)SNAKE_W + (size_t)x] = row;
     }
     fb_rect_alpha(fb, 0, 0, SNAKE_W, 50, rgb(16, 22, 40), 0.86f);
     fb_rect(fb, 0, 50, SNAKE_W, 1, rgb(46, 64, 104));
@@ -202,14 +204,15 @@ void SnakeGame::render(Framebuffer *fb) {
     for (int r = 1; r < SNAKE_ROWS; r++)
         fb_rect(fb, gx, gy + r * SNAKE_CELL, gw, 1, rgb(26, 35, 52));
 
-    for (int i = this->snake_len - 1; i >= 0; i--) {
+    int len = (int)this->snake_x.size();
+    for (int i = len - 1; i >= 0; i--) {
         int px = gx + this->snake_x[i] * SNAKE_CELL;
         int py = gy + this->snake_y[i] * SNAKE_CELL;
         if (i == 0) {
             fb_rect(fb, px + 2, py + 2, SNAKE_CELL - 4, SNAKE_CELL - 4, rgb(120, 235, 255));
             fb_rect(fb, px + 6, py + 6, SNAKE_CELL - 12, SNAKE_CELL - 12, rgb(200, 250, 255));
         } else {
-            float k = (float)i / (float)(this->snake_len > 1 ? this->snake_len : 1);
+            float k = (float)i / (float)(len > 1 ? len : 1);
             uint32_t body = mixc(rgb(70, 200, 250), rgb(40, 110, 180), k);
             fb_rect(fb, px + 3, py + 3, SNAKE_CELL - 6, SNAKE_CELL - 6, body);
             fb_rect(fb, px + 6, py + 6, SNAKE_CELL - 12, SNAKE_CELL - 12, shade(body, 1.25f));

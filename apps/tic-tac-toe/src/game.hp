@@ -229,120 +229,39 @@ static inline int ttt_in_rect(int x, int y, int rx, int ry, int rw, int rh) {
 
 /* ---- pure rules ---------------------------------------------------------- */
 
-static inline int ttt_winner_line(const int *b, CPLUS_NULLABLE int *out_line) {
-    for (int i = 0; i < 8; i++) {
-        int a = b[TTT_LINES[i][0]];
-        int c = b[TTT_LINES[i][1]];
-        int d = b[TTT_LINES[i][2]];
-        if (a != TTT_EMPTY && a == c && c == d) {
-            if (out_line) *out_line = i;
-            return a;
-        }
-    }
-    if (out_line) *out_line = -1;
-    return TTT_EMPTY;
-}
-
-static inline int ttt_free_count(const int *b) {
-    int n = 0;
-    for (int i = 0; i < 9; i++)
-        if (b[i] == TTT_EMPTY) n++;
-    return n;
-}
-
-/* Score from O's point of view: +10..+1 for an O win (sooner is better),
- * -10..-1 for an X win, 0 for a draw. */
-static int ttt_minimax(int *b, int player, int depth, CPLUS_NULLABLE long *nodes) {
-    if (nodes) (*nodes)++;
-    int w = ttt_winner_line(b, NULL);
-    if (w == TTT_O) return 10 - depth;
-    if (w == TTT_X) return depth - 10;
-    if (ttt_free_count(b) == 0) return 0;
-    if (player == TTT_O) {
-        int best = -100;
-        for (int i = 0; i < 9; i++) {
-            if (b[i] != TTT_EMPTY) continue;
-            b[i] = TTT_O;
-            int v = ttt_minimax(b, TTT_X, depth + 1, nodes);
-            b[i] = TTT_EMPTY;
-            if (v > best) best = v;
-        }
-        return best;
-    }
-    int best = 100;
-    for (int i = 0; i < 9; i++) {
-        if (b[i] != TTT_EMPTY) continue;
-        b[i] = TTT_X;
-        int v = ttt_minimax(b, TTT_O, depth + 1, nodes);
-        b[i] = TTT_EMPTY;
-        if (v < best) best = v;
-    }
-    return best;
-}
-
-static unsigned ttt_next_rng(unsigned state) {
-    return state * 1664525u + 1013904223u;
-}
-
-/* Pick O's move on board b (b is not modified).  Deterministic for a given
- * difficulty, seed and board.  `nodes` collects minimax visits when non-NULL. */
-static int ttt_pick_move(int *b, int difficulty, CPLUS_NULLABLE unsigned *rng, CPLUS_NULLABLE long *nodes) {
-    int free_cells[9];
-    int n = 0;
-    for (int i = 0; i < 9; i++)
-        if (b[i] == TTT_EMPTY) free_cells[n++] = i;
-    if (n == 0) return -1;
-    if (difficulty == TTT_EASY) {
-        unsigned s = rng ? *rng : 0x9e3779b9u;
-        s = ttt_next_rng(s);
-        if (rng) *rng = s;
-        return free_cells[(s >> 16) % (unsigned)n];
-    }
-    if (difficulty == TTT_MEDIUM) {
-        for (int i = 0; i < 9; i++) {
-            if (b[i] != TTT_EMPTY) continue;
-            b[i] = TTT_O;
-            int w = ttt_winner_line(b, NULL);
-            b[i] = TTT_EMPTY;
-            if (w == TTT_O) return i;
-        }
-        for (int i = 0; i < 9; i++) {
-            if (b[i] != TTT_EMPTY) continue;
-            b[i] = TTT_X;
-            int w = ttt_winner_line(b, NULL);
-            b[i] = TTT_EMPTY;
-            if (w == TTT_X) return i;
-        }
-        unsigned s = rng ? *rng : 0x9e3779b9u;
-        s = ttt_next_rng(s);
-        if (rng) *rng = s;
-        return free_cells[(s >> 16) % (unsigned)n];
-    }
-    int best = -1000;
-    int best_i = free_cells[0];
-    for (int k = 0; k < n; k++) {
-        int i = free_cells[k];
-        b[i] = TTT_O;
-        int v = ttt_minimax(b, TTT_X, 1, nodes);
-        b[i] = TTT_EMPTY;
-        if (v > best) {
-            best = v;
-            best_i = i;
-        }
-    }
-    return best_i;
-}
-
 static const char *ttt_difficulty_name(int d) {
     if (d == TTT_EASY) return "EASY";
     if (d == TTT_MEDIUM) return "MEDIUM";
     return "IMPOSSIBLE";
 }
 
+/* ---- test board (a small std::vector facade used by --selftest) ---------- */
+
+class TttBoard {
+    std::vector<int> cells;
+public:
+    TttBoard(void) {
+        for (int i = 0; i < 9; i++) this->cells.push_back(TTT_EMPTY);
+    }
+    void clear(void) {
+        for (int i = 0; i < 9; i++) this->cells.set(i, TTT_EMPTY);
+    }
+    void setup(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7, int a8) {
+        this->cells.clear();
+        this->cells.push_back(a0); this->cells.push_back(a1); this->cells.push_back(a2);
+        this->cells.push_back(a3); this->cells.push_back(a4); this->cells.push_back(a5);
+        this->cells.push_back(a6); this->cells.push_back(a7); this->cells.push_back(a8);
+    }
+    void set(int i, int v) { this->cells.set(i, v); }
+    int get(int i) { return this->cells[i]; }
+    int at(int i) { return this->cells.at(i); }
+    std::vector<int> *vec(void) { return &this->cells; }
+};
+
 /* ---- game state + UI ----------------------------------------------------- */
 
 class TicTacToeGame {
-    int board[9];
+    std::vector<int> board;
     int difficulty;
     int turn;
     int state;
@@ -352,7 +271,7 @@ class TicTacToeGame {
     int hover;
     int use_mouse;
     int pointer_x, pointer_y;
-    float anim[9];
+    std::vector<float> anim;
     float anim_win;
     float ai_timer;
     float clock;
@@ -396,16 +315,161 @@ public:
     }
 
     /* deterministic AI helpers (also used by --selftest) */
+    int ttt_winner_line(std::vector<int> *b, CPLUS_NULLABLE int *out_line);
+    int ttt_free_count(std::vector<int> *b);
+    int ttt_minimax(std::vector<int> *b, int player, int depth, CPLUS_NULLABLE long *nodes);
+    int ttt_pick_move(std::vector<int> *b, int difficulty, CPLUS_NULLABLE unsigned *rng, CPLUS_NULLABLE long *nodes);
+    void ttt_exhaust(std::vector<int> *b, int player, long *games, long *xwins, long *owins, long *draws, CPLUS_NULLABLE long *nodes);
     int test_pick(int difficulty, CPLUS_NULLABLE unsigned *rng, CPLUS_NULLABLE long *nodes);
     int test_minimax(unsigned *rng);
-    void test_board(const int *cells);
-    int test_setup(const int *cells, int difficulty, int w, int d, int l);
+    void test_board(std::vector<int> *cells);
+    int test_setup(std::vector<int> *cells, int difficulty, int w, int d, int l);
     int test_set_cell(int cell, int mark);
 };
 
+int TicTacToeGame::ttt_winner_line(std::vector<int> *b, CPLUS_NULLABLE int *out_line) {
+    for (int i = 0; i < 8; i++) {
+        int a = b->at(TTT_LINES[i][0]);
+        int c = b->at(TTT_LINES[i][1]);
+        int d = b->at(TTT_LINES[i][2]);
+        if (a != TTT_EMPTY && a == c && c == d) {
+            if (out_line) *out_line = i;
+            return a;
+        }
+    }
+    if (out_line) *out_line = -1;
+    return TTT_EMPTY;
+}
+
+int TicTacToeGame::ttt_free_count(std::vector<int> *b) {
+    int n = 0;
+    for (int i = 0; i < 9; i++)
+        if (b->at(i) == TTT_EMPTY) n++;
+    return n;
+}
+
+/* Score from O's point of view: +10..+1 for an O win (sooner is better),
+ * -10..-1 for an X win, 0 for a draw. */
+int TicTacToeGame::ttt_minimax(std::vector<int> *b, int player, int depth, CPLUS_NULLABLE long *nodes) {
+    if (nodes) (*nodes)++;
+    int w = this->ttt_winner_line(b, NULL);
+    if (w == TTT_O) return 10 - depth;
+    if (w == TTT_X) return depth - 10;
+    if (this->ttt_free_count(b) == 0) return 0;
+    if (player == TTT_O) {
+        int best = -100;
+        for (int i = 0; i < 9; i++) {
+            if (b->at(i) != TTT_EMPTY) continue;
+            b->set(i, TTT_O);
+            int v = this->ttt_minimax(b, TTT_X, depth + 1, nodes);
+            b->set(i, TTT_EMPTY);
+            if (v > best) best = v;
+        }
+        return best;
+    }
+    int best = 100;
+    for (int i = 0; i < 9; i++) {
+        if (b->at(i) != TTT_EMPTY) continue;
+        b->set(i, TTT_X);
+        int v = this->ttt_minimax(b, TTT_O, depth + 1, nodes);
+        b->set(i, TTT_EMPTY);
+        if (v < best) best = v;
+    }
+    return best;
+}
+
+static unsigned ttt_next_rng(unsigned state) {
+    return state * 1664525u + 1013904223u;
+}
+
+/* Pick O's move on board b (b is not modified).  Deterministic for a given
+ * difficulty, seed and board.  `nodes` collects minimax visits when non-NULL. */
+int TicTacToeGame::ttt_pick_move(std::vector<int> *b, int difficulty, CPLUS_NULLABLE unsigned *rng, CPLUS_NULLABLE long *nodes) {
+    int free_cells[9];
+    int n = 0;
+    for (int i = 0; i < 9; i++)
+        if (b->at(i) == TTT_EMPTY) free_cells[n++] = i;
+    if (n == 0) return -1;
+    if (difficulty == TTT_EASY) {
+        unsigned s = rng ? *rng : 0x9e3779b9u;
+        s = ttt_next_rng(s);
+        if (rng) *rng = s;
+        return free_cells[(s >> 16) % (unsigned)n];
+    }
+    if (difficulty == TTT_MEDIUM) {
+        for (int i = 0; i < 9; i++) {
+            if (b->at(i) != TTT_EMPTY) continue;
+            b->set(i, TTT_O);
+            int w = this->ttt_winner_line(b, NULL);
+            b->set(i, TTT_EMPTY);
+            if (w == TTT_O) return i;
+        }
+        for (int i = 0; i < 9; i++) {
+            if (b->at(i) != TTT_EMPTY) continue;
+            b->set(i, TTT_X);
+            int w = this->ttt_winner_line(b, NULL);
+            b->set(i, TTT_EMPTY);
+            if (w == TTT_X) return i;
+        }
+        unsigned s = rng ? *rng : 0x9e3779b9u;
+        s = ttt_next_rng(s);
+        if (rng) *rng = s;
+        return free_cells[(s >> 16) % (unsigned)n];
+    }
+    int best = -1000;
+    int best_i = free_cells[0];
+    for (int k = 0; k < n; k++) {
+        int i = free_cells[k];
+        b->set(i, TTT_O);
+        int v = this->ttt_minimax(b, TTT_X, 1, nodes);
+        b->set(i, TTT_EMPTY);
+        if (v > best) {
+            best = v;
+            best_i = i;
+        }
+    }
+    return best_i;
+}
+
+
+void TicTacToeGame::ttt_exhaust(std::vector<int> *b, int player, long *games, long *xwins, long *owins, long *draws, CPLUS_NULLABLE long *nodes) {
+    if (player == TTT_X) {
+        for (int i = 0; i < 9; i++) {
+            if (b->at(i) != TTT_EMPTY) continue;
+            b->set(i, TTT_X);
+            if (this->ttt_winner_line(b, NULL) == TTT_X) {
+                (*xwins)++;
+                (*games)++;
+            } else if (this->ttt_free_count(b) == 0) {
+                (*draws)++;
+                (*games)++;
+            } else {
+                this->ttt_exhaust(b, TTT_O, games, xwins, owins, draws, nodes);
+            }
+            b->set(i, TTT_EMPTY);
+        }
+        return;
+    }
+    int mv = this->ttt_pick_move(b, TTT_IMPOSSIBLE, NULL, nodes);
+    if (mv < 0) return;
+    b->set(mv, TTT_O);
+    if (this->ttt_winner_line(b, NULL) == TTT_O) {
+        (*owins)++;
+        (*games)++;
+    } else if (this->ttt_free_count(b) == 0) {
+        (*draws)++;
+        (*games)++;
+    } else {
+        this->ttt_exhaust(b, TTT_X, games, xwins, owins, draws, nodes);
+    }
+    b->set(mv, TTT_EMPTY);
+}
+
 TicTacToeGame::TicTacToeGame(void) {
-    memset(this->board, 0, sizeof(this->board));
-    memset(this->anim, 0, sizeof(this->anim));
+    for (int i = 0; i < 9; i++) {
+        this->board.push_back(0);
+        this->anim.push_back(0.0f);
+    }
     this->difficulty = TTT_MEDIUM;
     this->turn = TTT_X;
     this->state = TTT_PLAYING;
@@ -427,8 +491,10 @@ TicTacToeGame::TicTacToeGame(void) {
 }
 
 void TicTacToeGame::reset_match(void) {
-    memset(this->board, 0, sizeof(this->board));
-    memset(this->anim, 0.0f, sizeof(this->anim));
+    for (int i = 0; i < 9; i++) {
+        this->board.set(i, 0);
+        this->anim.set(i, 0.0f);
+    }
     this->turn = TTT_X;
     this->state = TTT_PLAYING;
     this->win_line = -1;
@@ -445,8 +511,10 @@ void TicTacToeGame::reset_match(void) {
 }
 
 void TicTacToeGame::next_round(void) {
-    memset(this->board, 0, sizeof(this->board));
-    memset(this->anim, 0.0f, sizeof(this->anim));
+    for (int i = 0; i < 9; i++) {
+        this->board.set(i, 0);
+        this->anim.set(i, 0.0f);
+    }
     this->turn = TTT_X;
     this->state = TTT_PLAYING;
     this->win_line = -1;
@@ -468,7 +536,7 @@ void TicTacToeGame::set_difficulty(int d) {
 
 void TicTacToeGame::refresh_state(void) {
     int line = -1;
-    int w = ttt_winner_line(this->board, &line);
+    int w = this->ttt_winner_line(&this->board, &line);
     if (w == TTT_X) {
         this->state = TTT_X_WINS;
         this->win_line = line;
@@ -481,7 +549,7 @@ void TicTacToeGame::refresh_state(void) {
         this->losses++;
         this->anim_win = 0.0f;
         this->pending_sound = TTT_SFX_LOSE;
-    } else if (ttt_free_count(this->board) == 0) {
+    } else if (this->ttt_free_count(&this->board) == 0) {
         this->state = TTT_DRAW;
         this->win_line = -1;
         this->draws++;
@@ -491,8 +559,8 @@ void TicTacToeGame::refresh_state(void) {
 }
 
 void TicTacToeGame::apply_move(int cell, int mark) {
-    this->board[cell] = mark;
-    this->anim[cell] = 0.0f;
+    this->board.set(cell, mark);
+    this->anim.set(cell, 0.0f);
     this->hover = -1;
     this->pending_sound = mark == TTT_X ? TTT_SFX_PLACE_X : TTT_SFX_PLACE_O;
     this->refresh_state();
@@ -581,8 +649,9 @@ void TicTacToeGame::step(float dt) {
     this->clock += dt;
     for (int i = 0; i < 9; i++) {
         if (this->board[i] != TTT_EMPTY && this->anim[i] < 1.0f) {
-            this->anim[i] += dt / TTT_ANIM_MARK;
-            if (this->anim[i] > 1.0f) this->anim[i] = 1.0f;
+            float next = this->anim[i] + dt / TTT_ANIM_MARK;
+            if (next > 1.0f) next = 1.0f;
+            this->anim.set(i, next);
         }
     }
     if (this->state != TTT_PLAYING && this->anim_win < 1.0f) {
@@ -592,7 +661,7 @@ void TicTacToeGame::step(float dt) {
     if (this->state == TTT_PLAYING && this->turn == TTT_O) {
         this->ai_timer -= dt;
         if (this->ai_timer <= 0.0f) {
-            int mv = ttt_pick_move(this->board, this->difficulty, &this->rng, NULL);
+            int mv = this->ttt_pick_move(&this->board, this->difficulty, &this->rng, NULL);
             if (mv >= 0) this->apply_move(mv, TTT_O);
         }
     }
@@ -601,28 +670,28 @@ void TicTacToeGame::step(float dt) {
 /* ---- test / demo hooks --------------------------------------------------- */
 
 int TicTacToeGame::test_pick(int difficulty, CPLUS_NULLABLE unsigned *rng, CPLUS_NULLABLE long *nodes) {
-    return ttt_pick_move(this->board, difficulty, rng, nodes);
+    return this->ttt_pick_move(&this->board, difficulty, rng, nodes);
 }
 
 int TicTacToeGame::test_minimax(unsigned *rng) {
     (void)rng;
-    return ttt_minimax(this->board, TTT_X, 0, NULL);
+    return this->ttt_minimax(&this->board, TTT_X, 0, NULL);
 }
 
-void TicTacToeGame::test_board(const int *cells) {
-    for (int i = 0; i < 9; i++) this->board[i] = cells[i];
+void TicTacToeGame::test_board(std::vector<int> *cells) {
+    for (int i = 0; i < 9; i++) this->board.set(i, cells->at(i));
 }
 
 int TicTacToeGame::test_set_cell(int cell, int mark) {
     if (cell < 0 || cell > 8) return 0;
     if (this->board[cell] != TTT_EMPTY) return 0;
-    this->board[cell] = mark;
-    this->anim[cell] = 1.0f;
+    this->board.set(cell, mark);
+    this->anim.set(cell, 1.0f);
     return 1;
 }
 
-int TicTacToeGame::test_setup(const int *cells, int difficulty, int w, int d, int l) {
-    memset(this->anim, 0.0f, sizeof(this->anim));
+int TicTacToeGame::test_setup(std::vector<int> *cells, int difficulty, int w, int d, int l) {
+    for (int i = 0; i < 9; i++) this->anim.set(i, 0.0f);
     this->difficulty = difficulty;
     this->wins = w;
     this->draws = d;
@@ -631,11 +700,11 @@ int TicTacToeGame::test_setup(const int *cells, int difficulty, int w, int d, in
     int winner = TTT_EMPTY;
     int full = 1;
     for (int i = 0; i < 9; i++) {
-        this->board[i] = cells[i];
-        if (cells[i] != TTT_EMPTY) this->anim[i] = 1.0f;
+        this->board.set(i, cells->at(i));
+        if (cells->at(i) != TTT_EMPTY) this->anim.set(i, 1.0f);
         else full = 0;
     }
-    winner = ttt_winner_line(this->board, &line);
+    winner = this->ttt_winner_line(&this->board, &line);
     this->turn = TTT_X;
     this->ai_timer = 0.0f;
     if (winner == TTT_X) {
@@ -944,7 +1013,7 @@ static void ttt_draw_board(TicTacToeGame *g, Framebuffer *fb) {
 }
 
 void TicTacToeGame::render(Framebuffer *fb) {
-    if (!fb || !fb->px) return;
+    if (!fb || !fb->valid()) return;
     ttt_draw_bg(fb);
     ttt_draw_board(this, fb);
     ttt_draw_sidebar(this, fb);

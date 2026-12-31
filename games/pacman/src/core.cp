@@ -1,4 +1,5 @@
 /* core.cp — shared-state facade for the pacman WebAssembly build. */
+#include <cplus/vector.h>
 #include "game.hp"
 
 static PacGame g_game;
@@ -8,7 +9,7 @@ static int g_ready = 0;
 
 static void pac_core_flush(void) {
     for (int i = 0; i < PAC_W * PAC_H; i++) {
-        uint32_t c = g_fb.px[i];
+        uint32_t c = g_fb.pixels()[i];
         g_rgba[i * 4 + 0] = (uint8_t)((c >> 16) & 255);
         g_rgba[i * 4 + 1] = (uint8_t)((c >> 8) & 255);
         g_rgba[i * 4 + 2] = (uint8_t)(c & 255);

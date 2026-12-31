@@ -12,6 +12,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <cplus/cplus.h>
+#include "stdlib/vector.hp"
 
 typedef uint8_t u8;
 typedef uint16_t u16;
@@ -226,7 +228,7 @@ static const Special SPECIALS[34] = {
 static const char *const ANIM[6] = {
     "B4c4D5C4B5", "A4b6C4B5", "A3a7B5C5D4C5B5A3A7", "a4b4", "B8b<", "a4b4"
 };
-static u32 GUNS[6];
+static vector GUNS;
 static const u32 AMMO[6] = {3, 0, 1, 0, 2, 3};
 static const u32 MAXAMMO[3] = {200, 50, 50};
 static const u32 MAP_SIZE[9] = {1, 10, 14, 30, 4, 12, 4, 28, 26};
@@ -269,12 +271,14 @@ static void init_kinds(void) {
         k.fl = KIND_SRC[i].fl;
         KINDS[i] = k;
     }
-    GUNS[0] = cc4("PUNG");
-    GUNS[1] = cc4("PISG");
-    GUNS[2] = cc4("SHTG");
-    GUNS[3] = cc4("CHGG");
-    GUNS[4] = cc4("MISG");
-    GUNS[5] = cc4("SAWG");
+    if (GUNS.size() == 0) {
+        GUNS.push_back((int)cc4("PUNG"));
+        GUNS.push_back((int)cc4("PISG"));
+        GUNS.push_back((int)cc4("SHTG"));
+        GUNS.push_back((int)cc4("CHGG"));
+        GUNS.push_back((int)cc4("MISG"));
+        GUNS.push_back((int)cc4("SAWG"));
+    }
 }
 
 /* -- Maths ------------------------------------------------------------------ */
@@ -678,7 +682,7 @@ static void view(void) {
         bool up = g.ws == 0;
         f32 x = up ? 1.0f + bob * bcos(ph) : 1.0f;
         f32 y = 16.0f + g.wy + (up ? bob * fabsf(bsin(ph)) : 0.0f);
-        u32 gun = GUNS[g.wp];
+        u32 gun = (u32)GUNS.at((size_t)g.wp);
         u32 fr;
         if (up) {
             fr = g.wp == 5 ? 2 + (g.t / 4) % 2 : 0;

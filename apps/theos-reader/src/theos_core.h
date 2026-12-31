@@ -1,8 +1,10 @@
 /*
- * theos_core.h — public API of the theos-reader C+ core: mmap-backed text
- * documents (text/Markdown/HTML/EPUB), paged line + wrap index, pagination,
- * persisted bookmarks/highlights, library/recent list, settings and search.
- * The SDL3 window lives in theos_run_gui().
+ * theos_core.h — public C API of the theos-reader Modern C+ core: mmap-backed
+ * text documents (text/Markdown/HTML/EPUB), paged line + wrap index,
+ * pagination, persisted bookmarks/highlights, library/recent list, settings
+ * and search.  The state lives in C+ classes (Document, Settings, Library,
+ * Reader, ReaderUi) inside theos_core.cp; the functions below are the thin
+ * C shims over them.  The SDL3 window lives in theos_run_gui().
  */
 #ifndef THEOS_CORE_H
 #define THEOS_CORE_H
@@ -10,50 +12,11 @@
 #include <stddef.h>
 #include "cplus/cplus.h"
 
-#define THEOS_LINES_PER_PAGE 1024
-#define THEOS_ARENA_PAGE 16384
 #define THEOS_MAX_MATCHES 65536
 #define THEOS_MAX_DOC_BYTES ((size_t)512u * 1024u * 1024u)
 #define THEOS_VERSION "3.0.0"
 
-typedef struct {
-    uint32_t off;
-    uint32_t len;
-} TheosLine;
-
-typedef struct TheosLinePage {
-    struct TheosLinePage *next;
-    uint32_t first;
-    uint32_t count;
-    TheosLine lines[THEOS_LINES_PER_PAGE];
-} TheosLinePage;
-
-typedef struct {
-    uint32_t line;
-    uint32_t title_off;
-    uint32_t title_len;
-    uint8_t level;
-} TheosChapter;
-
-typedef struct {
-    int line;
-    int color;
-} TheosHighlight;
-
-typedef struct TheosArenaPage {
-    struct TheosArenaPage *next;
-    uint32_t used;
-    uint32_t cap;
-    unsigned char *data;
-} TheosArenaPage;
-
-typedef struct {
-    TheosArenaPage *head;
-    TheosArenaPage *cur;
-    uint32_t pages;
-    uint32_t live_allocs;
-} TheosArena;
-
+/* One laid-out row of the visible page (borrowed pointer into the document). */
 typedef struct {
     const char *ptr;
     uint32_t len;
@@ -62,60 +25,6 @@ typedef struct {
     int line;
     int row;
 } TheosRow;
-
-typedef struct {
-    const char *data;
-    size_t size;
-    int fd;
-    int owns_data;
-    TheosLinePage *line_pages;
-    TheosLinePage **page_index;
-    uint32_t npages;
-    uint32_t page_cap;
-    uint32_t nlines;
-    TheosChapter *chapters;
-    uint32_t nchapters;
-    uint32_t chapters_cap;
-    TheosArena arena;
-    TheosRow rows[256];
-    int row_count;
-    int match_lines[THEOS_MAX_MATCHES];
-    int match_count;
-    int match_index;
-    uint32_t *row_cum;
-    uint32_t row_cum_cap;
-    int wrap_cols;
-    uint32_t total_rows;
-    int *bookmarks;
-    int nbookmarks;
-    int bookmarks_cap;
-    TheosHighlight *highlights;
-    int nhighlights;
-    int highlights_cap;
-    int cur_line;
-    int cur_row_off;
-    int highlight_line;
-    char query[256];
-    char path[1024];
-    char title[256];
-    char format[16];
-    char doc_key[24];
-    char error[256];
-} Theos;
-
-typedef struct {
-    int font_scale;
-    int line_spacing;
-    char theme[16];
-    int page_mode;
-    int wrap;
-    int window_x;
-    int window_y;
-    int window_w;
-    int window_h;
-    int window_maximized;
-    char last_document[1024];
-} TheosSettings;
 
 /* open / close */
 int theos_open(const char *path);

@@ -207,7 +207,7 @@ class SoftRenderer {
                 int rr = self->round255(lr + (0.05f - lr) * fog);
                 int gg = self->round255(lg + (0.06f - lg) * fog);
                 int bb = self->round255(lb + (0.12f - lb) * fog);
-                self->fb.px[idx] = ((uint32_t)rr << 16) | ((uint32_t)gg << 8) | (uint32_t)bb;
+                self->fb.pixels()[idx] = ((uint32_t)rr << 16) | ((uint32_t)gg << 8) | (uint32_t)bb;
             }
         }
     }
@@ -216,7 +216,7 @@ class SoftRenderer {
         self->mesh.build_scene(g);
         int n = VR_W * VR_H;
         for (int i = 0; i < n; i++) {
-            self->fb.px[i] = rgb(13, 15, 31);
+            self->fb.pixels()[i] = rgb(13, 15, 31);
             self->zbuf[i] = 1e30f;
         }
         float aspect = (float)VR_W / (float)VR_H;
@@ -242,21 +242,21 @@ class SoftRenderer {
                 uint8_t *sp = self->hud.px + (size_t)i * 4u;
                 int a = sp[3];
                 if (a == 0) continue;
-                uint32_t d = self->fb.px[i];
+                uint32_t d = self->fb.pixels()[i];
                 int dr = (int)((d >> 16) & 255);
                 int dg = (int)((d >> 8) & 255);
                 int db = (int)(d & 255);
                 int rr = (sp[0] * a + dr * (255 - a)) / 255;
                 int gvv = (sp[1] * a + dg * (255 - a)) / 255;
                 int bb = (sp[2] * a + db * (255 - a)) / 255;
-                self->fb.px[i] = ((uint32_t)rr << 16) | ((uint32_t)gvv << 8) | (uint32_t)bb;
+                self->fb.pixels()[i] = ((uint32_t)rr << 16) | ((uint32_t)gvv << 8) | (uint32_t)bb;
             }
         }
     }
 
     void flush(void) {
         for (int i = 0; i < VR_W * VR_H; i++) {
-            uint32_t c = self->fb.px[i];
+            uint32_t c = self->fb.pixels()[i];
             self->rgba[i * 4 + 0] = (uint8_t)((c >> 16) & 255);
             self->rgba[i * 4 + 1] = (uint8_t)((c >> 8) & 255);
             self->rgba[i * 4 + 2] = (uint8_t)(c & 255);

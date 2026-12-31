@@ -17,6 +17,7 @@
 #include <stdint.h>
 #include <math.h>
 #include <time.h>
+#include <cplus/vector.h>
 #include "game.hp"
 #include "../../common/stage.hp"
 #ifndef PAC_NO_AUDIO
@@ -50,12 +51,8 @@ static int selftest(void) {
         printf("FAIL framebuffer allocation\n");
         return 1;
     }
-    PacGame *g = (PacGame *)malloc(sizeof(PacGame));
-    if (!g) {
-        printf("FAIL game allocation\n");
-        fb_free(&fb);
-        return 1;
-    }
+    PacGame game_obj = PacGame();
+    PacGame *g = &game_obj;
     char buf[256];
 
     /* 1. the maze of pacman.c: 244 dots (240 + 4 energizers), walls, door, tunnel */
@@ -508,8 +505,6 @@ static int selftest(void) {
         sv(paused_ok && frozen_tick && advanced && restarted,
            "controls: P pauses the 60 Hz clock, P resumes, R returns to the attract screen");
     }
-
-    free(g);
     fb_free(&fb);
     if (g_sfails == 0) {
         printf("SELFTEST PASSED\n");
@@ -525,8 +520,8 @@ static int selftest(void) {
 static int run_bench(int n) {
     Framebuffer fb;
     if (!fb_init(&fb, PAC_W, PAC_H)) return 1;
-    PacGame *g = (PacGame *)malloc(sizeof(PacGame));
-    if (!g) { fb_free(&fb); return 1; }
+    PacGame game_obj = PacGame();
+    PacGame *g = &game_obj;
     g->reset();
     /* fixed scripted play: start the game, hold left, then up, then right */
     double t0 = now_sec();
@@ -542,7 +537,6 @@ static int run_bench(int n) {
     double ms = (now_sec() - t0) * 1000.0 / (double)n;
     printf("{\"frames\": %d, \"ms_per_frame\": %.3f, \"fps\": %.1f, \"hash\": \"%08x\", \"score\": %d}\n",
            n, ms, 1000.0 / ms, fb_hash(&fb), g->get_score());
-    free(g);
     fb_free(&fb);
     return 0;
 }
@@ -550,8 +544,8 @@ static int run_bench(int n) {
 static int run_shot(const char *path, int frames, unsigned held, unsigned pressed, int autostart, const char *sched, const char *scenario) {
     Framebuffer fb;
     if (!fb_init(&fb, PAC_W, PAC_H)) return 1;
-    PacGame *g = (PacGame *)malloc(sizeof(PacGame));
-    if (!g) { fb_free(&fb); return 1; }
+    PacGame game_obj = PacGame();
+    PacGame *g = &game_obj;
     g->reset();
     int scen = 0;
     if (scenario) {
@@ -610,7 +604,6 @@ static int run_shot(const char *path, int frames, unsigned held, unsigned presse
            g->get_round(), g->get_lives(), g->get_dots_eaten(), g->get_freeze(), g->get_fruit(), g->is_paused(), fb_hash(&fb),
            g->get_gx(0), g->get_gy(0), g->get_gstate(0), g->get_gx(1), g->get_gy(1), g->get_gstate(1),
            g->get_gx(2), g->get_gy(2), g->get_gstate(2), g->get_gx(3), g->get_gy(3), g->get_gstate(3));
-    free(g);
     fb_free(&fb);
     return ok ? 0 : 1;
 }
@@ -759,13 +752,12 @@ static void pac_audio_cb(void *dev, void *out, const void *in, unsigned frames) 
 static int run_window(void) {
     Framebuffer fb;
     if (!fb_init(&fb, PAC_W, PAC_H)) { fprintf(stderr, "pacman: out of memory\n"); return 1; }
-    PacGame *g = (PacGame *)malloc(sizeof(PacGame));
-    if (!g) { fb_free(&fb); return 1; }
+    PacGame game_obj = PacGame();
+    PacGame *g = &game_obj;
     g->reset();
     Stage ui = Stage("C+ Pac-Man", PAC_W, PAC_H);
     if (!ui.ok()) {
         fprintf(stderr, "pacman: cannot open window: %s\n", SDL_GetError());
-        free(g);
         fb_free(&fb);
         return 1;
     }
@@ -807,7 +799,7 @@ static int run_window(void) {
         int snd;
         while ((snd = g->take_sound()) != 0) if (audio_on) pac_audio_trigger(snd);
         g->render(&fb);
-        ui.present(fb.px);
+        ui.present(fb.pixels());
         if (ui.is_closed()) running = 0;
         SDL_Delay(4);
     }
@@ -817,7 +809,6 @@ static int run_window(void) {
     actx.drop();
 #endif
     ui.drop();
-    free(g);
     fb_free(&fb);
     return 0;
 }

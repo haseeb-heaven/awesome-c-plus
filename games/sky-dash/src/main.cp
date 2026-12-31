@@ -187,7 +187,7 @@ static int selftest(void) {
     }
     int colors = 0;
     for (int i = 0; i < SD_W * SD_H; i++) {
-        uint32_t c = fb.px[i];
+        uint32_t c = fb.pixels()[i];
         uint32_t k = ((c >> 16) & 255u) * 64u + ((c >> 8) & 255u);
         if (k < 8192 && seen.at(k) == 0) { seen.set(k, 1); colors++; }
     }
@@ -360,7 +360,7 @@ int main(int argc, char **argv) {
         game.step(dt, demo);
         game.render(&fb);
         game.draw_hud(&fb);
-        ui.present(fb.px);
+        ui.present(fb.pixels());
         if (ui.is_closed()) running = 0;
         if (!demo) SDL_Delay(6);
     }

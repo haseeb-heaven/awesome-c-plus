@@ -40,7 +40,7 @@ static int g_last_over = 0;
 
 static void nb_core_flush(void) {
     for (int i = 0; i < NB_W * NB_H; i++) {
-        uint32_t c = g_fb.px[i];
+        uint32_t c = g_fb.pixels()[i];
         g_rgba[i * 4 + 0] = (uint8_t)((c >> 16) & 255);
         g_rgba[i * 4 + 1] = (uint8_t)((c >> 8) & 255);
         g_rgba[i * 4 + 2] = (uint8_t)(c & 255);
