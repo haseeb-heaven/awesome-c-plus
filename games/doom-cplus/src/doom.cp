@@ -312,12 +312,12 @@ int main(int argc, char **argv) {
     static u8 wad_data[DOOM_WAD_MAX];
     unsigned long wad_size = read_wad_file(wad_path.c_str(), wad_data, sizeof(wad_data));
     if (wad_size == 0) {
-        printf("DOOM_CPLUS SKIP doom1.wad not found (looked for %s; set DOOM_WAD or --wad PATH)\n", wad_path);
+        printf("DOOM_CPLUS SKIP doom1.wad not found (looked for %s; set DOOM_WAD or --wad PATH)\n", wad_path.c_str());
         fflush(stdout);
         return 3;
     }
     if (!wad_is_iwad(wad_data, wad_size)) {
-        fprintf(stderr, "DOOM: %s is not an IWAD (expected shareware doom1.wad v1.9)\n", wad_path);
+        fprintf(stderr, "DOOM: %s is not an IWAD (expected shareware doom1.wad v1.9)\n", wad_path.c_str());
         return 2;
     }
     if (doom_load_wad(wad_data, wad_size) != 0) {
