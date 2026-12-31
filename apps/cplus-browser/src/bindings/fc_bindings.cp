@@ -79,52 +79,66 @@ static CPLUS_NULLABLE fcjs_bind *g_bind = (fcjs_bind *)0;
 
 /* ---- small string builder ---------------------------------------------- */
 
-typedef struct bbuf {
+class BindBuf {
     char *data;
     uint32_t len;
     uint32_t cap;
     int bad;
-} bbuf;
 
-static void bb_init(bbuf *b) {
-    b->data = (char *)fcjs_zone_get(64u);
-    b->len = 0u;
-    b->cap = 64u;
-    b->bad = 0;
-    if (b->data == (char *)0) {
-        b->bad = 1;
-        b->cap = 0u;
-        return;
+    BindBuf(void) {
+        this->data = (char *)0;
+        this->len = 0u;
+        this->cap = 0u;
+        this->bad = 0;
     }
-    b->data[0] = '\0';
-}
 
-static void bb_put(bbuf *b, const char *s, uint32_t n) {
-    if (b->bad || b->data == (char *)0)
-        return;
-    if (b->len + n + 1u > b->cap) {
-        uint32_t ncap = b->cap * 2u;
-        char *nd;
-        while (ncap < b->len + n + 1u) ncap *= 2u;
-        nd = (char *)fcjs_zone_grow(b->data, ncap);
-        if (nd == (char *)0) {
-            b->bad = 1;
+    void drop(void) {
+        this->data = (char *)0;
+        this->len = 0u;
+        this->cap = 0u;
+        this->bad = 0;
+    }
+
+    void init(void) {
+        this->data = (char *)fcjs_zone_get(64u);
+        this->len = 0u;
+        this->cap = 64u;
+        this->bad = 0;
+        if (this->data == (char *)0) {
+            this->bad = 1;
+            this->cap = 0u;
             return;
         }
-        b->data = nd;
-        b->cap = ncap;
+        this->data[0] = '\0';
     }
-    if (n > 0u)
-        memcpy(b->data + b->len, s, n);
-    b->len += n;
-    b->data[b->len] = '\0';
-}
 
-static void bb_puts(bbuf *b, const char *s) { bb_put(b, s, (uint32_t)strlen(s)); }
+    void put(const char *s, uint32_t n) {
+        if (this->bad || this->data == (char *)0)
+            return;
+        if (this->len + n + 1u > this->cap) {
+            uint32_t ncap = this->cap * 2u;
+            char *nd;
+            while (ncap < this->len + n + 1u) ncap *= 2u;
+            nd = (char *)fcjs_zone_grow(this->data, ncap);
+            if (nd == (char *)0) {
+                this->bad = 1;
+                return;
+            }
+            this->data = nd;
+            this->cap = ncap;
+        }
+        if (n > 0u)
+            memcpy(this->data + this->len, s, n);
+        this->len += n;
+        this->data[this->len] = '\0';
+    }
 
-static const char *bb_cstr(bbuf *b) {
-    return (b->data != (char *)0) ? b->data : "";
-}
+    void puts(const char *s) { this->put(s, (uint32_t)strlen(s)); }
+
+    const char *cstr(void) {
+        return (this->data != (char *)0) ? this->data : "";
+    }
+};
 
 /* ---- DOM helpers -------------------------------------------------------- */
 
@@ -156,7 +170,7 @@ static fc_node_id bind_first_by_tag(const fc_document *doc, fc_node_id root, con
     return FC_NONE_ID;
 }
 
-static void bind_text_walk(const fc_document *doc, fc_node_id node, bbuf *out) {
+static void bind_text_walk(const fc_document *doc, fc_node_id node, BindBuf *out) {
     const fc_node *n = fc_dom_node(doc, node);
     fc_node_id child;
     if (n == (const fc_node *)0)
@@ -165,7 +179,7 @@ static void bind_text_walk(const fc_document *doc, fc_node_id node, bbuf *out) {
         uint32_t len = 0u;
         const char *t = fc_dom_text(doc, node, &len);
         if (t != (const char *)0 && len > 0u)
-            bb_put(out, t, len);
+            out->put( t, len);
         return;
     }
     if (n->kind == FC_NODE_COMMENT || n->kind == FC_NODE_DOCTYPE)
@@ -182,11 +196,11 @@ static void bind_text_walk(const fc_document *doc, fc_node_id node, bbuf *out) {
 }
 
 static fc_js_value bind_text_value(fcjs_bind *bd, fc_node_id node) {
-    bbuf b;
-    bb_init(&b);
+    BindBuf b;
+    b.init();
     bind_text_walk(bd->pub->doc, node, &b);
     {
-        fc_js_value v = fcjs_str(bd->pub->vm, bb_cstr(&b), b.len);
+        fc_js_value v = fcjs_str(bd->pub->vm, b.cstr(), b.len);
         fcjs_zone_drop(b.data);
         return v;
     }
@@ -211,6 +225,9 @@ static void bind_set_text(fc_document *doc, fc_node_id node, const char *text, u
 }
 
 static fc_node_id bind_import_node(fc_document *dst, const fc_document *src, fc_node_id sid) {
+    FCArena *fc_ref_0 = &src->attrs;
+    FCIntern *fc_ref_1 = src->intern;
+    FCArena *fc_ref_2 = &src->text;
     const fc_node *sn = fc_dom_node(src, sid);
     fc_node_id out = FC_NONE_ID;
     fc_node_id ch;
@@ -228,14 +245,14 @@ static fc_node_id bind_import_node(fc_document *dst, const fc_document *src, fc_
     if (out == FC_NONE_ID)
         return FC_NONE_ID;
     for (i = 0; i < sn->attr_count; i++) {
-        const fc_attr *at = (const fc_attr *)fc_arena_ptr(&src->attrs,
+        const fc_attr *at = (const fc_attr *)fc_ref_0->ptr(
                                sn->attrs_off + i * (uint32_t)sizeof(fc_attr));
         const char *nm;
         const char *val;
         if (at == (const fc_attr *)0)
             break;
-        nm = fc_intern_str(src->intern, at->name_id);
-        val = (const char *)fc_arena_ptr(&src->text, at->value_off);
+        nm = fc_ref_1->str( at->name_id);
+        val = (const char *)fc_ref_2->ptr( at->value_off);
         if (nm != (const char *)0)
             fc_dom_set_attr(dst, out, nm, val != (const char *)0 ? val : "");
     }
@@ -286,21 +303,21 @@ static void bind_append_fragment(fc_document *doc, fc_node_id parent, const char
 }
 
 static fc_js_value bind_inner_html(fcjs_bind *bd, fc_node_id node) {
-    fc_arena arena;
+    FCArena arena;
     uint32_t n;
     fc_js_value out;
-    if (fc_arena_init(&arena, 256u) != 0)
+    if (arena.init( 256u) != 0)
         return fcjs_cstr(bd->pub->vm, "");
     n = fc_html_serialize(bd->pub->doc, node, &arena);
     if (n == 0u) {
-        fc_arena_drop(&arena);
+        arena.drop();
         return fcjs_cstr(bd->pub->vm, "");
     }
     {
-        const char *p = (const char *)fc_arena_ptr(&arena, 0u);
+        const char *p = (const char *)arena.ptr( 0u);
         out = fcjs_str(bd->pub->vm, p != (const char *)0 ? p : "", n);
     }
-    fc_arena_drop(&arena);
+    arena.drop();
     return out;
 }
 
@@ -839,11 +856,11 @@ static void bind_style_set(fcjs_bind *bd, fc_node_id node, const char *prop, con
     fc_document *doc = bd->pub->doc;
     const char *old = fc_dom_get_attr(doc, node, "style");
     char kebab[64];
-    bbuf nb;
+    BindBuf nb;
     uint32_t klen;
     bind_kebab_name(prop, kebab, sizeof(kebab));
     klen = (uint32_t)strlen(kebab);
-    bb_init(&nb);
+    nb.init();
     if (old != (const char *)0 && *old != '\0') {
         const char *p = old;
         while (*p != '\0') {
@@ -857,12 +874,12 @@ static void bind_style_set(fcjs_bind *bd, fc_node_id node, const char *prop, con
                 nlen = (uint32_t)(colon - p);
                 while (nlen > 0u && (p[nlen - 1u] == ' ' || p[nlen - 1u] == '\t')) nlen--;
                 if (!(nlen == klen && strncmp(p, kebab, klen) == 0) && seg_end > p) {
-                    if (nb.len > 0u) bb_puts(&nb, "; ");
-                    bb_put(&nb, p, (uint32_t)(seg_end - p));
+                    if (nb.len > 0u) nb.puts( "; ");
+                    nb.put( p, (uint32_t)(seg_end - p));
                 }
             } else if (seg_end > p) {
-                if (nb.len > 0u) bb_puts(&nb, "; ");
-                bb_put(&nb, p, (uint32_t)(seg_end - p));
+                if (nb.len > 0u) nb.puts( "; ");
+                nb.put( p, (uint32_t)(seg_end - p));
             }
             if (semi == (const char *)0)
                 break;
@@ -870,12 +887,12 @@ static void bind_style_set(fcjs_bind *bd, fc_node_id node, const char *prop, con
         }
     }
     if (value != (const char *)0 && *value != '\0') {
-        if (nb.len > 0u) bb_puts(&nb, "; ");
-        bb_puts(&nb, kebab);
-        bb_puts(&nb, ": ");
-        bb_puts(&nb, value);
+        if (nb.len > 0u) nb.puts( "; ");
+        nb.puts( kebab);
+        nb.puts( ": ");
+        nb.puts( value);
     }
-    fc_dom_set_attr(doc, node, "style", bb_cstr(&nb));
+    fc_dom_set_attr(doc, node, "style", nb.cstr());
     fcjs_zone_drop(nb.data);
 }
 
@@ -2275,13 +2292,13 @@ static void bind_run_script_node(fcjs_bind *bd, fc_node_id node) {
         return;
     }
     {
-        bbuf b;
-        bb_init(&b);
+        BindBuf b;
+        b.init();
         bind_text_walk(doc, node, &b);
         if (b.len > 0u) {
             fc_node_id prev_parent = bd->write_parent;
             bd->write_parent = n->parent;
-            bind_eval_source(bd, bb_cstr(&b), b.len, "inline-script");
+            bind_eval_source(bd, b.cstr(), b.len, "inline-script");
             bd->write_parent = prev_parent;
         }
         fcjs_zone_drop(b.data);

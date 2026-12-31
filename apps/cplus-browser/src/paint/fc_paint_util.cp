@@ -10,16 +10,16 @@
 static const char fc_paint_empty[1] = {'\0'};
 
 const char *fc_paint_intern_str(const fc_paint_ctx *ctx, uint32_t id) {
-    const fc_intern *t = (const fc_intern *)0;
+    const FCIntern *t = (const FCIntern *)0;
     if (ctx == (const fc_paint_ctx *)0 || id == FC_NONE_ID)
         return fc_paint_empty;
-    if (ctx->layout != (const fc_layout *)0 && ctx->layout->intern != (fc_intern *)0)
+    if (ctx->layout != (const fc_layout *)0 && ctx->layout->intern != (FCIntern *)0)
         t = ctx->layout->intern;
     else if (ctx->doc != (const fc_document *)0)
         t = ctx->doc->intern;
-    if (t == (const fc_intern *)0)
+    if (t == (const FCIntern *)0)
         return fc_paint_empty;
-    return fc_intern_str(t, id);
+    return t->str( id);
 }
 
 fc_color fc_paint_scale_alpha(fc_color c, float opacity) {

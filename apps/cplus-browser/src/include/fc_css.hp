@@ -59,14 +59,14 @@ typedef struct fc_rule {
 } fc_rule;
 
 typedef struct fc_stylesheet {
-    fc_arena rules;
-    fc_arena selectors;
-    fc_arena decls;
-    fc_arena text;
+    FCArena rules;
+    FCArena selectors;
+    FCArena decls;
+    FCArena text;
     uint32_t rule_count;
     uint32_t viewport_w;
     uint32_t viewport_h;
-    fc_intern *intern;
+    FCIntern *intern;
 } fc_stylesheet;
 
 typedef struct fc_specificity {
@@ -76,7 +76,7 @@ typedef struct fc_specificity {
 } fc_specificity;
 
 /* Parse a CSS source (with viewport for @media evaluation). */
-int fc_css_parse(fc_stylesheet *sheet, fc_intern *intern, const char *css, uint32_t len,
+int fc_css_parse(fc_stylesheet *sheet, FCIntern *intern, const char *css, uint32_t len,
                  uint32_t viewport_w, uint32_t viewport_h);
 void fc_css_drop(fc_stylesheet *sheet);
 /* Selector engine: returns 1 when the selector matches, with specificity. */
@@ -94,6 +94,6 @@ int fc_css_parse_length(const char *value, float font_size, float root_size,
 int fc_css_has_gradient(const char *value);
 int fc_css_is_keyword(const char *value, const char *keyword);
 /* Unit normalisation for the cascade: lower-case property/value text. */
-uint32_t fc_css_normalize_prop(fc_intern *t, const char *prop, uint32_t len);
+uint32_t fc_css_normalize_prop(FCIntern *t, const char *prop, uint32_t len);
 
 #endif /* FC_CSS_HP */

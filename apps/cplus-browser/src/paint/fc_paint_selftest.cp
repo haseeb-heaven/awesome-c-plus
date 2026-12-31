@@ -34,11 +34,12 @@ static unsigned char * CPLUS_NULLABLE fc_paint_st_px(const fc_canvas *c, uint32_
 }
 
 static fc_box * CPLUS_NULLABLE fc_paint_st_box(fc_layout *lay, uint32_t id) {
-    uint32_t off = fc_arena_alloc(&lay->boxes, (uint32_t)sizeof(fc_box));
+    FCArena *fc_ref_0 = &lay->boxes;
+    uint32_t off = fc_ref_0->alloc( (uint32_t)sizeof(fc_box));
     fc_box *b;
     if (off == FC_NONE_ID)
         return (fc_box *)0;
-    b = (fc_box *)fc_arena_ptr(&lay->boxes, off);
+    b = (fc_box *)fc_ref_0->ptr( off);
     if (b == (fc_box *)0)
         return (fc_box *)0;
     memset(b, 0, sizeof(*b));
@@ -53,13 +54,14 @@ static fc_box * CPLUS_NULLABLE fc_paint_st_box(fc_layout *lay, uint32_t id) {
 }
 
 static fc_computed * CPLUS_NULLABLE fc_paint_st_style_at(fc_style_set *set, uint32_t node) {
+    FCArena *fc_ref_0 = &set->computed;
     uint32_t off;
     fc_computed *st;
     while (set->node_count <= node) {
-        off = fc_arena_alloc(&set->computed, (uint32_t)sizeof(fc_computed));
+        off = fc_ref_0->alloc( (uint32_t)sizeof(fc_computed));
         if (off == FC_NONE_ID)
             return (fc_computed *)0;
-        st = (fc_computed *)fc_arena_ptr(&set->computed, off);
+        st = (fc_computed *)fc_ref_0->ptr( off);
         if (st == (fc_computed *)0)
             return (fc_computed *)0;
         memset(st, 0, sizeof(*st));
@@ -70,11 +72,15 @@ static fc_computed * CPLUS_NULLABLE fc_paint_st_style_at(fc_style_set *set, uint
         st->color = fc_paint_st_rgba(0, 0, 0, 255);
         set->node_count++;
     }
-    st = (fc_computed *)fc_arena_ptr(&set->computed, node * (uint32_t)sizeof(fc_computed));
+    st = (fc_computed *)fc_ref_0->ptr( node * (uint32_t)sizeof(fc_computed));
     return st;
 }
 
-static int fc_paint_st_build(fc_layout *lay, fc_style_set *styles, fc_intern *intern) {
+static int fc_paint_st_build(fc_layout *lay, fc_style_set *styles, FCIntern *intern) {
+    FCArena *fc_ref_0 = &lay->boxes;
+    FCArena *fc_ref_1 = &lay->text;
+    FCArena *fc_ref_2 = &lay->order;
+    FCArena *fc_ref_3 = &styles->computed;
     fc_box *b0;
     fc_box *b1;
     fc_box *b2;
@@ -86,9 +92,9 @@ static int fc_paint_st_build(fc_layout *lay, fc_style_set *styles, fc_intern *in
     uint32_t grad_id;
 
     memset(lay, 0, sizeof(*lay));
-    fc_arena_init(&lay->boxes, 4096u);
-    fc_arena_init(&lay->text, 256u);
-    fc_arena_init(&lay->order, 64u);
+    fc_ref_0->init( 4096u);
+    fc_ref_1->init( 256u);
+    fc_ref_2->init( 64u);
     lay->root = 0u;
     lay->doc_width = (float)FC_PAINT_ST_W;
     lay->doc_height = (float)FC_PAINT_ST_H;
@@ -97,7 +103,7 @@ static int fc_paint_st_build(fc_layout *lay, fc_style_set *styles, fc_intern *in
     lay->intern = intern;
 
     memset(styles, 0, sizeof(*styles));
-    fc_arena_init(&styles->computed, 4096u);
+    fc_ref_3->init( 4096u);
     st = fc_paint_st_style_at(styles, 0u);
     if (st == (fc_computed *)0)
         return -1;
@@ -155,7 +161,7 @@ static int fc_paint_st_build(fc_layout *lay, fc_style_set *styles, fc_intern *in
     b2->y = 4.0f;
     b2->w = 24.0f;
     b2->h = 12.0f;
-    grad_id = fc_intern_cstr(intern, "linear-gradient(90deg, #000000 0%, #ffffff 100%)");
+    grad_id = intern->cstr( "linear-gradient(90deg, #000000 0%, #ffffff 100%)");
     st = fc_paint_st_style_at(styles, 2u);
     st->background_image = grad_id;
 
@@ -171,10 +177,10 @@ static int fc_paint_st_build(fc_layout *lay, fc_style_set *styles, fc_intern *in
     b3->y = 22.0f;
     b3->w = 20.0f;
     b3->h = 12.0f;
-    off = fc_arena_copy(&lay->text, "A", 1u);
+    off = fc_ref_1->copy( "A", 1u);
     b3->text_off = off;
     b3->text_len = 1u;
-    text = (char *)fc_arena_ptr(&lay->text, off);
+    text = (char *)fc_ref_1->ptr( off);
     (void)text;
     st = fc_paint_st_style_at(styles, 3u);
     st->color = fc_paint_st_rgba(0, 0, 0, 255);
@@ -203,16 +209,22 @@ static int fc_paint_st_build(fc_layout *lay, fc_style_set *styles, fc_intern *in
 }
 
 static void fc_paint_st_free(fc_layout *lay, fc_style_set *styles) {
-    fc_arena_drop(&lay->boxes);
-    fc_arena_drop(&lay->text);
-    fc_arena_drop(&lay->order);
-    fc_arena_drop(&styles->computed);
+    FCArena *fc_ref_0 = &lay->boxes;
+    FCArena *fc_ref_1 = &lay->text;
+    FCArena *fc_ref_2 = &lay->order;
+    FCArena *fc_ref_3 = &styles->computed;
+    fc_ref_0->drop();
+    fc_ref_1->drop();
+    fc_ref_2->drop();
+    fc_ref_3->drop();
 }
 
 int fc_paint_selftest(void) {
-    fc_intern intern;
+    FCIntern intern;
     fc_layout lay;
     fc_style_set styles;
+    FCArena *fc_ref_0 = &styles.computed;
+    FCArena *fc_ref_1 = &lay.order;
     fc_font_db fonts;
     fc_paint_ctx ctx;
     fc_canvas canvas;
@@ -225,7 +237,7 @@ int fc_paint_selftest(void) {
     const uint32_t order_ids[5] = {0u, 1u, 2u, 3u, 4u};
 
     memset(&intern, 0, sizeof(intern));
-    if (fc_intern_init(&intern) != 0)
+    if (intern.init() != 0)
         return 1;
     memset(&fonts, 0, sizeof(fonts));
     if (fc_fonts_init(&fonts) == 0)
@@ -238,8 +250,8 @@ int fc_paint_selftest(void) {
     if (fc_paint_st_build(&lay, &styles, &intern) != 0) {
         fails++;
         fc_paint_st_check("scene build", 0);
-        fc_arena_drop(&styles.computed);
-        fc_intern_drop(&intern);
+        fc_ref_0->drop();
+        intern.drop();
         if (fonts_ok)
             fc_fonts_drop(&fonts);
         return fails;
@@ -299,9 +311,9 @@ int fc_paint_selftest(void) {
     memset(&canvas2, 0, sizeof(canvas2));
     fc_canvas_init(&canvas2, FC_PAINT_ST_W, FC_PAINT_ST_H, white);
     for (i = 0u; i < 5u; i++) {
-        uint32_t off = fc_arena_alloc(&lay.order, 4u);
+        uint32_t off = fc_ref_1->alloc( 4u);
         if (off != FC_NONE_ID) {
-            uint32_t *slot = (uint32_t *)fc_arena_ptr(&lay.order, off);
+            uint32_t *slot = (uint32_t *)fc_ref_1->ptr( off);
             if (slot != (uint32_t *)0)
                 *slot = order_ids[i];
         }
@@ -323,7 +335,7 @@ int fc_paint_selftest(void) {
     fc_canvas_drop(&canvas);
     fc_canvas_drop(&canvas2);
     fc_paint_st_free(&lay, &styles);
-    fc_intern_drop(&intern);
+    intern.drop();
     if (fonts_ok)
         fc_fonts_drop(&fonts);
     return fails;

@@ -49,19 +49,19 @@ typedef struct fc_box {
 } fc_box;
 
 typedef struct fc_layout {
-    fc_arena boxes;
-    fc_arena text;
-    fc_arena order;          /* paint order: uint32 box ids */
+    FCArena boxes;
+    FCArena text;
+    FCArena order;          /* paint order: uint32 box ids */
     uint32_t root;
     float doc_width;
     float doc_height;
     uint32_t viewport_w;
     uint32_t viewport_h;
-    fc_intern *intern;
+    FCIntern *intern;
 } fc_layout;
 
 int fc_layout_run(fc_layout *out, const fc_document *doc, const fc_style_set *styles,
-                  uint32_t viewport_w, uint32_t viewport_h, fc_intern *intern);
+                  uint32_t viewport_w, uint32_t viewport_h, FCIntern *intern);
 void fc_layout_drop(fc_layout *out);
 const fc_box *fc_layout_box(const fc_layout *lay, fc_box_id id);
 uint32_t fc_layout_paint_order(const fc_layout *lay, fc_box_id **out_ids);

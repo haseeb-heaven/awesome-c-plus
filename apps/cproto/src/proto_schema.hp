@@ -82,10 +82,78 @@ static int pb_type_wire_type(int t) {
 /* schema model                                                        */
 /* ------------------------------------------------------------------ */
 
-typedef struct PbMessage PbMessage;
+typedef struct PbField PbField;
+typedef struct PbEnumVal PbEnumVal;
 typedef struct PbEnum PbEnum;
+typedef struct PbMessage PbMessage;
+typedef struct PbSchema PbSchema;
 
-typedef struct PbField {
+class PbEnumVal {
+    char *name;
+    int32_t number;
+
+    PbEnumVal() {
+        this->name = nullptr;
+        this->number = 0;
+    }
+
+    PbEnumVal(const char *n, int32_t num) {
+        this->name = (char *)n;
+        this->number = num;
+    }
+
+    void drop(void) { }
+};
+
+class PbEnum {
+    char *name;
+    char *full_name;
+    PbEnumVal *vals;
+    int nvals;
+    int capvals;
+    int line;
+    PbArena *arena;
+
+    PbEnum() {
+        this->name = nullptr;
+        this->full_name = nullptr;
+        this->vals = nullptr;
+        this->nvals = 0;
+        this->capvals = 0;
+        this->line = 0;
+        this->arena = nullptr;
+    }
+
+    void add_val(const char *name, int32_t number) {
+        if (this->nvals == this->capvals) {
+            int nc = this->capvals ? this->capvals * 2 : 8;
+            PbEnumVal *nv = (PbEnumVal *)this->arena->alloc(sizeof(PbEnumVal) * (size_t)nc);
+            if (this->nvals) memcpy(nv, this->vals, sizeof(PbEnumVal) * (size_t)this->nvals);
+            this->vals = nv;
+            this->capvals = nc;
+        }
+        this->vals[this->nvals] = PbEnumVal(name, number);
+        this->nvals++;
+    }
+
+    PbEnumVal *find_val(const char *name) {
+        for (int i = 0; i < this->nvals; i++) {
+            if (pb_streq(this->vals[i].name, name)) return &this->vals[i];
+        }
+        return nullptr;
+    }
+
+    const char *name_for_number(int32_t num) {
+        for (int i = 0; i < this->nvals; i++) {
+            if (this->vals[i].number == num) return this->vals[i].name;
+        }
+        return nullptr;
+    }
+
+    void drop(void) { }
+};
+
+class PbField {
     char *name;
     char *json_name;
     int number;
@@ -100,23 +168,32 @@ typedef struct PbField {
     PbEnum *enum_type;
     int id;
     int line;
-} PbField;
 
-typedef struct PbEnumVal {
-    char *name;
-    int32_t number;
-} PbEnumVal;
+    PbField() {
+        this->name = nullptr;
+        this->json_name = nullptr;
+        this->number = 0;
+        this->type = 0;
+        this->repeated = 0;
+        this->proto3_optional = 0;
+        this->oneof_index = 0;
+        this->packed = 0;
+        this->packed_set = 0;
+        this->type_name = nullptr;
+        this->msg_type = nullptr;
+        this->enum_type = nullptr;
+        this->id = 0;
+        this->line = 0;
+    }
 
-struct PbEnum {
-    char *name;
-    char *full_name;
-    PbEnumVal *vals;
-    int nvals;
-    int capvals;
-    int line;
+    int has_explicit_presence(void) {
+        return this->proto3_optional || this->oneof_index >= 0 || this->type == PB_TYPE_MESSAGE;
+    }
+
+    void drop(void) { }
 };
 
-struct PbMessage {
+class PbMessage {
     char *name;
     char *full_name;
     PbField *fields;
@@ -135,109 +212,324 @@ struct PbMessage {
     int *sorted;
     int index;
     int line;
+    PbArena *arena;
+
+    PbMessage() {
+        this->name = nullptr;
+        this->full_name = nullptr;
+        this->fields = nullptr;
+        this->nfields = 0;
+        this->capfields = 0;
+        this->nested = nullptr;
+        this->nnested = 0;
+        this->capnested = 0;
+        this->enums = nullptr;
+        this->nenums = 0;
+        this->capenums = 0;
+        this->oneof_names = nullptr;
+        this->noneofs = 0;
+        this->caponeofs = 0;
+        this->parent = nullptr;
+        this->sorted = nullptr;
+        this->index = 0;
+        this->line = 0;
+        this->arena = nullptr;
+    }
+
+    void add_field(PbField f) {
+        if (this->nfields == this->capfields) {
+            int nc = this->capfields ? this->capfields * 2 : 8;
+            PbField *nv = (PbField *)this->arena->alloc(sizeof(PbField) * (size_t)nc);
+            if (this->nfields) memcpy(nv, this->fields, sizeof(PbField) * (size_t)this->nfields);
+            this->fields = nv;
+            this->capfields = nc;
+        }
+        this->fields[this->nfields++] = f;
+    }
+
+    void add_nested(PbMessage *child) {
+        if (this->nnested == this->capnested) {
+            int nc = this->capnested ? this->capnested * 2 : 4;
+            PbMessage **nv = (PbMessage **)this->arena->alloc(sizeof(PbMessage *) * (size_t)nc);
+            if (this->nnested) memcpy(nv, this->nested, sizeof(PbMessage *) * (size_t)this->nnested);
+            this->nested = nv;
+            this->capnested = nc;
+        }
+        this->nested[this->nnested++] = child;
+    }
+
+    void add_enum(PbEnum *e) {
+        if (this->nenums == this->capenums) {
+            int nc = this->capenums ? this->capenums * 2 : 4;
+            PbEnum **nv = (PbEnum **)this->arena->alloc(sizeof(PbEnum *) * (size_t)nc);
+            if (this->nenums) memcpy(nv, this->enums, sizeof(PbEnum *) * (size_t)this->nenums);
+            this->enums = nv;
+            this->capenums = nc;
+        }
+        this->enums[this->nenums++] = e;
+    }
+
+    int add_oneof(const char *name) {
+        if (this->noneofs == this->caponeofs) {
+            int nc = this->caponeofs ? this->caponeofs * 2 : 4;
+            char **nv = (char **)this->arena->alloc(sizeof(char *) * (size_t)nc);
+            if (this->noneofs) memcpy(nv, this->oneof_names, sizeof(char *) * (size_t)this->noneofs);
+            this->oneof_names = nv;
+            this->caponeofs = nc;
+        }
+        this->oneof_names[this->noneofs] = (char *)name;
+        return this->noneofs++;
+    }
+
+    PbField *field_by_number(int number) {
+        int lo = 0, hi = this->nfields - 1;
+        while (lo <= hi) {
+            int mid = (lo + hi) / 2;
+            PbField *f = &this->fields[this->sorted[mid]];
+            if (f->number == number) return f;
+            if (f->number < number) lo = mid + 1;
+            else hi = mid - 1;
+        }
+        return nullptr;
+    }
+
+    PbField *field_by_name(const char *name, int by_json) {
+        for (int i = 0; i < this->nfields; i++) {
+            PbField *f = &this->fields[i];
+            if (by_json) {
+                if (pb_streq(f->json_name, name)) return f;
+            } else {
+                if (pb_streq(f->name, name)) return f;
+            }
+        }
+        return nullptr;
+    }
+
+    void sort_fields(void) {
+        this->sorted = (int *)this->arena->alloc(sizeof(int) * (size_t)(this->nfields ? this->nfields : 1));
+        for (int j = 0; j < this->nfields; j++) this->sorted[j] = j;
+        for (int a = 1; a < this->nfields; a++) {
+            int key = this->sorted[a];
+            int b = a - 1;
+            while (b >= 0 && this->fields[this->sorted[b]].number > this->fields[key].number) {
+                this->sorted[b + 1] = this->sorted[b];
+                b--;
+            }
+            this->sorted[b + 1] = key;
+        }
+    }
+
+    void drop(void) { }
 };
 
-typedef struct {
+class PbSchema {
     char *file_name;
     char *syntax;
     char *package;
-    PbMessage **messages;
-    int nmessages;
-    int capmessages;
-    PbEnum **enums;
-    int nenums;
-    int capenums;
-    PbMessage **top_messages;
-    int ntop_messages;
-    PbEnum **top_enums;
-    int ntop_enums;
+    vector<PbMessage*, arena> messages;
+    vector<PbEnum*, arena> enums;
+    vector<PbMessage*, arena> top_messages;
+    vector<PbEnum*, arena> top_enums;
     char **imports;
     int nimports;
     char **import_paths;
     PbArena *arena;
-} PbSchema;
 
-/* growable array helpers (old blocks stay in the arena) */
-static void msg_push_field(PbSchema *s, PbMessage *m, PbField f) {
-    if (m->nfields == m->capfields) {
-        int nc = m->capfields ? m->capfields * 2 : 8;
-        PbField *nv = (PbField *)arena_alloc(s->arena, sizeof(PbField) * (size_t)nc);
-        if (m->nfields) memcpy(nv, m->fields, sizeof(PbField) * (size_t)m->nfields);
-        m->fields = nv;
-        m->capfields = nc;
+    PbSchema() {
+        this->file_name = nullptr;
+        this->syntax = nullptr;
+        this->package = nullptr;
+        this->imports = nullptr;
+        this->nimports = 0;
+        this->import_paths = nullptr;
+        this->arena = nullptr;
     }
-    m->fields[m->nfields++] = f;
-}
 
-static void msg_push_nested(PbSchema *s, PbMessage *m, PbMessage *child) {
-    if (m->nnested == m->capnested) {
-        int nc = m->capnested ? m->capnested * 2 : 4;
-        PbMessage **nv = (PbMessage **)arena_alloc(s->arena, sizeof(PbMessage *) * (size_t)nc);
-        if (m->nnested) memcpy(nv, m->nested, sizeof(PbMessage *) * (size_t)m->nnested);
-        m->nested = nv;
-        m->capnested = nc;
+    void init(PbArena *arena, const char *file_name) {
+        this->arena = arena;
+        this->file_name = arena->strdup(file_name ? file_name : "<stdin>");
+        this->syntax = arena->strdup("proto3");
+        this->package = arena->strdup("");
     }
-    m->nested[m->nnested++] = child;
-}
 
-static void msg_push_enum(PbSchema *s, PbMessage *m, PbEnum *e) {
-    if (m->nenums == m->capenums) {
-        int nc = m->capenums ? m->capenums * 2 : 4;
-        PbEnum **nv = (PbEnum **)arena_alloc(s->arena, sizeof(PbEnum *) * (size_t)nc);
-        if (m->nenums) memcpy(nv, m->enums, sizeof(PbEnum *) * (size_t)m->nenums);
-        m->enums = nv;
-        m->capenums = nc;
+    void push_message(PbMessage *m) {
+        m->index = (int)this->messages.size();
+        this->messages.push(m);
     }
-    m->enums[m->nenums++] = e;
-}
 
-static int msg_add_oneof(PbSchema *s, PbMessage *m, const char *name) {
-    if (m->noneofs == m->caponeofs) {
-        int nc = m->caponeofs ? m->caponeofs * 2 : 4;
-        char **nv = (char **)arena_alloc(s->arena, sizeof(char *) * (size_t)nc);
-        if (m->noneofs) memcpy(nv, m->oneof_names, sizeof(char *) * (size_t)m->noneofs);
-        m->oneof_names = nv;
-        m->caponeofs = nc;
+    void push_enum(PbEnum *e) {
+        this->enums.push(e);
     }
-    m->oneof_names[m->noneofs] = (char *)name;
-    return m->noneofs++;
-}
 
-static void schema_push_message(PbSchema *s, PbMessage *m) {
-    if (s->nmessages == s->capmessages) {
-        int nc = s->capmessages ? s->capmessages * 2 : 8;
-        PbMessage **nv = (PbMessage **)arena_alloc(s->arena, sizeof(PbMessage *) * (size_t)nc);
-        if (s->nmessages) memcpy(nv, s->messages, sizeof(PbMessage *) * (size_t)s->nmessages);
-        s->messages = nv;
-        s->capmessages = nc;
+    void add_top_message(PbMessage *m) {
+        this->top_messages.push(m);
     }
-    m->index = s->nmessages;
-    s->messages[s->nmessages++] = m;
-}
 
-static void schema_push_enum(PbSchema *s, PbEnum *e) {
-    if (s->nenums == s->capenums) {
-        int nc = s->capenums ? s->capenums * 2 : 8;
-        PbEnum **nv = (PbEnum **)arena_alloc(s->arena, sizeof(PbEnum *) * (size_t)nc);
-        if (s->nenums) memcpy(nv, s->enums, sizeof(PbEnum *) * (size_t)s->nenums);
-        s->enums = nv;
-        s->capenums = nc;
+    void add_top_enum(PbEnum *e) {
+        this->top_enums.push(e);
     }
-    s->enums[s->nenums++] = e;
-}
 
-static void enum_push_val(PbSchema *s, PbEnum *e, const char *name, int32_t number) {
-    if (e->nvals == e->capvals) {
-        int nc = e->capvals ? e->capvals * 2 : 8;
-        PbEnumVal *nv = (PbEnumVal *)arena_alloc(s->arena, sizeof(PbEnumVal) * (size_t)nc);
-        if (e->nvals) memcpy(nv, e->vals, sizeof(PbEnumVal) * (size_t)e->nvals);
-        e->vals = nv;
-        e->capvals = nc;
+    int message_count(void) { return (int)this->messages.size(); }
+    PbMessage *message_at(int i) { return this->messages.at((size_t)i); }
+    int enum_count(void) { return (int)this->enums.size(); }
+    PbEnum *enum_at(int i) { return this->enums.at((size_t)i); }
+    int top_message_count(void) { return (int)this->top_messages.size(); }
+    PbMessage *top_message_at(int i) { return this->top_messages.at((size_t)i); }
+    int top_enum_count(void) { return (int)this->top_enums.size(); }
+    PbEnum *top_enum_at(int i) { return this->top_enums.at((size_t)i); }
+
+    void add_import(const char *path) {
+        char **ni = (char **)this->arena->alloc(sizeof(char *) * (size_t)(this->nimports + 1));
+        if (this->nimports) memcpy(ni, this->imports, sizeof(char *) * (size_t)this->nimports);
+        ni[this->nimports++] = this->arena->strdup(path);
+        this->imports = ni;
     }
-    e->vals[e->nvals].name = (char *)name;
-    e->vals[e->nvals].number = number;
-    e->nvals++;
-}
+
+    int import_count(void) { return this->nimports; }
+    const char *import_at(int i) { return this->imports[i]; }
+
+    PbMessage *find_message(const char *full_name) {
+        for (int i = 0; i < this->message_count(); i++) {
+            PbMessage *m = this->message_at(i);
+            if (pb_streq(m->full_name, full_name)) return m;
+        }
+        return nullptr;
+    }
+
+    PbEnum *find_enum(const char *full_name) {
+        for (int i = 0; i < this->enum_count(); i++) {
+            PbEnum *e = this->enum_at(i);
+            if (pb_streq(e->full_name, full_name)) return e;
+        }
+        return nullptr;
+    }
+
+    int has_type(const char *full_name) {
+        return this->find_message(full_name) != nullptr || this->find_enum(full_name) != nullptr;
+    }
+
+    int resolve_ref(PbMessage *scope, const char *ref, PbMessage **out_msg, PbEnum **out_enum) {
+        *out_msg = nullptr;
+        *out_enum = nullptr;
+        char cand[1024];
+        if (ref[0] == '.') {
+            const char *full = ref + 1;
+            PbMessage *m = this->find_message(full);
+            if (m) { *out_msg = m; return 1; }
+            PbEnum *e = this->find_enum(full);
+            if (e) { *out_enum = e; return 1; }
+            return 0;
+        }
+        /* innermost scope outwards */
+        PbMessage *sc = scope;
+        while (sc) {
+            snprintf(cand, sizeof(cand), "%s.%s", sc->full_name, ref);
+            PbMessage *m = this->find_message(cand);
+            if (m) { *out_msg = m; return 1; }
+            PbEnum *e = this->find_enum(cand);
+            if (e) { *out_enum = e; return 1; }
+            sc = sc->parent;
+        }
+        if (this->package && this->package[0]) {
+            snprintf(cand, sizeof(cand), "%s.%s", this->package, ref);
+            PbMessage *m = this->find_message(cand);
+            if (m) { *out_msg = m; return 1; }
+            PbEnum *e = this->find_enum(cand);
+            if (e) { *out_enum = e; return 1; }
+        }
+        PbMessage *m = this->find_message(ref);
+        if (m) { *out_msg = m; return 1; }
+        PbEnum *e = this->find_enum(ref);
+        if (e) { *out_enum = e; return 1; }
+        return 0;
+    }
+
+    int resolve(void) {
+        /* enums must start at 0 in proto3 */
+        for (int i = 0; i < this->enum_count(); i++) {
+            PbEnum *e = this->enum_at(i);
+            if (e->nvals == 0) {
+                err_set(e->line, 1, "enum '%s' has no values", e->name);
+                return 0;
+            }
+            if (e->vals[0].number != 0) {
+                err_set(e->line, 1, "proto3 enum '%s' must have its first value equal to 0 (got %s = %d)",
+                        e->name, e->vals[0].name, e->vals[0].number);
+                return 0;
+            }
+        }
+        for (int i = 0; i < this->message_count(); i++) {
+            PbMessage *m = this->message_at(i);
+            for (int j = 0; j < m->nfields; j++) {
+                PbField *f = &m->fields[j];
+                int st = pb_type_from_name(f->type_name);
+                if (st) {
+                    f->type = st;
+                } else {
+                    PbMessage *tm = nullptr;
+                    PbEnum *te = nullptr;
+                    if (!this->resolve_ref(m, f->type_name, &tm, &te)) {
+                        err_set(f->line, 1, "unknown type '%s' for field '%s' in message '%s'",
+                                f->type_name, f->name, m->full_name);
+                        return 0;
+                    }
+                    if (tm) {
+                        f->type = PB_TYPE_MESSAGE;
+                        f->msg_type = tm;
+                    } else {
+                        f->type = PB_TYPE_ENUM;
+                        f->enum_type = te;
+                    }
+                }
+                if (f->repeated && f->oneof_index >= 0) {
+                    err_set(f->line, 1, "oneof field '%s' cannot be repeated", f->name);
+                    return 0;
+                }
+                if (f->packed_set && !f->repeated) {
+                    err_set(f->line, 1, "packed option is only valid on repeated fields ('%s')", f->name);
+                    return 0;
+                }
+                if (f->packed_set && f->repeated && !pb_type_is_packable(f->type)) {
+                    err_set(f->line, 1, "field '%s' of type %s cannot be packed", f->name, pb_type_name(f->type));
+                    return 0;
+                }
+                if (f->repeated) {
+                    f->packed = f->packed_set ? f->packed : (pb_type_is_packable(f->type) ? 1 : 0);
+                } else {
+                    f->packed = 0;
+                }
+            }
+            for (int j = 0; j < m->nfields; j++) {
+                PbField *f = &m->fields[j];
+                if (f->number < 1 || f->number > 536870911 || (f->number >= 19000 && f->number <= 19999)) {
+                    err_set(f->line, 1, "invalid field number %d for '%s' (must be 1..536870911, not 19000..19999)",
+                            f->number, f->name);
+                    return 0;
+                }
+                for (int k = 0; k < j; k++) {
+                    if (m->fields[k].number == f->number) {
+                        err_set(f->line, 1, "duplicate field number %d in message '%s' (%s and %s)",
+                                f->number, m->full_name, m->fields[k].name, f->name);
+                        return 0;
+                    }
+                    if (pb_streq(m->fields[k].name, f->name)) {
+                        err_set(f->line, 1, "duplicate field name '%s' in message '%s'", f->name, m->full_name);
+                        return 0;
+                    }
+                }
+            }
+            m->sort_fields();
+        }
+        return 1;
+    }
+
+    void drop(void) {
+        this->messages.drop();
+        this->enums.drop();
+        this->top_messages.drop();
+        this->top_enums.drop();
+    }
+};
 
 /* ------------------------------------------------------------------ */
 /* lexer                                                               */
@@ -245,154 +537,171 @@ static void enum_push_val(PbSchema *s, PbEnum *e, const char *name, int32_t numb
 
 typedef enum { PT_EOF = 0, PT_IDENT, PT_NUM, PT_STR, PT_PUNCT } PbTokKind;
 
-typedef struct {
+class PbTok {
     PbTokKind kind;
     const char *p;
     int len;
     int line;
     int col;
     double num;
-} PbTok;
 
-typedef struct {
+    PbTok() {
+        this->kind = PT_EOF;
+        this->p = nullptr;
+        this->len = 0;
+        this->line = 0;
+        this->col = 0;
+        this->num = 0.0;
+    }
+
+    void drop(void) { }
+};
+
+class PbTokVec {
     PbTok *v;
     int n;
     int cap;
     PbArena *arena;
-    PbError *err;
-} PbTokVec;
 
-static void tok_push(PbTokVec *tv, PbTok t) {
-    if (tv->n == tv->cap) {
-        int nc = tv->cap ? tv->cap * 2 : 128;
-        PbTok *nv = (PbTok *)arena_alloc(tv->arena, sizeof(PbTok) * (size_t)nc);
-        if (tv->n) memcpy(nv, tv->v, sizeof(PbTok) * (size_t)tv->n);
-        tv->v = nv;
-        tv->cap = nc;
+    PbTokVec() {
+        this->v = nullptr;
+        this->n = 0;
+        this->cap = 0;
+        this->arena = nullptr;
     }
-    tv->v[tv->n++] = t;
-}
 
-static int pb_lex(const char *src, int len, PbArena *arena, PbTokVec *tv, PbError *err) {
-    int i = 0, line = 1, col = 1;
-    while (i < len) {
-        unsigned char c = (unsigned char)src[i];
-        if (c == '\n') { i++; line++; col = 1; continue; }
-        if (c == ' ' || c == '\t' || c == '\r' || c == '\f' || c == '\v') { i++; col++; continue; }
-        if (c == '/' && i + 1 < len && src[i + 1] == '/') {
-            i += 2; col += 2;
-            while (i < len && src[i] != '\n') { i++; col++; }
-            continue;
+    void push(PbTok t) {
+        if (this->n == this->cap) {
+            int nc = this->cap ? this->cap * 2 : 128;
+            PbTok *nv = (PbTok *)this->arena->alloc(sizeof(PbTok) * (size_t)nc);
+            if (this->n) memcpy(nv, this->v, sizeof(PbTok) * (size_t)this->n);
+            this->v = nv;
+            this->cap = nc;
         }
-        if (c == '/' && i + 1 < len && src[i + 1] == '*') {
-            int sl = line, sc = col;
-            i += 2; col += 2;
-            int closed = 0;
-            while (i + 1 < len) {
-                if (src[i] == '*' && src[i + 1] == '/') { i += 2; col += 2; closed = 1; break; }
-                if (src[i] == '\n') { i++; line++; col = 1; } else { i++; col++; }
-            }
-            if (!closed) {
-                err_set(sl, sc, "unterminated block comment");
-                return 0;
-            }
-            continue;
-        }
-        PbTok t;
-        memset(&t, 0, sizeof(t));
-        t.line = line;
-        t.col = col;
-        if (pb_is_ident_start(c)) {
-            int st = i;
-            while (i < len && pb_is_ident_cont((unsigned char)src[i])) { i++; col++; }
-            t.kind = PT_IDENT;
-            t.p = src + st;
-            t.len = i - st;
-            tok_push(tv, t);
-            continue;
-        }
-        if (isdigit(c) || (c == '-' && i + 1 < len && isdigit((unsigned char)src[i + 1]))) {
-            int st = i;
-            if (src[i] == '-') { i++; col++; }
-            if (i + 1 < len && src[i] == '0' && (src[i + 1] == 'x' || src[i + 1] == 'X')) {
+        this->v[this->n++] = t;
+    }
+
+    int lex(const char *src, int len) {
+        int i = 0, line = 1, col = 1;
+        while (i < len) {
+            unsigned char c = (unsigned char)src[i];
+            if (c == '\n') { i++; line++; col = 1; continue; }
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\f' || c == '\v') { i++; col++; continue; }
+            if (c == '/' && i + 1 < len && src[i + 1] == '/') {
                 i += 2; col += 2;
-                while (i < len && isxdigit((unsigned char)src[i])) { i++; col++; }
-            } else {
-                while (i < len && isdigit((unsigned char)src[i])) { i++; col++; }
-                if (i < len && src[i] == '.') {
-                    i++; col++;
-                    while (i < len && isdigit((unsigned char)src[i])) { i++; col++; }
-                }
-                if (i < len && (src[i] == 'e' || src[i] == 'E')) {
-                    i++; col++;
-                    if (i < len && (src[i] == '+' || src[i] == '-')) { i++; col++; }
-                    while (i < len && isdigit((unsigned char)src[i])) { i++; col++; }
-                }
+                while (i < len && src[i] != '\n') { i++; col++; }
+                continue;
             }
-            t.kind = PT_NUM;
-            t.p = src + st;
-            t.len = i - st;
-            char tmp[80];
-            if (t.len < (int)sizeof(tmp)) {
-                memcpy(tmp, t.p, (size_t)t.len);
-                tmp[t.len] = '\0';
-                t.num = strtod(tmp, nullptr);
+            if (c == '/' && i + 1 < len && src[i + 1] == '*') {
+                int sl = line, sc = col;
+                i += 2; col += 2;
+                int closed = 0;
+                while (i + 1 < len) {
+                    if (src[i] == '*' && src[i + 1] == '/') { i += 2; col += 2; closed = 1; break; }
+                    if (src[i] == '\n') { i++; line++; col = 1; } else { i++; col++; }
+                }
+                if (!closed) {
+                    err_set(sl, sc, "unterminated block comment");
+                    return 0;
+                }
+                continue;
             }
-            tok_push(tv, t);
-            continue;
-        }
-        if (c == '"' || c == '\'') {
-            int q = c;
-            int sl = line, sc = col;
-            i++; col++;
-            int st = i;
-            int ok = 0;
-            while (i < len) {
-                if (src[i] == '\\') {
+            PbTok t = PbTok();
+            t.line = line;
+            t.col = col;
+            if (pb_is_ident_start(c)) {
+                int st = i;
+                while (i < len && pb_is_ident_cont((unsigned char)src[i])) { i++; col++; }
+                t.kind = PT_IDENT;
+                t.p = src + st;
+                t.len = i - st;
+                this->push(t);
+                continue;
+            }
+            if (isdigit(c) || (c == '-' && i + 1 < len && isdigit((unsigned char)src[i + 1]))) {
+                int st = i;
+                if (src[i] == '-') { i++; col++; }
+                if (i + 1 < len && src[i] == '0' && (src[i + 1] == 'x' || src[i + 1] == 'X')) {
                     i += 2; col += 2;
-                    continue;
+                    while (i < len && isxdigit((unsigned char)src[i])) { i++; col++; }
+                } else {
+                    while (i < len && isdigit((unsigned char)src[i])) { i++; col++; }
+                    if (i < len && src[i] == '.') {
+                        i++; col++;
+                        while (i < len && isdigit((unsigned char)src[i])) { i++; col++; }
+                    }
+                    if (i < len && (src[i] == 'e' || src[i] == 'E')) {
+                        i++; col++;
+                        if (i < len && (src[i] == '+' || src[i] == '-')) { i++; col++; }
+                        while (i < len && isdigit((unsigned char)src[i])) { i++; col++; }
+                    }
                 }
-                if (src[i] == '\n') break;
-                if (src[i] == q) { ok = 1; break; }
+                t.kind = PT_NUM;
+                t.p = src + st;
+                t.len = i - st;
+                char tmp[80];
+                if (t.len < (int)sizeof(tmp)) {
+                    memcpy(tmp, t.p, (size_t)t.len);
+                    tmp[t.len] = '\0';
+                    t.num = strtod(tmp, nullptr);
+                }
+                this->push(t);
+                continue;
+            }
+            if (c == '"' || c == '\'') {
+                int q = c;
+                int sl = line, sc = col;
                 i++; col++;
+                int st = i;
+                int ok = 0;
+                while (i < len) {
+                    if (src[i] == '\\') {
+                        i += 2; col += 2;
+                        continue;
+                    }
+                    if (src[i] == '\n') break;
+                    if (src[i] == q) { ok = 1; break; }
+                    i++; col++;
+                }
+                if (!ok) {
+                    err_set(sl, sc, "unterminated string literal");
+                    return 0;
+                }
+                t.kind = PT_STR;
+                t.p = src + st;
+                t.len = i - st;
+                i++; col++;
+                this->push(t);
+                continue;
             }
-            if (!ok) {
-                err_set(sl, sc, "unterminated string literal");
-                return 0;
+            if (c == '{' || c == '}' || c == '(' || c == ')' || c == '[' || c == ']' ||
+                c == '=' || c == ';' || c == ',' || c == '.' || c == '<' || c == '>' ||
+                c == ':' || c == '+' || c == '-') {
+                t.kind = PT_PUNCT;
+                t.p = src + i;
+                t.len = 1;
+                i++; col++;
+                this->push(t);
+                continue;
             }
-            t.kind = PT_STR;
-            t.p = src + st;
-            t.len = i - st;
-            i++; col++;
-            tok_push(tv, t);
-            continue;
+            err_set(line, col, "unexpected character '%c' (0x%02x)", (c >= 32 && c < 127) ? (char)c : '?', c);
+            return 0;
         }
-        if (c == '{' || c == '}' || c == '(' || c == ')' || c == '[' || c == ']' ||
-            c == '=' || c == ';' || c == ',' || c == '.' || c == '<' || c == '>' ||
-            c == ':' || c == '+' || c == '-') {
-            t.kind = PT_PUNCT;
-            t.p = src + i;
-            t.len = 1;
-            i++; col++;
-            tok_push(tv, t);
-            continue;
-        }
-        err_set(line, col, "unexpected character '%c' (0x%02x)", (c >= 32 && c < 127) ? (char)c : '?', c);
-        return 0;
+        PbTok eof = PbTok();
+        eof.kind = PT_EOF;
+        eof.p = src + len;
+        eof.line = line;
+        eof.col = col;
+        this->push(eof);
+        return 1;
     }
-    PbTok eof;
-    memset(&eof, 0, sizeof(eof));
-    eof.kind = PT_EOF;
-    eof.p = src + len;
-    eof.line = line;
-    eof.col = col;
-    tok_push(tv, eof);
-    return 1;
-}
+
+    void drop(void) { }
+};
 
 /* decode a proto string literal body into the arena */
 static char *proto_unescape(PbArena *a, const char *p, int len, int *out_len) {
-    char *out = (char *)arena_alloc(a, (size_t)len + 1);
+    char *out = (char *)a->alloc((size_t)len + 1);
     int n = 0;
     int i = 0;
     while (i < len) {
@@ -442,149 +751,10 @@ static char *proto_unescape(PbArena *a, const char *p, int len, int *out_len) {
 /* parser                                                              */
 /* ------------------------------------------------------------------ */
 
-typedef struct {
-    PbTokVec *tv;
-    int cur;
-    PbSchema *schema;
-    PbArena *arena;
-    PbError *err;
-} PbParser;
-
-static PbTok *pt_peek(PbParser *p) { return &p->tv->v[p->cur]; }
-
-static PbTok *pt_peek2(PbParser *p) {
-    if (p->cur + 1 < p->tv->n) return &p->tv->v[p->cur + 1];
-    return &p->tv->v[p->tv->n - 1];
-}
-
-static void pt_adv(PbParser *p) {
-    if (p->cur + 1 < p->tv->n) p->cur++;
-}
-
-static int pt_punct(PbParser *p, char c) {
-    PbTok *t = pt_peek(p);
-    return t->kind == PT_PUNCT && t->len == 1 && t->p[0] == c;
-}
-
-static int pt_ident(PbParser *p, const char *s) {
-    PbTok *t = pt_peek(p);
-    return t->kind == PT_IDENT && t->len == (int)strlen(s) && memcmp(t->p, s, (size_t)t->len) == 0;
-}
-
-static int pt_eat_punct(PbParser *p, char c) {
-    if (pt_punct(p, c)) { pt_adv(p); return 1; }
-    return 0;
-}
-
-static char *pt_tok_text(PbParser *p, PbTok *t) {
-    return arena_strndup(p->arena, t->p, t->len);
-}
-
-static int pt_expect_punct(PbParser *p, char c) {
-    if (pt_punct(p, c)) { pt_adv(p); return 1; }
-    PbTok *t = pt_peek(p);
-    err_set(t->line, t->col, "expected '%c'", c);
-    return 0;
-}
-
-static char *pt_expect_ident(PbParser *p, const char *what) {
-    PbTok *t = pt_peek(p);
-    if (t->kind != PT_IDENT) {
-        err_set(t->line, t->col, "expected %s", what);
-        return nullptr;
-    }
-    pt_adv(p);
-    return pt_tok_text(p, t);
-}
-
-static int pt_expect_int(PbParser *p, long long *out) {
-    PbTok *t = pt_peek(p);
-    if (t->kind != PT_NUM) {
-        err_set(t->line, t->col, "expected an integer");
-        return 0;
-    }
-    char tmp[80];
-    int n = t->len < (int)sizeof(tmp) - 1 ? t->len : (int)sizeof(tmp) - 1;
-    memcpy(tmp, t->p, (size_t)n);
-    tmp[n] = '\0';
-    char *end = nullptr;
-    errno = 0;
-    long long v = strtoll(tmp, &end, 0);
-    if (errno != 0 || !end || *end != '\0') {
-        err_set(t->line, t->col, "invalid integer literal '%s'", tmp);
-        return 0;
-    }
-    pt_adv(p);
-    *out = v;
-    return 1;
-}
-
-static char *pt_expect_string(PbParser *p, int *out_len) {
-    PbTok *t = pt_peek(p);
-    if (t->kind != PT_STR) {
-        err_set(t->line, t->col, "expected a string literal");
-        return nullptr;
-    }
-    int n = 0;
-    char *s = proto_unescape(p->arena, t->p, t->len, &n);
-    if (out_len) *out_len = n;
-    pt_adv(p);
-    return s;
-}
-
-/* skip tokens until the terminating ';' at nesting depth 0 */
-static int pt_skip_to_semi(PbParser *p) {
-    int depth = 0;
-    while (pt_peek(p)->kind != PT_EOF) {
-        if (pt_punct(p, '{') || pt_punct(p, '[') || pt_punct(p, '(')) depth++;
-        else if (pt_punct(p, '}') || pt_punct(p, ']') || pt_punct(p, ')')) {
-            if (depth == 0) {
-                PbTok *t = pt_peek(p);
-                err_set(t->line, t->col, "unexpected '%c'", t->p[0]);
-                return 0;
-            }
-            depth--;
-        } else if (pt_punct(p, ';') && depth == 0) {
-            pt_adv(p);
-            return 1;
-        }
-        pt_adv(p);
-    }
-    PbTok *t = pt_peek(p);
-    err_set(t->line, t->col, "unexpected end of file (missing ';')");
-    return 0;
-}
-
-/* parse a qualified name: [.]a.b.c */
-static char *pt_qualified(PbParser *p) {
-    Buf b;
-    buf_init(&b);
-    if (pt_punct(p, '.')) { buf_putc(&b, '.'); pt_adv(p); }
-    while (1) {
-        PbTok *t = pt_peek(p);
-        if (t->kind != PT_IDENT) {
-            err_set(t->line, t->col, "expected an identifier");
-            buf_free(&b);
-            return nullptr;
-        }
-        buf_putn(&b, t->p, t->len);
-        pt_adv(p);
-        if (pt_punct(p, '.')) {
-            buf_putc(&b, '.');
-            pt_adv(p);
-            continue;
-        }
-        break;
-    }
-    char *s = arena_strndup(p->arena, b.p ? b.p : "", b.n);
-    buf_free(&b);
-    return s;
-}
-
 /* json_name: remove underscores, capitalise the following character */
 static char *proto_json_name(PbArena *a, const char *name) {
     int n = (int)strlen(name);
-    char *out = (char *)arena_alloc(a, (size_t)n + 1);
+    char *out = (char *)a->alloc((size_t)n + 1);
     int j = 0;
     int up = 0;
     for (int i = 0; i < n; i++) {
@@ -601,51 +771,196 @@ static char *proto_json_name(PbArena *a, const char *name) {
     return out;
 }
 
+class PbParser {
+    PbTokVec *tv;
+    int cur;
+    PbSchema *schema;
+    PbArena *arena;
+
+    PbParser() {
+        this->tv = nullptr;
+        this->cur = 0;
+        this->schema = nullptr;
+        this->arena = nullptr;
+    }
+
+    void drop(void) { }
+
+PbTok *peek(void) { return &this->tv->v[this->cur]; }
+
+PbTok *peek2(void) {
+    if (this->cur + 1 < this->tv->n) return &this->tv->v[this->cur + 1];
+    return &this->tv->v[this->tv->n - 1];
+}
+
+void adv(void) {
+    if (this->cur + 1 < this->tv->n) this->cur++;
+}
+
+int punct(char c) {
+    PbTok *t = this->peek();
+    return t->kind == PT_PUNCT && t->len == 1 && t->p[0] == c;
+}
+
+int ident(const char *s) {
+    PbTok *t = this->peek();
+    return t->kind == PT_IDENT && t->len == (int)strlen(s) && memcmp(t->p, s, (size_t)t->len) == 0;
+}
+
+int eat_punct(char c) {
+    if (this->punct(c)) { this->adv(); return 1; }
+    return 0;
+}
+
+char *tok_text(PbTok *t) {
+    return this->arena->strndup(t->p, t->len);
+}
+
+int expect_punct(char c) {
+    if (this->punct(c)) { this->adv(); return 1; }
+    PbTok *t = this->peek();
+    err_set(t->line, t->col, "expected '%c'", c);
+    return 0;
+}
+
+char *expect_ident(const char *what) {
+    PbTok *t = this->peek();
+    if (t->kind != PT_IDENT) {
+        err_set(t->line, t->col, "expected %s", what);
+        return nullptr;
+    }
+    this->adv();
+    return this->tok_text(t);
+}
+
+int expect_int(long long *out) {
+    PbTok *t = this->peek();
+    if (t->kind != PT_NUM) {
+        err_set(t->line, t->col, "expected an integer");
+        return 0;
+    }
+    char tmp[80];
+    int n = t->len < (int)sizeof(tmp) - 1 ? t->len : (int)sizeof(tmp) - 1;
+    memcpy(tmp, t->p, (size_t)n);
+    tmp[n] = '\0';
+    char *end = nullptr;
+    errno = 0;
+    long long v = strtoll(tmp, &end, 0);
+    if (errno != 0 || !end || *end != '\0') {
+        err_set(t->line, t->col, "invalid integer literal '%s'", tmp);
+        return 0;
+    }
+    this->adv();
+    *out = v;
+    return 1;
+}
+
+char *expect_string(int *out_len) {
+    PbTok *t = this->peek();
+    if (t->kind != PT_STR) {
+        err_set(t->line, t->col, "expected a string literal");
+        return nullptr;
+    }
+    int n = 0;
+    char *s = proto_unescape(this->arena, t->p, t->len, &n);
+    if (out_len) *out_len = n;
+    this->adv();
+    return s;
+}
+
+/* skip tokens until the terminating ';' at nesting depth 0 */
+int skip_to_semi(void) {
+    int depth = 0;
+    while (this->peek()->kind != PT_EOF) {
+        if (this->punct('{') || this->punct('[') || this->punct('(')) depth++;
+        else if (this->punct('}') || this->punct(']') || this->punct(')')) {
+            if (depth == 0) {
+                PbTok *t = this->peek();
+                err_set(t->line, t->col, "unexpected '%c'", t->p[0]);
+                return 0;
+            }
+            depth--;
+        } else if (this->punct(';') && depth == 0) {
+            this->adv();
+            return 1;
+        }
+        this->adv();
+    }
+    PbTok *t = this->peek();
+    err_set(t->line, t->col, "unexpected end of file (missing ';')");
+    return 0;
+}
+
+/* parse a qualified name: [.]a.b.c */
+char *qualified(void) {
+    Buf b = Buf();
+    if (this->punct('.')) { b.putc('.'); this->adv(); }
+    while (1) {
+        PbTok *t = this->peek();
+        if (t->kind != PT_IDENT) {
+            err_set(t->line, t->col, "expected an identifier");
+            b.drop();
+            return nullptr;
+        }
+        b.putn(t->p, t->len);
+        this->adv();
+        if (this->punct('.')) {
+            b.putc('.');
+            this->adv();
+            continue;
+        }
+        break;
+    }
+    char *s = this->arena->strndup(b.p ? b.p : "", b.n);
+    b.drop();
+    return s;
+}
+
+
 /*
  * Parse an option list: [ name = value, ... ] where name may be an ident,
  * dotted ident or a parenthesized extension name, and value is a token or
  * a brace-delimited aggregate. Recognised: packed, json_name.
  */
-static int pt_parse_field_options(PbParser *p, PbField *f, int *err_flag) {
-    if (!pt_eat_punct(p, '[')) return 1;
+int parse_field_options(PbField *f, int *err_flag) {
+    if (!this->eat_punct('[')) return 1;
     while (1) {
-        if (pt_punct(p, ']')) { pt_adv(p); return 1; }
+        if (this->punct(']')) { this->adv(); return 1; }
         /* option name (possibly parenthesized, dotted) */
-        Buf name;
-        buf_init(&name);
+        Buf name = Buf();
         int depth = 0;
-        while (pt_peek(p)->kind != PT_EOF) {
-            if (pt_punct(p, '(')) { depth++; }
-            else if (pt_punct(p, ')')) { depth--; }
-            else if (pt_punct(p, '=') && depth == 0) break;
-            else if (pt_punct(p, ']') && depth == 0) break;
-            else if (pt_punct(p, ',') && depth == 0) break;
-            PbTok *t = pt_peek(p);
-            buf_putn(&name, t->p, t->len);
-            pt_adv(p);
+        while (this->peek()->kind != PT_EOF) {
+            if (this->punct('(')) { depth++; }
+            else if (this->punct(')')) { depth--; }
+            else if (this->punct('=') && depth == 0) break;
+            else if (this->punct(']') && depth == 0) break;
+            else if (this->punct(',') && depth == 0) break;
+            PbTok *t = this->peek();
+            name.putn(t->p, t->len);
+            this->adv();
         }
-        if (!pt_eat_punct(p, '=')) {
-            err_set(pt_peek(p)->line, pt_peek(p)->col, "expected '=' in field option '%s'", name.p ? name.p : "");
-            buf_free(&name);
+        if (!this->eat_punct('=')) {
+            err_set(this->peek()->line, this->peek()->col, "expected '=' in field option '%s'", name.p ? name.p : "");
+            name.drop();
             return 0;
         }
         /* option value: string, number, ident, or brace aggregate */
         int is_packed = (name.p && pb_streq(name.p, "packed"));
         int is_json_name = (name.p && pb_streq(name.p, "json_name"));
-        if (pt_punct(p, '{')) {
+        if (this->punct('{')) {
             int d = 0;
-            while (pt_peek(p)->kind != PT_EOF) {
-                if (pt_punct(p, '{')) d++;
-                else if (pt_punct(p, '}')) { d--; pt_adv(p); if (d == 0) break; continue; }
-                pt_adv(p);
+            while (this->peek()->kind != PT_EOF) {
+                if (this->punct('{')) d++;
+                else if (this->punct('}')) { d--; this->adv(); if (d == 0) break; continue; }
+                this->adv();
             }
         } else {
-            PbTok *v = pt_peek(p);
+            PbTok *v = this->peek();
             if (v->kind == PT_STR) {
                 int vl = 0;
-                char *s = pt_expect_string(p, &vl);
-                if (!s) { buf_free(&name); return 0; }
-                if (is_json_name) f->json_name = arena_strdup(p->arena, s);
+                char *s = this->expect_string(&vl);
+                if (!s) { name.drop(); return 0; }
+                if (is_json_name) f->json_name = this->arena->strdup(s);
             } else if (v->kind == PT_NUM || v->kind == PT_IDENT || v->kind == PT_PUNCT) {
                 if (is_packed && v->kind == PT_IDENT) {
                     f->packed_set = 1;
@@ -653,183 +968,172 @@ static int pt_parse_field_options(PbParser *p, PbField *f, int *err_flag) {
                     else if (v->len == 5 && memcmp(v->p, "false", 5) == 0) f->packed = 0;
                     else {
                         err_set(v->line, v->col, "packed option must be true or false");
-                        buf_free(&name);
+                        name.drop();
                         return 0;
                     }
                 }
-                pt_adv(p);
+                this->adv();
             } else {
                 err_set(v->line, v->col, "invalid option value");
-                buf_free(&name);
+                name.drop();
                 return 0;
             }
         }
-        buf_free(&name);
-        if (pt_eat_punct(p, ',')) continue;
-        if (!pt_expect_punct(p, ']')) return 0;
+        name.drop();
+        if (this->eat_punct(',')) continue;
+        if (!this->expect_punct(']')) return 0;
         return 1;
         (void)err_flag;
     }
 }
 
-static PbMessage *pt_parse_message(PbParser *p, PbMessage *parent, int is_top);
-
-static PbEnum *pt_parse_enum(PbParser *p, PbMessage *parent, int is_top) {
-    PbTok *nametok = pt_peek(p);
-    char *name = pt_expect_ident(p, "enum name");
+PbEnum *parse_enum(PbMessage *parent, int is_top) {
+    PbTok *nametok = this->peek();
+    char *name = this->expect_ident("enum name");
     if (!name) return nullptr;
-    PbSchema *sc = p->schema;
-    PbEnum *e = (PbEnum *)arena_alloc(p->arena, sizeof(PbEnum));
-    memset(e, 0, sizeof(PbEnum));
+    PbSchema *sc = this->schema;
+    PbEnum *e = (PbEnum *)this->arena->alloc(sizeof(PbEnum));
+    *e = PbEnum();
+    e->arena = this->arena;
     e->name = name;
     e->line = nametok->line;
     if (parent) {
-        Buf fb;
-        buf_init(&fb);
-        buf_puts(&fb, parent->full_name);
-        buf_putc(&fb, '.');
-        buf_puts(&fb, name);
-        e->full_name = arena_strndup(p->arena, fb.p, fb.n);
-        buf_free(&fb);
-        msg_push_enum(sc, parent, e);
+        Buf fb = Buf();
+        fb.puts(parent->full_name);
+        fb.putc('.');
+        fb.puts(name);
+        e->full_name = this->arena->strndup(fb.p, fb.n);
+        fb.drop();
+        parent->add_enum(e);
     } else {
-        Buf fb;
-        buf_init(&fb);
+        Buf fb = Buf();
         if (sc->package && sc->package[0]) {
-            buf_puts(&fb, sc->package);
-            buf_putc(&fb, '.');
+            fb.puts(sc->package);
+            fb.putc('.');
         }
-        buf_puts(&fb, name);
-        e->full_name = arena_strndup(p->arena, fb.p, fb.n);
-        buf_free(&fb);
-        if (sc->ntop_enums == sc->capenums || 1) {
-            /* top enums grow on the arena */
-        }
-        PbEnum **nv = (PbEnum **)arena_alloc(p->arena, sizeof(PbEnum *) * (size_t)(sc->ntop_enums + 1));
-        if (sc->ntop_enums) memcpy(nv, sc->top_enums, sizeof(PbEnum *) * (size_t)sc->ntop_enums);
-        nv[sc->ntop_enums++] = e;
-        sc->top_enums = nv;
+        fb.puts(name);
+        e->full_name = this->arena->strndup(fb.p, fb.n);
+        fb.drop();
+        sc->add_top_enum(e);
     }
-    schema_push_enum(sc, e);
-    if (!pt_expect_punct(p, '{')) return nullptr;
-    while (!pt_punct(p, '}')) {
-        if (pt_peek(p)->kind == PT_EOF) {
-            err_set(pt_peek(p)->line, pt_peek(p)->col, "unterminated enum '%s'", name);
+    sc->push_enum(e);
+    if (!this->expect_punct('{')) return nullptr;
+    while (!this->punct('}')) {
+        if (this->peek()->kind == PT_EOF) {
+            err_set(this->peek()->line, this->peek()->col, "unterminated enum '%s'", name);
             return nullptr;
         }
-        if (pt_eat_punct(p, ';')) continue;
-        if (pt_ident(p, "option") || pt_ident(p, "reserved")) {
-            pt_adv(p);
-            if (!pt_skip_to_semi(p)) return nullptr;
+        if (this->eat_punct(';')) continue;
+        if (this->ident("option") || this->ident("reserved")) {
+            this->adv();
+            if (!this->skip_to_semi()) return nullptr;
             continue;
         }
-        PbTok *vt = pt_peek(p);
-        char *vname = pt_expect_ident(p, "enum value name");
+        PbTok *vt = this->peek();
+        char *vname = this->expect_ident("enum value name");
         if (!vname) return nullptr;
-        if (!pt_expect_punct(p, '=')) return nullptr;
+        if (!this->expect_punct('=')) return nullptr;
         long long num = 0;
-        if (!pt_expect_int(p, &num)) return nullptr;
+        if (!this->expect_int(&num)) return nullptr;
         if (num < -2147483647LL || num > 2147483647LL) {
             err_set(vt->line, vt->col, "enum value %lld out of int32 range", num);
             return nullptr;
         }
-        if (pt_punct(p, '[')) {
+        if (this->punct('[')) {
             int ef = 0;
-            PbField dummy;
-            memset(&dummy, 0, sizeof(dummy));
-            if (!pt_parse_field_options(p, &dummy, &ef)) return nullptr;
+            PbField dummy = PbField();
+            if (!this->parse_field_options(&dummy, &ef)) return nullptr;
         }
-        if (!pt_expect_punct(p, ';')) return nullptr;
-        enum_push_val(sc, e, vname, (int32_t)num);
+        if (!this->expect_punct(';')) return nullptr;
+        e->add_val(vname, (int32_t)num);
     }
-    pt_adv(p);
+    this->adv();
     return e;
 }
 
-static int pt_parse_oneof(PbParser *p, PbMessage *m) {
-    PbTok *nt = pt_peek(p);
-    char *oname = pt_expect_ident(p, "oneof name");
+int parse_oneof(PbMessage *m) {
+    PbTok *nt = this->peek();
+    char *oname = this->expect_ident("oneof name");
     if (!oname) return 0;
-    int oi = msg_add_oneof(p->schema, m, oname);
-    if (!pt_expect_punct(p, '{')) return 0;
-    while (!pt_punct(p, '}')) {
-        if (pt_peek(p)->kind == PT_EOF) {
+    int oi = m->add_oneof(oname);
+    if (!this->expect_punct('{')) return 0;
+    while (!this->punct('}')) {
+        if (this->peek()->kind == PT_EOF) {
             err_set(nt->line, nt->col, "unterminated oneof '%s'", oname);
             return 0;
         }
-        if (pt_eat_punct(p, ';')) continue;
-        if (pt_ident(p, "option")) {
-            pt_adv(p);
-            if (!pt_skip_to_semi(p)) return 0;
+        if (this->eat_punct(';')) continue;
+        if (this->ident("option")) {
+            this->adv();
+            if (!this->skip_to_semi()) return 0;
             continue;
         }
-        PbTok *ft = pt_peek(p);
-        if (pt_ident(p, "repeated") || pt_ident(p, "optional") || pt_ident(p, "required")) {
+        PbTok *ft = this->peek();
+        if (this->ident("repeated") || this->ident("optional") || this->ident("required")) {
             err_set(ft->line, ft->col, "oneof fields cannot be repeated or optional");
             return 0;
         }
-        char *tref = pt_qualified(p);
+        char *tref = this->qualified();
         if (!tref) return 0;
-        PbTok *fnt = pt_peek(p);
-        char *fname = pt_expect_ident(p, "field name");
+        PbTok *fnt = this->peek();
+        char *fname = this->expect_ident("field name");
         if (!fname) return 0;
-        if (!pt_expect_punct(p, '=')) return 0;
+        if (!this->expect_punct('=')) return 0;
         long long fnum = 0;
-        if (!pt_expect_int(p, &fnum)) return 0;
+        if (!this->expect_int(&fnum)) return 0;
         PbField f;
         memset(&f, 0, sizeof(f));
         f.name = fname;
-        f.json_name = proto_json_name(p->arena, fname);
+        f.json_name = proto_json_name(this->arena, fname);
         f.number = (int)fnum;
         f.oneof_index = oi;
         f.type_name = tref;
         f.id = m->nfields;
         f.line = ft->line;
         int ef = 0;
-        if (pt_punct(p, '[')) {
-            if (!pt_parse_field_options(p, &f, &ef)) return 0;
+        if (this->punct('[')) {
+            if (!this->parse_field_options(&f, &ef)) return 0;
         }
-        if (!pt_expect_punct(p, ';')) return 0;
-        msg_push_field(p->schema, m, f);
+        if (!this->expect_punct(';')) return 0;
+        m->add_field(f);
     }
-    pt_adv(p);
+    this->adv();
     return 1;
 }
 
-static int pt_parse_field(PbParser *p, PbMessage *m) {
-    PbTok *ft = pt_peek(p);
+int parse_field(PbMessage *m) {
+    PbTok *ft = this->peek();
     int repeated = 0, optional = 0;
-    if (pt_ident(p, "repeated")) { repeated = 1; pt_adv(p); }
-    else if (pt_ident(p, "optional")) { optional = 1; pt_adv(p); }
-    else if (pt_ident(p, "required")) {
+    if (this->ident("repeated")) { repeated = 1; this->adv(); }
+    else if (this->ident("optional")) { optional = 1; this->adv(); }
+    else if (this->ident("required")) {
         err_set(ft->line, ft->col, "proto3 does not allow 'required' fields");
         return 0;
     }
-    if (pt_ident(p, "map")) {
+    if (this->ident("map")) {
         err_set(ft->line, ft->col, "map<K,V> fields are not supported by cproto");
         return 0;
     }
-    if (pt_ident(p, "group")) {
+    if (this->ident("group")) {
         err_set(ft->line, ft->col, "group fields are not supported by cproto");
         return 0;
     }
-    if (pt_ident(p, "extensions") || pt_ident(p, "extend") || pt_ident(p, "reserved") || pt_ident(p, "option")) {
-        pt_adv(p);
-        if (!pt_skip_to_semi(p)) return 0;
+    if (this->ident("extensions") || this->ident("extend") || this->ident("reserved") || this->ident("option")) {
+        this->adv();
+        if (!this->skip_to_semi()) return 0;
         return 1;
     }
-    char *tref = pt_qualified(p);
+    char *tref = this->qualified();
     if (!tref) return 0;
-    PbTok *fnt = pt_peek(p);
-    char *fname = pt_expect_ident(p, "field name");
+    PbTok *fnt = this->peek();
+    char *fname = this->expect_ident("field name");
     if (!fname) return 0;
-    if (!pt_expect_punct(p, '=')) return 0;
+    if (!this->expect_punct('=')) return 0;
     long long fnum = 0;
-    if (!pt_expect_int(p, &fnum)) return 0;
-    PbField f;
-    memset(&f, 0, sizeof(f));
+    if (!this->expect_int(&fnum)) return 0;
+    PbField f = PbField();
     f.name = fname;
-    f.json_name = proto_json_name(p->arena, fname);
+    f.json_name = proto_json_name(this->arena, fname);
     f.number = (int)fnum;
     f.repeated = repeated;
     f.proto3_optional = optional;
@@ -838,317 +1142,153 @@ static int pt_parse_field(PbParser *p, PbMessage *m) {
     f.id = m->nfields;
     f.line = ft->line;
     int ef = 0;
-    if (pt_punct(p, '[')) {
-        if (!pt_parse_field_options(p, &f, &ef)) return 0;
+    if (this->punct('[')) {
+        if (!this->parse_field_options(&f, &ef)) return 0;
     }
-    if (!pt_expect_punct(p, ';')) return 0;
+    if (!this->expect_punct(';')) return 0;
     (void)fnt;
-    msg_push_field(p->schema, m, f);
+    m->add_field(f);
     return 1;
 }
 
-static PbMessage *pt_parse_message(PbParser *p, PbMessage *parent, int is_top) {
-    PbTok *nametok = pt_peek(p);
-    char *name = pt_expect_ident(p, "message name");
+PbMessage *parse_message(PbMessage *parent, int is_top) {
+    PbTok *nametok = this->peek();
+    char *name = this->expect_ident("message name");
     if (!name) return nullptr;
-    PbSchema *sc = p->schema;
-    PbMessage *m = (PbMessage *)arena_alloc(p->arena, sizeof(PbMessage));
-    memset(m, 0, sizeof(PbMessage));
+    PbSchema *sc = this->schema;
+    PbMessage *m = (PbMessage *)this->arena->alloc(sizeof(PbMessage));
+    *m = PbMessage();
+    m->arena = this->arena;
     m->name = name;
     m->parent = parent;
     m->line = nametok->line;
     if (parent) {
-        Buf fb;
-        buf_init(&fb);
-        buf_puts(&fb, parent->full_name);
-        buf_putc(&fb, '.');
-        buf_puts(&fb, name);
-        m->full_name = arena_strndup(p->arena, fb.p, fb.n);
-        buf_free(&fb);
-        msg_push_nested(sc, parent, m);
+        Buf fb = Buf();
+        fb.puts(parent->full_name);
+        fb.putc('.');
+        fb.puts(name);
+        m->full_name = this->arena->strndup(fb.p, fb.n);
+        fb.drop();
+        parent->add_nested(m);
     } else {
-        Buf fb;
-        buf_init(&fb);
+        Buf fb = Buf();
         if (sc->package && sc->package[0]) {
-            buf_puts(&fb, sc->package);
-            buf_putc(&fb, '.');
+            fb.puts(sc->package);
+            fb.putc('.');
         }
-        buf_puts(&fb, name);
-        m->full_name = arena_strndup(p->arena, fb.p, fb.n);
-        buf_free(&fb);
-        PbMessage **nv = (PbMessage **)arena_alloc(p->arena, sizeof(PbMessage *) * (size_t)(sc->ntop_messages + 1));
-        if (sc->ntop_messages) memcpy(nv, sc->top_messages, sizeof(PbMessage *) * (size_t)sc->ntop_messages);
-        nv[sc->ntop_messages++] = m;
-        sc->top_messages = nv;
+        fb.puts(name);
+        m->full_name = this->arena->strndup(fb.p, fb.n);
+        fb.drop();
+        sc->add_top_message(m);
     }
-    schema_push_message(sc, m);
-    if (!pt_expect_punct(p, '{')) return nullptr;
-    while (!pt_punct(p, '}')) {
-        if (pt_peek(p)->kind == PT_EOF) {
+    sc->push_message(m);
+    if (!this->expect_punct('{')) return nullptr;
+    while (!this->punct('}')) {
+        if (this->peek()->kind == PT_EOF) {
             err_set(nametok->line, nametok->col, "unterminated message '%s'", name);
             return nullptr;
         }
-        if (pt_eat_punct(p, ';')) continue;
-        if (pt_ident(p, "message")) {
-            pt_adv(p);
-            if (!pt_parse_message(p, m, 0)) return nullptr;
+        if (this->eat_punct(';')) continue;
+        if (this->ident("message")) {
+            this->adv();
+            if (!this->parse_message(m, 0)) return nullptr;
             continue;
         }
-        if (pt_ident(p, "enum")) {
-            pt_adv(p);
-            if (!pt_parse_enum(p, m, 0)) return nullptr;
+        if (this->ident("enum")) {
+            this->adv();
+            if (!this->parse_enum(m, 0)) return nullptr;
             continue;
         }
-        if (pt_ident(p, "oneof")) {
-            pt_adv(p);
-            if (!pt_parse_oneof(p, m)) return nullptr;
+        if (this->ident("oneof")) {
+            this->adv();
+            if (!this->parse_oneof(m)) return nullptr;
             continue;
         }
-        if (pt_ident(p, "extend") || pt_ident(p, "extensions")) {
-            PbTok *t = pt_peek(p);
+        if (this->ident("extend") || this->ident("extensions")) {
+            PbTok *t = this->peek();
             err_set(t->line, t->col, "extensions are not supported by cproto");
             return nullptr;
         }
-        if (!pt_parse_field(p, m)) return nullptr;
+        if (!this->parse_field(m)) return nullptr;
     }
-    pt_adv(p);
+    this->adv();
     (void)is_top;
     return m;
 }
+};
 
 /* ------------------------------------------------------------------ */
 /* schema construction and resolution                                  */
 /* ------------------------------------------------------------------ */
 
-static PbMessage *schema_find_message(PbSchema *s, const char *full_name) {
-    for (int i = 0; i < s->nmessages; i++) {
-        if (pb_streq(s->messages[i]->full_name, full_name)) return s->messages[i];
-    }
-    return nullptr;
-}
-
-static PbEnum *schema_find_enum(PbSchema *s, const char *full_name) {
-    for (int i = 0; i < s->nenums; i++) {
-        if (pb_streq(s->enums[i]->full_name, full_name)) return s->enums[i];
-    }
-    return nullptr;
-}
-
-static int schema_has_type(PbSchema *s, const char *full_name) {
-    return schema_find_message(s, full_name) != nullptr || schema_find_enum(s, full_name) != nullptr;
-}
-
-/* resolve a type reference from within `scope` (may be NULL at top level) */
-static int schema_resolve_ref(PbSchema *s, PbMessage *scope, const char *ref, PbMessage **out_msg, PbEnum **out_enum) {
-    *out_msg = nullptr;
-    *out_enum = nullptr;
-    char cand[1024];
-    if (ref[0] == '.') {
-        const char *full = ref + 1;
-        PbMessage *m = schema_find_message(s, full);
-        if (m) { *out_msg = m; return 1; }
-        PbEnum *e = schema_find_enum(s, full);
-        if (e) { *out_enum = e; return 1; }
-        return 0;
-    }
-    /* innermost scope outwards */
-    PbMessage *sc = scope;
-    while (sc) {
-        snprintf(cand, sizeof(cand), "%s.%s", sc->full_name, ref);
-        PbMessage *m = schema_find_message(s, cand);
-        if (m) { *out_msg = m; return 1; }
-        PbEnum *e = schema_find_enum(s, cand);
-        if (e) { *out_enum = e; return 1; }
-        sc = sc->parent;
-    }
-    if (s->package && s->package[0]) {
-        snprintf(cand, sizeof(cand), "%s.%s", s->package, ref);
-        PbMessage *m = schema_find_message(s, cand);
-        if (m) { *out_msg = m; return 1; }
-        PbEnum *e = schema_find_enum(s, cand);
-        if (e) { *out_enum = e; return 1; }
-    }
-    PbMessage *m = schema_find_message(s, ref);
-    if (m) { *out_msg = m; return 1; }
-    PbEnum *e = schema_find_enum(s, ref);
-    if (e) { *out_enum = e; return 1; }
-    return 0;
-}
-
-static int schema_resolve(PbSchema *s) {
-    /* enums must start at 0 in proto3 */
-    for (int i = 0; i < s->nenums; i++) {
-        PbEnum *e = s->enums[i];
-        if (e->nvals == 0) {
-            err_set(e->line, 1, "enum '%s' has no values", e->name);
-            return 0;
-        }
-        if (e->vals[0].number != 0) {
-            err_set(e->line, 1, "proto3 enum '%s' must have its first value equal to 0 (got %s = %d)",
-                    e->name, e->vals[0].name, e->vals[0].number);
-            return 0;
-        }
-    }
-    for (int i = 0; i < s->nmessages; i++) {
-        PbMessage *m = s->messages[i];
-        for (int j = 0; j < m->nfields; j++) {
-            PbField *f = &m->fields[j];
-            int st = pb_type_from_name(f->type_name);
-            if (st) {
-                f->type = st;
-            } else {
-                PbMessage *tm = nullptr;
-                PbEnum *te = nullptr;
-                if (!schema_resolve_ref(s, m, f->type_name, &tm, &te)) {
-                    err_set(f->line, 1, "unknown type '%s' for field '%s' in message '%s'",
-                            f->type_name, f->name, m->full_name);
-                    return 0;
-                }
-                if (tm) {
-                    f->type = PB_TYPE_MESSAGE;
-                    f->msg_type = tm;
-                } else {
-                    f->type = PB_TYPE_ENUM;
-                    f->enum_type = te;
-                }
-            }
-            if (f->repeated && f->oneof_index >= 0) {
-                err_set(f->line, 1, "oneof field '%s' cannot be repeated", f->name);
-                return 0;
-            }
-            if (f->packed_set && !f->repeated) {
-                err_set(f->line, 1, "packed option is only valid on repeated fields ('%s')", f->name);
-                return 0;
-            }
-            if (f->packed_set && f->repeated && !pb_type_is_packable(f->type)) {
-                err_set(f->line, 1, "field '%s' of type %s cannot be packed", f->name, pb_type_name(f->type));
-                return 0;
-            }
-            if (f->repeated) {
-                f->packed = f->packed_set ? f->packed : (pb_type_is_packable(f->type) ? 1 : 0);
-            } else {
-                f->packed = 0;
-            }
-        }
-        /* field number and name validation */
-        for (int j = 0; j < m->nfields; j++) {
-            PbField *f = &m->fields[j];
-            if (f->number < 1 || f->number > 536870911 || (f->number >= 19000 && f->number <= 19999)) {
-                err_set(f->line, 1, "invalid field number %d for '%s' (must be 1..536870911, not 19000..19999)",
-                        f->number, f->name);
-                return 0;
-            }
-            for (int k = 0; k < j; k++) {
-                if (m->fields[k].number == f->number) {
-                    err_set(f->line, 1, "duplicate field number %d in message '%s' (%s and %s)",
-                            f->number, m->full_name, m->fields[k].name, f->name);
-                    return 0;
-                }
-                if (pb_streq(m->fields[k].name, f->name)) {
-                    err_set(f->line, 1, "duplicate field name '%s' in message '%s'", f->name, m->full_name);
-                    return 0;
-                }
-            }
-        }
-        /* field order sorted by number (protoc emits fields in field-number order) */
-        m->sorted = (int *)arena_alloc(s->arena, sizeof(int) * (size_t)(m->nfields ? m->nfields : 1));
-        for (int j = 0; j < m->nfields; j++) m->sorted[j] = j;
-        for (int a = 1; a < m->nfields; a++) {
-            int key = m->sorted[a];
-            int b = a - 1;
-            while (b >= 0 && m->fields[m->sorted[b]].number > m->fields[key].number) {
-                m->sorted[b + 1] = m->sorted[b];
-                b--;
-            }
-            m->sorted[b + 1] = key;
-        }
-    }
-    return 1;
-}
-
-static void schema_init(PbSchema *s, PbArena *arena, const char *file_name) {
-    memset(s, 0, sizeof(*s));
-    s->arena = arena;
-    s->file_name = arena_strdup(arena, file_name ? file_name : "<stdin>");
-    s->syntax = arena_strdup(arena, "proto3");
-    s->package = arena_strdup(arena, "");
-}
-
 /* parse one already-lexed file body into the schema */
 static int schema_parse_unit(PbSchema *s, const char *src, int len, const char *file_name) {
     if (!s->arena) return 0;
-    PbTokVec tv;
-    memset(&tv, 0, sizeof(tv));
+    PbTokVec tv = PbTokVec();
     tv.arena = s->arena;
-    tv.err = &g_err;
-    if (!pb_lex(src, len, s->arena, &tv, &g_err)) return 0;
-    PbParser p;
-    memset(&p, 0, sizeof(PbParser));
+    if (!tv.lex(src, len)) return 0;
+    PbParser p = PbParser();
     p.tv = &tv;
     p.cur = 0;
     p.schema = s;
     p.arena = s->arena;
-    p.err = &g_err;
     int saw_syntax = 0;
-    while (pt_peek(&p)->kind != PT_EOF) {
-        if (pt_eat_punct(&p, ';')) continue;
-        if (pt_ident(&p, "syntax")) {
-            pt_adv(&p);
-            if (!pt_expect_punct(&p, '=')) return 0;
+    while (p.peek()->kind != PT_EOF) {
+        if (p.eat_punct(';')) continue;
+        if (p.ident("syntax")) {
+            p.adv();
+            if (!p.expect_punct('=')) return 0;
             int sl = 0;
-            char *sv = pt_expect_string(&p, &sl);
+            char *sv = p.expect_string(&sl);
             if (!sv) return 0;
             if (!pb_streq(sv, "proto3")) {
-                err_set(pt_peek(&p)->line, pt_peek(&p)->col, "unsupported syntax \"%s\" (cproto supports proto3 only)", sv);
+                err_set(p.peek()->line, p.peek()->col, "unsupported syntax \"%s\" (cproto supports proto3 only)", sv);
                 return 0;
             }
-            s->syntax = arena_strdup(s->arena, "proto3");
+            s->syntax = s->arena->strdup("proto3");
             saw_syntax = 1;
-            if (!pt_expect_punct(&p, ';')) return 0;
+            if (!p.expect_punct(';')) return 0;
             continue;
         }
-        if (pt_ident(&p, "package")) {
-            pt_adv(&p);
-            char *pkg = pt_qualified(&p);
+        if (p.ident("package")) {
+            p.adv();
+            char *pkg = p.qualified();
             if (!pkg) return 0;
             s->package = pkg;
-            if (!pt_expect_punct(&p, ';')) return 0;
+            if (!p.expect_punct(';')) return 0;
             continue;
         }
-        if (pt_ident(&p, "import")) {
-            pt_adv(&p);
-            if (pt_ident(&p, "public") || pt_ident(&p, "weak")) pt_adv(&p);
+        if (p.ident("import")) {
+            p.adv();
+            if (p.ident("public") || p.ident("weak")) p.adv();
             int il = 0;
-            char *path = pt_expect_string(&p, &il);
+            char *path = p.expect_string(&il);
             if (!path) return 0;
-            if (!pt_expect_punct(&p, ';')) return 0;
-            char **ni = (char **)arena_alloc(s->arena, sizeof(char *) * (size_t)(s->nimports + 1));
-            if (s->nimports) memcpy(ni, s->imports, sizeof(char *) * (size_t)s->nimports);
-            ni[s->nimports++] = arena_strdup(s->arena, path);
-            s->imports = ni;
+            if (!p.expect_punct(';')) return 0;
+            s->add_import(path);
             continue;
         }
-        if (pt_ident(&p, "option")) {
-            pt_adv(&p);
-            if (!pt_skip_to_semi(&p)) return 0;
+        if (p.ident("option")) {
+            p.adv();
+            if (!p.skip_to_semi()) return 0;
             continue;
         }
-        if (pt_ident(&p, "message")) {
-            pt_adv(&p);
-            if (!pt_parse_message(&p, nullptr, 1)) return 0;
+        if (p.ident("message")) {
+            p.adv();
+            if (!p.parse_message(nullptr, 1)) return 0;
             continue;
         }
-        if (pt_ident(&p, "enum")) {
-            pt_adv(&p);
-            if (!pt_parse_enum(&p, nullptr, 1)) return 0;
+        if (p.ident("enum")) {
+            p.adv();
+            if (!p.parse_enum(nullptr, 1)) return 0;
             continue;
         }
-        if (pt_ident(&p, "service")) {
-            PbTok *t = pt_peek(&p);
+        if (p.ident("service")) {
+            PbTok *t = p.peek();
             err_set(t->line, t->col, "service definitions are not supported by cproto");
             return 0;
         }
-        PbTok *t = pt_peek(&p);
+        PbTok *t = p.peek();
         if (t->kind == PT_IDENT) {
             err_set(t->line, t->col, "unexpected statement '%.*s' (expected syntax, package, import, option, message or enum)",
                     t->len, t->p);
@@ -1170,293 +1310,293 @@ static const char *schema_file_name(PbSchema *s) { return s->file_name; }
 /* ------------------------------------------------------------------ */
 
 static void json_emit_escaped(Buf *b, const char *s, int n) {
-    buf_putc(b, '"');
+    b->putc('"');
     for (int i = 0; i < n; i++) {
         unsigned char c = (unsigned char)s[i];
         switch (c) {
-            case '"': buf_puts(b, "\\\""); break;
-            case '\\': buf_puts(b, "\\\\"); break;
-            case '\n': buf_puts(b, "\\n"); break;
-            case '\r': buf_puts(b, "\\r"); break;
-            case '\t': buf_puts(b, "\\t"); break;
-            case '\b': buf_puts(b, "\\b"); break;
-            case '\f': buf_puts(b, "\\f"); break;
+            case '"': b->puts("\\\""); break;
+            case '\\': b->puts("\\\\"); break;
+            case '\n': b->puts("\\n"); break;
+            case '\r': b->puts("\\r"); break;
+            case '\t': b->puts("\\t"); break;
+            case '\b': b->puts("\\b"); break;
+            case '\f': b->puts("\\f"); break;
             default:
                 if (c < 0x20) {
                     char tmp[8];
                     snprintf(tmp, sizeof(tmp), "\\u%04x", c);
-                    buf_puts(b, tmp);
+                    b->puts(tmp);
                 } else {
-                    buf_putc(b, (char)c);
+                    b->putc((char)c);
                 }
                 break;
         }
     }
-    buf_putc(b, '"');
+    b->putc('"');
 }
 
 static void desc_indent(Buf *b, int pretty, int level) {
     if (!pretty) return;
-    buf_putc(b, '\n');
-    for (int i = 0; i < level * 2; i++) buf_putc(b, ' ');
+    b->putc('\n');
+    for (int i = 0; i < level * 2; i++) b->putc(' ');
 }
 
 static void desc_key(Buf *b, int pretty, int level, const char *key) {
     desc_indent(b, pretty, level);
     json_emit_escaped(b, key, (int)strlen(key));
-    buf_puts(b, pretty ? ": " : ":");
+    b->puts(pretty ? ": " : ":");
 }
 
 static void desc_message(Buf *b, PbMessage *m, int pretty, int level) {
-    buf_putc(b, '{');
+    b->putc('{');
     desc_key(b, pretty, level + 1, "name");
     json_emit_escaped(b, m->name, (int)strlen(m->name));
-    buf_putc(b, ',');
+    b->putc(',');
     desc_key(b, pretty, level + 1, "fullName");
     json_emit_escaped(b, m->full_name, (int)strlen(m->full_name));
-    buf_putc(b, ',');
+    b->putc(',');
     desc_key(b, pretty, level + 1, "oneofs");
-    buf_putc(b, '[');
+    b->putc('[');
     for (int i = 0; i < m->noneofs; i++) {
-        if (i) buf_putc(b, ',');
+        if (i) b->putc(',');
         json_emit_escaped(b, m->oneof_names[i], (int)strlen(m->oneof_names[i]));
     }
-    buf_putc(b, ']');
-    buf_putc(b, ',');
+    b->putc(']');
+    b->putc(',');
     desc_key(b, pretty, level + 1, "fields");
-    buf_putc(b, '[');
+    b->putc('[');
     for (int i = 0; i < m->nfields; i++) {
         PbField *f = &m->fields[i];
-        if (i) buf_putc(b, ',');
-        buf_putc(b, '{');
+        if (i) b->putc(',');
+        b->putc('{');
         desc_key(b, pretty, level + 2, "name");
         json_emit_escaped(b, f->name, (int)strlen(f->name));
-        buf_putc(b, ',');
+        b->putc(',');
         desc_key(b, pretty, level + 2, "jsonName");
         json_emit_escaped(b, f->json_name, (int)strlen(f->json_name));
-        buf_putc(b, ',');
+        b->putc(',');
         desc_key(b, pretty, level + 2, "number");
-        buf_putint(b, f->number);
-        buf_putc(b, ',');
+        b->putint(f->number);
+        b->putc(',');
         desc_key(b, pretty, level + 2, "type");
-        buf_puts(b, "\"");
-        buf_puts(b, pb_type_name(f->type));
-        buf_puts(b, "\"");
-        buf_putc(b, ',');
+        b->puts("\"");
+        b->puts(pb_type_name(f->type));
+        b->puts("\"");
+        b->putc(',');
         desc_key(b, pretty, level + 2, "typeName");
         if (f->type == PB_TYPE_MESSAGE && f->msg_type) {
             json_emit_escaped(b, f->msg_type->full_name, (int)strlen(f->msg_type->full_name));
         } else if (f->type == PB_TYPE_ENUM && f->enum_type) {
             json_emit_escaped(b, f->enum_type->full_name, (int)strlen(f->enum_type->full_name));
         } else {
-            buf_puts(b, "\"");
-            buf_puts(b, pb_type_name(f->type));
-            buf_puts(b, "\"");
+            b->puts("\"");
+            b->puts(pb_type_name(f->type));
+            b->puts("\"");
         }
-        buf_putc(b, ',');
+        b->putc(',');
         desc_key(b, pretty, level + 2, "label");
-        buf_puts(b, f->repeated ? "\"repeated\"" : "\"optional\"");
-        buf_putc(b, ',');
+        b->puts(f->repeated ? "\"repeated\"" : "\"optional\"");
+        b->putc(',');
         desc_key(b, pretty, level + 2, "repeated");
-        buf_puts(b, f->repeated ? "true" : "false");
-        buf_putc(b, ',');
+        b->puts(f->repeated ? "true" : "false");
+        b->putc(',');
         desc_key(b, pretty, level + 2, "packed");
-        buf_puts(b, f->packed ? "true" : "false");
-        buf_putc(b, ',');
+        b->puts(f->packed ? "true" : "false");
+        b->putc(',');
         desc_key(b, pretty, level + 2, "proto3Optional");
-        buf_puts(b, f->proto3_optional ? "true" : "false");
-        buf_putc(b, ',');
+        b->puts(f->proto3_optional ? "true" : "false");
+        b->putc(',');
         desc_key(b, pretty, level + 2, "oneof");
         if (f->oneof_index >= 0) {
             json_emit_escaped(b, m->oneof_names[f->oneof_index], (int)strlen(m->oneof_names[f->oneof_index]));
         } else {
-            buf_puts(b, "null");
+            b->puts("null");
         }
-        buf_putc(b, ',');
+        b->putc(',');
         desc_key(b, pretty, level + 2, "wireType");
-        buf_putint(b, pb_type_wire_type(f->type));
-        buf_putc(b, '}');
+        b->putint(pb_type_wire_type(f->type));
+        b->putc('}');
     }
-    buf_putc(b, ']');
-    buf_putc(b, ',');
+    b->putc(']');
+    b->putc(',');
     desc_key(b, pretty, level + 1, "enums");
-    buf_putc(b, '[');
+    b->putc('[');
     for (int i = 0; i < m->nenums; i++) {
         PbEnum *e = m->enums[i];
-        if (i) buf_putc(b, ',');
-        buf_putc(b, '{');
+        if (i) b->putc(',');
+        b->putc('{');
         desc_key(b, pretty, level + 2, "name");
         json_emit_escaped(b, e->name, (int)strlen(e->name));
-        buf_putc(b, ',');
+        b->putc(',');
         desc_key(b, pretty, level + 2, "fullName");
         json_emit_escaped(b, e->full_name, (int)strlen(e->full_name));
-        buf_putc(b, ',');
+        b->putc(',');
         desc_key(b, pretty, level + 2, "values");
-        buf_putc(b, '[');
+        b->putc('[');
         for (int k = 0; k < e->nvals; k++) {
-            if (k) buf_putc(b, ',');
-            buf_putc(b, '{');
+            if (k) b->putc(',');
+            b->putc('{');
             desc_key(b, pretty, level + 3, "name");
             json_emit_escaped(b, e->vals[k].name, (int)strlen(e->vals[k].name));
-            buf_putc(b, ',');
+            b->putc(',');
             desc_key(b, pretty, level + 3, "number");
-            buf_putint(b, e->vals[k].number);
-            buf_putc(b, '}');
+            b->putint(e->vals[k].number);
+            b->putc('}');
         }
-        buf_putc(b, ']');
-        buf_putc(b, '}');
+        b->putc(']');
+        b->putc('}');
     }
-    buf_putc(b, ']');
-    buf_putc(b, ',');
+    b->putc(']');
+    b->putc(',');
     desc_key(b, pretty, level + 1, "nested");
-    buf_putc(b, '[');
+    b->putc('[');
     for (int i = 0; i < m->nnested; i++) {
-        if (i) buf_putc(b, ',');
+        if (i) b->putc(',');
         desc_message(b, m->nested[i], pretty, level + 2);
     }
-    buf_putc(b, ']');
+    b->putc(']');
     desc_indent(b, pretty, level);
-    buf_putc(b, '}');
+    b->putc('}');
 }
 
 static void schema_descriptor_json(PbSchema *s, Buf *b, int pretty) {
-    buf_putc(b, '{');
+    b->putc('{');
     desc_key(b, pretty, 1, "syntax");
     json_emit_escaped(b, s->syntax, (int)strlen(s->syntax));
-    buf_putc(b, ',');
+    b->putc(',');
     desc_key(b, pretty, 1, "package");
     json_emit_escaped(b, s->package, (int)strlen(s->package));
-    buf_putc(b, ',');
+    b->putc(',');
     desc_key(b, pretty, 1, "file");
     json_emit_escaped(b, s->file_name, (int)strlen(s->file_name));
-    buf_putc(b, ',');
+    b->putc(',');
     desc_key(b, pretty, 1, "imports");
-    buf_putc(b, '[');
-    for (int i = 0; i < s->nimports; i++) {
-        if (i) buf_putc(b, ',');
-        json_emit_escaped(b, s->imports[i], (int)strlen(s->imports[i]));
+    b->putc('[');
+    for (int i = 0; i < s->import_count(); i++) {
+        if (i) b->putc(',');
+        json_emit_escaped(b, s->import_at(i), (int)strlen(s->import_at(i)));
     }
-    buf_putc(b, ']');
-    buf_putc(b, ',');
+    b->putc(']');
+    b->putc(',');
     desc_key(b, pretty, 1, "enums");
-    buf_putc(b, '[');
-    for (int i = 0; i < s->ntop_enums; i++) {
-        PbEnum *e = s->top_enums[i];
-        if (i) buf_putc(b, ',');
-        buf_putc(b, '{');
+    b->putc('[');
+    for (int i = 0; i < s->top_enum_count(); i++) {
+        PbEnum *e = s->top_enum_at(i);
+        if (i) b->putc(',');
+        b->putc('{');
         desc_key(b, pretty, 2, "name");
         json_emit_escaped(b, e->name, (int)strlen(e->name));
-        buf_putc(b, ',');
+        b->putc(',');
         desc_key(b, pretty, 2, "fullName");
         json_emit_escaped(b, e->full_name, (int)strlen(e->full_name));
-        buf_putc(b, ',');
+        b->putc(',');
         desc_key(b, pretty, 2, "values");
-        buf_putc(b, '[');
+        b->putc('[');
         for (int k = 0; k < e->nvals; k++) {
-            if (k) buf_putc(b, ',');
-            buf_putc(b, '{');
+            if (k) b->putc(',');
+            b->putc('{');
             desc_key(b, pretty, 3, "name");
             json_emit_escaped(b, e->vals[k].name, (int)strlen(e->vals[k].name));
-            buf_putc(b, ',');
+            b->putc(',');
             desc_key(b, pretty, 3, "number");
-            buf_putint(b, e->vals[k].number);
-            buf_putc(b, '}');
+            b->putint(e->vals[k].number);
+            b->putc('}');
         }
-        buf_putc(b, ']');
-        buf_putc(b, '}');
+        b->putc(']');
+        b->putc('}');
     }
-    buf_putc(b, ']');
-    buf_putc(b, ',');
+    b->putc(']');
+    b->putc(',');
     desc_key(b, pretty, 1, "messages");
-    buf_putc(b, '[');
-    for (int i = 0; i < s->ntop_messages; i++) {
-        if (i) buf_putc(b, ',');
-        desc_message(b, s->top_messages[i], pretty, 2);
+    b->putc('[');
+    for (int i = 0; i < s->top_message_count(); i++) {
+        if (i) b->putc(',');
+        desc_message(b, s->top_message_at(i), pretty, 2);
     }
-    buf_putc(b, ']');
+    b->putc(']');
     desc_indent(b, pretty, 0);
-    buf_putc(b, '}');
-    buf_putc(b, '\n');
+    b->putc('}');
+    b->putc('\n');
 }
 
 /* human-readable schema summary */
 static void schema_inspect_text(PbSchema *s, Buf *b) {
-    buf_puts(b, "syntax: ");
-    buf_puts(b, s->syntax);
-    buf_putc(b, '\n');
-    buf_puts(b, "package: ");
-    buf_puts(b, (s->package && s->package[0]) ? s->package : "(none)");
-    buf_putc(b, '\n');
-    buf_puts(b, "file: ");
-    buf_puts(b, s->file_name);
-    buf_putc(b, '\n');
-    buf_puts(b, "imports: ");
-    if (s->nimports == 0) buf_puts(b, "(none)");
-    for (int i = 0; i < s->nimports; i++) {
-        if (i) buf_puts(b, ", ");
-        buf_puts(b, s->imports[i]);
+    b->puts("syntax: ");
+    b->puts(s->syntax);
+    b->putc('\n');
+    b->puts("package: ");
+    b->puts((s->package && s->package[0]) ? s->package : "(none)");
+    b->putc('\n');
+    b->puts("file: ");
+    b->puts(s->file_name);
+    b->putc('\n');
+    b->puts("imports: ");
+    if (s->import_count() == 0) b->puts("(none)");
+    for (int i = 0; i < s->import_count(); i++) {
+        if (i) b->puts(", ");
+        b->puts(s->import_at(i));
     }
-    buf_putc(b, '\n');
-    buf_puts(b, "messages: ");
-    buf_putint(b, s->nmessages);
-    buf_putc(b, '\n');
-    for (int i = 0; i < s->nmessages; i++) {
-        PbMessage *m = s->messages[i];
-        buf_puts(b, "  message ");
-        buf_puts(b, m->full_name);
-        buf_puts(b, " (");
-        buf_putint(b, m->nfields);
-        buf_puts(b, " fields");
+    b->putc('\n');
+    b->puts("messages: ");
+    b->putint(s->message_count());
+    b->putc('\n');
+    for (int i = 0; i < s->message_count(); i++) {
+        PbMessage *m = s->message_at(i);
+        b->puts("  message ");
+        b->puts(m->full_name);
+        b->puts(" (");
+        b->putint(m->nfields);
+        b->puts(" fields");
         if (m->noneofs) {
-            buf_puts(b, ", oneofs: ");
+            b->puts(", oneofs: ");
             for (int k = 0; k < m->noneofs; k++) {
-                if (k) buf_puts(b, ", ");
-                buf_puts(b, m->oneof_names[k]);
+                if (k) b->puts(", ");
+                b->puts(m->oneof_names[k]);
             }
         }
-        buf_puts(b, ")\n");
+        b->puts(")\n");
         for (int j = 0; j < m->nfields; j++) {
             PbField *f = &m->fields[j];
-            buf_puts(b, "    ");
-            buf_putint(b, f->number);
-            buf_puts(b, "  ");
-            buf_puts(b, f->repeated ? "repeated " : "");
-            if (f->proto3_optional) buf_puts(b, "optional ");
-            buf_puts(b, f->type == PB_TYPE_MESSAGE ? f->msg_type->full_name :
+            b->puts("    ");
+            b->putint(f->number);
+            b->puts("  ");
+            b->puts(f->repeated ? "repeated " : "");
+            if (f->proto3_optional) b->puts("optional ");
+            b->puts(f->type == PB_TYPE_MESSAGE ? f->msg_type->full_name :
                         f->type == PB_TYPE_ENUM ? f->enum_type->full_name : pb_type_name(f->type));
-            buf_puts(b, " ");
-            buf_puts(b, f->name);
+            b->puts(" ");
+            b->puts(f->name);
             if (!pb_streq(f->name, f->json_name)) {
-                buf_puts(b, " (json: ");
-                buf_puts(b, f->json_name);
-                buf_putc(b, ')');
+                b->puts(" (json: ");
+                b->puts(f->json_name);
+                b->putc(')');
             }
             if (f->oneof_index >= 0) {
-                buf_puts(b, "  [oneof ");
-                buf_puts(b, m->oneof_names[f->oneof_index]);
-                buf_putc(b, ']');
+                b->puts("  [oneof ");
+                b->puts(m->oneof_names[f->oneof_index]);
+                b->putc(']');
             }
-            if (f->repeated && f->packed) buf_puts(b, "  [packed]");
-            buf_puts(b, "  [wire=");
-            buf_putint(b, pb_type_wire_type(f->type));
-            buf_puts(b, "]\n");
+            if (f->repeated && f->packed) b->puts("  [packed]");
+            b->puts("  [wire=");
+            b->putint(pb_type_wire_type(f->type));
+            b->puts("]\n");
         }
     }
-    buf_puts(b, "enums: ");
-    buf_putint(b, s->nenums);
-    buf_putc(b, '\n');
-    for (int i = 0; i < s->nenums; i++) {
-        PbEnum *e = s->enums[i];
-        buf_puts(b, "  enum ");
-        buf_puts(b, e->full_name);
-        buf_puts(b, " { ");
+    b->puts("enums: ");
+    b->putint(s->enum_count());
+    b->putc('\n');
+    for (int i = 0; i < s->enum_count(); i++) {
+        PbEnum *e = s->enum_at(i);
+        b->puts("  enum ");
+        b->puts(e->full_name);
+        b->puts(" { ");
         for (int k = 0; k < e->nvals; k++) {
-            if (k) buf_puts(b, ", ");
-            buf_puts(b, e->vals[k].name);
-            buf_putc(b, '=');
-            buf_putint(b, e->vals[k].number);
+            if (k) b->puts(", ");
+            b->puts(e->vals[k].name);
+            b->putc('=');
+            b->putint(e->vals[k].number);
         }
-        buf_puts(b, " }\n");
+        b->puts(" }\n");
     }
 }
 

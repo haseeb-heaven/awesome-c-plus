@@ -48,7 +48,7 @@ const char *fc_css_ua_text(void) {
     return FC_UA_CSS;
 }
 
-int fc_css_ua_attach(fc_intern *t, fc_stylesheet *sheet, uint32_t vw, uint32_t vh) {
+int fc_css_ua_attach(FCIntern *t, fc_stylesheet *sheet, uint32_t vw, uint32_t vh) {
     const char *ua = FC_UA_CSS;
     uint32_t len = (uint32_t)strlen(ua);
     int rc = fc_css_parse(sheet, t, ua, len, vw, vh);

@@ -71,19 +71,21 @@ static int fc_f_is_text_type(const char *t) {
 }
 
 static int fc_f_has_attr(const fc_document *doc, uint32_t node, const char *name) {
+    FCArena *fc_ref_0 = &doc->attrs;
+    FCIntern *fc_ref_1 = doc->intern;
     const fc_node *n;
     const fc_attr *attrs;
     uint32_t i;
-    if (doc == (const fc_document *)0 || doc->intern == (fc_intern *)0)
+    if (doc == (const fc_document *)0 || doc->intern == (FCIntern *)0)
         return 0;
     n = fc_dom_node(doc, node);
     if (n == (const fc_node *)0 || n->attrs_off == FC_NONE_ID || n->attr_count == 0u)
         return 0;
-    attrs = (const fc_attr *)fc_arena_ptr(&doc->attrs, n->attrs_off);
+    attrs = (const fc_attr *)fc_ref_0->ptr( n->attrs_off);
     if (attrs == (const fc_attr *)0)
         return 0;
     for (i = 0u; i < n->attr_count; i++) {
-        const char *an = fc_intern_str(doc->intern, attrs[i].name_id);
+        const char *an = fc_ref_1->str( attrs[i].name_id);
         if (an != (const char *)0 && strcmp(an, name) == 0)
             return 1;
     }
@@ -1452,7 +1454,7 @@ int fc_forms_selftest(void) {
         "<option value=\"b\">B</option>\n</select>\n"
         "<textarea id=\"ta\" name=\"ta\">hey</textarea>\n"
         "</form>\n</body>\n</html>\n";
-    fc_intern intern;
+    FCIntern intern;
     fc_document doc;
     fc_html_error err;
     fc_form_state *fs;
@@ -1473,22 +1475,22 @@ int fc_forms_selftest(void) {
     int open = 0;
 
     memset(&err, 0, sizeof(err));
-    if (fc_intern_init(&intern) != 0)
+    if (intern.init() != 0)
         return 1;
     if (fc_dom_init(&doc, &intern) != 0) {
-        fc_intern_drop(&intern);
+        intern.drop();
         return 1;
     }
     if (fc_html_parse(&doc, (const unsigned char *)html, (uint32_t)strlen(html),
                       (const char *)0, &err) != 0) {
         fc_dom_drop(&doc);
-        fc_intern_drop(&intern);
+        intern.drop();
         return 1;
     }
     fs = fc_forms_new(&doc);
     if (fs == (fc_form_state *)0) {
         fc_dom_drop(&doc);
-        fc_intern_drop(&intern);
+        intern.drop();
         return 1;
     }
     t = fc_dom_find_by_id(&doc, "t");
@@ -1597,6 +1599,6 @@ int fc_forms_selftest(void) {
 
     fc_forms_drop(cplus_move(fs));
     fc_dom_drop(&doc);
-    fc_intern_drop(&intern);
+    intern.drop();
     return fails;
 }

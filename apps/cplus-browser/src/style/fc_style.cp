@@ -12,7 +12,7 @@
 #include "fc_style_internal.hp"
 
 typedef struct fc_style_ctx {
-    fc_intern *intern;
+    FCIntern *intern;
     const fc_document *doc;
     const fc_stylesheet *ua;
     const fc_stylesheet *extra;
@@ -36,15 +36,16 @@ typedef struct fc_style_winners {
     uint32_t *index; /* prop_id -> slot+1, chained via next */
 } fc_style_winners;
 
-static fc_intern *fc_style_intern_alias(fc_intern *p) {
+static FCIntern *fc_style_intern_alias(FCIntern *p) {
     uintptr_t addr = (uintptr_t)p;
-    return (fc_intern *)addr;
+    return (FCIntern *)addr;
 }
 
 static fc_computed *fc_style_slot(fc_style_set *set, uint32_t id) {
+    FCArena *fc_ref_0 = &set->computed;
     if (set == (fc_style_set *)0 || id >= set->node_count)
         return (fc_computed *)0;
-    return (fc_computed *)fc_arena_ptr(&set->computed, id * (uint32_t)sizeof(fc_computed));
+    return (fc_computed *)fc_ref_0->ptr( id * (uint32_t)sizeof(fc_computed));
 }
 
 static fc_computed *fc_style_slot_ctx(fc_style_ctx *ctx, uint32_t id) {
@@ -133,12 +134,13 @@ static void fc_style_finalize(fc_style_ctx *ctx, fc_computed *s) {
 }
 
 static void fc_style_apply_sorted(fc_style_ctx *ctx, fc_computed *s,
-                                  const fc_computed *parent, const fc_style_cand_list *cands) {
+                                  const fc_computed *parent, const StyleCandList *cands) {
+    FCIntern *fc_ref_0 = ctx->intern;
     uint32_t i;
     uint32_t border_color_mask = 0u;
     for (i = 0; i < cands->len; i++) {
-        const char *pname = fc_intern_str(ctx->intern, cands->items[i].prop_id);
-        const char *val = fc_intern_str(ctx->intern, cands->items[i].value_id);
+        const char *pname = fc_ref_0->str( cands->items[i].prop_id);
+        const char *val = fc_ref_0->str( cands->items[i].value_id);
         if (pname == (const char *)0 || val == (const char *)0)
             continue;
         if (strcmp(pname, "border-top-color") == 0)
@@ -262,7 +264,7 @@ static void fc_style_apply_presentational(fc_style_ctx *ctx, fc_node_id id, fc_c
 
 static void fc_style_compute_element(fc_style_ctx *ctx, fc_node_id id, const fc_node *n,
                                      const fc_computed *parent, fc_computed *s) {
-    fc_style_cand_list cands;
+    StyleCandList cands;
     fc_style_winners win;
     const char *inline_style;
     uint32_t i;
@@ -288,7 +290,7 @@ static void fc_style_compute_element(fc_style_ctx *ctx, fc_node_id id, const fc_
     fc_style_apply_svg_size(ctx, id, s);
     if (ctx->standards != 0)
         fc_style_apply_presentational(ctx, id, s);
-    fc_style_cand_free(&cands);
+    cands.drop();
     (void)i;
     (void)win;
     (void)n;
@@ -348,6 +350,8 @@ static void fc_style_visit(fc_style_ctx *ctx, fc_node_id id, const fc_computed *
 
 int fc_style_compute(fc_style_set *out, fc_document *doc, fc_stylesheet *author,
                      const char *inline_css, uint32_t viewport_w, uint32_t viewport_h) {
+    FCArena *fc_ref_0 = &out->computed;
+    FCArena *fc_ref_1 = &doc->nodes;
     fc_stylesheet ua;
     fc_stylesheet extra;
     int has_extra = 0;
@@ -356,22 +360,22 @@ int fc_style_compute(fc_style_set *out, fc_document *doc, fc_stylesheet *author,
     uint32_t i;
     fc_computed *slots;
     const fc_node *nodes;
-    if (out == (fc_style_set *)0 || doc == (fc_document *)0 || doc->intern == (fc_intern *)0)
+    if (out == (fc_style_set *)0 || doc == (fc_document *)0 || doc->intern == (FCIntern *)0)
         return -1;
     memset(out, 0, sizeof(*out));
-    if (fc_arena_init(&out->computed, 256u) != 0)
+    if (fc_ref_0->init( 256u) != 0)
         return -1;
     count = fc_dom_count(doc);
-    slots = (fc_computed *)fc_arena_ptr(&doc->nodes, 0);
+    slots = (fc_computed *)fc_ref_1->ptr( 0);
     {
         uint32_t arena_count = doc->nodes.len / (uint32_t)sizeof(fc_node);
         if (count == 0u || count > arena_count)
             count = arena_count;
     }
     if (count > 0u) {
-        uint32_t off = fc_arena_alloc(&out->computed, count * (uint32_t)sizeof(fc_computed));
+        uint32_t off = fc_ref_0->alloc( count * (uint32_t)sizeof(fc_computed));
         if (off == FC_NONE_ID) {
-            fc_arena_drop(&out->computed);
+            fc_ref_0->drop();
             return -1;
         }
     }
@@ -379,7 +383,7 @@ int fc_style_compute(fc_style_set *out, fc_document *doc, fc_stylesheet *author,
     memset(&ua, 0, sizeof(ua));
     memset(&extra, 0, sizeof(extra));
     if (fc_style_ua_attach(doc->intern, &ua, viewport_w, viewport_h) != 0) {
-        fc_arena_drop(&out->computed);
+        fc_ref_0->drop();
         out->node_count = 0u;
         return -1;
     }
@@ -397,7 +401,7 @@ int fc_style_compute(fc_style_set *out, fc_document *doc, fc_stylesheet *author,
     ctx.vw = viewport_w;
     ctx.vh = viewport_h;
     ctx.node_cap = count;
-    ctx.slots = (fc_computed *)fc_arena_ptr(&out->computed, 0);
+    ctx.slots = (fc_computed *)fc_ref_0->ptr( 0);
     ctx.standards = fc_style_standards();
     fc_style_sheet_index_build(&ctx.ua_idx, &ua, viewport_w, viewport_h);
     if (has_extra != 0)
@@ -407,7 +411,7 @@ int fc_style_compute(fc_style_set *out, fc_document *doc, fc_stylesheet *author,
     for (i = 0; i < count; i++) {
         fc_style_default(&ctx.slots[i], doc->intern);
     }
-    nodes = (const fc_node *)fc_arena_ptr(&doc->nodes, 0);
+    nodes = (const fc_node *)fc_ref_1->ptr( 0);
     if (nodes != (const fc_node *)0) {
         fc_computed root_parent;
         fc_style_default(&root_parent, doc->intern);
@@ -429,16 +433,18 @@ int fc_style_compute(fc_style_set *out, fc_document *doc, fc_stylesheet *author,
 }
 
 void fc_style_drop(fc_style_set *out) {
+    FCArena *fc_ref_0 = &out->computed;
     if (out == (fc_style_set *)0)
         return;
-    fc_arena_drop(&out->computed);
+    fc_ref_0->drop();
     out->node_count = 0u;
 }
 
 const fc_computed *fc_style_for(const fc_style_set *set, fc_node_id node) {
+    FCArena *fc_ref_0 = &set->computed;
     if (set == (const fc_style_set *)0 || node >= set->node_count)
         return (const fc_computed *)0;
-    return (const fc_computed *)fc_arena_ptr(&set->computed,
+    return (const fc_computed *)fc_ref_0->ptr(
                                              node * (uint32_t)sizeof(fc_computed));
 }
 
@@ -452,7 +458,7 @@ int fc_style_selftest(void) {
         "p { color: #0000ff; }\n"
         "div p { font-size: 20px; }\n";
     int fails = 0;
-    fc_intern t;
+    FCIntern t;
     fc_document doc;
     fc_stylesheet sheet;
     fc_style_set set;
@@ -461,10 +467,10 @@ int fc_style_selftest(void) {
     fc_node_id divn;
     fc_node_id pn;
     const fc_computed *cs;
-    if (fc_intern_init(&t) != 0)
+    if (t.init() != 0)
         return 1;
     if (fc_dom_init(&doc, &t) != 0) {
-        fc_intern_drop(&t);
+        t.drop();
         return 1;
     }
     root = fc_dom_create_element(&doc, "html");
@@ -480,13 +486,13 @@ int fc_style_selftest(void) {
     memset(&sheet, 0, sizeof(sheet));
     if (fc_css_parse(&sheet, &t, css, (uint32_t)strlen(css), 800u, 600u) != 0) {
         fc_dom_drop(&doc);
-        fc_intern_drop(&t);
+        t.drop();
         return 1;
     }
     if (fc_style_compute(&set, &doc, &sheet, "", 800u, 600u) != 0) {
         fc_css_drop(&sheet);
         fc_dom_drop(&doc);
-        fc_intern_drop(&t);
+        t.drop();
         return 1;
     }
     cs = fc_style_for(&set, divn);
@@ -529,7 +535,7 @@ int fc_style_selftest(void) {
     fc_style_drop(&set);
     fc_css_drop(&sheet);
     fc_dom_drop(&doc);
-    fc_intern_drop(&t);
+    t.drop();
     fprintf(stderr, "fc_style selftest: %d check(s) failed\n", fails);
     return fails;
 }

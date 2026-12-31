@@ -17,7 +17,7 @@
 typedef struct fc_binding_ctx {
     fc_js_vm *vm;
     fc_document *doc;
-    fc_intern *intern;
+    FCIntern *intern;
     fc_net_opts net_opts;
     fc_cookie_jar *cookies;
     const char *base_url;

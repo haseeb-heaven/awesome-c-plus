@@ -214,7 +214,7 @@ struct fc_window {
     int cursor_kind;
 
     /* Wave 1 pipeline objects for the current page */
-    fc_intern intern;
+    FCIntern intern;
     int intern_ready;
     fc_document doc;
     int dom_ready;
@@ -732,6 +732,7 @@ static unsigned char * CPLUS_NULLABLE fc_win_svg_wrap(const unsigned char *bytes
 }
 
 static void fc_win_drop_page(fc_window *win) {
+    FCIntern *fc_ref_0 = &win->intern;
     if (win->forms != (fc_form_state *)0) {
         fc_forms_drop(win->forms);
         win->forms = (fc_form_state *)0;
@@ -771,7 +772,7 @@ static void fc_win_drop_page(fc_window *win) {
         win->dom_ready = 0;
     }
     if (win->intern_ready) {
-        fc_intern_drop(&win->intern);
+        fc_ref_0->drop();
         win->intern_ready = 0;
     }
     win->link_count = 0;
@@ -974,6 +975,7 @@ static int fc_win_render_pipeline(fc_window *win) {
 }
 
 static int fc_win_build(fc_window *win) {
+    FCIntern *fc_ref_0 = &win->intern;
     const unsigned char *html_bytes = win->src;
     uint32_t html_len = win->src_len;
     unsigned char * CPLUS_NULLABLE wrapped = (unsigned char * CPLUS_NULLABLE)0;
@@ -992,7 +994,7 @@ static int fc_win_build(fc_window *win) {
             return -1;
         html_bytes = wrapped;
     }
-    if (fc_intern_init(&win->intern) != 0) {
+    if (fc_ref_0->init() != 0) {
         fprintf(stderr, "cplus-browser: failed to initialise string intern table\n");
         goto done;
     }

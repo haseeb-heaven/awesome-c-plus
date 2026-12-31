@@ -226,9 +226,9 @@ static int ser_valid_utf8(const unsigned char *s, uint32_t len) {
 }
 
 static uint32_t ser_decode_utf16(const unsigned char *bytes, uint32_t len, int little, char **out) {
-    fc_sbuf b;
+    FCSBuf b;
     uint32_t i = 0u;
-    fc_sbuf_init(&b);
+    b.init();
     while (i + 1u < len) {
         uint32_t unit;
         if (little)
@@ -243,21 +243,25 @@ static uint32_t ser_decode_utf16(const unsigned char *bytes, uint32_t len, int l
                 low = ((uint32_t)bytes[i + 2u] << 8) | (uint32_t)bytes[i + 3u];
             if (low >= 0xDC00u && low <= 0xDFFFu) {
                 uint32_t cp = 0x10000u + ((unit - 0xD800u) << 10) + (low - 0xDC00u);
-                fc_sbuf_append_utf8(&b, cp);
+                b.append_utf8( cp);
                 i += 4u;
                 continue;
             }
         }
         if (unit >= 0xD800u && unit <= 0xDFFFu)
-            fc_sbuf_append_utf8(&b, 0xFFFDu);
+            b.append_utf8( 0xFFFDu);
         else
-            fc_sbuf_append_utf8(&b, unit);
+            b.append_utf8( unit);
         i += 2u;
     }
-    *out = fc_sbuf_cstr(&b);
-    if (*out == (char *)0)
-        *out = (char *)calloc(1u, 1u);
-    return b.len;
+    {
+        uint32_t n = b.len;
+        char *p = b.detach();
+        if (p == (char *)0)
+            p = (char *)calloc(1u, 1u);
+        *out = p;
+        return n;
+    }
 }
 
 static uint32_t ser_decode_win1252(const unsigned char *bytes, uint32_t len, char **out) {
@@ -267,20 +271,24 @@ static uint32_t ser_decode_win1252(const unsigned char *bytes, uint32_t len, cha
         0x0090u, 0x2018u, 0x2019u, 0x201Cu, 0x201Du, 0x2022u, 0x2013u, 0x2014u,
         0x02DCu, 0x2122u, 0x0161u, 0x203Au, 0x0153u, 0x009Du, 0x017Eu, 0x0178u
     };
-    fc_sbuf b;
+    FCSBuf b;
     uint32_t i;
-    fc_sbuf_init(&b);
+    b.init();
     for (i = 0u; i < len; i++) {
         unsigned char c = bytes[i];
         if (c >= 0x80u && c <= 0x9Fu)
-            fc_sbuf_append_utf8(&b, map80[c - 0x80u]);
+            b.append_utf8( map80[c - 0x80u]);
         else
-            fc_sbuf_append_utf8(&b, c);
+            b.append_utf8( c);
     }
-    *out = fc_sbuf_cstr(&b);
-    if (*out == (char *)0)
-        *out = (char *)calloc(1u, 1u);
-    return b.len;
+    {
+        uint32_t n = b.len;
+        char *p = b.detach();
+        if (p == (char *)0)
+            p = (char *)calloc(1u, 1u);
+        *out = p;
+        return n;
+    }
 }
 
 int fc_html_decode(const unsigned char *bytes, uint32_t len, const char *content_type,
@@ -352,43 +360,46 @@ static int ser_is_raw(const char *tag) {
            strcmp(tag, "plaintext") == 0;
 }
 
-static void ser_escape_text(fc_sbuf *b, const char *s, uint32_t len) {
+static void ser_escape_text(FCSBuf *b, const char *s, uint32_t len) {
     uint32_t i;
     for (i = 0u; i < len; i++) {
         unsigned char c = (unsigned char)s[i];
         if (c == '&')
-            fc_sbuf_append(b, "&amp;", 5u);
+            b->append( "&amp;", 5u);
         else if (c == '<')
-            fc_sbuf_append(b, "&lt;", 4u);
+            b->append( "&lt;", 4u);
         else if (c == '>')
-            fc_sbuf_append(b, "&gt;", 4u);
+            b->append( "&gt;", 4u);
         else if (c == 0xC2u && i + 1u < len && (unsigned char)s[i + 1u] == 0xA0u) {
-            fc_sbuf_append(b, "&nbsp;", 6u);
+            b->append( "&nbsp;", 6u);
             i++;
         } else {
-            fc_sbuf_append_byte(b, (char)c);
+            b->append_byte( (char)c);
         }
     }
 }
 
-static void ser_escape_attr(fc_sbuf *b, const char *s, uint32_t len) {
+static void ser_escape_attr(FCSBuf *b, const char *s, uint32_t len) {
     uint32_t i;
     for (i = 0u; i < len; i++) {
         unsigned char c = (unsigned char)s[i];
         if (c == '&')
-            fc_sbuf_append(b, "&amp;", 5u);
+            b->append( "&amp;", 5u);
         else if (c == '"')
-            fc_sbuf_append(b, "&quot;", 6u);
+            b->append( "&quot;", 6u);
         else if (c == 0xC2u && i + 1u < len && (unsigned char)s[i + 1u] == 0xA0u) {
-            fc_sbuf_append(b, "&nbsp;", 6u);
+            b->append( "&nbsp;", 6u);
             i++;
         } else {
-            fc_sbuf_append_byte(b, (char)c);
+            b->append_byte( (char)c);
         }
     }
 }
 
-static void ser_serialize_node(const fc_document *doc, fc_node_id id, fc_sbuf *b) {
+static void ser_serialize_node(const fc_document *doc, fc_node_id id, FCSBuf *b) {
+    FCArena *fc_ref_0 = &doc->attrs;
+    FCIntern *fc_ref_1 = doc->intern;
+    FCArena *fc_ref_2 = &doc->text;
     const fc_node *n = fc_dom_node(doc, id);
     uint32_t i;
     if (n == (const fc_node *)0)
@@ -415,21 +426,21 @@ static void ser_serialize_node(const fc_document *doc, fc_node_id id, fc_sbuf *b
     if (n->kind == FC_NODE_COMMENT) {
         uint32_t len = 0u;
         const char *txt = fc_dom_text(doc, id, &len);
-        fc_sbuf_append(b, "<!--", 4u);
+        b->append( "<!--", 4u);
         if (len > 0u)
-            fc_sbuf_append(b, txt, len);
-        fc_sbuf_append(b, "-->", 3u);
+            b->append( txt, len);
+        b->append( "-->", 3u);
         return;
     }
     if (n->kind == FC_NODE_DOCTYPE) {
         uint32_t len = 0u;
         const char *nm = fc_dom_text(doc, id, &len);
-        fc_sbuf_append(b, "<!DOCTYPE ", 10u);
+        b->append( "<!DOCTYPE ", 10u);
         if (len > 0u)
-            fc_sbuf_append(b, nm, len);
+            b->append( nm, len);
         else
-            fc_sbuf_append(b, "html", 4u);
-        fc_sbuf_append_byte(b, '>');
+            b->append( "html", 4u);
+        b->append_byte( '>');
         return;
     }
     if (n->kind == FC_NODE_ELEMENT) {
@@ -437,29 +448,29 @@ static void ser_serialize_node(const fc_document *doc, fc_node_id id, fc_sbuf *b
         const fc_attr *attrs;
         int raw;
         fc_node_id cur;
-        fc_sbuf_append_byte(b, '<');
-        fc_sbuf_append(b, tag, (uint32_t)strlen(tag));
-        attrs = (const fc_attr *)fc_arena_ptr(&doc->attrs, n->attrs_off);
+        b->append_byte( '<');
+        b->append( tag, (uint32_t)strlen(tag));
+        attrs = (const fc_attr *)fc_ref_0->ptr( n->attrs_off);
         for (i = 0u; attrs != (const fc_attr *)0 && i < n->attr_count; i++) {
-            const char *an = fc_intern_str(doc->intern, attrs[i].name_id);
+            const char *an = fc_ref_1->str( attrs[i].name_id);
             const char *av = "";
             uint32_t alen = 0u;
             if (attrs[i].value_len > 0u) {
-                av = (const char *)fc_arena_ptr(&doc->text, attrs[i].value_off);
+                av = (const char *)fc_ref_2->ptr( attrs[i].value_off);
                 alen = attrs[i].value_len;
                 if (av == (const char *)0) {
                     av = "";
                     alen = 0u;
                 }
             }
-            fc_sbuf_append_byte(b, ' ');
+            b->append_byte( ' ');
             if (an != (const char *)0)
-                fc_sbuf_append(b, an, (uint32_t)strlen(an));
-            fc_sbuf_append(b, "=\"", 2u);
+                b->append( an, (uint32_t)strlen(an));
+            b->append( "=\"", 2u);
             ser_escape_attr(b, av, alen);
-            fc_sbuf_append_byte(b, '"');
+            b->append_byte( '"');
         }
-        fc_sbuf_append_byte(b, '>');
+        b->append_byte( '>');
         if (ser_is_void(tag))
             return;
         raw = ser_is_raw(tag);
@@ -474,37 +485,37 @@ static void ser_serialize_node(const fc_document *doc, fc_node_id id, fc_sbuf *b
                 uint32_t len = 0u;
                 const char *txt = fc_dom_text(doc, cur, &len);
                 if (len > 0u)
-                    fc_sbuf_append(b, txt, len);
+                    b->append( txt, len);
             } else {
                 ser_serialize_node(doc, cur, b);
             }
             cur = next;
         }
-        fc_sbuf_append(b, "</", 2u);
-        fc_sbuf_append(b, tag, (uint32_t)strlen(tag));
-        fc_sbuf_append_byte(b, '>');
+        b->append( "</", 2u);
+        b->append( tag, (uint32_t)strlen(tag));
+        b->append_byte( '>');
     }
 }
 
-uint32_t fc_html_serialize(const fc_document *doc, fc_node_id node, fc_arena *out) {
-    fc_sbuf b;
+uint32_t fc_html_serialize(const fc_document *doc, fc_node_id node, FCArena *out) {
+    FCSBuf b;
     uint32_t off;
-    if (doc == (const fc_document *)0 || out == (fc_arena *)0)
+    if (doc == (const fc_document *)0 || out == (FCArena *)0)
         return 0u;
-    fc_sbuf_init(&b);
+    b.init();
     ser_serialize_node(doc, node, &b);
     if (b.len == 0u) {
-        fc_sbuf_free(&b);
+        b.drop();
         return 0u;
     }
-    off = fc_arena_copy(out, b.data, b.len);
+    off = out->copy( b.data, b.len);
     if (off == FC_NONE_ID) {
-        fc_sbuf_free(&b);
+        b.drop();
         return 0u;
     }
     {
         uint32_t n = b.len;
-        fc_sbuf_free(&b);
+        b.drop();
         return n;
     }
 }
@@ -513,14 +524,14 @@ uint32_t fc_html_serialize(const fc_document *doc, fc_node_id node, fc_arena *ou
 /* <style> text collection                                            */
 /* ------------------------------------------------------------------ */
 
-static void collect_style_walk(const fc_document *doc, fc_node_id id, fc_sbuf *b, int *count, int inside) {
+static void collect_style_walk(const fc_document *doc, fc_node_id id, FCSBuf *b, int *count, int inside) {
     const fc_node *n = fc_dom_node(doc, id);
     fc_node_id cur;
     if (n == (const fc_node *)0)
         return;
     if (n->kind == FC_NODE_ELEMENT && strcmp(fc_dom_tag(doc, id), "style") == 0) {
         if (*count > 0)
-            fc_sbuf_append_byte(b, '\n');
+            b->append_byte( '\n');
         (*count)++;
         cur = n->first_child;
         while (cur != FC_NONE_ID) {
@@ -538,7 +549,7 @@ static void collect_style_walk(const fc_document *doc, fc_node_id id, fc_sbuf *b
         uint32_t len = 0u;
         const char *txt = fc_dom_text(doc, id, &len);
         if (inside && len > 0u)
-            fc_sbuf_append(b, txt, len);
+            b->append( txt, len);
         return;
     }
     cur = n->first_child;
@@ -554,12 +565,12 @@ static void collect_style_walk(const fc_document *doc, fc_node_id id, fc_sbuf *b
 }
 
 uint32_t fc_html_collect_style(const fc_document *doc, char *out, uint32_t cap) {
-    fc_sbuf b;
+    FCSBuf b;
     int count = 0;
     uint32_t copy_len;
     if (doc == (const fc_document *)0 || out == (char *)0 || cap == 0u)
         return 0u;
-    fc_sbuf_init(&b);
+    b.init();
     collect_style_walk(doc, 0u, &b, &count, 0);
     copy_len = b.len;
     if (copy_len + 1u > cap)
@@ -567,7 +578,7 @@ uint32_t fc_html_collect_style(const fc_document *doc, char *out, uint32_t cap) 
     if (copy_len > 0u && b.data != (char *)0)
         memcpy(out, b.data, copy_len);
     out[copy_len] = '\0';
-    fc_sbuf_free(&b);
+    b.drop();
     return copy_len;
 }
 
@@ -623,7 +634,7 @@ static int xp_starts(fc_xp *x, const char *lit) {
     return 0;
 }
 
-static int xp_read_name(fc_xp *x, fc_sbuf *out) {
+static int xp_read_name(fc_xp *x, FCSBuf *out) {
     uint32_t start = x->pos;
     while (x->pos < x->len) {
         unsigned char c = (unsigned char)x->src[x->pos];
@@ -633,10 +644,10 @@ static int xp_read_name(fc_xp *x, fc_sbuf *out) {
     }
     if (x->pos == start)
         return -1;
-    return fc_sbuf_append(out, x->src + start, x->pos - start);
+    return out->append( x->src + start, x->pos - start);
 }
 
-static int xp_decode_text(const char *src, uint32_t len, fc_sbuf *out, int in_attr) {
+static int xp_decode_text(const char *src, uint32_t len, FCSBuf *out, int in_attr) {
     uint32_t i = 0u;
     while (i < len) {
         if (src[i] == '&') {
@@ -644,12 +655,12 @@ static int xp_decode_text(const char *src, uint32_t len, fc_sbuf *out, int in_at
             uint32_t dlen = 0u, consumed = 0u;
             if (fc_html_entity_at((const unsigned char *)src, len, i, dec, &dlen, &consumed, in_attr) &&
                 dlen > 0u) {
-                fc_sbuf_append(out, dec, dlen);
+                out->append( dec, dlen);
                 i += consumed;
                 continue;
             }
         }
-        fc_sbuf_append_byte(out, src[i++]);
+        out->append_byte( src[i++]);
     }
     return 0;
 }
@@ -657,17 +668,17 @@ static int xp_decode_text(const char *src, uint32_t len, fc_sbuf *out, int in_at
 static int xp_parse_element_children(fc_xp *x);
 
 static int xp_parse_element(fc_xp *x) {
-    fc_sbuf name;
+    FCSBuf name;
     fc_node_id el;
     int self_close = 0;
-    fc_sbuf_init(&name);
+    name.init();
     if (xp_read_name(x, &name) != 0) {
-        fc_sbuf_free(&name);
+        name.drop();
         return -1;
     }
-    el = fc_dom_create_element(x->doc, fc_sbuf_cstr(&name));
+    el = fc_dom_create_element(x->doc, name.cstr());
     if (el == FC_NONE_ID) {
-        fc_sbuf_free(&name);
+        name.drop();
         return -1;
     }
     if (x->stack_len == 0u) {
@@ -683,17 +694,17 @@ static int xp_parse_element(fc_xp *x) {
     }
     xp_push(x, el);
     for (;;) {
-        fc_sbuf an;
-        fc_sbuf av;
+        FCSBuf an;
+        FCSBuf av;
         xp_skip_ws(x);
         if (x->pos >= x->len) {
-            fc_sbuf_free(&name);
+            name.drop();
             return -1;
         }
         if (x->src[x->pos] == '/') {
             x->pos++;
             if (x->pos >= x->len || x->src[x->pos] != '>') {
-                fc_sbuf_free(&name);
+                name.drop();
                 return -1;
             }
             x->pos++;
@@ -704,12 +715,12 @@ static int xp_parse_element(fc_xp *x) {
             x->pos++;
             break;
         }
-        fc_sbuf_init(&an);
-        fc_sbuf_init(&av);
+        an.init();
+        av.init();
         if (xp_read_name(x, &an) != 0) {
-            fc_sbuf_free(&an);
-            fc_sbuf_free(&av);
-            fc_sbuf_free(&name);
+            an.drop();
+            av.drop();
+            name.drop();
             return -1;
         }
         xp_skip_ws(x);
@@ -719,16 +730,16 @@ static int xp_parse_element(fc_xp *x) {
             x->pos++;
             xp_skip_ws(x);
             if (x->pos >= x->len) {
-                fc_sbuf_free(&an);
-                fc_sbuf_free(&av);
-                fc_sbuf_free(&name);
+                an.drop();
+                av.drop();
+                name.drop();
                 return -1;
             }
             q = (unsigned char)x->src[x->pos];
             if (q != '"' && q != '\'') {
-                fc_sbuf_free(&an);
-                fc_sbuf_free(&av);
-                fc_sbuf_free(&name);
+                an.drop();
+                av.drop();
+                name.drop();
                 return -1;
             }
             x->pos++;
@@ -736,25 +747,25 @@ static int xp_parse_element(fc_xp *x) {
             while (x->pos < x->len && (unsigned char)x->src[x->pos] != q)
                 x->pos++;
             if (x->pos >= x->len) {
-                fc_sbuf_free(&an);
-                fc_sbuf_free(&av);
-                fc_sbuf_free(&name);
+                an.drop();
+                av.drop();
+                name.drop();
                 return -1;
             }
             xp_decode_text(x->src + vstart, x->pos - vstart, &av, 1);
             x->pos++;
         }
-        fc_dom_set_attr_exact(x->doc, el, fc_sbuf_cstr(&an), fc_sbuf_cstr(&av));
-        fc_sbuf_free(&an);
-        fc_sbuf_free(&av);
+        fc_dom_set_attr_exact(x->doc, el, an.cstr(), av.cstr());
+        an.drop();
+        av.drop();
     }
     if (self_close) {
         x->stack_len--;
-        fc_sbuf_free(&name);
+        name.drop();
         return 0;
     }
     if (xp_parse_element_children(x) != 0) {
-        fc_sbuf_free(&name);
+        name.drop();
         return -1;
     }
     if (x->stack_len == 0u)
@@ -762,12 +773,12 @@ static int xp_parse_element(fc_xp *x) {
     {
         fc_node_id top = xp_current(x);
         if (top != el) {
-            fc_sbuf_free(&name);
+            name.drop();
             return -1;
         }
     }
     x->stack_len--;
-    fc_sbuf_free(&name);
+    name.drop();
     return 0;
 }
 
@@ -779,26 +790,26 @@ static int xp_parse_element_children(fc_xp *x) {
             if (x->pos + 1u < x->len && x->src[x->pos + 1u] == '/') {
                 x->pos += 2u;
                 {
-                    fc_sbuf en;
+                    FCSBuf en;
                     fc_node_id top;
-                    fc_sbuf_init(&en);
+                    en.init();
                     if (xp_read_name(x, &en) != 0) {
-                        fc_sbuf_free(&en);
+                        en.drop();
                         return -1;
                     }
                     xp_skip_ws(x);
                     if (x->pos >= x->len || x->src[x->pos] != '>') {
-                        fc_sbuf_free(&en);
+                        en.drop();
                         return -1;
                     }
                     x->pos++;
                     top = xp_current(x);
                     if (top == FC_NONE_ID ||
-                        strcmp(fc_dom_tag(x->doc, top), fc_sbuf_cstr(&en)) != 0) {
-                        fc_sbuf_free(&en);
+                        strcmp(fc_dom_tag(x->doc, top), en.cstr()) != 0) {
+                        en.drop();
                         return -1;
                     }
-                    fc_sbuf_free(&en);
+                    en.drop();
                     return 0;
                 }
             }
@@ -843,17 +854,17 @@ static int xp_parse_element_children(fc_xp *x) {
         }
         {
             uint32_t start = x->pos;
-            fc_sbuf text;
+            FCSBuf text;
             fc_node_id t;
             while (x->pos < x->len && x->src[x->pos] != '<')
                 x->pos++;
             if (x->pos > start) {
-                fc_sbuf_init(&text);
+                text.init();
                 xp_decode_text(x->src + start, x->pos - start, &text, 0);
-                t = fc_dom_create_text(x->doc, fc_sbuf_cstr(&text), text.len);
+                t = fc_dom_create_text(x->doc, text.cstr(), text.len);
                 if (t != FC_NONE_ID)
                     fc_dom_append(x->doc, xp_current(x), t);
-                fc_sbuf_free(&text);
+                text.drop();
             }
         }
     }

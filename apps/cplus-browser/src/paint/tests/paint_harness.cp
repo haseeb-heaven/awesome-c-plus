@@ -654,7 +654,7 @@ int fc_svg_render(const fc_svg_doc *doc, fc_canvas *canvas, const fc_rect *viewp
 
 typedef struct h_doc {
     fc_document doc;
-    fc_intern intern;
+    FCIntern intern;
     fc_style_set styles;
     fc_layout layout;
 } h_doc;
@@ -669,20 +669,28 @@ static fc_color h_rgb(unsigned r, unsigned g, unsigned b) {
 }
 
 static void h_doc_init(h_doc *hd) {
+    FCIntern *fc_ref_0 = &hd->intern;
+    FCArena *fc_ref_1 = &hd->doc.nodes;
+    FCArena *fc_ref_2 = &hd->doc.attrs;
+    FCArena *fc_ref_3 = &hd->doc.text;
+    FCArena *fc_ref_4 = &hd->styles.computed;
+    FCArena *fc_ref_5 = &hd->layout.boxes;
+    FCArena *fc_ref_6 = &hd->layout.text;
+    FCArena *fc_ref_7 = &hd->layout.order;
     memset(hd, 0, sizeof(*hd));
-    fc_intern_init(&hd->intern);
-    fc_arena_init(&hd->doc.nodes, 1024u);
-    fc_arena_init(&hd->doc.attrs, 1024u);
-    fc_arena_init(&hd->doc.text, 1024u);
+    fc_ref_0->init();
+    fc_ref_1->init( 1024u);
+    fc_ref_2->init( 1024u);
+    fc_ref_3->init( 1024u);
     hd->doc.intern = &hd->intern;
     hd->doc.root = FC_NONE_ID;
-    fc_arena_init(&hd->styles.computed, 1024u);
+    fc_ref_4->init( 1024u);
     for (;;) {
-        uint32_t off = fc_arena_alloc(&hd->styles.computed, (uint32_t)sizeof(fc_computed));
+        uint32_t off = fc_ref_4->alloc( (uint32_t)sizeof(fc_computed));
         fc_computed *st;
         if (off == FC_NONE_ID)
             break;
-        st = (fc_computed *)fc_arena_ptr(&hd->styles.computed, off);
+        st = (fc_computed *)fc_ref_4->ptr( off);
         memset(st, 0, sizeof(*st));
         st->display = 1u;
         st->opacity = 1.0f;
@@ -693,9 +701,9 @@ static void h_doc_init(h_doc *hd) {
         if (hd->styles.node_count >= 32u)
             break;
     }
-    fc_arena_init(&hd->layout.boxes, 2048u);
-    fc_arena_init(&hd->layout.text, 1024u);
-    fc_arena_init(&hd->layout.order, 128u);
+    fc_ref_5->init( 2048u);
+    fc_ref_6->init( 1024u);
+    fc_ref_7->init( 128u);
     hd->layout.root = 0u;
     hd->layout.doc_width = 64.0f;
     hd->layout.doc_height = 32.0f;
@@ -705,29 +713,39 @@ static void h_doc_init(h_doc *hd) {
 }
 
 static void h_doc_free(h_doc *hd) {
-    fc_arena_drop(&hd->doc.nodes);
-    fc_arena_drop(&hd->doc.attrs);
-    fc_arena_drop(&hd->doc.text);
-    fc_intern_drop(&hd->intern);
-    fc_arena_drop(&hd->styles.computed);
-    fc_arena_drop(&hd->layout.boxes);
-    fc_arena_drop(&hd->layout.text);
-    fc_arena_drop(&hd->layout.order);
+    FCArena *fc_ref_0 = &hd->doc.nodes;
+    FCArena *fc_ref_1 = &hd->doc.attrs;
+    FCArena *fc_ref_2 = &hd->doc.text;
+    FCIntern *fc_ref_3 = &hd->intern;
+    FCArena *fc_ref_4 = &hd->styles.computed;
+    FCArena *fc_ref_5 = &hd->layout.boxes;
+    FCArena *fc_ref_6 = &hd->layout.text;
+    FCArena *fc_ref_7 = &hd->layout.order;
+    fc_ref_0->drop();
+    fc_ref_1->drop();
+    fc_ref_2->drop();
+    fc_ref_3->drop();
+    fc_ref_4->drop();
+    fc_ref_5->drop();
+    fc_ref_6->drop();
+    fc_ref_7->drop();
 }
 
 static fc_computed *h_style(h_doc *hd, uint32_t node) {
+    FCArena *fc_ref_0 = &hd->styles.computed;
     if (node >= hd->styles.node_count)
         return (fc_computed *)0;
-    return (fc_computed *)fc_arena_ptr(&hd->styles.computed,
+    return (fc_computed *)fc_ref_0->ptr(
                                        node * (uint32_t)sizeof(fc_computed));
 }
 
 static fc_box *h_box(h_doc *hd, uint32_t kind, uint32_t node, float x, float y, float w, float h) {
-    uint32_t off = fc_arena_alloc(&hd->layout.boxes, (uint32_t)sizeof(fc_box));
+    FCArena *fc_ref_0 = &hd->layout.boxes;
+    uint32_t off = fc_ref_0->alloc( (uint32_t)sizeof(fc_box));
     fc_box *b;
     if (off == FC_NONE_ID)
         return (fc_box *)0;
-    b = (fc_box *)fc_arena_ptr(&hd->layout.boxes, off);
+    b = (fc_box *)fc_ref_0->ptr( off);
     memset(b, 0, sizeof(*b));
     b->kind = kind;
     b->node = node;
@@ -754,14 +772,16 @@ static void h_link(fc_box *parent, fc_box *child, uint32_t parent_id, uint32_t c
 }
 
 static fc_node_id h_node(h_doc *hd, uint32_t kind, const char *tag) {
-    uint32_t off = fc_arena_alloc(&hd->doc.nodes, (uint32_t)sizeof(fc_node));
+    FCArena *fc_ref_0 = &hd->doc.nodes;
+    FCIntern *fc_ref_1 = &hd->intern;
+    uint32_t off = fc_ref_0->alloc( (uint32_t)sizeof(fc_node));
     fc_node *n;
     if (off == FC_NONE_ID)
         return FC_NONE_ID;
-    n = (fc_node *)fc_arena_ptr(&hd->doc.nodes, off);
+    n = (fc_node *)fc_ref_0->ptr( off);
     memset(n, 0, sizeof(*n));
     n->kind = kind;
-    n->tag_id = tag != (const char *)0 ? fc_intern_cstr(&hd->intern, tag) : 0u;
+    n->tag_id = tag != (const char *)0 ? fc_ref_1->cstr( tag) : 0u;
     n->parent = FC_NONE_ID;
     n->first_child = FC_NONE_ID;
     n->last_child = FC_NONE_ID;
@@ -776,21 +796,24 @@ static fc_node_id h_node(h_doc *hd, uint32_t kind, const char *tag) {
 
 static void h_attrs(h_doc *hd, fc_node_id id, const char *const *names,
                     const char *const *values, uint32_t count) {
-    fc_node *n = (fc_node *)fc_arena_ptr(&hd->doc.nodes, id * (uint32_t)sizeof(fc_node));
+    FCArena *fc_ref_0 = &hd->doc.nodes;
+    FCArena *fc_ref_1 = &hd->doc.attrs;
+    FCIntern *fc_ref_2 = &hd->intern;
+    fc_node *n = (fc_node *)fc_ref_0->ptr( id * (uint32_t)sizeof(fc_node));
     uint32_t arr_off;
     uint32_t i;
     fc_attr *attrs;
     if (n == (fc_node *)0 || count == 0u)
         return;
-    arr_off = fc_arena_alloc(&hd->doc.attrs, count * (uint32_t)sizeof(fc_attr));
+    arr_off = fc_ref_1->alloc( count * (uint32_t)sizeof(fc_attr));
     if (arr_off == FC_NONE_ID)
         return;
-    attrs = (fc_attr *)fc_arena_ptr(&hd->doc.attrs, arr_off);
+    attrs = (fc_attr *)fc_ref_1->ptr( arr_off);
     memset(attrs, 0, count * sizeof(fc_attr));
     for (i = 0u; i < count; i++) {
         uint32_t vlen = (uint32_t)strlen(values[i]);
-        uint32_t voff = fc_arena_copy(&hd->doc.attrs, values[i], vlen + 1u);
-        attrs[i].name_id = fc_intern_cstr(&hd->intern, names[i]);
+        uint32_t voff = fc_ref_1->copy( values[i], vlen + 1u);
+        attrs[i].name_id = fc_ref_2->cstr( names[i]);
         attrs[i].value_off = voff;
         attrs[i].value_len = vlen;
     }
@@ -800,25 +823,28 @@ static void h_attrs(h_doc *hd, fc_node_id id, const char *const *names,
 
 /* Accessors used by the paint module (stub implementations). */
 const fc_node *fc_dom_node(const fc_document *doc, fc_node_id id) {
+    FCArena *fc_ref_0 = &doc->nodes;
     if (doc == (const fc_document *)0 || id == FC_NONE_ID)
         return (const fc_node *)0;
     if ((size_t)(id + 1u) * sizeof(fc_node) > (size_t)doc->nodes.len)
         return (const fc_node *)0;
-    return (const fc_node *)fc_arena_ptr(&doc->nodes, id * (uint32_t)sizeof(fc_node));
+    return (const fc_node *)fc_ref_0->ptr( id * (uint32_t)sizeof(fc_node));
 }
 
 static const char h_empty_tag[1] = {'\0'};
 
 const char *fc_dom_tag(const fc_document *doc, fc_node_id id) {
+    FCIntern *fc_ref_0 = doc->intern;
     const fc_node *n = fc_dom_node(doc, id);
     if (n == (const fc_node *)0)
         return h_empty_tag;
-    return fc_intern_str(doc->intern, n->tag_id);
+    return fc_ref_0->str( n->tag_id);
 }
 
 static const char h_empty_text[1] = {'\0'};
 
 const char *fc_dom_text(const fc_document *doc, fc_node_id id, uint32_t *len) {
+    FCArena *fc_ref_0 = &doc->text;
     const fc_node *n = fc_dom_node(doc, id);
     if (n == (const fc_node *)0) {
         if (len != (uint32_t *)0)
@@ -828,7 +854,7 @@ const char *fc_dom_text(const fc_document *doc, fc_node_id id, uint32_t *len) {
     if (len != (uint32_t *)0)
         *len = n->text_len;
     {
-        const char *t = (const char *)fc_arena_ptr(&doc->text, n->text_off);
+        const char *t = (const char *)fc_ref_0->ptr( n->text_off);
         return t != (const char *)0 ? t : h_empty_text;
     }
 }
@@ -836,18 +862,20 @@ const char *fc_dom_text(const fc_document *doc, fc_node_id id, uint32_t *len) {
 static const char h_empty_attr[1] = {'\0'};
 
 const char *fc_dom_get_attr(const fc_document *doc, fc_node_id node, const char *name) {
+    FCArena *fc_ref_0 = &doc->attrs;
+    FCIntern *fc_ref_1 = doc->intern;
     const fc_node *n = fc_dom_node(doc, node);
     const fc_attr *attrs;
     uint32_t i;
     if (n == (const fc_node *)0 || n->attrs_off == FC_NONE_ID)
         return h_empty_attr;
-    attrs = (const fc_attr *)fc_arena_ptr(&doc->attrs, n->attrs_off);
+    attrs = (const fc_attr *)fc_ref_0->ptr( n->attrs_off);
     if (attrs == (const fc_attr *)0)
         return h_empty_attr;
     for (i = 0u; i < n->attr_count; i++) {
-        const char *aname = fc_intern_str(doc->intern, attrs[i].name_id);
+        const char *aname = fc_ref_1->str( attrs[i].name_id);
         if (aname != (const char *)0 && strcmp(aname, name) == 0) {
-            const char *v = (const char *)fc_arena_ptr(&doc->attrs, attrs[i].value_off);
+            const char *v = (const char *)fc_ref_0->ptr( attrs[i].value_off);
             return v != (const char *)0 ? v : h_empty_attr;
         }
     }
@@ -855,18 +883,20 @@ const char *fc_dom_get_attr(const fc_document *doc, fc_node_id node, const char 
 }
 
 const fc_computed *fc_style_for(const fc_style_set *set, fc_node_id node) {
+    FCArena *fc_ref_0 = &set->computed;
     if (set == (const fc_style_set *)0 || node == FC_NONE_ID || node >= set->node_count)
         return (const fc_computed *)0;
-    return (const fc_computed *)fc_arena_ptr(&set->computed,
+    return (const fc_computed *)fc_ref_0->ptr(
                                              node * (uint32_t)sizeof(fc_computed));
 }
 
 const fc_box *fc_layout_box(const fc_layout *lay, fc_box_id id) {
+    FCArena *fc_ref_0 = &lay->boxes;
     if (lay == (const fc_layout *)0 || id == FC_NONE_ID)
         return (const fc_box *)0;
     if ((size_t)(id + 1u) * sizeof(fc_box) > (size_t)lay->boxes.len)
         return (const fc_box *)0;
-    return (const fc_box *)fc_arena_ptr(&lay->boxes, id * (uint32_t)sizeof(fc_box));
+    return (const fc_box *)fc_ref_0->ptr( id * (uint32_t)sizeof(fc_box));
 }
 
 uint32_t fc_layout_paint_order(const fc_layout *lay, fc_box_id **out_ids) {
@@ -928,6 +958,7 @@ static int h_render(h_doc *hd, fc_canvas *canvas, const char *out_path) {
 
 static int scene_background(const char *out) {
     h_doc hd;
+    FCArena *fc_ref_0 = &hd.layout.boxes;
     fc_canvas cv;
     fc_computed *st;
     fc_box *b0;
@@ -937,9 +968,9 @@ static int scene_background(const char *out) {
     b1 = h_box(&hd, FC_BOX_BLOCK, 1u, 8.0f, 8.0f, 24.0f, 16.0f);
     fc_layout_box(&hd.layout, 0u);
     hd.layout.root = 0u;
-    b0 = (fc_box *)fc_arena_ptr(&hd.layout.boxes, 0u);
+    b0 = (fc_box *)fc_ref_0->ptr( 0u);
     b0->first_child = 1u;
-    b1 = (fc_box *)fc_arena_ptr(&hd.layout.boxes, (uint32_t)sizeof(fc_box));
+    b1 = (fc_box *)fc_ref_0->ptr( (uint32_t)sizeof(fc_box));
     b1->parent = 0u;
     st = h_style(&hd, 1u);
     st->background_color = h_rgb(0x33, 0x66, 0xcc);
@@ -952,6 +983,7 @@ static int scene_background(const char *out) {
 
 static int scene_rounded(const char *out) {
     h_doc hd;
+    FCArena *fc_ref_0 = &hd.layout.boxes;
     fc_canvas cv;
     fc_computed *st;
     fc_box *b0;
@@ -959,9 +991,9 @@ static int scene_rounded(const char *out) {
     h_doc_init(&hd);
     b0 = h_box(&hd, FC_BOX_BLOCK, 0u, 0.0f, 0.0f, 64.0f, 32.0f);
     b1 = h_box(&hd, FC_BOX_BLOCK, 1u, 0.0f, 0.0f, 32.0f, 32.0f);
-    b0 = (fc_box *)fc_arena_ptr(&hd.layout.boxes, 0u);
+    b0 = (fc_box *)fc_ref_0->ptr( 0u);
     b0->first_child = 1u;
-    b1 = (fc_box *)fc_arena_ptr(&hd.layout.boxes, (uint32_t)sizeof(fc_box));
+    b1 = (fc_box *)fc_ref_0->ptr( (uint32_t)sizeof(fc_box));
     b1->parent = 0u;
     st = h_style(&hd, 1u);
     st->background_color = h_rgb(255, 0, 0);
@@ -975,6 +1007,7 @@ static int scene_rounded(const char *out) {
 
 static int scene_border(const char *out) {
     h_doc hd;
+    FCArena *fc_ref_0 = &hd.layout.boxes;
     fc_canvas cv;
     fc_computed *st;
     fc_box *b0;
@@ -983,9 +1016,9 @@ static int scene_border(const char *out) {
     b0 = h_box(&hd, FC_BOX_BLOCK, 0u, 0.0f, 0.0f, 64.0f, 32.0f);
     h_box(&hd, FC_BOX_BLOCK, 1u, 4.0f, 4.0f, 40.0f, 18.0f);
     h_box(&hd, FC_BOX_BLOCK, 2u, 4.0f, 26.0f, 40.0f, 4.0f);
-    b0 = (fc_box *)fc_arena_ptr(&hd.layout.boxes, 0u);
+    b0 = (fc_box *)fc_ref_0->ptr( 0u);
     b0->first_child = 1u;
-    ((fc_box *)fc_arena_ptr(&hd.layout.boxes, (uint32_t)sizeof(fc_box)))->next_sibling = 2u;
+    ((fc_box *)fc_ref_0->ptr( (uint32_t)sizeof(fc_box)))->next_sibling = 2u;
     st = h_style(&hd, 1u);
     for (i = 0u; i < 4u; i++) {
         st->border_width[i] = 3.0f;
@@ -1005,6 +1038,8 @@ static int scene_border(const char *out) {
 
 static int scene_gradient(const char *out) {
     h_doc hd;
+    FCArena *fc_ref_0 = &hd.layout.boxes;
+    FCIntern *fc_ref_1 = &hd.intern;
     fc_canvas cv;
     fc_computed *st;
     fc_box *b0;
@@ -1014,9 +1049,9 @@ static int scene_gradient(const char *out) {
     h_box(&hd, FC_BOX_BLOCK, 1u, 0.0f, 0.0f, 40.0f, 10.0f);
     h_box(&hd, FC_BOX_BLOCK, 2u, 0.0f, 14.0f, 40.0f, 14.0f);
     b0->first_child = 1u;
-    ((fc_box *)fc_arena_ptr(&hd.layout.boxes, (uint32_t)sizeof(fc_box)))->next_sibling = 2u;
-    g1 = fc_intern_cstr(&hd.intern, "linear-gradient(90deg, #000000 0%, #ffffff 100%)");
-    g2 = fc_intern_cstr(&hd.intern, "radial-gradient(circle, #ff0000 0%, #0000ff 100%)");
+    ((fc_box *)fc_ref_0->ptr( (uint32_t)sizeof(fc_box)))->next_sibling = 2u;
+    g1 = fc_ref_1->cstr( "linear-gradient(90deg, #000000 0%, #ffffff 100%)");
+    g2 = fc_ref_1->cstr( "radial-gradient(circle, #ff0000 0%, #0000ff 100%)");
     st = h_style(&hd, 1u);
     st->background_image = g1;
     st = h_style(&hd, 2u);
@@ -1053,6 +1088,7 @@ static int scene_shadow(const char *out) {
 
 static int scene_text(const char *out) {
     h_doc hd;
+    FCArena *fc_ref_0 = &hd.layout.text;
     fc_canvas cv;
     fc_computed *st;
     fc_box *b0;
@@ -1063,7 +1099,7 @@ static int scene_text(const char *out) {
     b1 = h_box(&hd, FC_BOX_TEXT, 1u, 4.0f, 4.0f, 20.0f, 16.0f);
     b0->first_child = 1u;
     b1->parent = 0u;
-    off = fc_arena_copy(&hd.layout.text, "A", 1u);
+    off = fc_ref_0->copy( "A", 1u);
     b1->text_off = off;
     b1->text_len = 1u;
     st = h_style(&hd, 1u);
@@ -1102,6 +1138,7 @@ static int scene_image(const char *out) {
 
 static int scene_svg(const char *out) {
     h_doc hd;
+    FCArena *fc_ref_0 = &hd.layout.text;
     fc_canvas cv;
     fc_box *b0;
     fc_box *b1;
@@ -1113,7 +1150,7 @@ static int scene_svg(const char *out) {
     b1 = h_box(&hd, FC_BOX_BLOCK, 1u, 4.0f, 4.0f, 20.0f, 10.0f);
     b0->first_child = 1u;
     b1->parent = 0u;
-    off = fc_arena_copy(&hd.layout.text, "svg", 3u);
+    off = fc_ref_0->copy( "svg", 3u);
     (void)off;
     fc_canvas_init(&cv, 64u, 32u, h_rgb(255, 255, 255));
     h_render(&hd, &cv, out);
@@ -1124,6 +1161,7 @@ static int scene_svg(const char *out) {
 
 static int scene_stacking(const char *out) {
     h_doc hd;
+    FCArena *fc_ref_0 = &hd.layout.boxes;
     fc_canvas cv;
     fc_computed *st;
     fc_box *b0;
@@ -1135,7 +1173,7 @@ static int scene_stacking(const char *out) {
     h_box(&hd, FC_BOX_BLOCK, 3u, 12.0f, 12.0f, 10.0f, 10.0f);
     b0->first_child = 1u;
     for (i = 1; i <= 3; i++) {
-        fc_box *b = (fc_box *)fc_arena_ptr(&hd.layout.boxes, (uint32_t)i * (uint32_t)sizeof(fc_box));
+        fc_box *b = (fc_box *)fc_ref_0->ptr( (uint32_t)i * (uint32_t)sizeof(fc_box));
         b->parent = 0u;
         b->prev_sibling = i == 1 ? FC_NONE_ID : (uint32_t)(i - 1);
         b->next_sibling = i == 3 ? FC_NONE_ID : (uint32_t)(i + 1);
@@ -1158,6 +1196,7 @@ static int scene_stacking(const char *out) {
 
 static int scene_clip(const char *out) {
     h_doc hd;
+    FCArena *fc_ref_0 = &hd.layout.boxes;
     fc_canvas cv;
     fc_computed *st;
     fc_box *b0;
@@ -1171,7 +1210,7 @@ static int scene_clip(const char *out) {
     st->background_color = h_rgb(240, 240, 240);
     st = h_style(&hd, 2u);
     st->background_color = h_rgb(0, 0, 255);
-    ((fc_box *)fc_arena_ptr(&hd.layout.boxes, (uint32_t)sizeof(fc_box)))->first_child = 2u;
+    ((fc_box *)fc_ref_0->ptr( (uint32_t)sizeof(fc_box)))->first_child = 2u;
     fc_canvas_init(&cv, 64u, 32u, h_rgb(255, 255, 255));
     h_render(&hd, &cv, out);
     fc_canvas_drop(&cv);
@@ -1181,6 +1220,8 @@ static int scene_clip(const char *out) {
 
 static int scene_order(const char *out) {
     h_doc hd;
+    FCArena *fc_ref_0 = &hd.layout.boxes;
+    FCArena *fc_ref_1 = &hd.layout.order;
     fc_canvas cv;
     fc_computed *st;
     fc_box *b0;
@@ -1191,14 +1232,14 @@ static int scene_order(const char *out) {
     h_box(&hd, FC_BOX_BLOCK, 1u, 4.0f, 4.0f, 20.0f, 20.0f);
     h_box(&hd, FC_BOX_BLOCK, 2u, 10.0f, 10.0f, 20.0f, 20.0f);
     b0->first_child = 1u;
-    ((fc_box *)fc_arena_ptr(&hd.layout.boxes, (uint32_t)sizeof(fc_box)))->next_sibling = 2u;
+    ((fc_box *)fc_ref_0->ptr( (uint32_t)sizeof(fc_box)))->next_sibling = 2u;
     st = h_style(&hd, 1u);
     st->background_color = h_rgb(255, 0, 0);
     st = h_style(&hd, 2u);
     st->background_color = h_rgb(0, 0, 255);
     for (i = 0u; i < 3u; i++) {
-        uint32_t off = fc_arena_alloc(&hd.layout.order, 4u);
-        uint32_t *slot = (uint32_t *)fc_arena_ptr(&hd.layout.order, off);
+        uint32_t off = fc_ref_1->alloc( 4u);
+        uint32_t *slot = (uint32_t *)fc_ref_1->ptr( off);
         *slot = order[i];
     }
     fc_canvas_init(&cv, 64u, 32u, h_rgb(255, 255, 255));

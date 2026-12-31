@@ -14,426 +14,635 @@
 #define CPM_MAX_DEPS 64
 #define CPM_MAX_LIBS 16
 
-typedef struct DepSpec {
+class DepSpec {
     char name[64];
     char range[64];
-} DepSpec;
 
-typedef struct Manifest {
+    DepSpec() {
+        this->name[0] = '\0';
+        this->range[0] = '\0';
+    }
+};
+
+/* Fixed-capacity dependency map: name -> semver range. */
+class DepSet {
+    DepSpec items[CPM_MAX_DEPS];
+    int count;
+
+    DepSet() {
+        this->count = 0;
+    }
+
+    void from_json(void *deps_json) {
+        JVal *deps = (JVal *)deps_json;
+        this->count = 0;
+        if (!deps || deps->type != J_OBJ)
+            return;
+        for (int i = 0; i < deps->n && this->count < CPM_MAX_DEPS; i++) {
+            JVal *v = deps->vals[i];
+            const char *range = nullptr;
+            if (v && v->type == J_STR) {
+                range = v->str;
+            } else if (v && v->type == J_OBJ) {
+                const char *rv = jstr(jobj_get(v, "version"));
+                if (rv)
+                    range = rv;
+            }
+            if (!range || range[0] == '\0')
+                range = "*";
+            DepSpec *d = &this->items[this->count];
+            cpm_copy(d->name, sizeof(d->name), deps->keys[i]);
+            cpm_copy(d->range, sizeof(d->range), range);
+            this->count++;
+        }
+    }
+
+    void *to_json(void) {
+        JVal *o = jnew_obj();
+        for (int i = 0; i < this->count; i++)
+            jobj_set(o, this->items[i].name, jnew_str(this->items[i].range));
+        return (void *)o;
+    }
+
+    void add(const char *name, const char *range) {
+        if (this->count >= CPM_MAX_DEPS)
+            return;
+        DepSpec *d = &this->items[this->count++];
+        cpm_copy(d->name, sizeof(d->name), name);
+        cpm_copy(d->range, sizeof(d->range), range ? range : "*");
+    }
+
+    void *find(const char *name) {
+        for (int i = 0; i < this->count; i++) {
+            if (strcmp(this->items[i].name, name) == 0)
+                return (void *)&this->items[i];
+        }
+        return nullptr;
+    }
+
+    int remove(const char *name) {
+        for (int i = 0; i < this->count; i++) {
+            if (strcmp(this->items[i].name, name) == 0) {
+                for (int j = i; j + 1 < this->count; j++)
+                    this->items[j] = this->items[j + 1];
+                this->count--;
+                return 1;
+            }
+        }
+        return 0;
+    }
+};
+
+static void deps_from_json(void *deps_json, DepSet *out) {
+    out->from_json(deps_json);
+}
+
+static void *deps_to_json(DepSet *d) {
+    return d->to_json();
+}
+
+static void deps_add(DepSet *d, const char *name, const char *range) {
+    d->add(name, range);
+}
+
+static void *deps_find(DepSet *d, const char *name) {
+    return d->find(name);
+}
+
+static int deps_remove(DepSet *d, const char *name) {
+    return d->remove(name);
+}
+
+/* --- manifest (cplus.json) --- */
+
+class Manifest {
     char name[64];
     char version[32];
     char description[256];
     char registry[512];
-    DepSpec deps[CPM_MAX_DEPS];
-    int ndeps;
+    DepSet deps;
     char include_dir[128];
     char libs[CPM_MAX_LIBS][64];
     int nlibs;
     char raw_sha[80];
-} Manifest;
 
-typedef struct LockPkg {
+    Manifest() {
+        this->reset();
+    }
+
+    void reset(void) {
+        this->name[0] = '\0';
+        cpm_copy(this->version, sizeof(this->version), "0.1.0");
+        this->description[0] = '\0';
+        this->registry[0] = '\0';
+        this->deps = DepSet();
+        cpm_copy(this->include_dir, sizeof(this->include_dir), "include");
+        this->nlibs = 0;
+        this->raw_sha[0] = '\0';
+    }
+
+    void *to_json(void) {
+        JVal *o = jnew_obj();
+        jobj_set(o, "name", jnew_str(this->name));
+        jobj_set(o, "version", jnew_str(this->version));
+        if (this->description[0])
+            jobj_set(o, "description", jnew_str(this->description));
+        if (this->registry[0])
+            jobj_set(o, "registry", jnew_str(this->registry));
+        jobj_set(o, "dependencies", deps_to_json(&this->deps));
+        if (this->include_dir[0] && strcmp(this->include_dir, "include") != 0)
+            jobj_set(o, "include", jnew_str(this->include_dir));
+        if (this->nlibs > 0) {
+            JVal *a = jnew_arr();
+            for (int i = 0; i < this->nlibs; i++)
+                jarr_push(a, jnew_str(this->libs[i]));
+            jobj_set(o, "libs", a);
+        }
+        return (void *)o;
+    }
+
+    int from_json(void *rootp, char *err, size_t errcap) {
+        this->reset();
+        JVal *root = (JVal *)rootp;
+        if (!root || root->type != J_OBJ) {
+            cpm_copy(err, errcap, "manifest must be a JSON object");
+            return 0;
+        }
+        const char *name = jstr(jobj_get(root, "name"));
+        const char *version = jstr(jobj_get(root, "version"));
+        if (!name || !name[0]) {
+            cpm_copy(err, errcap, "manifest is missing \"name\"");
+            return 0;
+        }
+        if (!version || !version[0]) {
+            cpm_copy(err, errcap, "manifest is missing \"version\"");
+            return 0;
+        }
+        cpm_copy(this->name, sizeof(this->name), name);
+        cpm_copy(this->version, sizeof(this->version), version);
+        const char *desc = jstr(jobj_get(root, "description"));
+        if (desc)
+            cpm_copy(this->description, sizeof(this->description), desc);
+        const char *reg = jstr(jobj_get(root, "registry"));
+        if (reg)
+            cpm_copy(this->registry, sizeof(this->registry), reg);
+        const char *inc = jstr(jobj_get(root, "include"));
+        if (inc && inc[0])
+            cpm_copy(this->include_dir, sizeof(this->include_dir), inc);
+        deps_from_json(jobj_get(root, "dependencies"), &this->deps);
+        JVal *libs = (JVal *)jobj_get(root, "libs");
+        if (libs && libs->type == J_ARR) {
+            for (int i = 0; i < libs->n && this->nlibs < CPM_MAX_LIBS; i++) {
+                const char *s = jstr(libs->items[i]);
+                if (s && s[0])
+                    cpm_copy(this->libs[this->nlibs++], 64, s);
+            }
+        }
+        return 1;
+    }
+
+    int load(const char *path, char *err, size_t errcap) {
+        size_t len = 0;
+        char *data = cpm_read_file(path, &len);
+        if (!data) {
+            snprintf(err, errcap, "cannot read manifest: %s", path);
+            return 0;
+        }
+        char jerr[256];
+        JVal *root = jparse(data, jerr, sizeof(jerr));
+        if (!root) {
+            snprintf(err, errcap, "invalid manifest %s: %s", path, jerr);
+            cpm_free(data);
+            return 0;
+        }
+        int ok = this->from_json(root, err, errcap);
+        jfree(root);
+        if (ok) {
+            char hex[65];
+            cpm_sha256_hex(data, len, hex);
+            snprintf(this->raw_sha, sizeof(this->raw_sha), "sha256:%s", hex);
+        }
+        cpm_free(data);
+        return ok;
+    }
+
+    int save(const char *path) {
+        JVal *root = (JVal *)this->to_json();
+        Buf b;
+        buf_init(&b);
+        jwrite(&b, root, 0);
+        buf_addc(&b, '\n');
+        jfree(root);
+        int ok = cpm_write_file(path, b.data, b.len);
+        buf_free(&b);
+        return ok;
+    }
+
+    void *find_dep(const char *name) {
+        return deps_find(&this->deps, name);
+    }
+
+    int remove_dep(const char *name) {
+        return deps_remove(&this->deps, name);
+    }
+};
+
+static void manifest_init(Manifest *m) {
+    *m = Manifest();
+}
+
+static void *manifest_to_json(Manifest *m) {
+    return m->to_json();
+}
+
+static int manifest_from_json(void *root, Manifest *m, char *err, size_t errcap) {
+    return m->from_json(root, err, errcap);
+}
+
+static int manifest_load(const char *path, Manifest *m, char *err, size_t errcap) {
+    return m->load(path, err, errcap);
+}
+
+static int manifest_save(const char *path, Manifest *m) {
+    return m->save(path);
+}
+
+static void *manifest_find_dep(Manifest *m, const char *name) {
+    return m->find_dep(name);
+}
+
+static int manifest_remove_dep(Manifest *m, const char *name) {
+    return m->remove_dep(name);
+}
+
+/* --- lockfile (cplus.lock) --- */
+
+class LockPkg {
     char name[64];
     char version[32];
     char source[512];
     char integrity[128];
-    DepSpec deps[CPM_MAX_DEPS];
-    int ndeps;
-} LockPkg;
+    DepSet deps;
 
-typedef struct Lockfile {
+    LockPkg() {
+        this->name[0] = '\0';
+        this->version[0] = '\0';
+        this->source[0] = '\0';
+        this->integrity[0] = '\0';
+        this->deps = DepSet();
+    }
+};
+
+class Lockfile {
     int lockfile_version;
     char manifest_hash[80];
     LockPkg *pkgs;
     int npkgs;
     int cap;
-} Lockfile;
 
-typedef struct RegVersion {
+    Lockfile() {
+        this->lockfile_version = 1;
+        this->manifest_hash[0] = '\0';
+        this->pkgs = nullptr;
+        this->npkgs = 0;
+        this->cap = 0;
+    }
+
+    void drop(void) {
+        cpm_free(this->pkgs);
+        this->pkgs = nullptr;
+        this->npkgs = 0;
+        this->cap = 0;
+    }
+
+    void init(void) {
+        this->lockfile_version = 1;
+        this->manifest_hash[0] = '\0';
+        this->npkgs = 0;
+    }
+
+    int size(void) {
+        return this->npkgs;
+    }
+
+    LockPkg *add(void) {
+        if (this->npkgs + 1 > this->cap) {
+            this->cap = this->cap ? this->cap * 2 : 8;
+            this->pkgs = (LockPkg *)cpm_xrealloc(this->pkgs, sizeof(LockPkg) * (size_t)this->cap);
+        }
+        LockPkg *p = &this->pkgs[this->npkgs++];
+        *p = LockPkg();
+        return p;
+    }
+
+    LockPkg *find(const char *name) {
+        for (int i = 0; i < this->npkgs; i++) {
+            if (strcmp(this->pkgs[i].name, name) == 0)
+                return &this->pkgs[i];
+        }
+        return nullptr;
+    }
+
+    void sort(void) {
+        for (int i = 0; i < this->npkgs; i++) {
+            for (int j = i + 1; j < this->npkgs; j++) {
+                if (strcmp(this->pkgs[i].name, this->pkgs[j].name) > 0) {
+                    LockPkg tmp = this->pkgs[i];
+                    this->pkgs[i] = this->pkgs[j];
+                    this->pkgs[j] = tmp;
+                }
+            }
+        }
+    }
+
+    int load(const char *path, char *err, size_t errcap) {
+        this->init();
+        size_t len = 0;
+        char *data = cpm_read_file(path, &len);
+        if (!data) {
+            snprintf(err, errcap, "cannot read lockfile: %s", path);
+            return 0;
+        }
+        char jerr[256];
+        JVal *root = jparse(data, jerr, sizeof(jerr));
+        cpm_free(data);
+        if (!root) {
+            snprintf(err, errcap, "invalid lockfile %s: %s", path, jerr);
+            return 0;
+        }
+        JVal *ver = (JVal *)jobj_get(root, "lockfile_version");
+        this->lockfile_version = (int)jnum(ver, 1);
+        const char *mh = jstr(jobj_get(root, "manifest_hash"));
+        if (mh)
+            cpm_copy(this->manifest_hash, sizeof(this->manifest_hash), mh);
+        JVal *pkgs = (JVal *)jobj_get(root, "packages");
+        if (pkgs && pkgs->type == J_ARR) {
+            for (int i = 0; i < pkgs->n; i++) {
+                JVal *o = pkgs->items[i];
+                if (!o || o->type != J_OBJ)
+                    continue;
+                const char *name = jstr(jobj_get(o, "name"));
+                const char *version = jstr(jobj_get(o, "version"));
+                if (!name || !version)
+                    continue;
+                LockPkg *p = this->add();
+                cpm_copy(p->name, sizeof(p->name), name);
+                cpm_copy(p->version, sizeof(p->version), version);
+                const char *src = jstr(jobj_get(o, "source"));
+                if (src)
+                    cpm_copy(p->source, sizeof(p->source), src);
+                const char *integ = jstr(jobj_get(o, "integrity"));
+                if (integ)
+                    cpm_copy(p->integrity, sizeof(p->integrity), integ);
+                deps_from_json(jobj_get(o, "dependencies"), &p->deps);
+            }
+        }
+        jfree(root);
+        return 1;
+    }
+
+    void *to_json(void) {
+        JVal *root = jnew_obj();
+        jobj_set(root, "lockfile_version", jnew_num(this->lockfile_version));
+        jobj_set(root, "manifest_hash", jnew_str(this->manifest_hash));
+        JVal *arr = jnew_arr();
+        for (int i = 0; i < this->npkgs; i++) {
+            LockPkg *p = &this->pkgs[i];
+            JVal *o = jnew_obj();
+            jobj_set(o, "name", jnew_str(p->name));
+            jobj_set(o, "version", jnew_str(p->version));
+            jobj_set(o, "source", jnew_str(p->source));
+            jobj_set(o, "integrity", jnew_str(p->integrity));
+            jobj_set(o, "dependencies", deps_to_json(&p->deps));
+            jarr_push(arr, o);
+        }
+        jobj_set(root, "packages", arr);
+        return (void *)root;
+    }
+
+    int save(const char *path) {
+        JVal *root = (JVal *)this->to_json();
+        Buf b;
+        buf_init(&b);
+        jwrite(&b, root, 0);
+        buf_addc(&b, '\n');
+        jfree(root);
+        int ok = cpm_write_file(path, b.data, b.len);
+        buf_free(&b);
+        return ok;
+    }
+};
+
+static void lock_init(Lockfile *l) {
+    *l = Lockfile();
+}
+
+static void lock_free(Lockfile *l) {
+    l->drop();
+}
+
+static LockPkg *lock_add(Lockfile *l) {
+    return l->add();
+}
+
+static LockPkg *lock_find(Lockfile *l, const char *name) {
+    return l->find(name);
+}
+
+static void lock_sort(Lockfile *l) {
+    l->sort();
+}
+
+static int lock_load(const char *path, Lockfile *l, char *err, size_t errcap) {
+    return l->load(path, err, errcap);
+}
+
+static void *lock_to_json(Lockfile *l) {
+    return l->to_json();
+}
+
+static int lock_save(const char *path, Lockfile *l) {
+    return l->save(path);
+}
+
+/* --- registry index --- */
+
+class RegVersion {
     char version[32];
     char tarball[512];
     char integrity[128];
-    DepSpec deps[CPM_MAX_DEPS];
-    int ndeps;
-} RegVersion;
+    DepSet deps;
 
-typedef struct RegPackage {
+    RegVersion() {
+        this->version[0] = '\0';
+        this->tarball[0] = '\0';
+        this->integrity[0] = '\0';
+        this->deps = DepSet();
+    }
+};
+
+class RegPackage {
     char name[64];
     char description[256];
     RegVersion *vers;
     int nvers;
     int cap;
-} RegPackage;
 
-typedef struct Registry {
+    RegPackage() {
+        this->name[0] = '\0';
+        this->description[0] = '\0';
+        this->vers = nullptr;
+        this->nvers = 0;
+        this->cap = 0;
+    }
+
+    void drop(void) {
+        cpm_free(this->vers);
+        this->vers = nullptr;
+        this->nvers = 0;
+        this->cap = 0;
+    }
+
+    RegVersion *add(void) {
+        if (this->nvers + 1 > this->cap) {
+            this->cap = this->cap ? this->cap * 2 : 4;
+            this->vers = (RegVersion *)cpm_xrealloc(this->vers, sizeof(RegVersion) * (size_t)this->cap);
+        }
+        RegVersion *rv = &this->vers[this->nvers++];
+        *rv = RegVersion();
+        return rv;
+    }
+
+    void sort_versions(void) {
+        for (int i = 0; i < this->nvers; i++) {
+            for (int j = i + 1; j < this->nvers; j++) {
+                if (semver_cmp_str(this->vers[j].version, this->vers[i].version) > 0) {
+                    RegVersion tmp = this->vers[i];
+                    this->vers[i] = this->vers[j];
+                    this->vers[j] = tmp;
+                }
+            }
+        }
+    }
+
+    RegVersion *latest(void) {
+        if (this->nvers == 0)
+            return nullptr;
+        RegVersion *best = &this->vers[0];
+        for (int i = 1; i < this->nvers; i++) {
+            if (semver_cmp_str(this->vers[i].version, best->version) > 0)
+                best = &this->vers[i];
+        }
+        return best;
+    }
+};
+
+class Registry {
     RegPackage *pkgs;
     int npkgs;
     int cap;
-} Registry;
 
-static void deps_from_json(const JVal *deps, DepSpec *out, int max, int *count) {
-    *count = 0;
-    if (!deps || deps->type != J_OBJ)
-        return;
-    for (int i = 0; i < deps->n && *count < max; i++) {
-        const JVal *v = deps->vals[i];
-        const char *range = nullptr;
-        if (v && v->type == J_STR) {
-            range = v->str;
-        } else if (v && v->type == J_OBJ) {
-            const char *rv = jstr(jobj_get(v, "version"));
-            if (rv)
-                range = rv;
+    Registry() {
+        this->pkgs = nullptr;
+        this->npkgs = 0;
+        this->cap = 0;
+    }
+
+    void drop(void) {
+        for (int i = 0; i < this->npkgs; i++)
+            this->pkgs[i].drop();
+        cpm_free(this->pkgs);
+        this->pkgs = nullptr;
+        this->npkgs = 0;
+        this->cap = 0;
+    }
+
+    int size(void) {
+        return this->npkgs;
+    }
+
+    RegPackage *at(int i) {
+        return &this->pkgs[i];
+    }
+
+    RegPackage *add(void) {
+        if (this->npkgs + 1 > this->cap) {
+            this->cap = this->cap ? this->cap * 2 : 8;
+            this->pkgs = (RegPackage *)cpm_xrealloc(this->pkgs, sizeof(RegPackage) * (size_t)this->cap);
         }
-        if (!range || range[0] == '\0')
-            range = "*";
-        DepSpec *d = out + *count;
-        cpm_copy(d->name, sizeof(d->name), deps->keys[i]);
-        cpm_copy(d->range, sizeof(d->range), range);
-        (*count)++;
+        RegPackage *p = &this->pkgs[this->npkgs++];
+        *p = RegPackage();
+        return p;
     }
-}
 
-static JVal *deps_to_json(const DepSpec *deps, int ndeps) {
-    JVal *o = jnew_obj();
-    const DepSpec *d = deps;
-    for (int i = 0; i < ndeps; i++, d++)
-        jobj_set(o, d->name, jnew_str(d->range));
-    return o;
-}
-
-static JVal *manifest_to_json(const Manifest *m) {
-    JVal *o = jnew_obj();
-    jobj_set(o, "name", jnew_str(m->name));
-    jobj_set(o, "version", jnew_str(m->version));
-    if (m->description[0])
-        jobj_set(o, "description", jnew_str(m->description));
-    if (m->registry[0])
-        jobj_set(o, "registry", jnew_str(m->registry));
-    jobj_set(o, "dependencies", deps_to_json(m->deps, m->ndeps));
-    if (m->include_dir[0] && strcmp(m->include_dir, "include") != 0)
-        jobj_set(o, "include", jnew_str(m->include_dir));
-    if (m->nlibs > 0) {
-        JVal *a = jnew_arr();
-        for (int i = 0; i < m->nlibs; i++)
-            jarr_push(a, jnew_str(m->libs[i]));
-        jobj_set(o, "libs", a);
-    }
-    return o;
-}
-
-static void manifest_init(Manifest *m) {
-    memset(m, 0, sizeof(*m));
-    cpm_copy(m->version, sizeof(m->version), "0.1.0");
-    cpm_copy(m->include_dir, sizeof(m->include_dir), "include");
-}
-
-static int manifest_from_json(const JVal *root, Manifest *m, char *err, size_t errcap) {
-    manifest_init(m);
-    if (!root || root->type != J_OBJ) {
-        cpm_copy(err, errcap, "manifest must be a JSON object");
-        return 0;
-    }
-    const char *name = jstr(jobj_get(root, "name"));
-    const char *version = jstr(jobj_get(root, "version"));
-    if (!name || !name[0]) {
-        cpm_copy(err, errcap, "manifest is missing \"name\"");
-        return 0;
-    }
-    if (!version || !version[0]) {
-        cpm_copy(err, errcap, "manifest is missing \"version\"");
-        return 0;
-    }
-    cpm_copy(m->name, sizeof(m->name), name);
-    cpm_copy(m->version, sizeof(m->version), version);
-    const char *desc = jstr(jobj_get(root, "description"));
-    if (desc)
-        cpm_copy(m->description, sizeof(m->description), desc);
-    const char *reg = jstr(jobj_get(root, "registry"));
-    if (reg)
-        cpm_copy(m->registry, sizeof(m->registry), reg);
-    const char *inc = jstr(jobj_get(root, "include"));
-    if (inc && inc[0])
-        cpm_copy(m->include_dir, sizeof(m->include_dir), inc);
-    deps_from_json(jobj_get(root, "dependencies"), m->deps, CPM_MAX_DEPS, &m->ndeps);
-    const JVal *libs = jobj_get(root, "libs");
-    if (libs && libs->type == J_ARR) {
-        for (int i = 0; i < libs->n && m->nlibs < CPM_MAX_LIBS; i++) {
-            const char *s = jstr(libs->items[i]);
-            if (s && s[0])
-                cpm_copy(m->libs[m->nlibs++], 64, s);
+    RegPackage *find(const char *name) {
+        for (int i = 0; i < this->npkgs; i++) {
+            if (strcmp(this->pkgs[i].name, name) == 0)
+                return &this->pkgs[i];
         }
+        return nullptr;
     }
-    return 1;
-}
 
-static int manifest_load(const char *path, Manifest *m, char *err, size_t errcap) {
-    size_t len = 0;
-    char *data = cpm_read_file(path, &len);
-    if (!data) {
-        snprintf(err, errcap, "cannot read manifest: %s", path);
-        return 0;
-    }
-    char jerr[256];
-    JVal *root = jparse(data, jerr, sizeof(jerr));
-    if (!root) {
-        snprintf(err, errcap, "invalid manifest %s: %s", path, jerr);
-        cpm_free(data);
-        return 0;
-    }
-    int ok = manifest_from_json(root, m, err, errcap);
-    jfree(root);
-    if (ok) {
-        char hex[65];
-        cpm_sha256_hex(data, len, hex);
-        snprintf(m->raw_sha, sizeof(m->raw_sha), "sha256:%s", hex);
-    }
-    cpm_free(data);
-    return ok;
-}
-
-static int manifest_save(const char *path, const Manifest *m) {
-    JVal *root = manifest_to_json(m);
-    Buf b;
-    buf_init(&b);
-    jwrite(&b, root, 0);
-    buf_addc(&b, '\n');
-    jfree(root);
-    int ok = cpm_write_file(path, b.data, b.len);
-    buf_free(&b);
-    return ok;
-}
-
-static DepSpec *manifest_find_dep(Manifest *m, const char *name) {
-    for (int i = 0; i < m->ndeps; i++) {
-        if (strcmp(m->deps[i].name, name) == 0)
-            return &m->deps[i];
-    }
-    return nullptr;
-}
-
-static int manifest_remove_dep(Manifest *m, const char *name) {
-    for (int i = 0; i < m->ndeps; i++) {
-        if (strcmp(m->deps[i].name, name) == 0) {
-            for (int j = i; j + 1 < m->ndeps; j++)
-                m->deps[j] = m->deps[j + 1];
-            m->ndeps--;
-            return 1;
+    int from_json(void *rootp, char *err, size_t errcap) {
+        this->npkgs = 0;
+        JVal *root = (JVal *)rootp;
+        JVal *pkgs = root ? (JVal *)jobj_get(root, "packages") : nullptr;
+        if (!pkgs || pkgs->type != J_OBJ) {
+            cpm_copy(err, errcap, "registry index is missing \"packages\"");
+            return 0;
         }
-    }
-    return 0;
-}
-
-/* --- lockfile --- */
-
-static void lock_init(Lockfile *l) {
-    memset(l, 0, sizeof(*l));
-    l->lockfile_version = 1;
-}
-
-static void lock_free(Lockfile *l) {
-    cpm_free(l->pkgs);
-    l->pkgs = nullptr;
-    l->npkgs = 0;
-    l->cap = 0;
-}
-
-static LockPkg *lock_add(Lockfile *l) {
-    if (l->npkgs + 1 > l->cap) {
-        l->cap = l->cap ? l->cap * 2 : 8;
-        l->pkgs = (LockPkg *)cpm_xrealloc(l->pkgs, sizeof(LockPkg) * (size_t)l->cap);
-        if (!l->pkgs) {
-            fprintf(stderr, "cpm: out of memory\n");
-            exit(1);
-        }
-    }
-    LockPkg *p = &l->pkgs[l->npkgs++];
-    memset(p, 0, sizeof(*p));
-    return p;
-}
-
-static LockPkg *lock_find(Lockfile *l, const char *name) {
-    for (int i = 0; i < l->npkgs; i++) {
-        if (strcmp(l->pkgs[i].name, name) == 0)
-            return &l->pkgs[i];
-    }
-    return nullptr;
-}
-
-static int lockpkg_cmp(const void *a, const void *b) {
-    const LockPkg *pa = (const LockPkg *)a;
-    const LockPkg *pb = (const LockPkg *)b;
-    return strcmp(pa->name, pb->name);
-}
-
-static void lock_sort(Lockfile *l) {
-    if (l->npkgs > 1)
-        qsort(l->pkgs, (size_t)l->npkgs, sizeof(LockPkg), lockpkg_cmp);
-}
-
-static int lock_load(const char *path, Lockfile *l, char *err, size_t errcap) {
-    lock_init(l);
-    size_t len = 0;
-    char *data = cpm_read_file(path, &len);
-    if (!data) {
-        snprintf(err, errcap, "cannot read lockfile: %s", path);
-        return 0;
-    }
-    char jerr[256];
-    JVal *root = jparse(data, jerr, sizeof(jerr));
-    cpm_free(data);
-    if (!root) {
-        snprintf(err, errcap, "invalid lockfile %s: %s", path, jerr);
-        return 0;
-    }
-    const JVal *ver = jobj_get(root, "lockfile_version");
-    l->lockfile_version = (int)jnum(ver, 1);
-    const char *mh = jstr(jobj_get(root, "manifest_hash"));
-    if (mh)
-        cpm_copy(l->manifest_hash, sizeof(l->manifest_hash), mh);
-    const JVal *pkgs = jobj_get(root, "packages");
-    if (pkgs && pkgs->type == J_ARR) {
         for (int i = 0; i < pkgs->n; i++) {
-            const JVal *o = pkgs->items[i];
-            if (!o || o->type != J_OBJ)
+            JVal *po = pkgs->vals[i];
+            if (!po || po->type != J_OBJ)
                 continue;
-            const char *name = jstr(jobj_get(o, "name"));
-            const char *version = jstr(jobj_get(o, "version"));
-            if (!name || !version)
+            RegPackage *p = this->add();
+            cpm_copy(p->name, sizeof(p->name), pkgs->keys[i]);
+            const char *desc = jstr(jobj_get(po, "description"));
+            if (desc)
+                cpm_copy(p->description, sizeof(p->description), desc);
+            JVal *versions = (JVal *)jobj_get(po, "versions");
+            if (!versions || versions->type != J_OBJ)
                 continue;
-            LockPkg *p = lock_add(l);
-            cpm_copy(p->name, sizeof(p->name), name);
-            cpm_copy(p->version, sizeof(p->version), version);
-            const char *src = jstr(jobj_get(o, "source"));
-            if (src)
-                cpm_copy(p->source, sizeof(p->source), src);
-            const char *integ = jstr(jobj_get(o, "integrity"));
-            if (integ)
-                cpm_copy(p->integrity, sizeof(p->integrity), integ);
-            deps_from_json(jobj_get(o, "dependencies"), p->deps, CPM_MAX_DEPS, &p->ndeps);
+            for (int j = 0; j < versions->n; j++) {
+                JVal *vo = versions->vals[j];
+                if (!vo || vo->type != J_OBJ)
+                    continue;
+                RegVersion *rv = p->add();
+                cpm_copy(rv->version, sizeof(rv->version), versions->keys[j]);
+                const char *tb = jstr(jobj_get(vo, "tarball"));
+                if (tb)
+                    cpm_copy(rv->tarball, sizeof(rv->tarball), tb);
+                const char *integ = jstr(jobj_get(vo, "integrity"));
+                if (integ)
+                    cpm_copy(rv->integrity, sizeof(rv->integrity), integ);
+                deps_from_json(jobj_get(vo, "dependencies"), &rv->deps);
+            }
+            if (p->nvers > 1)
+                p->sort_versions();
         }
+        return 1;
     }
-    jfree(root);
-    return 1;
-}
-
-static JVal *lock_to_json(const Lockfile *l) {
-    JVal *root = jnew_obj();
-    jobj_set(root, "lockfile_version", jnew_num(l->lockfile_version));
-    jobj_set(root, "manifest_hash", jnew_str(l->manifest_hash));
-    JVal *arr = jnew_arr();
-    for (int i = 0; i < l->npkgs; i++) {
-        const LockPkg *p = &l->pkgs[i];
-        JVal *o = jnew_obj();
-        jobj_set(o, "name", jnew_str(p->name));
-        jobj_set(o, "version", jnew_str(p->version));
-        jobj_set(o, "source", jnew_str(p->source));
-        jobj_set(o, "integrity", jnew_str(p->integrity));
-        jobj_set(o, "dependencies", deps_to_json(p->deps, p->ndeps));
-        jarr_push(arr, o);
-    }
-    jobj_set(root, "packages", arr);
-    return root;
-}
-
-static int lock_save(const char *path, const Lockfile *l) {
-    JVal *root = lock_to_json(l);
-    Buf b;
-    buf_init(&b);
-    jwrite(&b, root, 0);
-    buf_addc(&b, '\n');
-    jfree(root);
-    int ok = cpm_write_file(path, b.data, b.len);
-    buf_free(&b);
-    return ok;
-}
-
-/* --- registry index --- */
+};
 
 static void registry_init(Registry *r) {
-    memset(r, 0, sizeof(*r));
+    *r = Registry();
 }
 
 static void registry_free(Registry *r) {
-    for (int i = 0; i < r->npkgs; i++)
-        cpm_free(r->pkgs[i].vers);
-    cpm_free(r->pkgs);
-    r->pkgs = nullptr;
-    r->npkgs = 0;
-    r->cap = 0;
+    r->drop();
 }
 
 static RegPackage *registry_find(Registry *r, const char *name) {
-    for (int i = 0; i < r->npkgs; i++) {
-        if (strcmp(r->pkgs[i].name, name) == 0)
-            return &r->pkgs[i];
-    }
-    return nullptr;
+    return r->find(name);
 }
 
-static int regversion_cmp_desc(const void *a, const void *b) {
-    const RegVersion *va = (const RegVersion *)a;
-    const RegVersion *vb = (const RegVersion *)b;
-    return semver_cmp_str(vb->version, va->version);
+static int registry_from_json(void *root, Registry *r, char *err, size_t errcap) {
+    return r->from_json(root, err, errcap);
 }
 
 /* Returns the newest version entry of a package (or nullptr). */
 static RegVersion *regpackage_latest(RegPackage *p) {
-    if (!p || p->nvers == 0)
-        return nullptr;
-    RegVersion *best = &p->vers[0];
-    for (int i = 1; i < p->nvers; i++) {
-        if (semver_cmp_str(p->vers[i].version, best->version) > 0)
-            best = &p->vers[i];
-    }
-    return best;
-}
-
-static int registry_from_json(const JVal *root, Registry *r, char *err, size_t errcap) {
-    registry_init(r);
-    const JVal *pkgs = root ? jobj_get(root, "packages") : nullptr;
-    if (!pkgs || pkgs->type != J_OBJ) {
-        cpm_copy(err, errcap, "registry index is missing \"packages\"");
-        return 0;
-    }
-    for (int i = 0; i < pkgs->n; i++) {
-        const JVal *po = pkgs->vals[i];
-        if (!po || po->type != J_OBJ)
-            continue;
-        if (r->npkgs + 1 > r->cap) {
-            r->cap = r->cap ? r->cap * 2 : 8;
-            r->pkgs = (RegPackage *)cpm_xrealloc(r->pkgs, sizeof(RegPackage) * (size_t)r->cap);
-        }
-        RegPackage *p = &r->pkgs[r->npkgs++];
-        memset(p, 0, sizeof(*p));
-        cpm_copy(p->name, sizeof(p->name), pkgs->keys[i]);
-        const char *desc = jstr(jobj_get(po, "description"));
-        if (desc)
-            cpm_copy(p->description, sizeof(p->description), desc);
-        const JVal *versions = jobj_get(po, "versions");
-        if (!versions || versions->type != J_OBJ)
-            continue;
-        p->vers = (RegVersion *)calloc((size_t)versions->n, sizeof(RegVersion));
-        for (int j = 0; j < versions->n; j++) {
-            const JVal *vo = versions->vals[j];
-            if (!vo || vo->type != J_OBJ)
-                continue;
-            RegVersion *rv = &p->vers[p->nvers];
-            memset(rv, 0, sizeof(*rv));
-            cpm_copy(rv->version, sizeof(rv->version), versions->keys[j]);
-            const char *tb = jstr(jobj_get(vo, "tarball"));
-            if (tb)
-                cpm_copy(rv->tarball, sizeof(rv->tarball), tb);
-            const char *integ = jstr(jobj_get(vo, "integrity"));
-            if (integ)
-                cpm_copy(rv->integrity, sizeof(rv->integrity), integ);
-            deps_from_json(jobj_get(vo, "dependencies"), rv->deps, CPM_MAX_DEPS, &rv->ndeps);
-            p->nvers++;
-        }
-        if (p->nvers > 1)
-            qsort(p->vers, (size_t)p->nvers, sizeof(RegVersion), regversion_cmp_desc);
-    }
-    return 1;
+    return p->latest();
 }
 
 /* Split "name@range" or "name" into parts. */

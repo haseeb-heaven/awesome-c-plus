@@ -24,10 +24,11 @@ executable that starts instantly and holds a flat, predictable memory budget.
 C+ keeps direct control over those loops, while the default safe mode
 (UBSan bounds/null/alignment checks, warnings-as-errors, nullable annotations)
 stops the usual C failure modes — the whole source compiles without a single
-warning under `c+ 0.4.0-alpha`'s default policy. Growable text buffers use the
-C+ standard library allocator (`stdlib_alloc`/`stdlib_realloc`/`stdlib_release`
-from `stdlib/error.hp`), and the query parser allocates its AST from a fixed
-256 KiB bump arena per query so a malformed query cannot leak memory.
+warning under `c+ 0.4.0-alpha`'s default policy. Growable text buffers and the
+parser's family list use C+ standard library containers (`string<arena>` and
+`vector<T, arena>`), the main subsystems are C+ classes with constructors and
+`drop()` cleanup, and the query parser allocates its AST from a fixed 256 KiB
+bump arena per query so a malformed query cannot leak memory.
 
 ## Features
 

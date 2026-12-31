@@ -22,13 +22,6 @@
  * 1 generic, 2 usage, 3 version conflict, 4 integrity mismatch, 5 offline miss. */
 static int cpm_exit_code = 1;
 
-typedef struct Buf {
-    char *data;
-    size_t len;
-    size_t cap;
-} Buf;
-
-
 static void cpm_free(void *p) {
     if (p)
         free(p);
@@ -43,54 +36,133 @@ static void *cpm_xrealloc(void *p, size_t n) {
     return np;
 }
 
+/* Growable byte buffer: binary-safe bytes plus formatted appends. */
+class Buf {
+    char *data;
+    size_t len;
+    size_t cap;
+
+    Buf() {
+        this->data = nullptr;
+        this->len = 0;
+        this->cap = 0;
+    }
+
+    void drop(void) {
+        if (this->data)
+            cpm_free(this->data);
+        this->data = nullptr;
+        this->len = 0;
+        this->cap = 0;
+    }
+
+    void reserve(size_t extra) {
+        size_t need = this->len + extra + 1;
+        if (need <= this->cap)
+            return;
+        size_t nc = this->cap ? this->cap : 64;
+        while (nc < need)
+            nc *= 2;
+        char *nd = (char *)cpm_xrealloc(this->data, nc);
+        this->data = nd;
+        this->cap = nc;
+    }
+
+    void add(const void *p, size_t n) {
+        this->reserve(n);
+        if (n > 0 && p)
+            memcpy(this->data + this->len, p, n);
+        this->len += n;
+        this->data[this->len] = '\0';
+    }
+
+    void addc(char c) {
+        this->reserve(1);
+        this->data[this->len++] = c;
+        this->data[this->len] = '\0';
+    }
+
+    void adds(const char *s) {
+        if (!s)
+            return;
+        this->add(s, strlen(s));
+    }
+
+    void addf(const char *fmt, ...) {
+        char tmp[2048];
+        va_list ap;
+        va_start(ap, fmt);
+        int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+        va_end(ap);
+        if (n < 0)
+            return;
+        if ((size_t)n < sizeof(tmp)) {
+            this->add(tmp, (size_t)n);
+            return;
+        }
+        char *big = (char *)malloc((size_t)n + 1);
+        if (!big)
+            return;
+        va_start(ap, fmt);
+        vsnprintf(big, (size_t)n + 1, fmt, ap);
+        va_end(ap);
+        this->add(big, (size_t)n);
+        cpm_free(big);
+    }
+
+    void add_json_str(const char *s) {
+        this->addc('"');
+        if (s) {
+            for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+                unsigned char c = *p;
+                switch (c) {
+                case '"': this->adds("\\\""); break;
+                case '\\': this->adds("\\\\"); break;
+                case '\n': this->adds("\\n"); break;
+                case '\r': this->adds("\\r"); break;
+                case '\t': this->adds("\\t"); break;
+                default:
+                    if (c < 0x20)
+                        this->addf("\\u%04x", c);
+                    else
+                        this->addc((char)c);
+                }
+            }
+        }
+        this->addc('"');
+    }
+
+    char *take(void) {
+        char *p = this->data;
+        this->data = nullptr;
+        this->len = 0;
+        this->cap = 0;
+        return p;
+    }
+};
+
 static void buf_init(Buf *b) {
-    b->data = nullptr;
-    b->len = 0;
-    b->cap = 0;
+    *b = Buf();
 }
 
 static void buf_free(Buf *b) {
-    if (b->data)
-        cpm_free(b->data);
-    b->data = nullptr;
-    b->len = 0;
-    b->cap = 0;
+    b->drop();
 }
 
 static void buf_reserve(Buf *b, size_t extra) {
-    size_t need = b->len + extra + 1;
-    if (need <= b->cap)
-        return;
-    size_t nc = b->cap ? b->cap : 64;
-    while (nc < need)
-        nc *= 2;
-    char *nd = (char *)cpm_xrealloc(b->data, nc);
-    if (!nd) {
-        fprintf(stderr, "cpm: out of memory\n");
-        exit(1);
-    }
-    b->data = nd;
-    b->cap = nc;
+    b->reserve(extra);
 }
 
 static void buf_add(Buf *b, const void *p, size_t n) {
-    buf_reserve(b, n);
-    if (n > 0 && p)
-        memcpy(b->data + b->len, p, n);
-    b->len += n;
-    b->data[b->len] = '\0';
+    b->add(p, n);
 }
 
 static void buf_addc(Buf *b, char c) {
-    buf_reserve(b, 1);
-    b->data[b->len++] = c;
-    b->data[b->len] = '\0';
+    b->addc(c);
 }
 
 static void buf_adds(Buf *b, const char *s) {
-    if (!s)
-        return;
-    buf_add(b, s, strlen(s));
+    b->adds(s);
 }
 
 static void buf_printf(Buf *b, const char *fmt, ...) {
@@ -102,7 +174,7 @@ static void buf_printf(Buf *b, const char *fmt, ...) {
     if (n < 0)
         return;
     if ((size_t)n < sizeof(tmp)) {
-        buf_add(b, tmp, (size_t)n);
+        b->add(tmp, (size_t)n);
         return;
     }
     char *big = (char *)malloc((size_t)n + 1);
@@ -111,18 +183,13 @@ static void buf_printf(Buf *b, const char *fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(big, (size_t)n + 1, fmt, ap);
     va_end(ap);
-    buf_add(b, big, (size_t)n);
+    b->add(big, (size_t)n);
     cpm_free(big);
 }
 
 static char *buf_take(Buf *b) {
-    char *p = b->data;
-    b->data = nullptr;
-    b->len = 0;
-    b->cap = 0;
-    return p;
+    return b->take();
 }
-
 
 static char *cpm_strdup(const char *s) {
     if (!s)
@@ -329,92 +396,117 @@ static int cpm_rm_rf(const char *path) {
 }
 
 /* Recursively list regular files under dir (sorted), returning relative paths. */
-typedef struct FileList {
+class FileList {
     char **items;
     int n;
     int cap;
-} FileList;
+
+    FileList() {
+        this->items = nullptr;
+        this->n = 0;
+        this->cap = 0;
+    }
+
+    void drop(void) {
+        for (int i = 0; i < this->n; i++)
+            cpm_free(this->items[i]);
+        cpm_free(this->items);
+        this->items = nullptr;
+        this->n = 0;
+        this->cap = 0;
+    }
+
+    int size(void) {
+        return this->n;
+    }
+
+    void get(int i, char *out, size_t cap_) {
+        if (i >= 0 && i < this->n)
+            cpm_copy(out, cap_, this->items[i]);
+        else
+            out[0] = '\0';
+    }
+
+    void push(const char *rel) {
+        if (this->n + 1 > this->cap) {
+            this->cap = this->cap ? this->cap * 2 : 16;
+            this->items = (char **)cpm_xrealloc(this->items, sizeof(char *) * (size_t)this->cap);
+        }
+        this->items[this->n++] = cpm_strdup(rel);
+    }
+
+    void sort(void) {
+        for (int i = 0; i < this->n; i++) {
+            for (int j = i + 1; j < this->n; j++) {
+                if (strcmp(this->items[i], this->items[j]) > 0) {
+                    char *tmp = this->items[i];
+                    this->items[i] = this->items[j];
+                    this->items[j] = tmp;
+                }
+            }
+        }
+    }
+
+    void walk(const char *root, const char *rel) {
+        char full[CPM_PATH_MAX];
+        if (rel[0] == '\0')
+            cpm_copy(full, sizeof(full), root);
+        else if (!cpm_join(full, sizeof(full), root, rel))
+            return;
+        DIR *d = opendir(full);
+        if (!d)
+            return;
+        FileList names = FileList();
+        struct dirent *e;
+        while ((e = readdir(d)) != nullptr) {
+            if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)
+                continue;
+            names.push(e->d_name);
+        }
+        closedir(d);
+        names.sort();
+        for (int i = 0; i < names.size(); i++) {
+            char nm[CPM_PATH_MAX];
+            names.get(i, nm, sizeof(nm));
+            char childrel[CPM_PATH_MAX];
+            char childfull[CPM_PATH_MAX];
+            if (rel[0] == '\0')
+                cpm_copy(childrel, sizeof(childrel), nm);
+            else
+                snprintf(childrel, sizeof(childrel), "%s/%s", rel, nm);
+            if (!cpm_join(childfull, sizeof(childfull), root, childrel))
+                continue;
+            struct stat st;
+            if (stat(childfull, &st) != 0)
+                continue;
+            if (S_ISDIR(st.st_mode))
+                this->walk(root, childrel);
+            else if (S_ISREG(st.st_mode))
+                this->push(childrel);
+        }
+        names.drop();
+    }
+
+    void list_files(const char *root) {
+        this->walk(root, "");
+        this->sort();
+    }
+};
 
 static void fl_init(FileList *fl) {
-    fl->items = nullptr;
-    fl->n = 0;
-    fl->cap = 0;
+    *fl = FileList();
 }
 
 static void fl_free(FileList *fl) {
-    for (int i = 0; i < fl->n; i++)
-        cpm_free(fl->items[i]);
-    cpm_free(fl->items);
-    fl->items = nullptr;
-    fl->n = 0;
-    fl->cap = 0;
+    fl->drop();
 }
 
 static void fl_push(FileList *fl, const char *rel) {
-    if (fl->n + 1 > fl->cap) {
-        fl->cap = fl->cap ? fl->cap * 2 : 16;
-        char **ni = (char **)realloc(fl->items, sizeof(char *) * (size_t)fl->cap);
-        if (!ni) {
-            fprintf(stderr, "cpm: out of memory\n");
-            exit(1);
-        }
-        fl->items = ni;
-    }
-    fl->items[fl->n++] = cpm_strdup(rel);
-}
-
-static int fl_cmp(const void *a, const void *b) {
-    const char *const *sa = (const char *const *)a;
-    const char *const *sb = (const char *const *)b;
-    return strcmp(*sa, *sb);
-}
-
-static void fl_walk(FileList *fl, const char *root, const char *rel) {
-    char full[CPM_PATH_MAX];
-    if (rel[0] == '\0')
-        cpm_copy(full, sizeof(full), root);
-    else if (!cpm_join(full, sizeof(full), root, rel))
-        return;
-    DIR *d = opendir(full);
-    if (!d)
-        return;
-    /* collect names first, then sort for deterministic tarballs */
-    FileList names;
-    fl_init(&names);
-    struct dirent *e;
-    while ((e = readdir(d)) != nullptr) {
-        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)
-            continue;
-        fl_push(&names, e->d_name);
-    }
-    closedir(d);
-    if (names.n > 1)
-        qsort(names.items, (size_t)names.n, sizeof(char *), fl_cmp);
-    for (int i = 0; i < names.n; i++) {
-        char childrel[CPM_PATH_MAX];
-        char childfull[CPM_PATH_MAX];
-        if (rel[0] == '\0')
-            cpm_copy(childrel, sizeof(childrel), names.items[i]);
-        else
-            snprintf(childrel, sizeof(childrel), "%s/%s", rel, names.items[i]);
-        if (!cpm_join(childfull, sizeof(childfull), root, childrel))
-            continue;
-        struct stat st;
-        if (stat(childfull, &st) != 0)
-            continue;
-        if (S_ISDIR(st.st_mode)) {
-            fl_walk(fl, root, childrel);
-        } else if (S_ISREG(st.st_mode)) {
-            fl_push(fl, childrel);
-        }
-    }
-    fl_free(&names);
+    fl->push(rel);
 }
 
 static void cpm_list_files(const char *root, FileList *out) {
-    fl_walk(out, root, "");
-    if (out->n > 1)
-        qsort(out->items, (size_t)out->n, sizeof(char *), fl_cmp);
+    out->list_files(root);
 }
 
 static int cpm_is_dir(const char *root, const char *rel) {

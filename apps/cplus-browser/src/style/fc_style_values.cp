@@ -377,13 +377,13 @@ static int fc_style_clamp_byte(float v) {
     return iv;
 }
 
-uint32_t fc_style_color_id(fc_intern *t, const fc_color *c) {
+uint32_t fc_style_color_id(FCIntern *t, const fc_color *c) {
     char buf[16];
     int r;
     int g;
     int b;
     int a;
-    if (t == (fc_intern *)0 || c == (fc_color *)0)
+    if (t == (FCIntern *)0 || c == (fc_color *)0)
         return 0u;
     r = fc_style_clamp_byte(c->r);
     g = fc_style_clamp_byte(c->g);
@@ -393,15 +393,15 @@ uint32_t fc_style_color_id(fc_intern *t, const fc_color *c) {
         snprintf(buf, sizeof(buf), "#%02x%02x%02x", r, g, b);
     else
         snprintf(buf, sizeof(buf), "#%02x%02x%02x%02x", r, g, b, a);
-    return fc_intern_cstr(t, buf);
+    return t->cstr( buf);
 }
 
 /* ------------------------------------------------------------------ */
 /* default style + inheritance                                        */
 /* ------------------------------------------------------------------ */
 
-void fc_style_default(fc_computed *s, fc_intern *t) {
-    uint32_t none_id = t != (fc_intern *)0 ? fc_intern_cstr(t, "none") : 0u;
+void fc_style_default(fc_computed *s, FCIntern *t) {
+    uint32_t none_id = t != (FCIntern *)0 ? t->cstr( "none") : 0u;
     if (s == (fc_computed *)0)
         return;
     memset(s, 0, sizeof(*s));
@@ -458,7 +458,7 @@ void fc_style_default(fc_computed *s, fc_intern *t) {
     s->shadow_color.b = 0.0f;
     s->shadow_color.a = 1.0f;
     s->has_shadow = 0u;
-    s->color_id = t != (fc_intern *)0 ? fc_style_color_id(t, &s->color) : 0u;
+    s->color_id = t != (FCIntern *)0 ? fc_style_color_id(t, &s->color) : 0u;
 }
 
 void fc_style_inherit(fc_computed *s, const fc_computed *parent) {
@@ -559,7 +559,7 @@ static int fc_style_side_index(const char *prop, const char *prefix) {
     return -1;
 }
 
-static void fc_style_apply_box_shadow(fc_intern *t, fc_computed *s, const char *value,
+static void fc_style_apply_box_shadow(FCIntern *t, fc_computed *s, const char *value,
                                        uint32_t vw, uint32_t vh) {
     fc_style_tokens toks;
     uint32_t i;
@@ -612,7 +612,7 @@ static void fc_style_apply_box_shadow(fc_intern *t, fc_computed *s, const char *
     s->has_shadow = 1u;
 }
 
-static void fc_style_apply_font_shorthand(fc_intern *t, fc_computed *s,
+static void fc_style_apply_font_shorthand(FCIntern *t, fc_computed *s,
                                           const fc_computed *parent, const char *value,
                                           uint32_t vw, uint32_t vh, float root_size) {
     fc_style_tokens toks;
@@ -654,7 +654,7 @@ static void fc_style_apply_font_shorthand(fc_intern *t, fc_computed *s,
     }
 }
 
-void fc_style_apply_value(fc_intern *t, fc_computed *s, const fc_computed *parent,
+void fc_style_apply_value(FCIntern *t, fc_computed *s, const fc_computed *parent,
                           const char *prop, const char *value, uint32_t vw, uint32_t vh,
                           float root_size) {
     int inherit = fc_style_keyword_eq(value, "inherit");
@@ -741,7 +741,7 @@ void fc_style_apply_value(fc_intern *t, fc_computed *s, const fc_computed *paren
             return;
         }
         if (initial || fc_style_keyword_eq(value, "none")) {
-            s->background_image = fc_intern_cstr(t, "none");
+            s->background_image = t->cstr( "none");
             return;
         }
         len = (uint32_t)strlen(value);
@@ -752,9 +752,9 @@ void fc_style_apply_value(fc_intern *t, fc_computed *s, const fc_computed *paren
         (void)start;
         if (fc_css_has_gradient(buf) || strstr(buf, "gradient(") != (char *)0) {
             fc_style_lower_copy(buf, buf, sizeof(buf));
-            s->background_image = fc_intern_cstr(t, buf);
+            s->background_image = t->cstr( buf);
         } else if (strstr(buf, "url(") != (char *)0 || strstr(buf, "URL(") != (char *)0) {
-            s->background_image = fc_intern_cstr(t, buf);
+            s->background_image = t->cstr( buf);
         }
         return;
     }
@@ -1292,7 +1292,7 @@ void fc_style_apply_value(fc_intern *t, fc_computed *s, const fc_computed *paren
             return;
         }
         if (initial) {
-            id = fc_intern_cstr(t, "none");
+            id = t->cstr( "none");
             if (strcmp(prop, "grid-template-columns") == 0)
                 s->grid_columns_id = id;
             else
@@ -1305,7 +1305,7 @@ void fc_style_apply_value(fc_intern *t, fc_computed *s, const fc_computed *paren
         memcpy(buf, value + start, len);
         buf[len] = '\0';
         fc_style_lower_copy(buf, buf, sizeof(buf));
-        id = fc_intern_cstr(t, buf);
+        id = t->cstr( buf);
         if (strcmp(prop, "grid-template-columns") == 0)
             s->grid_columns_id = id;
         else

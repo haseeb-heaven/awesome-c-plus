@@ -19,18 +19,216 @@ typedef enum JType {
     J_OBJ
 } JType;
 
-typedef struct JVal JVal;
+static void jfree(void *vp);
+static void *jobj_get(void *vp, const char *key);
+static const char *jstr(void *vp);
+static int jbool(void *vp, int def);
+static double jnum(void *vp, double def);
+static void *jarr_get(void *vp, int i);
+static void jobj_set(void *vp, const char *key, void *val);
+static void jarr_push(void *vp, void *val);
 
-struct JVal {
+/* One JSON DOM node. Nodes are heap allocated in a tree; release() frees the
+ * whole subtree. */
+class JVal {
     JType type;
     int b;
     double num;
     char *str;
-    JVal **items;
+    struct JVal **items;
     int n;
     char **keys;
-    JVal **vals;
+    struct JVal **vals;
+
+    JVal() {
+        this->type = J_NULL;
+        this->b = 0;
+        this->num = 0;
+        this->str = nullptr;
+        this->items = nullptr;
+        this->n = 0;
+        this->keys = nullptr;
+        this->vals = nullptr;
+    }
+
+    void release(void) {
+        cpm_free(this->str);
+        if (this->type == J_ARR) {
+            for (int i = 0; i < this->n; i++)
+                jfree(this->items[i]);
+            cpm_free(this->items);
+        } else if (this->type == J_OBJ) {
+            for (int i = 0; i < this->n; i++) {
+                cpm_free(this->keys[i]);
+                jfree(this->vals[i]);
+            }
+            cpm_free(this->keys);
+            cpm_free(this->vals);
+        }
+        cpm_free(this);
+    }
+
+    void *get(const char *key) {
+        if (this->type != J_OBJ)
+            return nullptr;
+        for (int i = 0; i < this->n; i++) {
+            if (strcmp(this->keys[i], key) == 0)
+                return (void *)this->vals[i];
+        }
+        return nullptr;
+    }
+
+    const char *as_str(void) {
+        if (this->type != J_STR)
+            return nullptr;
+        return this->str;
+    }
+
+    int as_bool(int def) {
+        if (this->type != J_BOOL)
+            return def;
+        return this->b;
+    }
+
+    double as_num(double def) {
+        if (this->type != J_NUM)
+            return def;
+        return this->num;
+    }
+
+    void *at(int i) {
+        if (this->type != J_ARR || i < 0 || i >= this->n)
+            return (void *)0;
+        return (void *)this->items[i];
+    }
+
+    void set(const char *key, void *valp) {
+        struct JVal *val = (struct JVal *)valp;
+        if (this->type != J_OBJ)
+            return;
+        for (int i = 0; i < this->n; i++) {
+            if (strcmp(this->keys[i], key) == 0) {
+                jfree(this->vals[i]);
+                this->vals[i] = val;
+                return;
+            }
+        }
+        this->keys = (char **)cpm_xrealloc(this->keys, sizeof(char *) * (size_t)(this->n + 1));
+        this->vals = (struct JVal **)cpm_xrealloc(this->vals, sizeof(struct JVal *) * (size_t)(this->n + 1));
+        this->keys[this->n] = cpm_strdup(key);
+        this->vals[this->n] = val;
+        this->n++;
+    }
+
+    void del(const char *key) {
+        if (this->type != J_OBJ)
+            return;
+        for (int i = 0; i < this->n; i++) {
+            if (strcmp(this->keys[i], key) == 0) {
+                cpm_free(this->keys[i]);
+                jfree(this->vals[i]);
+                for (int j = i; j + 1 < this->n; j++) {
+                    this->keys[j] = this->keys[j + 1];
+                    this->vals[j] = this->vals[j + 1];
+                }
+                this->n--;
+                return;
+            }
+        }
+    }
+
+    void push(void *valp) {
+        struct JVal *val = (struct JVal *)valp;
+        if (this->type != J_ARR)
+            return;
+        this->items = (struct JVal **)cpm_xrealloc(this->items, sizeof(struct JVal *) * (size_t)(this->n + 1));
+        this->items[this->n++] = val;
+    }
+
+    void write(Buf *b, int indent);
+    void *clone(void);
 };
+
+static void jfree(void *vp) {
+    JVal *v = (JVal *)vp;
+    if (v)
+        v->release();
+}
+
+static void *jobj_get(void *vp, const char *key) {
+    JVal *v = (JVal *)vp;
+    return v ? v->get(key) : nullptr;
+}
+
+static const char *jstr(void *vp) {
+    JVal *v = (JVal *)vp;
+    return v ? v->as_str() : nullptr;
+}
+
+static int jbool(void *vp, int def) {
+    JVal *v = (JVal *)vp;
+    return v ? v->as_bool(def) : def;
+}
+
+static double jnum(void *vp, double def) {
+    JVal *v = (JVal *)vp;
+    return v ? v->as_num(def) : def;
+}
+
+static void *jarr_get(void *vp, int i) {
+    JVal *v = (JVal *)vp;
+    return v ? v->at(i) : (void *)0;
+}
+
+static void *jobj_get_mut(void *vp, const char *key) {
+    JVal *v = (JVal *)vp;
+    return v ? v->get(key) : nullptr;
+}
+
+static void jobj_set(void *vp, const char *key, void *val) {
+    JVal *v = (JVal *)vp;
+    if (v)
+        v->set(key, val);
+}
+
+static void jobj_del(void *vp, const char *key) {
+    JVal *v = (JVal *)vp;
+    if (v)
+        v->del(key);
+}
+
+static void jarr_push(void *vp, void *val) {
+    JVal *v = (JVal *)vp;
+    if (v)
+        v->push(val);
+}
+
+static void jwrite_indent(Buf *b, int n) {
+    for (int i = 0; i < n; i++)
+        buf_adds(b, "  ");
+}
+
+static void jwrite_str(Buf *b, const char *s) {
+    buf_addc(b, '"');
+    if (s) {
+        for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+            unsigned char c = *p;
+            switch (c) {
+            case '"': buf_adds(b, "\\\""); break;
+            case '\\': buf_adds(b, "\\\\"); break;
+            case '\n': buf_adds(b, "\\n"); break;
+            case '\r': buf_adds(b, "\\r"); break;
+            case '\t': buf_adds(b, "\\t"); break;
+            default:
+                if (c < 0x20)
+                    buf_printf(b, "\\u%04x", c);
+                else
+                    buf_addc(b, (char)c);
+            }
+        }
+    }
+    buf_addc(b, '"');
+}
 
 static JVal *jnew(JType t) {
     JVal *v = (JVal *)calloc(1, sizeof(JVal));
@@ -42,299 +240,342 @@ static JVal *jnew(JType t) {
     return v;
 }
 
-static void jfree(JVal *v) {
-    if (!v)
-        return;
-    cpm_free(v->str);
-    if (v->type == J_ARR) {
-        for (int i = 0; i < v->n; i++)
-            jfree(v->items[i]);
-        cpm_free(v->items);
-    } else if (v->type == J_OBJ) {
-        for (int i = 0; i < v->n; i++) {
-            cpm_free(v->keys[i]);
-            jfree(v->vals[i]);
+static void jwrite(Buf *b, void *vp, int indent) {
+    JVal *v = (JVal *)vp;
+    if (v)
+        v->write(b, indent);
+}
+
+static void *jclone(void *vp) {
+    JVal *v = (JVal *)vp;
+    return v ? v->clone() : nullptr;
+}
+
+void JVal::write(Buf *b, int indent) {
+    switch (this->type) {
+    case J_NULL:
+        buf_adds(b, "null");
+        break;
+    case J_BOOL:
+        buf_adds(b, this->b ? "true" : "false");
+        break;
+    case J_NUM: {
+        double d = this->num;
+        if (d == (double)(long long)d && d > -1e15 && d < 1e15)
+            buf_printf(b, "%lld", (long long)d);
+        else
+            buf_printf(b, "%.17g", d);
+        break;
+    }
+    case J_STR:
+        jwrite_str(b, this->str);
+        break;
+    case J_ARR:
+        if (this->n == 0) {
+            buf_adds(b, "[]");
+            break;
         }
-        cpm_free(v->keys);
-        cpm_free(v->vals);
+        buf_adds(b, "[\n");
+        for (int i = 0; i < this->n; i++) {
+            jwrite_indent(b, indent + 1);
+            jwrite(b, this->items[i], indent + 1);
+            if (i + 1 < this->n)
+                buf_addc(b, ',');
+            buf_addc(b, '\n');
+        }
+        jwrite_indent(b, indent);
+        buf_addc(b, ']');
+        break;
+    case J_OBJ:
+        if (this->n == 0) {
+            buf_adds(b, "{}");
+            break;
+        }
+        buf_adds(b, "{\n");
+        for (int i = 0; i < this->n; i++) {
+            jwrite_indent(b, indent + 1);
+            jwrite_str(b, this->keys[i]);
+            buf_adds(b, ": ");
+            jwrite(b, this->vals[i], indent + 1);
+            if (i + 1 < this->n)
+                buf_addc(b, ',');
+            buf_addc(b, '\n');
+        }
+        jwrite_indent(b, indent);
+        buf_addc(b, '}');
+        break;
     }
-    cpm_free(v);
 }
 
-static const JVal *jobj_get(const JVal *o, const char *key) {
-    if (!o || o->type != J_OBJ)
-        return nullptr;
-    for (int i = 0; i < o->n; i++) {
-        if (strcmp(o->keys[i], key) == 0)
-            return o->vals[i];
+/* Deep copy a JVal (used to keep manifest/registry DOMs independent). */
+void *JVal::clone(void) {
+    struct JVal *n = jnew(this->type);
+    n->b = this->b;
+    n->num = this->num;
+    if (this->str)
+        n->str = cpm_strdup(this->str);
+    if (this->type == J_ARR) {
+        for (int i = 0; i < this->n; i++) {
+            struct JVal *c = (struct JVal *)jclone(this->items[i]);
+            n->items = (struct JVal **)cpm_xrealloc(n->items, sizeof(struct JVal *) * (size_t)(n->n + 1));
+            n->items[n->n++] = c;
+        }
+    } else if (this->type == J_OBJ) {
+        for (int i = 0; i < this->n; i++) {
+            struct JVal *c = (struct JVal *)jclone(this->vals[i]);
+            n->keys = (char **)cpm_xrealloc(n->keys, sizeof(char *) * (size_t)(n->n + 1));
+            n->vals = (struct JVal **)cpm_xrealloc(n->vals, sizeof(struct JVal *) * (size_t)(n->n + 1));
+            n->keys[n->n] = cpm_strdup(this->keys[i]);
+            n->vals[n->n] = c;
+            n->n++;
+        }
     }
-    return nullptr;
+    return n;
 }
 
-static const char *jstr(const JVal *v) {
-    if (!v || v->type != J_STR)
-        return nullptr;
-    return v->str;
-}
-
-static int jbool(const JVal *v, int def) {
-    if (!v || v->type != J_BOOL)
-        return def;
-    return v->b;
-}
-
-static double jnum(const JVal *v, double def) {
-    if (!v || v->type != J_NUM)
-        return def;
-    return v->num;
-}
-
-static const JVal *jarr_get(const JVal *a, int i) {
-    if (!a || a->type != J_ARR || i < 0 || i >= a->n)
-        return nullptr;
-    return a->items[i];
-}
-
-typedef struct JParser {
+/* Recursive-descent JSON parser. */
+class JParser {
     const char *s;
     size_t pos;
     char err[256];
     int failed;
-} JParser;
 
-static void jp_skip(JParser *p) {
-    while (p->s[p->pos] && isspace((unsigned char)p->s[p->pos]))
-        p->pos++;
-}
-
-static void jp_fail(JParser *p, const char *msg) {
-    if (!p->failed) {
-        p->failed = 1;
-        snprintf(p->err, sizeof(p->err), "%s at offset %zu", msg, p->pos);
+    JParser(const char *src) {
+        this->s = src ? src : "";
+        this->pos = 0;
+        this->err[0] = '\0';
+        this->failed = 0;
     }
-}
 
-static void jp_utf8(Buf *b, unsigned cp) {
-    if (cp <= 0x7F) {
-        buf_addc(b, (char)cp);
-    } else if (cp <= 0x7FF) {
-        buf_addc(b, (char)(0xC0 | (cp >> 6)));
-        buf_addc(b, (char)(0x80 | (cp & 0x3F)));
-    } else if (cp <= 0xFFFF) {
-        buf_addc(b, (char)(0xE0 | (cp >> 12)));
-        buf_addc(b, (char)(0x80 | ((cp >> 6) & 0x3F)));
-        buf_addc(b, (char)(0x80 | (cp & 0x3F)));
-    } else {
-        buf_addc(b, (char)(0xF0 | (cp >> 18)));
-        buf_addc(b, (char)(0x80 | ((cp >> 12) & 0x3F)));
-        buf_addc(b, (char)(0x80 | ((cp >> 6) & 0x3F)));
-        buf_addc(b, (char)(0x80 | (cp & 0x3F)));
+    void skip(void) {
+        while (this->s[this->pos] && isspace((unsigned char)this->s[this->pos]))
+            this->pos++;
     }
-}
 
-static char *jp_string(JParser *p) {
-    if (p->s[p->pos] != '"') {
-        jp_fail(p, "expected string");
-        return nullptr;
-    }
-    p->pos++;
-    Buf b;
-    buf_init(&b);
-    buf_reserve(&b, 16);
-    while (p->s[p->pos] && p->s[p->pos] != '"') {
-        unsigned char c = (unsigned char)p->s[p->pos++];
-        if (c == '\\') {
-            char e = p->s[p->pos++];
-            switch (e) {
-            case '"': buf_addc(&b, '"'); break;
-            case '\\': buf_addc(&b, '\\'); break;
-            case '/': buf_addc(&b, '/'); break;
-            case 'b': buf_addc(&b, '\b'); break;
-            case 'f': buf_addc(&b, '\f'); break;
-            case 'n': buf_addc(&b, '\n'); break;
-            case 'r': buf_addc(&b, '\r'); break;
-            case 't': buf_addc(&b, '\t'); break;
-            case 'u': {
-                unsigned cp = 0;
-                for (int i = 0; i < 4; i++) {
-                    char h = p->s[p->pos++];
-                    if (!isxdigit((unsigned char)h)) {
-                        jp_fail(p, "bad unicode escape");
-                        buf_free(&b);
-                        return nullptr;
-                    }
-                    cp = cp * 16u + (unsigned)(isdigit((unsigned char)h) ? h - '0' : (tolower((unsigned char)h) - 'a' + 10));
-                }
-                jp_utf8(&b, cp);
-                break;
-            }
-            default:
-                jp_fail(p, "bad escape");
-                buf_free(&b);
-                return nullptr;
-            }
-        } else {
-            buf_addc(&b, (char)c);
+    void fail(const char *msg) {
+        if (!this->failed) {
+            this->failed = 1;
+            snprintf(this->err, sizeof(this->err), "%s at offset %zu", msg, this->pos);
         }
     }
-    if (p->s[p->pos] != '"') {
-        jp_fail(p, "unterminated string");
-        buf_free(&b);
-        return nullptr;
-    }
-    p->pos++;
-    return buf_take(&b);
-}
 
-static JVal *jp_value(JParser *p, int depth);
-
-static JVal *jp_array(JParser *p, int depth) {
-    JVal *a = jnew(J_ARR);
-    p->pos++;
-    jp_skip(p);
-    if (p->s[p->pos] == ']') {
-        p->pos++;
-        return a;
+    void utf8(Buf *b, unsigned cp) {
+        if (cp <= 0x7F) {
+            buf_addc(b, (char)cp);
+        } else if (cp <= 0x7FF) {
+            buf_addc(b, (char)(0xC0 | (cp >> 6)));
+            buf_addc(b, (char)(0x80 | (cp & 0x3F)));
+        } else if (cp <= 0xFFFF) {
+            buf_addc(b, (char)(0xE0 | (cp >> 12)));
+            buf_addc(b, (char)(0x80 | ((cp >> 6) & 0x3F)));
+            buf_addc(b, (char)(0x80 | (cp & 0x3F)));
+        } else {
+            buf_addc(b, (char)(0xF0 | (cp >> 18)));
+            buf_addc(b, (char)(0x80 | ((cp >> 12) & 0x3F)));
+            buf_addc(b, (char)(0x80 | ((cp >> 6) & 0x3F)));
+            buf_addc(b, (char)(0x80 | (cp & 0x3F)));
+        }
     }
-    while (!p->failed) {
-        JVal *item = jp_value(p, depth + 1);
-        if (!item) {
+
+    char *string(void) {
+        if (this->s[this->pos] != '"') {
+            this->fail("expected string");
+            return nullptr;
+        }
+        this->pos++;
+        Buf b;
+        buf_init(&b);
+        buf_reserve(&b, 16);
+        while (this->s[this->pos] && this->s[this->pos] != '"') {
+            unsigned char c = (unsigned char)this->s[this->pos++];
+            if (c == '\\') {
+                char e = this->s[this->pos++];
+                switch (e) {
+                case '"': buf_addc(&b, '"'); break;
+                case '\\': buf_addc(&b, '\\'); break;
+                case '/': buf_addc(&b, '/'); break;
+                case 'b': buf_addc(&b, '\b'); break;
+                case 'f': buf_addc(&b, '\f'); break;
+                case 'n': buf_addc(&b, '\n'); break;
+                case 'r': buf_addc(&b, '\r'); break;
+                case 't': buf_addc(&b, '\t'); break;
+                case 'u': {
+                    unsigned cp = 0;
+                    for (int i = 0; i < 4; i++) {
+                        char h = this->s[this->pos++];
+                        if (!isxdigit((unsigned char)h)) {
+                            this->fail("bad unicode escape");
+                            buf_free(&b);
+                            return nullptr;
+                        }
+                        cp = cp * 16u + (unsigned)(isdigit((unsigned char)h) ? h - '0' : (tolower((unsigned char)h) - 'a' + 10));
+                    }
+                    this->utf8(&b, cp);
+                    break;
+                }
+                default:
+                    this->fail("bad escape");
+                    buf_free(&b);
+                    return nullptr;
+                }
+            } else {
+                buf_addc(&b, (char)c);
+            }
+        }
+        if (this->s[this->pos] != '"') {
+            this->fail("unterminated string");
+            buf_free(&b);
+            return nullptr;
+        }
+        this->pos++;
+        return buf_take(&b);
+    }
+
+    void *value(int depth);
+
+    void *array(int depth) {
+        JVal *a = jnew(J_ARR);
+        this->pos++;
+        this->skip();
+        if (this->s[this->pos] == ']') {
+            this->pos++;
+            return (void *)a;
+        }
+        while (!this->failed) {
+            JVal *item = (JVal *)this->value(depth + 1);
+            if (!item) {
+                jfree(a);
+                return nullptr;
+            }
+            jarr_push(a, item);
+            this->skip();
+            if (this->s[this->pos] == ',') {
+                this->pos++;
+                this->skip();
+                continue;
+            }
+            if (this->s[this->pos] == ']') {
+                this->pos++;
+                return (void *)a;
+            }
+            this->fail("expected ',' or ']'");
             jfree(a);
             return nullptr;
         }
-        a->items = (JVal **)cpm_xrealloc(a->items, sizeof(JVal *) * (size_t)(a->n + 1));
-        a->items[a->n++] = item;
-        jp_skip(p);
-        if (p->s[p->pos] == ',') {
-            p->pos++;
-            jp_skip(p);
-            continue;
-        }
-        if (p->s[p->pos] == ']') {
-            p->pos++;
-            return a;
-        }
-        jp_fail(p, "expected ',' or ']'");
         jfree(a);
         return nullptr;
     }
-    jfree(a);
-    return nullptr;
-}
 
-static JVal *jp_object(JParser *p, int depth) {
-    JVal *o = jnew(J_OBJ);
-    p->pos++;
-    jp_skip(p);
-    if (p->s[p->pos] == '}') {
-        p->pos++;
-        return o;
-    }
-    while (!p->failed) {
-        jp_skip(p);
-        char *key = jp_string(p);
-        if (!key) {
+    void *object(int depth) {
+        JVal *o = jnew(J_OBJ);
+        this->pos++;
+        this->skip();
+        if (this->s[this->pos] == '}') {
+            this->pos++;
+            return (void *)o;
+        }
+        while (!this->failed) {
+            this->skip();
+            char *key = this->string();
+            if (!key) {
+                jfree(o);
+                return nullptr;
+            }
+            this->skip();
+            if (this->s[this->pos] != ':') {
+                this->fail("expected ':'");
+                cpm_free(key);
+                jfree(o);
+                return nullptr;
+            }
+            this->pos++;
+            JVal *val = (JVal *)this->value(depth + 1);
+            if (!val) {
+                cpm_free(key);
+                jfree(o);
+                return nullptr;
+            }
+            o->keys = (char **)cpm_xrealloc(o->keys, sizeof(char *) * (size_t)(o->n + 1));
+            o->vals = (JVal **)cpm_xrealloc(o->vals, sizeof(JVal *) * (size_t)(o->n + 1));
+            o->keys[o->n] = key;
+            o->vals[o->n] = val;
+            o->n++;
+            this->skip();
+            if (this->s[this->pos] == ',') {
+                this->pos++;
+                continue;
+            }
+            if (this->s[this->pos] == '}') {
+                this->pos++;
+                return (void *)o;
+            }
+            this->fail("expected ',' or '}'");
             jfree(o);
             return nullptr;
         }
-        jp_skip(p);
-        if (p->s[p->pos] != ':') {
-            jp_fail(p, "expected ':'");
-            cpm_free(key);
-            jfree(o);
-            return nullptr;
-        }
-        p->pos++;
-        JVal *val = jp_value(p, depth + 1);
-        if (!val) {
-            cpm_free(key);
-            jfree(o);
-            return nullptr;
-        }
-        o->keys = (char **)cpm_xrealloc(o->keys, sizeof(char *) * (size_t)(o->n + 1));
-        o->vals = (JVal **)cpm_xrealloc(o->vals, sizeof(JVal *) * (size_t)(o->n + 1));
-        o->keys[o->n] = key;
-        o->vals[o->n] = val;
-        o->n++;
-        jp_skip(p);
-        if (p->s[p->pos] == ',') {
-            p->pos++;
-            continue;
-        }
-        if (p->s[p->pos] == '}') {
-            p->pos++;
-            return o;
-        }
-        jp_fail(p, "expected ',' or '}'");
         jfree(o);
         return nullptr;
     }
-    jfree(o);
-    return nullptr;
-}
+};
 
-static JVal *jp_value(JParser *p, int depth) {
+void *JParser::value(int depth) {
     if (depth > 64) {
-        jp_fail(p, "nesting too deep");
+        this->fail("nesting too deep");
         return nullptr;
     }
-    jp_skip(p);
-    char c = p->s[p->pos];
+    this->skip();
+    char c = this->s[this->pos];
     if (c == '{')
-        return jp_object(p, depth);
+        return this->object(depth);
     if (c == '[')
-        return jp_array(p, depth);
+        return this->array(depth);
     if (c == '"') {
-        char *s = jp_string(p);
+        char *s = this->string();
         if (!s)
             return nullptr;
         JVal *v = jnew(J_STR);
         v->str = s;
-        return v;
+        return (void *)v;
     }
-    if (c == 't' && strncmp(p->s + p->pos, "true", 4) == 0) {
-        p->pos += 4;
+    if (c == 't' && strncmp(this->s + this->pos, "true", 4) == 0) {
+        this->pos += 4;
         JVal *v = jnew(J_BOOL);
         v->b = 1;
-        return v;
+        return (void *)v;
     }
-    if (c == 'f' && strncmp(p->s + p->pos, "false", 5) == 0) {
-        p->pos += 5;
+    if (c == 'f' && strncmp(this->s + this->pos, "false", 5) == 0) {
+        this->pos += 5;
         JVal *v = jnew(J_BOOL);
         v->b = 0;
-        return v;
+        return (void *)v;
     }
-    if (c == 'n' && strncmp(p->s + p->pos, "null", 4) == 0) {
-        p->pos += 4;
-        return jnew(J_NULL);
+    if (c == 'n' && strncmp(this->s + this->pos, "null", 4) == 0) {
+        this->pos += 4;
+        return (void *)jnew(J_NULL);
     }
     if (c == '-' || isdigit((unsigned char)c)) {
         char *end = nullptr;
-        double d = strtod(p->s + p->pos, &end);
-        if (end == p->s + p->pos) {
-            jp_fail(p, "bad number");
+        double d = strtod(this->s + this->pos, &end);
+        if (end == this->s + this->pos) {
+            this->fail("bad number");
             return nullptr;
         }
-        p->pos = (size_t)(end - p->s);
+        this->pos = (size_t)(end - this->s);
         JVal *v = jnew(J_NUM);
         v->num = d;
-        return v;
+        return (void *)v;
     }
-    jp_fail(p, "unexpected token");
+    this->fail("unexpected token");
     return nullptr;
 }
 
 static JVal *jparse(const char *src, char *err, size_t errcap) {
-    JParser p;
-    p.s = src ? src : "";
-    p.pos = 0;
-    p.err[0] = '\0';
-    p.failed = 0;
-    JVal *v = jp_value(&p, 0);
+    JParser p = JParser(src);
+    JVal *v = (JVal *)p.value(0);
     if (v) {
-        jp_skip(&p);
+        p.skip();
         if (p.s[p.pos] != '\0') {
-            jp_fail(&p, "trailing data");
+            p.fail("trailing data");
             jfree(v);
             v = nullptr;
         }
@@ -344,7 +585,7 @@ static JVal *jparse(const char *src, char *err, size_t errcap) {
     return v;
 }
 
-/* --- construction + mutation helpers --- */
+/* --- construction helpers --- */
 
 static JVal *jnew_str(const char *s) {
     JVal *v = jnew(J_STR);
@@ -370,174 +611,6 @@ static JVal *jnew_obj(void) {
 
 static JVal *jnew_arr(void) {
     return jnew(J_ARR);
-}
-
-static JVal *jobj_get_mut(JVal *o, const char *key) {
-    if (!o || o->type != J_OBJ)
-        return nullptr;
-    for (int i = 0; i < o->n; i++) {
-        if (strcmp(o->keys[i], key) == 0)
-            return o->vals[i];
-    }
-    return nullptr;
-}
-
-static void jobj_set(JVal *o, const char *key, JVal *val) {
-    if (!o || o->type != J_OBJ)
-        return;
-    for (int i = 0; i < o->n; i++) {
-        if (strcmp(o->keys[i], key) == 0) {
-            jfree(o->vals[i]);
-            o->vals[i] = val;
-            return;
-        }
-    }
-    o->keys = (char **)cpm_xrealloc(o->keys, sizeof(char *) * (size_t)(o->n + 1));
-    o->vals = (JVal **)cpm_xrealloc(o->vals, sizeof(JVal *) * (size_t)(o->n + 1));
-    o->keys[o->n] = cpm_strdup(key);
-    o->vals[o->n] = val;
-    o->n++;
-}
-
-static void jobj_del(JVal *o, const char *key) {
-    if (!o || o->type != J_OBJ)
-        return;
-    for (int i = 0; i < o->n; i++) {
-        if (strcmp(o->keys[i], key) == 0) {
-            cpm_free(o->keys[i]);
-            jfree(o->vals[i]);
-            for (int j = i; j + 1 < o->n; j++) {
-                o->keys[j] = o->keys[j + 1];
-                o->vals[j] = o->vals[j + 1];
-            }
-            o->n--;
-            return;
-        }
-    }
-}
-
-static void jarr_push(JVal *a, JVal *val) {
-    if (!a || a->type != J_ARR)
-        return;
-    a->items = (JVal **)cpm_xrealloc(a->items, sizeof(JVal *) * (size_t)(a->n + 1));
-    a->items[a->n++] = val;
-}
-
-/* --- serialization helpers --- */
-
-static void jwrite_str(Buf *b, const char *s) {
-    buf_addc(b, '"');
-    if (s) {
-        for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-            unsigned char c = *p;
-            switch (c) {
-            case '"': buf_adds(b, "\\\""); break;
-            case '\\': buf_adds(b, "\\\\"); break;
-            case '\n': buf_adds(b, "\\n"); break;
-            case '\r': buf_adds(b, "\\r"); break;
-            case '\t': buf_adds(b, "\\t"); break;
-            default:
-                if (c < 0x20)
-                    buf_printf(b, "\\u%04x", c);
-                else
-                    buf_addc(b, (char)c);
-            }
-        }
-    }
-    buf_addc(b, '"');
-}
-
-static void jwrite_indent(Buf *b, int n) {
-    for (int i = 0; i < n; i++)
-        buf_adds(b, "  ");
-}
-
-static void jwrite(Buf *b, const JVal *v, int indent) {
-    if (!v) {
-        buf_adds(b, "null");
-        return;
-    }
-    switch (v->type) {
-    case J_NULL:
-        buf_adds(b, "null");
-        break;
-    case J_BOOL:
-        buf_adds(b, v->b ? "true" : "false");
-        break;
-    case J_NUM: {
-        double d = v->num;
-        if (d == (double)(long long)d && d > -1e15 && d < 1e15)
-            buf_printf(b, "%lld", (long long)d);
-        else
-            buf_printf(b, "%.17g", d);
-        break;
-    }
-    case J_STR:
-        jwrite_str(b, v->str);
-        break;
-    case J_ARR:
-        if (v->n == 0) {
-            buf_adds(b, "[]");
-            break;
-        }
-        buf_adds(b, "[\n");
-        for (int i = 0; i < v->n; i++) {
-            jwrite_indent(b, indent + 1);
-            jwrite(b, v->items[i], indent + 1);
-            if (i + 1 < v->n)
-                buf_addc(b, ',');
-            buf_addc(b, '\n');
-        }
-        jwrite_indent(b, indent);
-        buf_addc(b, ']');
-        break;
-    case J_OBJ:
-        if (v->n == 0) {
-            buf_adds(b, "{}");
-            break;
-        }
-        buf_adds(b, "{\n");
-        for (int i = 0; i < v->n; i++) {
-            jwrite_indent(b, indent + 1);
-            jwrite_str(b, v->keys[i]);
-            buf_adds(b, ": ");
-            jwrite(b, v->vals[i], indent + 1);
-            if (i + 1 < v->n)
-                buf_addc(b, ',');
-            buf_addc(b, '\n');
-        }
-        jwrite_indent(b, indent);
-        buf_addc(b, '}');
-        break;
-    }
-}
-
-/* Deep copy a JVal (used to keep manifest/registry DOMs independent). */
-static JVal *jclone(const JVal *v) {
-    if (!v)
-        return nullptr;
-    JVal *n = jnew(v->type);
-    n->b = v->b;
-    n->num = v->num;
-    if (v->str)
-        n->str = cpm_strdup(v->str);
-    if (v->type == J_ARR) {
-        for (int i = 0; i < v->n; i++) {
-            JVal *c = jclone(v->items[i]);
-            n->items = (JVal **)cpm_xrealloc(n->items, sizeof(JVal *) * (size_t)(n->n + 1));
-            n->items[n->n++] = c;
-        }
-    } else if (v->type == J_OBJ) {
-        for (int i = 0; i < v->n; i++) {
-            JVal *c = jclone(v->vals[i]);
-            n->keys = (char **)cpm_xrealloc(n->keys, sizeof(char *) * (size_t)(n->n + 1));
-            n->vals = (JVal **)cpm_xrealloc(n->vals, sizeof(JVal *) * (size_t)(n->n + 1));
-            n->keys[n->n] = cpm_strdup(v->keys[i]);
-            n->vals[n->n] = c;
-            n->n++;
-        }
-    }
-    return n;
 }
 
 #endif

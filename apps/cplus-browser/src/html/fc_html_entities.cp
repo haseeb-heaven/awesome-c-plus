@@ -451,11 +451,11 @@ int fc_html_entity_at(const unsigned char *src, uint32_t len, uint32_t pos,
 uint32_t fc_html_decode_entities(const char *src, uint32_t len, char *out, uint32_t cap) {
     uint32_t i = 0u;
     uint32_t w = 0u;
-    fc_sbuf b;
+    FCSBuf b;
     char nul[1];
     if (src == (const char *)0 || out == (char *)0 || cap == 0u)
         return 0u;
-    fc_sbuf_init(&b);
+    b.init();
     while (i < len) {
         if (src[i] == '&') {
             char dec[16];
@@ -463,12 +463,12 @@ uint32_t fc_html_decode_entities(const char *src, uint32_t len, char *out, uint3
             uint32_t consumed = 0u;
             if (fc_html_entity_at((const unsigned char *)src, len, i, dec, &dlen, &consumed, 0) &&
                 dlen > 0u) {
-                fc_sbuf_append(&b, dec, dlen);
+                b.append( dec, dlen);
                 i += consumed;
                 continue;
             }
         }
-        fc_sbuf_append(&b, src + i, 1u);
+        b.append( src + i, 1u);
         i++;
     }
     w = b.len;
@@ -478,6 +478,6 @@ uint32_t fc_html_decode_entities(const char *src, uint32_t len, char *out, uint3
         memcpy(out, b.data, w);
     nul[0] = '\0';
     memcpy(out + w, nul, 1u);
-    fc_sbuf_free(&b);
+    b.drop();
     return w;
 }

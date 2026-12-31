@@ -44,14 +44,14 @@ typedef struct fc_node {
 } fc_node;
 
 typedef struct fc_document {
-    fc_arena nodes;
-    fc_arena attrs;
-    fc_arena text;
-    fc_intern *intern;
+    FCArena nodes;
+    FCArena attrs;
+    FCArena text;
+    FCIntern *intern;
     uint32_t root;         /* html element, or FC_NONE_ID */
 } fc_document;
 
-int fc_dom_init(fc_document *doc, fc_intern *intern);
+int fc_dom_init(fc_document *doc, FCIntern *intern);
 void fc_dom_drop(fc_document *doc);
 fc_node_id fc_dom_create(fc_document *doc, uint32_t kind, uint32_t tag_id);
 fc_node_id fc_dom_create_text(fc_document *doc, const char *text, uint32_t len);

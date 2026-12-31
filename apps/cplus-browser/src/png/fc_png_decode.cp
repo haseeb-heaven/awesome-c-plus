@@ -14,130 +14,71 @@
 #include "../include/fc_png.hp"
 #include "fc_png_ext.hp"
 
+static void *fc_pngdec_mem_alloc(size_t n) { return malloc(n); }
+static void *fc_pngdec_mem_calloc(size_t n, size_t size) { return calloc(n, size); }
+static void *fc_pngdec_mem_realloc(void *p, size_t n) { return realloc(p, n); }
+static void fc_pngdec_mem_free(void *p) { free(p); }
+
 /* ------------------------------------------------------------------ */
 /* growable byte sink                                                 */
 /* ------------------------------------------------------------------ */
 
-typedef struct fc_obuf {
+class FCOBuf {
     unsigned char *d;
     uint32_t len;
     uint32_t cap;
     int oom;
-} fc_obuf;
 
-static int fc_obuf_reserve(fc_obuf *b, uint32_t extra) {
-    if (b->oom)
-        return -1;
-    if (b->len + extra > b->cap) {
-        uint32_t nc = b->cap == 0u ? 1024u : b->cap;
-        unsigned char *nd;
-        while (nc < b->len + extra) {
-            if (nc > 0x40000000u) {
-                b->oom = 1;
+    FCOBuf(void) {
+        this->d = (unsigned char *)0;
+        this->len = 0u;
+        this->cap = 0u;
+        this->oom = 0;
+    }
+
+    void drop(void) {
+        if (this->d != (unsigned char *)0)
+            fc_pngdec_mem_free(this->d);
+        this->d = (unsigned char *)0;
+        this->len = 0u;
+        this->cap = 0u;
+        this->oom = 0;
+    }
+
+    int reserve(uint32_t extra) {
+        if (this->oom)
+            return -1;
+        if (this->len + extra > this->cap) {
+            uint32_t nc = this->cap == 0u ? 1024u : this->cap;
+            unsigned char *nd;
+            while (nc < this->len + extra) {
+                if (nc > 0x40000000u) {
+                    this->oom = 1;
+                    return -1;
+                }
+                nc *= 2u;
+            }
+            nd = (unsigned char *)fc_pngdec_mem_realloc(this->d, nc);
+            if (nd == (unsigned char *)0) {
+                this->oom = 1;
                 return -1;
             }
-            nc *= 2u;
+            this->d = nd;
+            this->cap = nc;
         }
-        nd = (unsigned char *)realloc(b->d, nc);
-        if (nd == (unsigned char *)0) {
-            b->oom = 1;
-            return -1;
-        }
-        b->d = nd;
-        b->cap = nc;
+        return 0;
     }
-    return 0;
-}
 
-static void fc_obuf_byte(fc_obuf *b, int v) {
-    if (fc_obuf_reserve(b, 1u) != 0)
-        return;
-    b->d[b->len++] = (unsigned char)(v & 0xFF);
-}
+    void byte(int v) {
+        if (this->reserve(1u) != 0)
+            return;
+        this->d[this->len++] = (unsigned char)(v & 0xFF);
+    }
+};
 
 /* ------------------------------------------------------------------ */
 /* zlib inflate                                                       */
 /* ------------------------------------------------------------------ */
-
-typedef struct fc_inf {
-    const unsigned char *in;
-    uint32_t inlen;
-    uint32_t inpos;
-    uint32_t bitbuf;
-    int bitcnt;
-    fc_obuf out;
-    int err;
-} fc_inf;
-
-static int fc_inf_bits(fc_inf *s, int n, uint32_t *out) {
-    if (s->err)
-        return -1;
-    while (s->bitcnt < n) {
-        if (s->inpos >= s->inlen) {
-            s->err = 1;
-            return -1;
-        }
-        s->bitbuf |= (uint32_t)s->in[s->inpos++] << s->bitcnt;
-        s->bitcnt += 8;
-    }
-    *out = s->bitbuf & ((1u << n) - 1u);
-    s->bitbuf >>= n;
-    s->bitcnt -= n;
-    return 0;
-}
-
-typedef struct fc_huff {
-    int count[16];
-    int symbol[320];
-} fc_huff;
-
-static int fc_huff_build(fc_huff *h, const unsigned char *lengths, int n) {
-    int i, len, left;
-    int offs[16];
-    memset(h, 0, sizeof(*h));
-    for (i = 0; i < n; i++) {
-        if (lengths[i] > 15) {
-            return -1;
-        }
-        h->count[lengths[i]]++;
-    }
-    if (h->count[0] == n)
-        return 0;
-    left = 1;
-    for (len = 1; len <= 15; len++) {
-        left <<= 1;
-        left -= h->count[len];
-        if (left < 0)
-            return -1;
-    }
-    offs[1] = 0;
-    for (len = 1; len < 15; len++)
-        offs[len + 1] = offs[len] + h->count[len];
-    for (i = 0; i < n; i++) {
-        if (lengths[i] != 0)
-            h->symbol[offs[lengths[i]]++] = i;
-    }
-    return left;
-}
-
-static int fc_huff_decode(fc_inf *s, const fc_huff *h) {
-    int code = 0, first = 0, index = 0, len;
-    for (len = 1; len <= 15; len++) {
-        uint32_t bit = 0u;
-        int count;
-        if (fc_inf_bits(s, 1, &bit) != 0)
-            return -1;
-        code |= (int)bit;
-        count = h->count[len];
-        if (code - count < first)
-            return h->symbol[index + (code - first)];
-        index += count;
-        first += count;
-        first <<= 1;
-        code <<= 1;
-    }
-    return -1;
-}
 
 static const int fc_inf_len_base[29] = {
     3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
@@ -156,49 +97,142 @@ static const int fc_inf_dist_extra[30] = {
     7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
 };
 
-static int fc_inf_stored(fc_inf *s) {
-    uint32_t len, nlen;
-    if (s->err)
-        return -1;
-    s->bitbuf = 0u;
-    s->bitcnt = 0;
-    if (s->inpos + 4u > s->inlen) {
-        s->err = 1;
-        return -1;
+class FCHuff {
+    int count[16];
+    int symbol[320];
+
+    FCHuff(void) {
+        int i;
+        for (i = 0; i < 16; i++) this->count[i] = 0;
+        for (i = 0; i < 320; i++) this->symbol[i] = 0;
     }
-    len = (uint32_t)s->in[s->inpos] | ((uint32_t)s->in[s->inpos + 1u] << 8);
-    nlen = (uint32_t)s->in[s->inpos + 2u] | ((uint32_t)s->in[s->inpos + 3u] << 8);
-    s->inpos += 4u;
-    if ((len ^ 0xFFFFu) != nlen) {
-        s->err = 1;
-        return -1;
+
+int build(const unsigned char *lengths, int n) {
+    int i, len, left;
+    int offs[16];
+    for (i = 0; i < n; i++) {
+        if (lengths[i] > 15) {
+            return -1;
+        }
+        this->count[lengths[i]]++;
     }
-    if (s->inpos + len > s->inlen) {
-        s->err = 1;
-        return -1;
+    if (this->count[0] == n)
+        return 0;
+    left = 1;
+    for (len = 1; len <= 15; len++) {
+        left <<= 1;
+        left -= this->count[len];
+        if (left < 0)
+            return -1;
     }
-    if (fc_obuf_reserve(&s->out, len) != 0) {
-        s->err = 1;
-        return -1;
+    offs[1] = 0;
+    for (len = 1; len < 15; len++)
+        offs[len + 1] = offs[len] + this->count[len];
+    for (i = 0; i < n; i++) {
+        if (lengths[i] != 0)
+            this->symbol[offs[lengths[i]]++] = i;
     }
-    if (len > 0u)
-        memcpy(s->out.d + s->out.len, s->in + s->inpos, len);
-    s->out.len += len;
-    s->inpos += len;
+    return left;
+}
+};
+
+class FCInf {
+    const unsigned char *in;
+    uint32_t inlen;
+    uint32_t inpos;
+    uint32_t bitbuf;
+    int bitcnt;
+    FCOBuf out;
+    int err;
+
+    FCInf(void) {
+        this->in = (const unsigned char *)0;
+        this->inlen = 0u;
+        this->inpos = 0u;
+        this->bitbuf = 0u;
+        this->bitcnt = 0;
+        this->err = 0;
+    }
+
+int bits(int n, uint32_t *out) {
+    if (this->err)
+        return -1;
+    while (this->bitcnt < n) {
+        if (this->inpos >= this->inlen) {
+            this->err = 1;
+            return -1;
+        }
+        this->bitbuf |= (uint32_t)this->in[this->inpos++] << this->bitcnt;
+        this->bitcnt += 8;
+    }
+    *out = this->bitbuf & ((1u << n) - 1u);
+    this->bitbuf >>= n;
+    this->bitcnt -= n;
     return 0;
 }
 
-static int fc_inf_codes(fc_inf *s, const fc_huff *lit, const fc_huff *dist) {
+int stored(void) {
+    uint32_t len, nlen;
+    if (this->err)
+        return -1;
+    this->bitbuf = 0u;
+    this->bitcnt = 0;
+    if (this->inpos + 4u > this->inlen) {
+        this->err = 1;
+        return -1;
+    }
+    len = (uint32_t)this->in[this->inpos] | ((uint32_t)this->in[this->inpos + 1u] << 8);
+    nlen = (uint32_t)this->in[this->inpos + 2u] | ((uint32_t)this->in[this->inpos + 3u] << 8);
+    this->inpos += 4u;
+    if ((len ^ 0xFFFFu) != nlen) {
+        this->err = 1;
+        return -1;
+    }
+    if (this->inpos + len > this->inlen) {
+        this->err = 1;
+        return -1;
+    }
+    if (this->out.reserve( len) != 0) {
+        this->err = 1;
+        return -1;
+    }
+    if (len > 0u)
+        memcpy(this->out.d + this->out.len, this->in + this->inpos, len);
+    this->out.len += len;
+    this->inpos += len;
+    return 0;
+}
+
+int decode(const FCHuff *h) {
+    int code = 0, first = 0, index = 0, len;
+    for (len = 1; len <= 15; len++) {
+        uint32_t bit = 0u;
+        int count;
+        if (this->bits(1, &bit) != 0)
+            return -1;
+        code |= (int)bit;
+        count = h->count[len];
+        if (code - count < first)
+            return h->symbol[index + (code - first)];
+        index += count;
+        first += count;
+        first <<= 1;
+        code <<= 1;
+    }
+    return -1;
+}
+
+int codes(const FCHuff *lit, const FCHuff *dist) {
     for (;;) {
-        int sym = fc_huff_decode(s, lit);
+        int sym = this->decode( lit);
         if (sym < 0) {
-            s->err = 1;
+            this->err = 1;
             return -1;
         }
         if (sym < 256) {
-            fc_obuf_byte(&s->out, (unsigned char)sym);
-            if (s->out.oom) {
-                s->err = 1;
+            this->out.byte( (unsigned char)sym);
+            if (this->out.oom) {
+                this->err = 1;
                 return -1;
             }
         } else if (sym == 256) {
@@ -208,79 +242,81 @@ static int fc_inf_codes(fc_inf *s, const fc_huff *lit, const fc_huff *dist) {
             int len, di, dlen;
             uint32_t extra = 0u;
             if (li >= 29) {
-                s->err = 1;
+                this->err = 1;
                 return -1;
             }
             len = fc_inf_len_base[li];
             if (fc_inf_len_extra[li] > 0) {
-                if (fc_inf_bits(s, fc_inf_len_extra[li], &extra) != 0)
+                if (this->bits( fc_inf_len_extra[li], &extra) != 0)
                     return -1;
                 len += (int)extra;
             }
-            di = fc_huff_decode(s, dist);
+            di = this->decode( dist);
             if (di < 0 || di >= 30) {
-                s->err = 1;
+                this->err = 1;
                 return -1;
             }
             dlen = fc_inf_dist_base[di];
             if (fc_inf_dist_extra[di] > 0) {
-                if (fc_inf_bits(s, fc_inf_dist_extra[di], &extra) != 0)
+                if (this->bits( fc_inf_dist_extra[di], &extra) != 0)
                     return -1;
                 dlen += (int)extra;
             }
-            if ((uint32_t)dlen > s->out.len) {
-                s->err = 1;
+            if ((uint32_t)dlen > this->out.len) {
+                this->err = 1;
                 return -1;
             }
-            if (fc_obuf_reserve(&s->out, (uint32_t)len) != 0) {
-                s->err = 1;
+            if (this->out.reserve( (uint32_t)len) != 0) {
+                this->err = 1;
                 return -1;
             }
             {
                 int k;
                 for (k = 0; k < len; k++) {
-                    unsigned char b = s->out.d[s->out.len - (uint32_t)dlen];
-                    s->out.d[s->out.len] = b;
-                    s->out.len++;
+                    unsigned char b = this->out.d[this->out.len - (uint32_t)dlen];
+                    this->out.d[this->out.len] = b;
+                    this->out.len++;
                 }
             }
         }
     }
 }
 
-static int fc_inf_dynamic(fc_inf *s) {
+int dynamic(void) {
     static const int order[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
     uint32_t v = 0u;
     int hlit, hdist, hclen, total, idx, i;
     unsigned char lens[320];
     unsigned char cl[19];
-    fc_huff cl_huff, lit_huff, dist_huff;
+    FCHuff cl_huff;
+    FCHuff lit_huff;
+    FCHuff dist_huff;
     memset(lens, 0, sizeof(lens));
     memset(cl, 0, sizeof(cl));
-    if (fc_inf_bits(s, 5, &v) != 0) return -1;
+    if (this->bits( 5, &v) != 0) return -1;
     hlit = (int)v + 257;
-    if (fc_inf_bits(s, 5, &v) != 0) return -1;
+    if (this->bits( 5, &v) != 0) return -1;
     hdist = (int)v + 1;
-    if (fc_inf_bits(s, 4, &v) != 0) return -1;
+    if (this->bits( 4, &v) != 0) return -1;
     hclen = (int)v + 4;
     if (hlit > 286 || hdist > 30) {
-        s->err = 1;
+        this->err = 1;
         return -1;
     }
     for (i = 0; i < hclen; i++) {
-        if (fc_inf_bits(s, 3, &v) != 0) return -1;
+        if (this->bits( 3, &v) != 0) return -1;
         cl[order[i]] = (unsigned char)v;
     }
-    if (fc_huff_build(&cl_huff, cl, 19) < 0) {
-        s->err = 1;
+    if (cl_huff.build( cl, 19) < 0) {
+        this->err = 1;
         return -1;
     }
     total = hlit + hdist;
     idx = 0;
     while (idx < total) {
-        int sym = fc_huff_decode(s, &cl_huff);
+        int sym = this->decode( &cl_huff);
         if (sym < 0) {
-            s->err = 1;
+            this->err = 1;
             return -1;
         }
         if (sym < 16) {
@@ -290,23 +326,23 @@ static int fc_inf_dynamic(fc_inf *s) {
             uint32_t eb = 0u;
             if (sym == 16) {
                 if (idx == 0) {
-                    s->err = 1;
+                    this->err = 1;
                     return -1;
                 }
-                if (fc_inf_bits(s, 2, &eb) != 0) return -1;
+                if (this->bits( 2, &eb) != 0) return -1;
                 repeat = 3 + (int)eb;
                 val = lens[idx - 1];
             } else if (sym == 17) {
-                if (fc_inf_bits(s, 3, &eb) != 0) return -1;
+                if (this->bits( 3, &eb) != 0) return -1;
                 repeat = 3 + (int)eb;
                 val = 0;
             } else {
-                if (fc_inf_bits(s, 7, &eb) != 0) return -1;
+                if (this->bits( 7, &eb) != 0) return -1;
                 repeat = 11 + (int)eb;
                 val = 0;
             }
             if (idx + repeat > total) {
-                s->err = 1;
+                this->err = 1;
                 return -1;
             }
             while (repeat-- > 0)
@@ -314,65 +350,66 @@ static int fc_inf_dynamic(fc_inf *s) {
         }
     }
     if (lens[256] == 0) {
-        s->err = 1;
+        this->err = 1;
         return -1;
     }
-    if (fc_huff_build(&lit_huff, lens, hlit) < 0) {
-        s->err = 1;
+    if (lit_huff.build( lens, hlit) < 0) {
+        this->err = 1;
         return -1;
     }
-    if (fc_huff_build(&dist_huff, lens + hlit, hdist) < 0) {
-        s->err = 1;
+    if (dist_huff.build( lens + hlit, hdist) < 0) {
+        this->err = 1;
         return -1;
     }
-    return fc_inf_codes(s, &lit_huff, &dist_huff);
+    return this->codes( &lit_huff, &dist_huff);
 }
 
-static int fc_inf_fixed(fc_inf *s) {
+int fixed(void) {
     unsigned char lens[288];
     unsigned char dlens[32];
-    fc_huff lit_huff, dist_huff;
+    FCHuff lit_huff;
+    FCHuff dist_huff;
     int i;
     for (i = 0; i < 144; i++) lens[i] = 8u;
     for (i = 144; i < 256; i++) lens[i] = 9u;
     for (i = 256; i < 280; i++) lens[i] = 7u;
     for (i = 280; i < 288; i++) lens[i] = 8u;
     for (i = 0; i < 32; i++) dlens[i] = 5u;
-    if (fc_huff_build(&lit_huff, lens, 288) < 0) {
-        s->err = 1;
+    if (lit_huff.build( lens, 288) < 0) {
+        this->err = 1;
         return -1;
     }
-    if (fc_huff_build(&dist_huff, dlens, 32) < 0) {
-        s->err = 1;
+    if (dist_huff.build( dlens, 32) < 0) {
+        this->err = 1;
         return -1;
     }
-    return fc_inf_codes(s, &lit_huff, &dist_huff);
+    return this->codes( &lit_huff, &dist_huff);
 }
+};
 
 /* Inflate a zlib stream into out (malloc'd, caller frees). Returns 0 ok. */
 static int fc_zlib_inflate(const unsigned char *src, uint32_t len, unsigned char **out, uint32_t *out_len) {
-    fc_inf s;
+    FCInf s;
     uint32_t cmf = 0u, flg = 0u, final = 0u, type = 0u;
-    memset(&s, 0, sizeof(s));
     s.in = src;
     s.inlen = len;
     *out = (unsigned char *)0;
     *out_len = 0u;
-    if (fc_inf_bits(&s, 8, &cmf) != 0 || fc_inf_bits(&s, 8, &flg) != 0)
+    if (s.bits( 8, &cmf) != 0 || s.bits( 8, &flg) != 0)
         goto fail;
     if ((cmf & 0x0Fu) != 8u || ((cmf * 256u + flg) % 31u) != 0u || (flg & 0x20u) != 0u)
         goto fail;
     do {
-        if (fc_inf_bits(&s, 1, &final) != 0 || fc_inf_bits(&s, 2, &type) != 0)
+        if (s.bits( 1, &final) != 0 || s.bits( 2, &type) != 0)
             goto fail;
         if (type == 0u) {
-            if (fc_inf_stored(&s) != 0)
+            if (s.stored() != 0)
                 goto fail;
         } else if (type == 1u) {
-            if (fc_inf_fixed(&s) != 0)
+            if (s.fixed() != 0)
                 goto fail;
         } else if (type == 2u) {
-            if (fc_inf_dynamic(&s) != 0)
+            if (s.dynamic() != 0)
                 goto fail;
         } else {
             goto fail;
@@ -402,8 +439,7 @@ static int fc_zlib_inflate(const unsigned char *src, uint32_t len, unsigned char
     *out_len = s.out.len;
     return 0;
 fail:
-    if (s.out.d != (unsigned char *)0)
-        free(s.out.d);
+    s.out.drop();
     return -1;
 }
 

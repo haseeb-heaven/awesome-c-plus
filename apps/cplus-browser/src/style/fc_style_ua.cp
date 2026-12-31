@@ -133,12 +133,12 @@ static fc_stylesheet *fc_style_ua_alias(fc_stylesheet *p) {
     return (fc_stylesheet *)addr;
 }
 
-int fc_style_ua_attach(fc_intern *t, fc_stylesheet *sheet, uint32_t vw, uint32_t vh) {
+int fc_style_ua_attach(FCIntern *t, fc_stylesheet *sheet, uint32_t vw, uint32_t vh) {
     const char *css;
     fc_decl *decls;
     uint32_t n;
     uint32_t i;
-    if (t == (fc_intern *)0 || sheet == (fc_stylesheet *)0)
+    if (t == (FCIntern *)0 || sheet == (fc_stylesheet *)0)
         return -1;
     memset(sheet, 0, sizeof(*sheet));
     sheet->intern = t;
@@ -149,7 +149,8 @@ int fc_style_ua_attach(fc_intern *t, fc_stylesheet *sheet, uint32_t vw, uint32_t
         return -1;
     {
         fc_stylesheet *sh = fc_style_ua_alias(sheet);
-        decls = (fc_decl *)fc_arena_ptr(&sh->decls, 0);
+    FCArena *fc_ref_0 = &sh->decls;
+        decls = (fc_decl *)fc_ref_0->ptr( 0);
         n = decls != (fc_decl *)0 ? sh->decls.len / (uint32_t)sizeof(fc_decl) : 0u;
     }
     for (i = 0; i < n; i++)

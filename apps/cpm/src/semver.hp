@@ -14,16 +14,26 @@
 #include <string.h>
 #include "util.hp"
 
-typedef struct SemVer {
+static int pre_cmp(const char *a, const char *b);
+
+class SemVer {
     int major;
     int minor;
     int patch;
     char pre[32];
-} SemVer;
 
-/* Parse "M.m.p[-pre][+build]"; missing minor/patch default to 0. */
-static int semver_parse(const char *s, SemVer *v) {
-    memset(v, 0, sizeof(*v));
+    SemVer() {
+        this->major = 0;
+        this->minor = 0;
+        this->patch = 0;
+        this->pre[0] = '\0';
+    }
+
+    int parse(const char *s) {
+    this->major = 0;
+    this->minor = 0;
+    this->patch = 0;
+    this->pre[0] = '\0';
     if (!s)
         return 0;
     while (*s && isspace((unsigned char)*s))
@@ -34,31 +44,31 @@ static int semver_parse(const char *s, SemVer *v) {
     long major = strtol(s, &end, 10);
     if (end == s)
         return 0;
-    v->major = (int)major;
+    this->major = (int)major;
     s = end;
     if (*s == '.') {
         s++;
         if (!isdigit((unsigned char)*s))
             return 0;
         long minor = strtol(s, &end, 10);
-        v->minor = (int)minor;
+        this->minor = (int)minor;
         s = end;
         if (*s == '.') {
             s++;
             if (!isdigit((unsigned char)*s))
                 return 0;
             long patch = strtol(s, &end, 10);
-            v->patch = (int)patch;
+            this->patch = (int)patch;
             s = end;
         }
     }
-    v->pre[0] = '\0';
+    this->pre[0] = '\0';
     if (*s == '-') {
         s++;
         int i = 0;
         while (*s && *s != '+' && !isspace((unsigned char)*s) && i < 31)
-            v->pre[i++] = *s++;
-        v->pre[i] = '\0';
+            this->pre[i++] = *s++;
+        this->pre[i] = '\0';
     }
     while (*s && *s != '+' && !isspace((unsigned char)*s))
         s++;
@@ -69,6 +79,22 @@ static int semver_parse(const char *s, SemVer *v) {
     while (*s && isspace((unsigned char)*s))
         s++;
     return *s == '\0';
+    }
+
+    int cmp(void *otherp) {
+        SemVer *b = (SemVer *)otherp;
+        if (this->major != b->major)
+            return this->major < b->major ? -1 : 1;
+        if (this->minor != b->minor)
+            return this->minor < b->minor ? -1 : 1;
+        if (this->patch != b->patch)
+            return this->patch < b->patch ? -1 : 1;
+        return pre_cmp(this->pre, b->pre);
+    }
+};
+
+static int semver_parse(const char *s, SemVer *v) {
+    return v->parse(s);
 }
 
 static int pre_cmp(const char *a, const char *b) {
@@ -123,29 +149,25 @@ static int pre_cmp(const char *a, const char *b) {
 }
 
 static int semver_cmp(const SemVer *a, const SemVer *b) {
-    if (a->major != b->major)
-        return a->major < b->major ? -1 : 1;
-    if (a->minor != b->minor)
-        return a->minor < b->minor ? -1 : 1;
-    if (a->patch != b->patch)
-        return a->patch < b->patch ? -1 : 1;
-    return pre_cmp(a->pre, b->pre);
+    SemVer *aa = (SemVer *)a;
+    return aa->cmp((void *)b);
 }
 
 static int semver_cmp_str(const char *a, const char *b) {
-    SemVer va, vb;
-    int oka = semver_parse(a, &va);
-    int okb = semver_parse(b, &vb);
+    SemVer va = SemVer();
+    SemVer vb = SemVer();
+    int oka = va.parse(a);
+    int okb = vb.parse(b);
     if (!oka && !okb)
         return 0;
     if (!oka)
         return -1;
     if (!okb)
         return 1;
-    return semver_cmp(&va, &vb);
+    return va.cmp(&vb);
 }
 
-typedef struct PartialVer {
+class PartialVer {
     int major;
     int minor;
     int patch;
@@ -154,33 +176,50 @@ typedef struct PartialVer {
     int wild_minor;
     int wild_patch;
     char pre[32];
-} PartialVer;
 
-static int parse_partial(const char *s, PartialVer *p) {
-    memset(p, 0, sizeof(*p));
+    PartialVer() {
+        this->major = 0;
+        this->minor = 0;
+        this->patch = 0;
+        this->has_minor = 0;
+        this->has_patch = 0;
+        this->wild_minor = 0;
+        this->wild_patch = 0;
+        this->pre[0] = '\0';
+    }
+
+    int parse(const char *s) {
+    this->major = 0;
+    this->minor = 0;
+    this->patch = 0;
+    this->has_minor = 0;
+    this->has_patch = 0;
+    this->wild_minor = 0;
+    this->wild_patch = 0;
+    this->pre[0] = '\0';
     const char *cur = s;
     /* major */
     if (*cur == 'x' || *cur == 'X' || *cur == '*') {
-        p->wild_minor = 1;
-        p->wild_patch = 1;
+        this->wild_minor = 1;
+        this->wild_patch = 1;
         cur++;
     } else if (isdigit((unsigned char)*cur)) {
         char *end = nullptr;
-        p->major = (int)strtol(cur, &end, 10);
+        this->major = (int)strtol(cur, &end, 10);
         cur = end;
     } else {
         return 0;
     }
     if (*cur == '.') {
         cur++;
-        p->has_minor = 1;
+        this->has_minor = 1;
         if (*cur == 'x' || *cur == 'X' || *cur == '*') {
-            p->wild_minor = 1;
-            p->wild_patch = 1;
+            this->wild_minor = 1;
+            this->wild_patch = 1;
             cur++;
         } else if (isdigit((unsigned char)*cur)) {
             char *end = nullptr;
-            p->minor = (int)strtol(cur, &end, 10);
+            this->minor = (int)strtol(cur, &end, 10);
             cur = end;
         } else {
             return 0;
@@ -188,13 +227,13 @@ static int parse_partial(const char *s, PartialVer *p) {
     }
     if (*cur == '.') {
         cur++;
-        p->has_patch = 1;
+        this->has_patch = 1;
         if (*cur == 'x' || *cur == 'X' || *cur == '*') {
-            p->wild_patch = 1;
+            this->wild_patch = 1;
             cur++;
         } else if (isdigit((unsigned char)*cur)) {
             char *end = nullptr;
-            p->patch = (int)strtol(cur, &end, 10);
+            this->patch = (int)strtol(cur, &end, 10);
             cur = end;
         } else {
             return 0;
@@ -204,20 +243,31 @@ static int parse_partial(const char *s, PartialVer *p) {
         cur++;
         int i = 0;
         while (*cur && *cur != '+' && !isspace((unsigned char)*cur) && i < 31)
-            p->pre[i++] = *cur++;
-        p->pre[i] = '\0';
+            this->pre[i++] = *cur++;
+        this->pre[i] = '\0';
     }
     while (*cur && isspace((unsigned char)*cur))
         cur++;
     return *cur == '\0';
+
+    }
+
+    void to_ver(SemVer *v) {
+        *v = SemVer();
+        v->major = this->major;
+        v->minor = this->minor;
+        v->patch = this->patch;
+        cpm_copy(v->pre, sizeof(v->pre), this->pre);
+    }
+};
+
+static int parse_partial(const char *s, PartialVer *p) {
+    return p->parse(s);
 }
 
 static void partial_to_ver(const PartialVer *p, SemVer *v) {
-    memset(v, 0, sizeof(*v));
-    v->major = p->major;
-    v->minor = p->minor;
-    v->patch = p->patch;
-    cpm_copy(v->pre, sizeof(v->pre), p->pre);
+    PartialVer *pp = (PartialVer *)p;
+    pp->to_ver(v);
 }
 
 static int match_comparator(const SemVer *ver, const char *tok) {
@@ -259,11 +309,11 @@ static int match_comparator(const SemVer *ver, const char *tok) {
     while (*tok && isspace((unsigned char)*tok))
         tok++;
 
-    PartialVer p;
-    if (!parse_partial(tok, &p))
+    PartialVer p = PartialVer();
+    if (!p.parse(tok))
         return 0;
-    SemVer base;
-    partial_to_ver(&p, &base);
+    SemVer base = SemVer();
+    p.to_ver(&base);
 
     if (op == 0) {
         if (p.wild_minor)
@@ -364,8 +414,8 @@ static int match_and_group(const SemVer *ver, const char *group) {
 }
 
 static int semver_satisfies(const char *ver_str, const char *range) {
-    SemVer ver;
-    if (!semver_parse(ver_str, &ver))
+    SemVer ver = SemVer();
+    if (!ver.parse(ver_str))
         return 0;
     if (!range)
         range = "*";

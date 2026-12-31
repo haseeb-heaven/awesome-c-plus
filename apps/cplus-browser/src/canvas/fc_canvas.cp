@@ -966,7 +966,7 @@ int fc_canvas_selftest(void) {
     fc_color white, black, red, half;
     fc_rect r;
     fc_gradient_stop stops[2];
-    fc_path path;
+    FCPath path;
     unsigned char mask[4];
 
     white.r = 1.0f; white.g = 1.0f; white.b = 1.0f; white.a = 1.0f;
@@ -1059,44 +1059,44 @@ int fc_canvas_selftest(void) {
 
     /* path fill: nonzero vs even-odd donut. */
     fc_canvas_init(&c, 16u, 16u, white);
-    fc_path_init(&path);
+    path.init();
     r = fc_rect_make(2.0f, 2.0f, 12.0f, 12.0f);
-    fc_path_rect(&path, &r);
+    path.rect( &r);
     r = fc_rect_make(6.0f, 6.0f, 4.0f, 4.0f);
-    fc_path_rect(&path, &r);
+    path.rect( &r);
     fc_canvas_fill_path(&c, &path, black, FC_FILL_NONZERO);
     fails += fc_canvas_check("path nonzero fills hole", fc_pixel_eq(&c, 7u, 7u, 0, 0, 0, 255, 0) && fc_pixel_eq(&c, 1u, 1u, 255, 255, 255, 255, 0));
     fc_canvas_clear(&c, white);
     fc_canvas_fill_path(&c, &path, black, FC_FILL_EVENODD);
     fails += fc_canvas_check("path evenodd leaves hole", fc_pixel_eq(&c, 7u, 7u, 255, 255, 255, 255, 0) && fc_pixel_eq(&c, 3u, 3u, 0, 0, 0, 255, 0));
-    fc_path_drop(&path);
+    path.drop();
 
     /* stroked polyline: miter corner and round cap. */
     fc_canvas_clear(&c, white);
-    fc_path_init(&path);
-    fc_path_move_to(&path, 4.0f, 4.0f);
-    fc_path_line_to(&path, 12.0f, 4.0f);
-    fc_path_line_to(&path, 12.0f, 12.0f);
+    path.init();
+    path.move_to( 4.0f, 4.0f);
+    path.line_to( 12.0f, 4.0f);
+    path.line_to( 12.0f, 12.0f);
     fc_canvas_stroke_path(&c, &path, 4.0f, black, FC_CAP_BUTT, FC_JOIN_MITER);
     fails += fc_canvas_check("stroke horizontal + vertical", fc_pixel_eq(&c, 6u, 4u, 0, 0, 0, 255, 0) && fc_pixel_eq(&c, 12u, 8u, 0, 0, 0, 255, 0) && fc_pixel_eq(&c, 12u, 10u, 0, 0, 0, 255, 0));
     fails += fc_canvas_check("stroke butt cap stays inside", fc_pixel_eq(&c, 1u, 4u, 255, 255, 255, 255, 0) && fc_pixel_eq(&c, 12u, 12u, 255, 255, 255, 255, 0));
-    fc_path_drop(&path);
+    path.drop();
 
     fc_canvas_clear(&c, white);
-    fc_path_init(&path);
-    fc_path_move_to(&path, 6.0f, 8.0f);
-    fc_path_line_to(&path, 10.0f, 8.0f);
+    path.init();
+    path.move_to( 6.0f, 8.0f);
+    path.line_to( 10.0f, 8.0f);
     fc_canvas_stroke_path(&c, &path, 4.0f, black, FC_CAP_ROUND, FC_JOIN_MITER);
     fails += fc_canvas_check("stroke round cap extends", fc_pixel_eq(&c, 5u, 8u, 0, 0, 0, 255, 0) && fc_pixel_eq(&c, 3u, 8u, 255, 255, 255, 255, 0));
-    fc_path_drop(&path);
+    path.drop();
 
     fc_canvas_clear(&c, white);
-    fc_path_init(&path);
-    fc_path_move_to(&path, 4.0f, 8.0f);
-    fc_path_line_to(&path, 12.0f, 8.0f);
+    path.init();
+    path.move_to( 4.0f, 8.0f);
+    path.line_to( 12.0f, 8.0f);
     fc_canvas_stroke_path(&c, &path, 4.0f, black, FC_CAP_SQUARE, FC_JOIN_MITER);
     fails += fc_canvas_check("stroke square cap extends", fc_pixel_eq(&c, 2u, 8u, 0, 0, 0, 255, 0) && fc_pixel_eq(&c, 1u, 8u, 255, 255, 255, 255, 0));
-    fc_path_drop(&path);
+    path.drop();
 
     fc_canvas_drop(&c);
     fc_canvas_drop(&d);

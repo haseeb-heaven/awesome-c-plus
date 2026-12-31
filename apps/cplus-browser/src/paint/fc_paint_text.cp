@@ -101,6 +101,7 @@ void fc_paint_text_at(fc_paint_ctx *ctx, float x, float baseline,
 }
 
 void fc_paint_text(fc_paint_ctx *ctx, const fc_box *box, const fc_computed *st) {
+    FCArena *fc_ref_0 = &ctx->layout->text;
     const char *text;
     float font_size;
     float box_h;
@@ -116,7 +117,7 @@ void fc_paint_text(fc_paint_ctx *ctx, const fc_box *box, const fc_computed *st) 
         return;
     if (box->text_len == 0u)
         return;
-    text = (const char *)fc_arena_ptr(&ctx->layout->text, box->text_off);
+    text = (const char *)fc_ref_0->ptr( box->text_off);
     if (text == (const char *)0)
         return;
     opacity = st->opacity;

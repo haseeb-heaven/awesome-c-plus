@@ -7,13 +7,6 @@
 #include <stdio.h>
 #include <string.h>
 
-typedef struct Sha256 {
-    uint32_t h[8];
-    uint64_t bits;
-    unsigned char buf[64];
-    size_t buf_len;
-} Sha256;
-
 static const uint32_t cpm_sha256_k[64] = {
     0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
     0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
@@ -29,7 +22,18 @@ static uint32_t cpm_rotr32(uint32_t x, unsigned n) {
     return (x >> n) | (x << (32u - n));
 }
 
-static void cpm_sha256_block(Sha256 *ctx, const unsigned char *p) {
+class Sha256 {
+    uint32_t h[8];
+    uint64_t bits;
+    unsigned char buf[64];
+    size_t buf_len;
+
+    Sha256() {
+        this->bits = 0;
+        this->buf_len = 0;
+    }
+
+    void block(const unsigned char *p) {
     uint32_t w[64];
     int i;
     for (i = 0; i < 16; i++) {
@@ -41,8 +45,8 @@ static void cpm_sha256_block(Sha256 *ctx, const unsigned char *p) {
         uint32_t s1 = cpm_rotr32(w[i - 2], 17) ^ cpm_rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
         w[i] = w[i - 16] + s0 + w[i - 7] + s1;
     }
-    uint32_t a = ctx->h[0], b = ctx->h[1], c = ctx->h[2], d = ctx->h[3];
-    uint32_t e = ctx->h[4], f = ctx->h[5], g = ctx->h[6], h = ctx->h[7];
+    uint32_t a = this->h[0], b = this->h[1], c = this->h[2], d = this->h[3];
+    uint32_t e = this->h[4], f = this->h[5], g = this->h[6], h = this->h[7];
     for (i = 0; i < 64; i++) {
         uint32_t s1 = cpm_rotr32(e, 6) ^ cpm_rotr32(e, 11) ^ cpm_rotr32(e, 25);
         uint32_t ch = (e & f) ^ ((~e) & g);
@@ -59,64 +63,82 @@ static void cpm_sha256_block(Sha256 *ctx, const unsigned char *p) {
         b = a;
         a = t1 + t2;
     }
-    ctx->h[0] += a;
-    ctx->h[1] += b;
-    ctx->h[2] += c;
-    ctx->h[3] += d;
-    ctx->h[4] += e;
-    ctx->h[5] += f;
-    ctx->h[6] += g;
-    ctx->h[7] += h;
-}
+    this->h[0] += a;
+    this->h[1] += b;
+    this->h[2] += c;
+    this->h[3] += d;
+    this->h[4] += e;
+    this->h[5] += f;
+    this->h[6] += g;
+    this->h[7] += h;
+    }
 
-static void cpm_sha256_init(Sha256 *ctx) {
-    ctx->h[0] = 0x6a09e667u;
-    ctx->h[1] = 0xbb67ae85u;
-    ctx->h[2] = 0x3c6ef372u;
-    ctx->h[3] = 0xa54ff53au;
-    ctx->h[4] = 0x510e527fu;
-    ctx->h[5] = 0x9b05688cu;
-    ctx->h[6] = 0x1f83d9abu;
-    ctx->h[7] = 0x5be0cd19u;
-    ctx->bits = 0;
-    ctx->buf_len = 0;
-}
+    void init(void) {
+    this->h[0] = 0x6a09e667u;
+    this->h[1] = 0xbb67ae85u;
+    this->h[2] = 0x3c6ef372u;
+    this->h[3] = 0xa54ff53au;
+    this->h[4] = 0x510e527fu;
+    this->h[5] = 0x9b05688cu;
+    this->h[6] = 0x1f83d9abu;
+    this->h[7] = 0x5be0cd19u;
+    this->bits = 0;
+    this->buf_len = 0;
+    }
 
-static void cpm_sha256_update(Sha256 *ctx, const void *data, size_t len) {
+    void update(const void *data, size_t len);
+    void final(unsigned char out[32]);
+};
+
+static void cpm_sha256_update(Sha256 *ctx, const void *data, size_t len);
+
+void Sha256::update(const void *data, size_t len) {
     const unsigned char *p = (const unsigned char *)data;
-    ctx->bits += (uint64_t)len * 8u;
+    this->bits += (uint64_t)len * 8u;
     while (len > 0) {
-        size_t want = 64 - ctx->buf_len;
+        size_t want = 64 - this->buf_len;
         if (want > len)
             want = len;
-        memcpy(ctx->buf + ctx->buf_len, p, want);
-        ctx->buf_len += want;
+        memcpy(this->buf + this->buf_len, p, want);
+        this->buf_len += want;
         p += want;
         len -= want;
-        if (ctx->buf_len == 64) {
-            cpm_sha256_block(ctx, ctx->buf);
-            ctx->buf_len = 0;
+        if (this->buf_len == 64) {
+            this->block(this->buf);
+            this->buf_len = 0;
         }
     }
 }
 
-static void cpm_sha256_final(Sha256 *ctx, unsigned char out[32]) {
-    uint64_t bits = ctx->bits;
+void Sha256::final(unsigned char out[32]) {
+    uint64_t bits = this->bits;
     unsigned char pad = 0x80;
-    cpm_sha256_update(ctx, &pad, 1);
+    this->update(&pad, 1);
     unsigned char zero = 0;
-    while (ctx->buf_len != 56)
-        cpm_sha256_update(ctx, &zero, 1);
+    while (this->buf_len != 56)
+        this->update(&zero, 1);
     unsigned char lenbuf[8];
     for (int i = 0; i < 8; i++)
         lenbuf[i] = (unsigned char)(bits >> (56 - i * 8));
-    cpm_sha256_update(ctx, lenbuf, 8);
+    this->update(lenbuf, 8);
     for (int i = 0; i < 8; i++) {
-        out[i * 4] = (unsigned char)(ctx->h[i] >> 24);
-        out[i * 4 + 1] = (unsigned char)(ctx->h[i] >> 16);
-        out[i * 4 + 2] = (unsigned char)(ctx->h[i] >> 8);
-        out[i * 4 + 3] = (unsigned char)(ctx->h[i]);
+        out[i * 4] = (unsigned char)(this->h[i] >> 24);
+        out[i * 4 + 1] = (unsigned char)(this->h[i] >> 16);
+        out[i * 4 + 2] = (unsigned char)(this->h[i] >> 8);
+        out[i * 4 + 3] = (unsigned char)(this->h[i]);
     }
+}
+
+static void cpm_sha256_init(Sha256 *ctx) {
+    ctx->init();
+}
+
+static void cpm_sha256_update(Sha256 *ctx, const void *data, size_t len) {
+    ctx->update(data, len);
+}
+
+static void cpm_sha256_final(Sha256 *ctx, unsigned char out[32]) {
+    ctx->final(out);
 }
 
 static void cpm_sha256_hex(const void *data, size_t len, char out[65]) {
