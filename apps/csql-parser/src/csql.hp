@@ -16,16 +16,7 @@
 #include "csql_print.hp"
 
 static void csql_lex(const char *src, int len, int line, int col, SqlTokVec *tv) {
-    memset(tv, 0, sizeof(*tv));
-    QLexer lx;
-    memset(&lx, 0, sizeof(QLexer));
-    lx.src = src;
-    lx.len = len;
-    lx.pos = 0;
-    lx.line = line;
-    lx.col = col;
-    lx.tv = tv;
-    qlex_run(&lx);
+    lex_source_sql(src, len, line, col, tv);
 }
 
 static SNode *csql_try_parse(const char *src, int len, int line, int col) {
@@ -35,7 +26,7 @@ static SNode *csql_try_parse(const char *src, int len, int line, int col) {
         g_err_jmp_armed = 0;
         return nullptr;
     }
-    SqlTokVec tv;
+    SqlTokVec tv = SqlTokVec();
     csql_lex(src, len, line, col, &tv);
     SNode *script = parse_script_tokens(tv.v, tv.n);
     g_err_jmp_armed = 0;

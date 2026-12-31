@@ -10,51 +10,80 @@
 #ifndef CSQL_LEXER_HP
 #define CSQL_LEXER_HP
 
+#include "csql_core.hp"
+
 typedef enum {
     SQ_EOF = 0, SQ_WORD, SQ_QIDENT, SQ_STRING, SQ_NUMBER, SQ_PARAM, SQ_OP
 } SqlTokType;
 
-typedef struct { SqlTokType type; Slice raw; Slice text; int line, col; } SqlToken;
-typedef struct { SqlToken *v; int n, cap; } SqlTokVec;
-
-typedef struct {
-    const char *src;
-    int len;
-    int pos;
+typedef struct SqlToken SqlToken;
+class SqlToken {
+public:
+    SqlTokType type;
+    Slice raw;
+    Slice text;
     int line;
     int col;
-    SqlTokVec *tv;
-} QLexer;
 
-static char qlx_peek(QLexer *lx, int k) {
-    if (lx->pos + k >= lx->len) return '\0';
-    return lx->src[lx->pos + k];
-}
-
-static void qlx_adv(QLexer *lx, int n) {
-    for (int i = 0; i < n && lx->pos < lx->len; i++) {
-        char c = lx->src[lx->pos];
-        if (c == '\n') { lx->line++; lx->col = 1; }
-        else lx->col++;
-        lx->pos++;
+    SqlToken() {
+        this->type = SQ_EOF;
+        this->raw = Slice();
+        this->text = Slice();
+        this->line = 0;
+        this->col = 0;
     }
-}
 
-static void qtv_push(SqlTokVec *tv, SqlTokType type, Slice raw, Slice text, int line, int col) {
-    if (tv->n == tv->cap) {
-        int nc = tv->cap ? tv->cap * 2 : 256;
-        SqlToken *nv = (SqlToken *)arena_alloc(sizeof(SqlToken) * (size_t)nc);
-        if (tv->n) memcpy(nv, tv->v, sizeof(SqlToken) * (size_t)tv->n);
-        tv->v = nv;
-        tv->cap = nc;
+    int is_kw(const char *kw) {
+        return this->type == SQ_WORD && slice_lit_ieq(&this->text, kw);
     }
-    SqlToken *t = &tv->v[tv->n++];
-    t->type = type;
-    t->raw = raw;
-    t->text = text;
-    t->line = line;
-    t->col = col;
-}
+
+    int is_op(const char *op) {
+        return this->type == SQ_OP && slice_lit_eq(&this->raw, op);
+    }
+
+    void desc(char *buf, int n) {
+        if (this->type == SQ_EOF) { snprintf(buf, (size_t)n, "end of input"); return; }
+        if (this->type == SQ_STRING) { snprintf(buf, (size_t)n, "string literal"); return; }
+        if (this->type == SQ_QIDENT) { snprintf(buf, (size_t)n, "quoted identifier"); return; }
+        snprintf(buf, (size_t)n, "`%.*s'", this->text.len, this->text.p);
+    }
+};
+
+typedef struct SqlTokVec SqlTokVec;
+class SqlTokVec {
+public:
+    SqlToken *v;
+    int n;
+    int cap;
+
+    SqlTokVec() {
+        this->v = nullptr;
+        this->n = 0;
+        this->cap = 0;
+    }
+
+    void init(void) {
+        this->v = nullptr;
+        this->n = 0;
+        this->cap = 0;
+    }
+
+    void push(SqlTokType type, Slice raw, Slice text, int line, int col) {
+        if (this->n == this->cap) {
+            int nc = this->cap ? this->cap * 2 : 256;
+            SqlToken *nv = (SqlToken *)arena_alloc(sizeof(SqlToken) * (size_t)nc);
+            if (this->n) memcpy(nv, this->v, sizeof(SqlToken) * (size_t)this->n);
+            this->v = nv;
+            this->cap = nc;
+        }
+        SqlToken *t = &this->v[this->n++];
+        t->type = type;
+        t->raw = raw;
+        t->text = text;
+        t->line = line;
+        t->col = col;
+    }
+};
 
 static int q_is_ident_start(unsigned char c) { return isalpha(c) || c == '_' || c >= 0x80; }
 static int q_is_ident_cont(unsigned char c) { return isalnum(c) || c == '_' || c == '$' || c >= 0x80; }
@@ -73,244 +102,294 @@ static int q_match_op(const char *p, int rem) {
     return 0;
 }
 
-/* reads '...' with '' escape; lx->pos is at the opening quote */
-static Slice qlex_string(QLexer *lx) {
-    int l0 = lx->line, c0 = lx->col;
-    int cap = 64, n = 0;
-    char *buf = (char *)arena_alloc((size_t)cap);
-    qlx_adv(lx, 1);
-    while (lx->pos < lx->len) {
-        char c = lx->src[lx->pos];
-        if (c == '\'') {
-            if (qlx_peek(lx, 1) == '\'') {
-                if (n + 2 > cap) { int nc = cap * 2; char *nb = (char *)arena_alloc((size_t)nc); memcpy(nb, buf, (size_t)n); buf = nb; cap = nc; }
-                buf[n++] = '\'';
-                qlx_adv(lx, 2);
-                continue;
-            }
-            qlx_adv(lx, 1);
-            buf[n] = '\0';
-            return slice(buf, n);
-        }
-        if (n + 2 > cap) { int nc = cap * 2; char *nb = (char *)arena_alloc((size_t)nc); memcpy(nb, buf, (size_t)n); buf = nb; cap = nc; }
-        buf[n++] = c;
-        qlx_adv(lx, 1);
+typedef struct QLexer QLexer;
+class QLexer {
+public:
+    const char *src;
+    int len;
+    int pos;
+    int line;
+    int col;
+    SqlTokVec *tv;
+
+    QLexer() {
+        this->src = "";
+        this->len = 0;
+        this->pos = 0;
+        this->line = 1;
+        this->col = 1;
+        this->tv = nullptr;
     }
-    syntax_die(l0, c0, "unterminated string literal");
-    return slice("", 0);
-}
 
-/* quoted identifier with a delimiter pair (doubled delimiter escapes) */
-static Slice qlex_quoted_ident(QLexer *lx, char close, int l0, int c0) {
-    int cap = 64, n = 0;
-    char *buf = (char *)arena_alloc((size_t)cap);
-    qlx_adv(lx, 1);
-    while (lx->pos < lx->len) {
-        char c = lx->src[lx->pos];
-        if (c == close) {
-            if (qlx_peek(lx, 1) == close) {
-                if (n + 2 > cap) { int nc = cap * 2; char *nb = (char *)arena_alloc((size_t)nc); memcpy(nb, buf, (size_t)n); buf = nb; cap = nc; }
-                buf[n++] = close;
-                qlx_adv(lx, 2);
-                continue;
-            }
-            qlx_adv(lx, 1);
-            buf[n] = '\0';
-            return slice(buf, n);
-        }
-        if (n + 2 > cap) { int nc = cap * 2; char *nb = (char *)arena_alloc((size_t)nc); memcpy(nb, buf, (size_t)n); buf = nb; cap = nc; }
-        buf[n++] = c;
-        qlx_adv(lx, 1);
+    void init(const char *src, int len, int line, int col, SqlTokVec *tv) {
+        this->src = src;
+        this->len = len;
+        this->pos = 0;
+        this->line = line;
+        this->col = col;
+        this->tv = tv;
     }
-    syntax_die(l0, c0, "unterminated quoted identifier");
-    return slice("", 0);
-}
 
-/* [bracket] quoted identifier: no escape, runs to the first ] */
-static Slice qlex_bracket_ident(QLexer *lx) {
-    int l0 = lx->line, c0 = lx->col;
-    qlx_adv(lx, 1);
-    int s = lx->pos;
-    while (lx->pos < lx->len && lx->src[lx->pos] != ']') qlx_adv(lx, 1);
-    if (lx->pos >= lx->len) syntax_die(l0, c0, "unterminated quoted identifier");
-    Slice inner = arena_copy(lx->src + s, lx->pos - s);
-    qlx_adv(lx, 1);
-    return inner;
-}
+    char peek(int k) {
+        if (this->pos + k >= this->len) return '\0';
+        return this->src[this->pos + k];
+    }
 
-/* $tag$ ... $tag$ dollar-quoted string; lx->pos is at the first $ */
-static int qlex_try_dollar_string(QLexer *lx, Slice *out) {
-    int l0 = lx->line, c0 = lx->col;
-    int save = lx->pos, sl = lx->line, sc = lx->col;
-    qlx_adv(lx, 1);
-    while (lx->pos < lx->len && (isalnum((unsigned char)lx->src[lx->pos]) || lx->src[lx->pos] == '_')) qlx_adv(lx, 1);
-    if (lx->pos >= lx->len || lx->src[lx->pos] != '$') {
-        lx->pos = save;
-        lx->line = sl;
-        lx->col = sc;
+    void adv(int n) {
+        for (int i = 0; i < n && this->pos < this->len; i++) {
+            char c = this->src[this->pos];
+            if (c == '\n') { this->line++; this->col = 1; }
+            else this->col++;
+            this->pos++;
+        }
+    }
+
+    /* reads '...' with '' escape; this->pos is at the opening quote */
+    Slice string(void) {
+        int l0 = this->line, c0 = this->col;
+        int cap = 64, n = 0;
+        char *buf = (char *)arena_alloc((size_t)cap);
+        this->adv(1);
+        while (this->pos < this->len) {
+            char c = this->src[this->pos];
+            if (c == '\'') {
+                if (this->peek(1) == '\'') {
+                    if (n + 2 > cap) { int nc = cap * 2; char *nb = (char *)arena_alloc((size_t)nc); memcpy(nb, buf, (size_t)n); buf = nb; cap = nc; }
+                    buf[n++] = '\'';
+                    this->adv(2);
+                    continue;
+                }
+                this->adv(1);
+                buf[n] = '\0';
+                return slice(buf, n);
+            }
+            if (n + 2 > cap) { int nc = cap * 2; char *nb = (char *)arena_alloc((size_t)nc); memcpy(nb, buf, (size_t)n); buf = nb; cap = nc; }
+            buf[n++] = c;
+            this->adv(1);
+        }
+        syntax_die(l0, c0, "unterminated string literal");
+        return slice("", 0);
+    }
+
+    /* quoted identifier with a delimiter pair (doubled delimiter escapes) */
+    Slice quoted_ident(char close, int l0, int c0) {
+        int cap = 64, n = 0;
+        char *buf = (char *)arena_alloc((size_t)cap);
+        this->adv(1);
+        while (this->pos < this->len) {
+            char c = this->src[this->pos];
+            if (c == close) {
+                if (this->peek(1) == close) {
+                    if (n + 2 > cap) { int nc = cap * 2; char *nb = (char *)arena_alloc((size_t)nc); memcpy(nb, buf, (size_t)n); buf = nb; cap = nc; }
+                    buf[n++] = close;
+                    this->adv(2);
+                    continue;
+                }
+                this->adv(1);
+                buf[n] = '\0';
+                return slice(buf, n);
+            }
+            if (n + 2 > cap) { int nc = cap * 2; char *nb = (char *)arena_alloc((size_t)nc); memcpy(nb, buf, (size_t)n); buf = nb; cap = nc; }
+            buf[n++] = c;
+            this->adv(1);
+        }
+        syntax_die(l0, c0, "unterminated quoted identifier");
+        return slice("", 0);
+    }
+
+    /* [bracket] quoted identifier: no escape, runs to the first ] */
+    Slice bracket_ident(void) {
+        int l0 = this->line, c0 = this->col;
+        this->adv(1);
+        int s = this->pos;
+        while (this->pos < this->len && this->src[this->pos] != ']') this->adv(1);
+        if (this->pos >= this->len) syntax_die(l0, c0, "unterminated quoted identifier");
+        Slice inner = arena_copy(this->src + s, this->pos - s);
+        this->adv(1);
+        return inner;
+    }
+
+    /* $tag$ ... $tag$ dollar-quoted string; this->pos is at the first $ */
+    int try_dollar_string(Slice *out) {
+        int l0 = this->line, c0 = this->col;
+        int save = this->pos, sl = this->line, sc = this->col;
+        this->adv(1);
+        while (this->pos < this->len && (isalnum((unsigned char)this->src[this->pos]) || this->src[this->pos] == '_')) this->adv(1);
+        if (this->pos >= this->len || this->src[this->pos] != '$') {
+            this->pos = save;
+            this->line = sl;
+            this->col = sc;
+            return 0;
+        }
+        Slice tag = slice(this->src + save, this->pos - save + 1);
+        this->adv(1);
+        int body_start = this->pos;
+        while (this->pos < this->len) {
+            if (this->src[this->pos] == '$' && this->pos + tag.len <= this->len && memcmp(this->src + this->pos, tag.p, (size_t)tag.len) == 0) {
+                *out = arena_copy(this->src + body_start, this->pos - body_start);
+                this->adv(tag.len);
+                return 1;
+            }
+            this->adv(1);
+        }
+        syntax_die(l0, c0, "unterminated dollar-quoted string");
         return 0;
     }
-    Slice tag = slice(lx->src + save, lx->pos - save + 1);
-    qlx_adv(lx, 1);
-    int body_start = lx->pos;
-    while (lx->pos < lx->len) {
-        if (lx->src[lx->pos] == '$' && lx->pos + tag.len <= lx->len && memcmp(lx->src + lx->pos, tag.p, (size_t)tag.len) == 0) {
-            *out = arena_copy(lx->src + body_start, lx->pos - body_start);
-            qlx_adv(lx, tag.len);
-            return 1;
-        }
-        qlx_adv(lx, 1);
-    }
-    syntax_die(l0, c0, "unterminated dollar-quoted string");
-    return 0;
-}
 
-static void qlex_run(QLexer *lx) {
-    while (1) {
-        while (lx->pos < lx->len) {
-            char c = lx->src[lx->pos];
-            if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f') { qlx_adv(lx, 1); continue; }
-            break;
-        }
-        int l0 = lx->line, c0 = lx->col;
-        if (lx->pos >= lx->len) {
-            qtv_push(lx->tv, SQ_EOF, slice("", 0), slice("", 0), l0, c0);
-            return;
-        }
-        char c = lx->src[lx->pos];
-        char n = qlx_peek(lx, 1);
-        if (c == '-' && n == '-') {
-            while (lx->pos < lx->len && lx->src[lx->pos] != '\n') qlx_adv(lx, 1);
-            continue;
-        }
-        if (c == '/' && n == '*') {
-            qlx_adv(lx, 2);
-            while (lx->pos < lx->len) {
-                if (lx->src[lx->pos] == '*' && qlx_peek(lx, 1) == '/') { qlx_adv(lx, 2); break; }
-                qlx_adv(lx, 1);
-                if (lx->pos >= lx->len) syntax_die(l0, c0, "unterminated block comment");
+    void run(void) {
+        while (1) {
+            while (this->pos < this->len) {
+                char c = this->src[this->pos];
+                if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f') { this->adv(1); continue; }
+                break;
             }
-            if (lx->pos >= lx->len) {
-                /* comment closed exactly at EOF: valid */
-                char last = lx->src[lx->len - 1];
-                if (last != '/') syntax_die(l0, c0, "unterminated block comment");
+            int l0 = this->line, c0 = this->col;
+            if (this->pos >= this->len) {
+                this->tv->push(SQ_EOF, slice("", 0), slice("", 0), l0, c0);
+                return;
             }
-            continue;
-        }
-        if (c == '\'') {
-            int s = lx->pos;
-            Slice text = qlex_string(lx);
-            qtv_push(lx->tv, SQ_STRING, slice(lx->src + s, lx->pos - s), text, l0, c0);
-            continue;
-        }
-        if (c == '"' || c == '`') {
-            int s = lx->pos;
-            Slice text = qlex_quoted_ident(lx, c, l0, c0);
-            qtv_push(lx->tv, SQ_QIDENT, slice(lx->src + s, lx->pos - s), text, l0, c0);
-            continue;
-        }
-        if (c == '[') {
-            int s = lx->pos;
-            Slice text = qlex_bracket_ident(lx);
-            qtv_push(lx->tv, SQ_QIDENT, slice(lx->src + s, lx->pos - s), text, l0, c0);
-            continue;
-        }
-        if (c == '$') {
-            Slice ds;
-            if (qlex_try_dollar_string(lx, &ds)) {
-                qtv_push(lx->tv, SQ_STRING, slice("", 0), ds, l0, c0);
+            char c = this->src[this->pos];
+            char n = this->peek(1);
+            if (c == '-' && n == '-') {
+                while (this->pos < this->len && this->src[this->pos] != '\n') this->adv(1);
                 continue;
             }
-            /* $name or $1 bind parameter */
-            if (q_is_ident_cont((unsigned char)qlx_peek(lx, 1))) {
-                int s = lx->pos;
-                qlx_adv(lx, 1);
-                while (lx->pos < lx->len && q_is_ident_cont((unsigned char)lx->src[lx->pos])) qlx_adv(lx, 1);
-                Slice raw = slice(lx->src + s, lx->pos - s);
-                qtv_push(lx->tv, SQ_PARAM, raw, raw, l0, c0);
-                continue;
-            }
-            syntax_die(l0, c0, "unexpected character `$'");
-        }
-        if (c == ':') {
-            if (n == ':' || n == '=') {
-                Slice op2 = slice(lx->src + lx->pos, 2);
-                qtv_push(lx->tv, SQ_OP, op2, op2, l0, c0);
-                qlx_adv(lx, 2);
-                continue;
-            }
-            if (q_is_ident_start((unsigned char)n)) {
-                int s = lx->pos;
-                qlx_adv(lx, 1);
-                while (lx->pos < lx->len && q_is_ident_cont((unsigned char)lx->src[lx->pos])) qlx_adv(lx, 1);
-                Slice raw = slice(lx->src + s, lx->pos - s);
-                qtv_push(lx->tv, SQ_PARAM, raw, raw, l0, c0);
-                continue;
-            }
-            qtv_push(lx->tv, SQ_OP, slice(":", 1), slice(":", 1), l0, c0);
-            qlx_adv(lx, 1);
-            continue;
-        }
-        if (c == '?') {
-            int s = lx->pos;
-            qlx_adv(lx, 1);
-            while (lx->pos < lx->len && isdigit((unsigned char)lx->src[lx->pos])) qlx_adv(lx, 1);
-            Slice raw = slice(lx->src + s, lx->pos - s);
-            qtv_push(lx->tv, SQ_PARAM, raw, raw, l0, c0);
-            continue;
-        }
-        if (c == '@') {
-            if (q_is_ident_start((unsigned char)n)) {
-                int s = lx->pos;
-                qlx_adv(lx, 1);
-                while (lx->pos < lx->len && q_is_ident_cont((unsigned char)lx->src[lx->pos])) qlx_adv(lx, 1);
-                Slice raw = slice(lx->src + s, lx->pos - s);
-                qtv_push(lx->tv, SQ_PARAM, raw, raw, l0, c0);
-                continue;
-            }
-            syntax_die(l0, c0, "unexpected character `@'");
-        }
-        if (isdigit((unsigned char)c) || (c == '.' && isdigit((unsigned char)n))) {
-            int s = lx->pos;
-            if (c == '0' && (n == 'x' || n == 'X')) {
-                qlx_adv(lx, 2);
-                while (lx->pos < lx->len && (isxdigit((unsigned char)lx->src[lx->pos]) || lx->src[lx->pos] == '_')) qlx_adv(lx, 1);
-            } else {
-                while (lx->pos < lx->len && (isdigit((unsigned char)lx->src[lx->pos]) || lx->src[lx->pos] == '_')) qlx_adv(lx, 1);
-                if (lx->pos < lx->len && lx->src[lx->pos] == '.' && qlx_peek(lx, 1) != '.') {
-                    qlx_adv(lx, 1);
-                    while (lx->pos < lx->len && (isdigit((unsigned char)lx->src[lx->pos]) || lx->src[lx->pos] == '_')) qlx_adv(lx, 1);
+            if (c == '/' && n == '*') {
+                this->adv(2);
+                while (this->pos < this->len) {
+                    if (this->src[this->pos] == '*' && this->peek(1) == '/') { this->adv(2); break; }
+                    this->adv(1);
+                    if (this->pos >= this->len) syntax_die(l0, c0, "unterminated block comment");
                 }
-                if (lx->pos < lx->len && (lx->src[lx->pos] == 'e' || lx->src[lx->pos] == 'E')) {
-                    int k = 1;
-                    if (lx->pos + k < lx->len && (lx->src[lx->pos + k] == '+' || lx->src[lx->pos + k] == '-')) k++;
-                    if (lx->pos + k < lx->len && isdigit((unsigned char)lx->src[lx->pos + k])) {
-                        qlx_adv(lx, k);
-                        while (lx->pos < lx->len && isdigit((unsigned char)lx->src[lx->pos])) qlx_adv(lx, 1);
+                if (this->pos >= this->len) {
+                    /* comment closed exactly at EOF: valid */
+                    char last = this->src[this->len - 1];
+                    if (last != '/') syntax_die(l0, c0, "unterminated block comment");
+                }
+                continue;
+            }
+            if (c == '\'') {
+                int s = this->pos;
+                Slice text = this->string();
+                this->tv->push(SQ_STRING, slice(this->src + s, this->pos - s), text, l0, c0);
+                continue;
+            }
+            if (c == '"' || c == '`') {
+                int s = this->pos;
+                Slice text = this->quoted_ident(c, l0, c0);
+                this->tv->push(SQ_QIDENT, slice(this->src + s, this->pos - s), text, l0, c0);
+                continue;
+            }
+            if (c == '[') {
+                int s = this->pos;
+                Slice text = this->bracket_ident();
+                this->tv->push(SQ_QIDENT, slice(this->src + s, this->pos - s), text, l0, c0);
+                continue;
+            }
+            if (c == '$') {
+                Slice ds;
+                if (this->try_dollar_string(&ds)) {
+                    this->tv->push(SQ_STRING, slice("", 0), ds, l0, c0);
+                    continue;
+                }
+                /* $name or $1 bind parameter */
+                if (q_is_ident_cont((unsigned char)this->peek(1))) {
+                    int s = this->pos;
+                    this->adv(1);
+                    while (this->pos < this->len && q_is_ident_cont((unsigned char)this->src[this->pos])) this->adv(1);
+                    Slice raw = slice(this->src + s, this->pos - s);
+                    this->tv->push(SQ_PARAM, raw, raw, l0, c0);
+                    continue;
+                }
+                syntax_die(l0, c0, "unexpected character `$'");
+            }
+            if (c == ':') {
+                if (n == ':' || n == '=') {
+                    Slice op2 = slice(this->src + this->pos, 2);
+                    this->tv->push(SQ_OP, op2, op2, l0, c0);
+                    this->adv(2);
+                    continue;
+                }
+                if (q_is_ident_start((unsigned char)n)) {
+                    int s = this->pos;
+                    this->adv(1);
+                    while (this->pos < this->len && q_is_ident_cont((unsigned char)this->src[this->pos])) this->adv(1);
+                    Slice raw = slice(this->src + s, this->pos - s);
+                    this->tv->push(SQ_PARAM, raw, raw, l0, c0);
+                    continue;
+                }
+                this->tv->push(SQ_OP, slice(":", 1), slice(":", 1), l0, c0);
+                this->adv(1);
+                continue;
+            }
+            if (c == '?') {
+                int s = this->pos;
+                this->adv(1);
+                while (this->pos < this->len && isdigit((unsigned char)this->src[this->pos])) this->adv(1);
+                Slice raw = slice(this->src + s, this->pos - s);
+                this->tv->push(SQ_PARAM, raw, raw, l0, c0);
+                continue;
+            }
+            if (c == '@') {
+                if (q_is_ident_start((unsigned char)n)) {
+                    int s = this->pos;
+                    this->adv(1);
+                    while (this->pos < this->len && q_is_ident_cont((unsigned char)this->src[this->pos])) this->adv(1);
+                    Slice raw = slice(this->src + s, this->pos - s);
+                    this->tv->push(SQ_PARAM, raw, raw, l0, c0);
+                    continue;
+                }
+                syntax_die(l0, c0, "unexpected character `@'");
+            }
+            if (isdigit((unsigned char)c) || (c == '.' && isdigit((unsigned char)n))) {
+                int s = this->pos;
+                if (c == '0' && (n == 'x' || n == 'X')) {
+                    this->adv(2);
+                    while (this->pos < this->len && (isxdigit((unsigned char)this->src[this->pos]) || this->src[this->pos] == '_')) this->adv(1);
+                } else {
+                    while (this->pos < this->len && (isdigit((unsigned char)this->src[this->pos]) || this->src[this->pos] == '_')) this->adv(1);
+                    if (this->pos < this->len && this->src[this->pos] == '.' && this->peek(1) != '.') {
+                        this->adv(1);
+                        while (this->pos < this->len && (isdigit((unsigned char)this->src[this->pos]) || this->src[this->pos] == '_')) this->adv(1);
+                    }
+                    if (this->pos < this->len && (this->src[this->pos] == 'e' || this->src[this->pos] == 'E')) {
+                        int k = 1;
+                        if (this->pos + k < this->len && (this->src[this->pos + k] == '+' || this->src[this->pos + k] == '-')) k++;
+                        if (this->pos + k < this->len && isdigit((unsigned char)this->src[this->pos + k])) {
+                            this->adv(k);
+                            while (this->pos < this->len && isdigit((unsigned char)this->src[this->pos])) this->adv(1);
+                        }
                     }
                 }
+                Slice raw = slice(this->src + s, this->pos - s);
+                this->tv->push(SQ_NUMBER, raw, raw, l0, c0);
+                continue;
             }
-            Slice raw = slice(lx->src + s, lx->pos - s);
-            qtv_push(lx->tv, SQ_NUMBER, raw, raw, l0, c0);
-            continue;
+            if (q_is_ident_start((unsigned char)c)) {
+                int s = this->pos;
+                this->adv(1);
+                while (this->pos < this->len && q_is_ident_cont((unsigned char)this->src[this->pos])) this->adv(1);
+                Slice raw = slice(this->src + s, this->pos - s);
+                this->tv->push(SQ_WORD, raw, raw, l0, c0);
+                continue;
+            }
+            int oplen = q_match_op(this->src + this->pos, this->len - this->pos);
+            if (oplen > 0) {
+                Slice op = slice(this->src + this->pos, oplen);
+                this->tv->push(SQ_OP, op, op, l0, c0);
+                this->adv(oplen);
+                continue;
+            }
+            syntax_die(l0, c0, "unexpected character `%c'", c);
         }
-        if (q_is_ident_start((unsigned char)c)) {
-            int s = lx->pos;
-            qlx_adv(lx, 1);
-            while (lx->pos < lx->len && q_is_ident_cont((unsigned char)lx->src[lx->pos])) qlx_adv(lx, 1);
-            Slice raw = slice(lx->src + s, lx->pos - s);
-            qtv_push(lx->tv, SQ_WORD, raw, raw, l0, c0);
-            continue;
-        }
-        int oplen = q_match_op(lx->src + lx->pos, lx->len - lx->pos);
-        if (oplen > 0) {
-            Slice op = slice(lx->src + lx->pos, oplen);
-            qtv_push(lx->tv, SQ_OP, op, op, l0, c0);
-            qlx_adv(lx, oplen);
-            continue;
-        }
-        syntax_die(l0, c0, "unexpected character `%c'", c);
     }
+};
+
+static void lex_source_sql(const char *src, int len, int line, int col, SqlTokVec *tv) {
+    tv->init();
+    QLexer lx = QLexer();
+    lx.init(src, len, line, col, tv);
+    lx.run();
 }
 
 #endif
