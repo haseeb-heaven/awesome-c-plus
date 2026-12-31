@@ -116,7 +116,8 @@ against the wasm SDL3 shim (`web/wasm_shim/sdl3inc/SDL3/SDL.h` +
 `sdl3_wasm.c`), which paints the renderer into an RGBA framebuffer and feeds it
 pointer/keyboard/text events; the embedded Barlow font replaces the system
 font files. The wrapper `wasm/pixel-studio_wasm.c` renames `main()` away, reuses
-the StudioState canvas, tools, palette, sliders and history,
+the `StudioApp` state plus the `PixelStudio` canvas, tools, palette, sliders
+and history,
 and exports `cp_init/cp_frame/cp_pointer/cp_key/cp_text/cp_sound/cp_state`.
 `web/cui.js` blits the framebuffer to a canvas and forwards pointer painting/right-click erase, tool/palette/slider clicks and the export dialog; exported PNG/PPM files are written into the virtual FS and offered to the browser as downloads.
 
@@ -157,10 +158,11 @@ quoted. Details in `benchmarks/pixel-studio/results.md`.
 
 ## Port notes / parity vs the Goose original
 
-`StudioState`, `Snapshot`, `push_snapshot`, `undo`, `redo`, `clear_canvas`,
-`set_pixel`, `apply_brush`, `flood_fill`, `load_goose_sprite`,
-`palette_color`, `build_ppm_bytes`, `build_rgba_bytes`, `build_export_path`
-and `export_sprite_file` mirror the Goose functions one-to-one, including the
+`Pixel`, `Snapshot`, `PixelStudio` (`push_snapshot`, `undo`, `redo`,
+`clear_canvas`, `set_pixel`, `apply_brush`, `flood_fill`, `load_goose_sprite`,
+`palette_color`, `build_ppm_bytes`, `build_rgba_bytes`, `export_sprite_file`)
+and `StudioApp` (export dialog, `do_export`, `ui()`) are Modern C+ classes
+mirroring the Goose behaviour one-to-one, including the
 16-level history ring and its `hist_pos`/`hist_len` edge cases, the 16-colour
 palette, the 16×16 mascot bitmap and the PPM/PNG export layouts. The layout
 (top bar of `[0.22, 0.11, 0.11, 0.11, 0.10, 0.10, 0.10, 0.15]` columns, body

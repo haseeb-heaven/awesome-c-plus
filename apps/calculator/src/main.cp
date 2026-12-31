@@ -18,9 +18,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <cplus/string.h>
 #include "../../common/cui.hp"
 
-typedef struct {
+/* The calculator state machine: chained arithmetic, decimals, percent,
+ * sign toggle, backspace and division-by-zero recovery. */
+class Calculator {
+public:
     double stored;
     double current;
     int pending_op; /* 0 none, 1 +, 2 -, 3 *, 4 / */
@@ -29,17 +33,45 @@ typedef struct {
     double decimal_scale;
     int neg;
     int has_error;
-    char digits[64];
-    char expr[128];
-} CalcState;
+    string digits;
+    string expr;
 
-static void fmt_num(double v, char *out, int out_sz) {
+    Calculator();
+    void fmt_num(double v, char *out, int out_sz);
+    const char *op_symbol(int op);
+    void set_digits(const char *s);
+    void reset(void);
+    void clear_all(void);
+    void ce(void);
+    void set_result(double res);
+    void digit(double digit_val, const char *digit_ch);
+    void dot(void);
+    void backspace(void);
+    void sign(void);
+    void percent(void);
+    double apply_op(int op, double a, double b, int *err);
+    void op(int which);
+    void equals(void);
+    void press_char(unsigned int cp);
+    void display(char *out, int out_sz);
+};
+
+Calculator::Calculator() {
+    this->stored = 0.0;
+    this->current = 0.0;
+    this->pending_op = 0;
+    this->fresh_input = 1;
+    this->has_decimal = 0;
+    this->decimal_scale = 0.1;
+    this->neg = 0;
+    this->has_error = 0;
+}
+
+void Calculator::fmt_num(double v, char *out, int out_sz) {
     if (v == 0.0) {
         snprintf(out, (size_t)out_sz, "0");
         return;
     }
-    if (v == 0.0)
-        v = 0.0;
     if (fabs(v) < 1e12 && v == trunc(v)) {
         snprintf(out, (size_t)out_sz, "%.0f", v);
         return;
@@ -47,7 +79,7 @@ static void fmt_num(double v, char *out, int out_sz) {
     snprintf(out, (size_t)out_sz, "%.12g", v);
 }
 
-static const char *op_symbol(int op) {
+const char *Calculator::op_symbol(int op) {
     if (op == 1) return "+";
     if (op == 2) return "-";
     if (op == 3) return "*";
@@ -55,197 +87,196 @@ static const char *op_symbol(int op) {
     return "";
 }
 
-static void calc_reset(CalcState *s) {
-    s->stored = 0.0;
-    s->current = 0.0;
-    s->pending_op = 0;
-    s->fresh_input = 1;
-    s->has_decimal = 0;
-    s->decimal_scale = 0.1;
-    s->neg = 0;
-    s->has_error = 0;
-    snprintf(s->digits, sizeof(s->digits), "0");
-    s->expr[0] = 0;
+void Calculator::set_digits(const char *s) {
+    this->digits.clear();
+    this->digits.append(s);
 }
 
-static void calc_clear(CalcState *s) {
-    calc_reset(s);
+void Calculator::reset(void) {
+    this->stored = 0.0;
+    this->current = 0.0;
+    this->pending_op = 0;
+    this->fresh_input = 1;
+    this->has_decimal = 0;
+    this->decimal_scale = 0.1;
+    this->neg = 0;
+    this->has_error = 0;
+    this->set_digits("0");
+    this->expr.clear();
 }
 
-static void calc_ce(CalcState *s) {
-    if (s->has_error) {
-        s->stored = 0.0;
-        s->pending_op = 0;
-        s->has_error = 0;
-        s->expr[0] = 0;
+void Calculator::clear_all(void) {
+    this->reset();
+}
+
+void Calculator::ce(void) {
+    if (this->has_error) {
+        this->stored = 0.0;
+        this->pending_op = 0;
+        this->has_error = 0;
+        this->expr.clear();
     }
-    s->current = 0.0;
-    s->fresh_input = 1;
-    s->has_decimal = 0;
-    s->decimal_scale = 0.1;
-    s->neg = 0;
-    snprintf(s->digits, sizeof(s->digits), "0");
+    this->current = 0.0;
+    this->fresh_input = 1;
+    this->has_decimal = 0;
+    this->decimal_scale = 0.1;
+    this->neg = 0;
+    this->set_digits("0");
 }
 
-static void calc_set_result(CalcState *s, double res) {
+void Calculator::set_result(double res) {
     if (res == 0.0)
         res = 0.0;
-    s->stored = res;
-    s->current = res;
+    this->stored = res;
+    this->current = res;
     char buf[64];
     if (res < 0.0) {
-        s->neg = 1;
-        fmt_num(-res, buf, sizeof(buf));
+        this->neg = 1;
+        this->fmt_num(-res, buf, sizeof(buf));
     } else {
-        s->neg = 0;
-        fmt_num(res, buf, sizeof(buf));
+        this->neg = 0;
+        this->fmt_num(res, buf, sizeof(buf));
     }
-    snprintf(s->digits, sizeof(s->digits), "%s", buf);
+    this->set_digits(buf);
 }
 
-static void calc_digit(CalcState *s, double digit_val, const char *digit_ch) {
-    if (s->has_error) {
-        s->stored = 0.0;
-        s->pending_op = 0;
-        s->has_error = 0;
-        s->fresh_input = 1;
-        s->expr[0] = 0;
+void Calculator::digit(double digit_val, const char *digit_ch) {
+    if (this->has_error) {
+        this->stored = 0.0;
+        this->pending_op = 0;
+        this->has_error = 0;
+        this->fresh_input = 1;
+        this->expr.clear();
     }
-    if (s->fresh_input) {
-        if (s->pending_op == 0)
-            s->expr[0] = 0;
-        s->current = digit_val;
-        s->neg = 0;
-        s->has_decimal = 0;
-        s->decimal_scale = 0.1;
-        snprintf(s->digits, sizeof(s->digits), "%s", digit_ch);
+    if (this->fresh_input) {
+        if (this->pending_op == 0)
+            this->expr.clear();
+        this->current = digit_val;
+        this->neg = 0;
+        this->has_decimal = 0;
+        this->decimal_scale = 0.1;
+        this->set_digits(digit_ch);
         if (digit_val != 0.0)
-            s->fresh_input = 0;
+            this->fresh_input = 0;
     } else {
-        if (strlen(s->digits) >= 18)
+        if (this->digits.size() >= 18)
             return;
-        if (s->has_decimal) {
-            if (s->neg)
-                s->current = s->current - digit_val * s->decimal_scale;
+        if (this->has_decimal) {
+            if (this->neg)
+                this->current = this->current - digit_val * this->decimal_scale;
             else
-                s->current = s->current + digit_val * s->decimal_scale;
-            s->decimal_scale = s->decimal_scale * 0.1;
+                this->current = this->current + digit_val * this->decimal_scale;
+            this->decimal_scale = this->decimal_scale * 0.1;
         } else {
-            if (s->neg)
-                s->current = s->current * 10.0 - digit_val;
+            if (this->neg)
+                this->current = this->current * 10.0 - digit_val;
             else
-                s->current = s->current * 10.0 + digit_val;
+                this->current = this->current * 10.0 + digit_val;
         }
-        size_t dl = strlen(s->digits);
-        if (dl + 2 < sizeof(s->digits)) {
-            s->digits[dl] = digit_ch[0];
-            s->digits[dl + 1] = 0;
-        }
+        if (this->digits.size() + 2 < 64)
+            this->digits.push_back(digit_ch[0]);
     }
 }
 
-static void calc_dot(CalcState *s) {
-    if (s->has_error) {
-        s->stored = 0.0;
-        s->pending_op = 0;
-        s->has_error = 0;
-        s->fresh_input = 1;
-        s->expr[0] = 0;
+void Calculator::dot(void) {
+    if (this->has_error) {
+        this->stored = 0.0;
+        this->pending_op = 0;
+        this->has_error = 0;
+        this->fresh_input = 1;
+        this->expr.clear();
     }
-    if (s->fresh_input) {
-        if (s->pending_op == 0)
-            s->expr[0] = 0;
-        s->current = 0.0;
-        s->neg = 0;
-        snprintf(s->digits, sizeof(s->digits), "0.");
-        s->has_decimal = 1;
-        s->decimal_scale = 0.1;
-        s->fresh_input = 0;
-    } else if (!s->has_decimal) {
-        size_t dl = strlen(s->digits);
-        if (dl + 2 < sizeof(s->digits)) {
-            s->digits[dl] = '.';
-            s->digits[dl + 1] = 0;
-        }
-        s->has_decimal = 1;
-        s->decimal_scale = 0.1;
+    if (this->fresh_input) {
+        if (this->pending_op == 0)
+            this->expr.clear();
+        this->current = 0.0;
+        this->neg = 0;
+        this->set_digits("0.");
+        this->has_decimal = 1;
+        this->decimal_scale = 0.1;
+        this->fresh_input = 0;
+    } else if (!this->has_decimal) {
+        if (this->digits.size() + 2 < 64)
+            this->digits.push_back('.');
+        this->has_decimal = 1;
+        this->decimal_scale = 0.1;
     }
 }
 
-static void calc_backspace(CalcState *s) {
-    if (s->has_error) {
-        calc_clear(s);
+void Calculator::backspace(void) {
+    if (this->has_error) {
+        this->clear_all();
         return;
     }
-    if (s->fresh_input)
+    if (this->fresh_input)
         return;
-    size_t dl = strlen(s->digits);
+    size_t dl = this->digits.size();
     if (dl <= 1) {
-        s->current = 0.0;
-        s->neg = 0;
-        s->has_decimal = 0;
-        s->decimal_scale = 0.1;
-        s->fresh_input = 1;
-        snprintf(s->digits, sizeof(s->digits), "0");
+        this->current = 0.0;
+        this->neg = 0;
+        this->has_decimal = 0;
+        this->decimal_scale = 0.1;
+        this->fresh_input = 1;
+        this->set_digits("0");
         return;
     }
-    s->digits[dl - 1] = 0;
-    if (strcmp(s->digits, "-") == 0)
-        snprintf(s->digits, sizeof(s->digits), "0");
+    this->digits.pop_back();
+    if (strcmp(this->digits.c_str(), "-") == 0)
+        this->set_digits("0");
     char tmp[80];
-    if (s->neg)
-        snprintf(tmp, sizeof(tmp), "-%s", s->digits);
+    if (this->neg)
+        snprintf(tmp, sizeof(tmp), "-%s", this->digits.c_str());
     else
-        snprintf(tmp, sizeof(tmp), "%s", s->digits);
-    s->current = atof(tmp);
-    const char *dot = strchr(s->digits, '.');
-    if (dot != NULL) {
-        s->has_decimal = 1;
-        int dec_digits = (int)strlen(dot + 1);
-        s->decimal_scale = 0.1;
+        snprintf(tmp, sizeof(tmp), "%s", this->digits.c_str());
+    this->current = atof(tmp);
+    const char *dotp = strchr(this->digits.c_str(), '.');
+    if (dotp != NULL) {
+        this->has_decimal = 1;
+        int dec_digits = (int)strlen(dotp + 1);
+        this->decimal_scale = 0.1;
         for (int i = 0; i < dec_digits; i++)
-            s->decimal_scale *= 0.1;
+            this->decimal_scale *= 0.1;
     } else {
-        s->has_decimal = 0;
-        s->decimal_scale = 0.1;
+        this->has_decimal = 0;
+        this->decimal_scale = 0.1;
     }
-    if (strcmp(s->digits, "0") == 0 && !s->has_decimal) {
-        s->neg = 0;
-        s->fresh_input = 1;
-    }
-}
-
-static void calc_sign(CalcState *s) {
-    if (!s->has_error && s->current != 0.0) {
-        s->current = -s->current;
-        s->neg = !s->neg;
+    if (strcmp(this->digits.c_str(), "0") == 0 && !this->has_decimal) {
+        this->neg = 0;
+        this->fresh_input = 1;
     }
 }
 
-static void calc_percent(CalcState *s) {
-    if (s->has_error)
+void Calculator::sign(void) {
+    if (!this->has_error && this->current != 0.0) {
+        this->current = -this->current;
+        this->neg = !this->neg;
+    }
+}
+
+void Calculator::percent(void) {
+    if (this->has_error)
         return;
-    s->current = s->current / 100.0;
+    this->current = this->current / 100.0;
     char buf[64];
-    if (s->current == 0.0) {
-        s->current = 0.0;
-        s->neg = 0;
-        snprintf(s->digits, sizeof(s->digits), "0");
-    } else if (s->current < 0.0) {
-        s->neg = 1;
-        fmt_num(-s->current, buf, sizeof(buf));
-        snprintf(s->digits, sizeof(s->digits), "%s", buf);
+    if (this->current == 0.0) {
+        this->current = 0.0;
+        this->neg = 0;
+        this->set_digits("0");
+    } else if (this->current < 0.0) {
+        this->neg = 1;
+        this->fmt_num(-this->current, buf, sizeof(buf));
+        this->set_digits(buf);
     } else {
-        s->neg = 0;
-        fmt_num(s->current, buf, sizeof(buf));
-        snprintf(s->digits, sizeof(s->digits), "%s", buf);
+        this->neg = 0;
+        this->fmt_num(this->current, buf, sizeof(buf));
+        this->set_digits(buf);
     }
-    s->fresh_input = 1;
-    s->has_decimal = 0;
-    s->decimal_scale = 0.1;
+    this->fresh_input = 1;
+    this->has_decimal = 0;
+    this->decimal_scale = 0.1;
 }
 
-static double apply_op(int op, double a, double b, int *err) {
+double Calculator::apply_op(int op, double a, double b, int *err) {
     *err = 0;
     if (op == 1) return a + b;
     if (op == 2) return a - b;
@@ -260,62 +291,102 @@ static double apply_op(int op, double a, double b, int *err) {
     return a;
 }
 
-static void calc_op(CalcState *s, int op) {
-    if (s->has_error || op == 0)
+void Calculator::op(int which) {
+    if (this->has_error || which == 0)
         return;
-    if (s->pending_op != 0 && !s->fresh_input) {
+    if (this->pending_op != 0 && !this->fresh_input) {
         int err = 0;
-        double result = apply_op(s->pending_op, s->stored, s->current, &err);
+        double result = this->apply_op(this->pending_op, this->stored, this->current, &err);
         if (err) {
-            s->has_error = 1;
-            s->pending_op = 0;
+            this->has_error = 1;
+            this->pending_op = 0;
             char sb[64];
-            fmt_num(s->stored, sb, sizeof(sb));
-            snprintf(s->expr, sizeof(s->expr), "%s / 0", sb);
+            this->fmt_num(this->stored, sb, sizeof(sb));
+            this->expr.clear();
+            this->expr.append(sb);
+            this->expr.append(" / 0");
             return;
         }
-        calc_set_result(s, result);
-    } else if (s->pending_op == 0) {
-        s->stored = s->current;
+        this->set_result(result);
+    } else if (this->pending_op == 0) {
+        this->stored = this->current;
     }
-    s->pending_op = op;
-    s->fresh_input = 1;
-    s->has_decimal = 0;
-    s->decimal_scale = 0.1;
+    this->pending_op = which;
+    this->fresh_input = 1;
+    this->has_decimal = 0;
+    this->decimal_scale = 0.1;
     char sb[64];
-    fmt_num(s->stored, sb, sizeof(sb));
-    snprintf(s->expr, sizeof(s->expr), "%s %s", sb, op_symbol(op));
+    this->fmt_num(this->stored, sb, sizeof(sb));
+    this->expr.clear();
+    this->expr.append(sb);
+    this->expr.append(" ");
+    this->expr.append(this->op_symbol(which));
 }
 
-static void calc_eq(CalcState *s) {
-    if (s->has_error || s->pending_op == 0)
+void Calculator::equals(void) {
+    if (this->has_error || this->pending_op == 0)
         return;
     char sb[64], cb[64];
-    fmt_num(s->stored, sb, sizeof(sb));
-    fmt_num(s->current, cb, sizeof(cb));
-    snprintf(s->expr, sizeof(s->expr), "%s %s %s =", sb, op_symbol(s->pending_op), cb);
+    this->fmt_num(this->stored, sb, sizeof(sb));
+    this->fmt_num(this->current, cb, sizeof(cb));
+    this->expr.clear();
+    this->expr.append(sb);
+    this->expr.append(" ");
+    this->expr.append(this->op_symbol(this->pending_op));
+    this->expr.append(" ");
+    this->expr.append(cb);
+    this->expr.append(" =");
     int err = 0;
-    double result = apply_op(s->pending_op, s->stored, s->current, &err);
+    double result = this->apply_op(this->pending_op, this->stored, this->current, &err);
     if (err) {
-        s->has_error = 1;
+        this->has_error = 1;
     } else {
-        calc_set_result(s, result);
+        this->set_result(result);
     }
-    s->pending_op = 0;
-    s->fresh_input = 1;
-    s->has_decimal = 0;
-    s->decimal_scale = 0.1;
+    this->pending_op = 0;
+    this->fresh_input = 1;
+    this->has_decimal = 0;
+    this->decimal_scale = 0.1;
 }
 
-static void calc_display(const CalcState *s, char *out, int out_sz) {
-    if (s->has_error) {
+void Calculator::press_char(unsigned int cp) {
+    if (cp >= '0' && cp <= '9') {
+        char ds[2];
+        ds[0] = (char)cp;
+        ds[1] = 0;
+        this->digit((double)(cp - '0'), ds);
+    } else if (cp == '.') {
+        this->dot();
+    } else if (cp == '+') {
+        this->op(1);
+    } else if (cp == '-') {
+        this->op(2);
+    } else if (cp == '*') {
+        this->op(3);
+    } else if (cp == '/') {
+        this->op(4);
+    } else if (cp == '=') {
+        this->equals();
+    } else if (cp == '%') {
+        this->percent();
+    } else if (cp == 'c' || cp == 'C') {
+        this->clear_all();
+    } else if (cp == 'x' || cp == 'X') {
+        this->op(3);
+    } else if (cp == '?') {
+        this->percent();
+    }
+}
+
+void Calculator::display(char *out, int out_sz) {
+    if (this->has_error) {
         snprintf(out, (size_t)out_sz, "Error");
         return;
     }
-    if (s->neg)
-        snprintf(out, (size_t)out_sz, "-%s", s->digits);
+    if (this->neg)
+        snprintf(out, (size_t)out_sz, "-%s", this->digits.c_str());
     else
-        snprintf(out, (size_t)out_sz, "%s", s->digits);
+        snprintf(out, (size_t)out_sz, "%s", this->digits.c_str());
 }
 
 /* ---------------- selftest ---------------- */
@@ -333,75 +404,75 @@ static void check(int ok, const char *name) {
 }
 
 static int run_selftest(void) {
-    CalcState c;
-    calc_reset(&c);
+    Calculator c;
+    c.reset();
     char disp[64];
 
-    calc_digit(&c, 1.0, "1");
-    calc_digit(&c, 2.0, "2");
-    calc_digit(&c, 8.0, "8");
-    calc_op(&c, 3);
-    calc_digit(&c, 4.0, "4");
-    calc_eq(&c);
-    calc_display(&c, disp, sizeof(disp));
+    c.digit(1.0, "1");
+    c.digit(2.0, "2");
+    c.digit(8.0, "8");
+    c.op(3);
+    c.digit(4.0, "4");
+    c.equals();
+    c.display(disp, sizeof(disp));
     check(c.current == 512.0 && !c.has_error, "128 * 4 = 512");
     check(strcmp(disp, "512") == 0, "display shows 512");
-    check(strcmp(c.expr, "128 * 4 =") == 0, "expression label 128 * 4 =");
+    check(strcmp(c.expr.c_str(), "128 * 4 =") == 0, "expression label 128 * 4 =");
 
-    calc_sign(&c);
+    c.sign();
     check(c.current == -512.0 && strcmp(disp, "512") == 0, "sign toggle state");
-    calc_display(&c, disp, sizeof(disp));
+    c.display(disp, sizeof(disp));
     check(strcmp(disp, "-512") == 0, "negative display");
-    calc_op(&c, 1);
-    calc_digit(&c, 1.0, "1");
-    calc_digit(&c, 2.0, "2");
-    calc_eq(&c);
-    calc_display(&c, disp, sizeof(disp));
+    c.op(1);
+    c.digit(1.0, "1");
+    c.digit(2.0, "2");
+    c.equals();
+    c.display(disp, sizeof(disp));
     check(c.current == -500.0 && strcmp(disp, "-500") == 0, "-512 + 12 = -500");
 
-    calc_clear(&c);
-    calc_digit(&c, 2.0, "2");
-    calc_digit(&c, 5.0, "5");
-    calc_dot(&c);
-    calc_digit(&c, 5.0, "5");
-    calc_backspace(&c);
-    calc_digit(&c, 5.0, "5");
-    calc_percent(&c);
+    c.clear_all();
+    c.digit(2.0, "2");
+    c.digit(5.0, "5");
+    c.dot();
+    c.digit(5.0, "5");
+    c.backspace();
+    c.digit(5.0, "5");
+    c.percent();
     check(fabs(c.current - 0.255) < 1e-9, "25.5 % = 0.255");
 
-    calc_clear(&c);
-    calc_digit(&c, 9.0, "9");
-    calc_op(&c, 4);
-    calc_digit(&c, 0.0, "0");
-    calc_eq(&c);
-    calc_display(&c, disp, sizeof(disp));
+    c.clear_all();
+    c.digit(9.0, "9");
+    c.op(4);
+    c.digit(0.0, "0");
+    c.equals();
+    c.display(disp, sizeof(disp));
     check(c.has_error && strcmp(disp, "Error") == 0, "divide by zero shows Error");
-    check(strcmp(c.expr, "9 / 0 =") == 0, "divide by zero expression");
-    calc_ce(&c);
-    calc_display(&c, disp, sizeof(disp));
+    check(strcmp(c.expr.c_str(), "9 / 0 =") == 0, "divide by zero expression");
+    c.ce();
+    c.display(disp, sizeof(disp));
     check(!c.has_error && c.current == 0.0 && strcmp(disp, "0") == 0, "CE clears error");
 
     /* chained arithmetic: 2 + 3 * 4 evaluated left-to-right = 20 */
-    calc_clear(&c);
-    calc_digit(&c, 2.0, "2");
-    calc_op(&c, 1);
-    calc_digit(&c, 3.0, "3");
-    calc_digit(&c, 0.0, "0"); /* 30 */
-    calc_op(&c, 2);
-    calc_digit(&c, 5.0, "5");
-    calc_eq(&c);
+    c.clear_all();
+    c.digit(2.0, "2");
+    c.op(1);
+    c.digit(3.0, "3");
+    c.digit(0.0, "0"); /* 30 */
+    c.op(2);
+    c.digit(5.0, "5");
+    c.equals();
     check(c.current == 27.0, "chained 2 + 30 - 5 = 27");
     /* decimals: 1.5 + 2.25 = 3.75 */
-    calc_clear(&c);
-    calc_digit(&c, 1.0, "1");
-    calc_dot(&c);
-    calc_digit(&c, 5.0, "5");
-    calc_op(&c, 1);
-    calc_digit(&c, 2.0, "2");
-    calc_dot(&c);
-    calc_digit(&c, 2.0, "2");
-    calc_digit(&c, 5.0, "5");
-    calc_eq(&c);
+    c.clear_all();
+    c.digit(1.0, "1");
+    c.dot();
+    c.digit(5.0, "5");
+    c.op(1);
+    c.digit(2.0, "2");
+    c.dot();
+    c.digit(2.0, "2");
+    c.digit(5.0, "5");
+    c.equals();
     check(fabs(c.current - 3.75) < 1e-9, "1.5 + 2.25 = 3.75");
 
     printf("SELFTEST %s (%d checks, %d passed, %d failed)\n",
@@ -409,63 +480,60 @@ static int run_selftest(void) {
     return g_fail == 0 ? 0 : 1;
 }
 
-/* ---------------- UI ---------------- */
+/* ---------------- app ---------------- */
 
-typedef struct {
-    CalcState calc;
+class CalculatorApp {
+public:
+    Calculator calc;
     int demo;
-} CalcApp;
 
-static void calc_cmd(void *ctx, char **tok, int nt) {
-    CalcApp *app = (CalcApp *)ctx;
+    CalculatorApp();
+    void command(char **tok, int nt);
+    int ui(Cui *c);
+    void preload_demo(void);
+};
+
+CalculatorApp::CalculatorApp() {
+    this->demo = 0;
+    this->calc = Calculator();
+    this->calc.reset();
+}
+
+void CalculatorApp::command(char **tok, int nt) {
     if (nt >= 1 && strcmp(tok[0], "state") == 0) {
         char disp[64];
-        calc_display(&app->calc, disp, sizeof(disp));
+        this->calc.display(disp, sizeof(disp));
         printf("STATE {\"display\":\"%s\",\"expr\":\"%s\",\"current\":%.12g,\"error\":%s}\n",
-               disp, app->calc.expr, app->calc.current, app->calc.has_error ? "true" : "false");
+               disp, this->calc.expr.c_str(), this->calc.current, this->calc.has_error ? "true" : "false");
         fflush(stdout);
     }
 }
 
-static void handle_key_cp(CalcApp *app, unsigned int cp) {
-    if (cp >= '0' && cp <= '9') {
-        char ds[2];
-        ds[0] = (char)cp;
-        ds[1] = 0;
-        calc_digit(&app->calc, (double)(cp - '0'), ds);
-    } else if (cp == '.') {
-        calc_dot(&app->calc);
-    } else if (cp == '+') {
-        calc_op(&app->calc, 1);
-    } else if (cp == '-') {
-        calc_op(&app->calc, 2);
-    } else if (cp == '*') {
-        calc_op(&app->calc, 3);
-    } else if (cp == '/') {
-        calc_op(&app->calc, 4);
-    } else if (cp == '=') {
-        calc_eq(&app->calc);
-    } else if (cp == '%') {
-        calc_percent(&app->calc);
-    } else if (cp == 'c' || cp == 'C') {
-        calc_clear(&app->calc);
-    } else if (cp == 'x' || cp == 'X') {
-        calc_op(&app->calc, 3);
-    } else if (cp == '?') {
-        calc_percent(&app->calc);
-    }
+void CalculatorApp::preload_demo(void) {
+    this->calc.digit(1.0, "1");
+    this->calc.digit(2.0, "2");
+    this->calc.digit(8.0, "8");
+    this->calc.op(3);
+    this->calc.digit(4.0, "4");
+    this->calc.equals();
 }
 
-static int ui_run(CalcApp *app, Cui *c) {
-    CuColor white = cui_rgb(248, 250, 252);
-    CuColor muted = cui_rgb(220, 226, 236);
-    CuiBtn num_btn = cui_btn_make(cui_rgb(42, 48, 62), cui_rgb(58, 66, 86), cui_rgb(32, 37, 48), white, cui_rgb(255, 255, 255));
-    CuiBtn util_btn = cui_btn_make(cui_rgb(64, 74, 94), cui_rgb(82, 94, 118), cui_rgb(50, 58, 74), muted, cui_rgb(255, 255, 255));
-    CuiBtn clr_btn = cui_btn_make(cui_rgb(150, 46, 56), cui_rgb(185, 58, 70), cui_rgb(120, 36, 44), white, cui_rgb(255, 255, 255));
-    CuiBtn op_btn = cui_btn_make(cui_rgb(217, 119, 6), cui_rgb(245, 158, 11), cui_rgb(180, 83, 9), white, cui_rgb(255, 255, 255));
-    CuiBtn eq_btn = cui_btn_make(cui_rgb(16, 150, 104), cui_rgb(22, 185, 128), cui_rgb(12, 120, 84), white, cui_rgb(255, 255, 255));
+int CalculatorApp::ui(Cui *c) {
+    CuiColor white = cui_rgb(248, 250, 252);
+    CuiColor muted = cui_rgb(220, 226, 236);
+    CuiColor bwhite = cui_rgb(255, 255, 255);
+    CuiButtonStyle num_btn;
+    num_btn.set(cui_rgb(42, 48, 62), cui_rgb(58, 66, 86), cui_rgb(32, 37, 48), white, bwhite);
+    CuiButtonStyle util_btn;
+    util_btn.set(cui_rgb(64, 74, 94), cui_rgb(82, 94, 118), cui_rgb(50, 58, 74), muted, bwhite);
+    CuiButtonStyle clr_btn;
+    clr_btn.set(cui_rgb(150, 46, 56), cui_rgb(185, 58, 70), cui_rgb(120, 36, 44), white, bwhite);
+    CuiButtonStyle op_btn;
+    op_btn.set(cui_rgb(217, 119, 6), cui_rgb(245, 158, 11), cui_rgb(180, 83, 9), white, bwhite);
+    CuiButtonStyle eq_btn;
+    eq_btn.set(cui_rgb(16, 150, 104), cui_rgb(22, 185, 128), cui_rgb(12, 120, 84), white, bwhite);
 
-    cui_clear(c, cui_rgb(20, 23, 30));
+    c->clear(cui_rgb(20, 23, 30));
 
     double pad = 14.0;
     double gap = 8.0;
@@ -477,21 +545,21 @@ static int ui_run(CalcApp *app, Cui *c) {
     /* Display card */
     double card_h = inner_h * 0.24;
     if (card_h < 92.0) card_h = 92.0;
-    cui_rrect(c, pad, pad, inner_w, card_h, 10.0, cui_rgb(13, 16, 22), 255);
-    cui_rframe(c, pad, pad, inner_w, card_h, 10.0, 1.0, cui_rgb(46, 54, 72), 255);
+    c->rrect(pad, pad, inner_w, card_h, 10.0, cui_rgb(13, 16, 22), 255);
+    c->rframe(pad, pad, inner_w, card_h, 10.0, 1.0, cui_rgb(46, 54, 72), 255);
 
     char disp[64];
-    calc_display(&app->calc, disp, sizeof(disp));
+    this->calc.display(disp, sizeof(disp));
     int expr_px = (int)(card_h * 0.20);
     if (expr_px < 12) expr_px = 12;
     if (expr_px > 20) expr_px = 20;
     int disp_px = (int)(card_h * 0.44);
     if (disp_px < 24) disp_px = 24;
     if (disp_px > 52) disp_px = 52;
-    cui_text_r(c, (int)(pad + inner_w - 12.0), (int)(pad + card_h * 0.14), expr_px, app->calc.expr,
-               cui_rgb(148, 163, 184));
-    cui_text_r(c, (int)(pad + inner_w - 12.0), (int)(pad + card_h * 0.42), disp_px, disp,
-               app->calc.has_error ? cui_rgb(248, 113, 113) : white);
+    c->text_r((int)(pad + inner_w - 12.0), (int)(pad + card_h * 0.14), expr_px, this->calc.expr.c_str(),
+              cui_rgb(148, 163, 184));
+    c->text_r((int)(pad + inner_w - 12.0), (int)(pad + card_h * 0.42), disp_px, disp,
+              this->calc.has_error ? cui_rgb(248, 113, 113) : white);
 
     /* Button grid */
     double grid_y = pad + card_h + gap;
@@ -507,77 +575,92 @@ static int ui_run(CalcApp *app, Cui *c) {
     int op_pressed = 0;
     int eq_pressed = 0, clear_pressed = 0, ce_pressed = 0, dot_pressed = 0, sign_pressed = 0, percent_pressed = 0;
 
-#define BTN_X(col) (pad + (double)(col) * (bw + gap))
-#define BTN_Y(row) (grid_y + (double)(row) * (bh + gap))
+    double bx[4];
+    for (int col = 0; col < 4; col++)
+        bx[col] = pad + (double)col * (bw + gap);
+    double by[5];
+    for (int row = 0; row < 5; row++)
+        by[row] = grid_y + (double)row * (bh + gap);
 
-    if (cui_button(c, BTN_X(0), BTN_Y(0), bw, bh, "C", btn_px, &clr_btn)) clear_pressed = 1;
-    if (cui_button(c, BTN_X(1), BTN_Y(0), bw, bh, "+/-", btn_px, &util_btn)) sign_pressed = 1;
-    if (cui_button(c, BTN_X(2), BTN_Y(0), bw, bh, "%", btn_px, &util_btn)) percent_pressed = 1;
-    if (cui_button(c, BTN_X(3), BTN_Y(0), bw, bh, "/", btn_px, &op_btn)) op_pressed = 4;
+    if (c->button(bx[0], by[0], bw, bh, "C", btn_px, &clr_btn)) clear_pressed = 1;
+    if (c->button(bx[1], by[0], bw, bh, "+/-", btn_px, &util_btn)) sign_pressed = 1;
+    if (c->button(bx[2], by[0], bw, bh, "%", btn_px, &util_btn)) percent_pressed = 1;
+    if (c->button(bx[3], by[0], bw, bh, "/", btn_px, &op_btn)) op_pressed = 4;
 
-    const char *digits_row1[3] = {"7", "8", "9"};
+    const char *digits_row1 = "789";
     for (int i = 0; i < 3; i++) {
-        if (cui_button(c, BTN_X(i), BTN_Y(1), bw, bh, digits_row1[i], btn_px, &num_btn)) {
+        char lbl[2];
+        lbl[0] = digits_row1[i];
+        lbl[1] = 0;
+        if (c->button(bx[i], by[1], bw, bh, lbl, btn_px, &num_btn)) {
             digit_val = 7 + i;
-            digit_str[0] = digits_row1[i][0];
+            digit_str[0] = lbl[0];
         }
     }
-    if (cui_button(c, BTN_X(3), BTN_Y(1), bw, bh, "*", btn_px, &op_btn)) op_pressed = 3;
+    if (c->button(bx[3], by[1], bw, bh, "*", btn_px, &op_btn)) op_pressed = 3;
 
-    const char *digits_row2[3] = {"4", "5", "6"};
+    const char *digits_row2 = "456";
     for (int i = 0; i < 3; i++) {
-        if (cui_button(c, BTN_X(i), BTN_Y(2), bw, bh, digits_row2[i], btn_px, &num_btn)) {
+        char lbl[2];
+        lbl[0] = digits_row2[i];
+        lbl[1] = 0;
+        if (c->button(bx[i], by[2], bw, bh, lbl, btn_px, &num_btn)) {
             digit_val = 4 + i;
-            digit_str[0] = digits_row2[i][0];
+            digit_str[0] = lbl[0];
         }
     }
-    if (cui_button(c, BTN_X(3), BTN_Y(2), bw, bh, "-", btn_px, &op_btn)) op_pressed = 2;
+    if (c->button(bx[3], by[2], bw, bh, "-", btn_px, &op_btn)) op_pressed = 2;
 
-    const char *digits_row3[3] = {"1", "2", "3"};
+    const char *digits_row3 = "123";
     for (int i = 0; i < 3; i++) {
-        if (cui_button(c, BTN_X(i), BTN_Y(3), bw, bh, digits_row3[i], btn_px, &num_btn)) {
+        char lbl[2];
+        lbl[0] = digits_row3[i];
+        lbl[1] = 0;
+        if (c->button(bx[i], by[3], bw, bh, lbl, btn_px, &num_btn)) {
             digit_val = 1 + i;
-            digit_str[0] = digits_row3[i][0];
+            digit_str[0] = lbl[0];
         }
     }
-    if (cui_button(c, BTN_X(3), BTN_Y(3), bw, bh, "+", btn_px, &op_btn)) op_pressed = 1;
+    if (c->button(bx[3], by[3], bw, bh, "+", btn_px, &op_btn)) op_pressed = 1;
 
-    if (cui_button(c, BTN_X(0), BTN_Y(4), bw, bh, "0", btn_px, &num_btn)) {
+    if (c->button(bx[0], by[4], bw, bh, "0", btn_px, &num_btn)) {
         digit_val = 0;
         digit_str[0] = '0';
     }
-    if (cui_button(c, BTN_X(1), BTN_Y(4), bw, bh, ".", btn_px, &num_btn)) dot_pressed = 1;
-    if (cui_button(c, BTN_X(2), BTN_Y(4), bw, bh, "CE", btn_px, &clr_btn)) ce_pressed = 1;
-    if (cui_button(c, BTN_X(3), BTN_Y(4), bw, bh, "=", btn_px, &eq_btn)) eq_pressed = 1;
+    if (c->button(bx[1], by[4], bw, bh, ".", btn_px, &num_btn)) dot_pressed = 1;
+    if (c->button(bx[2], by[4], bw, bh, "CE", btn_px, &clr_btn)) ce_pressed = 1;
+    if (c->button(bx[3], by[4], bw, bh, "=", btn_px, &eq_btn)) eq_pressed = 1;
 
-#undef BTN_X
-#undef BTN_Y
-
-    if (clear_pressed) calc_clear(&app->calc);
-    if (ce_pressed) calc_ce(&app->calc);
-    if (digit_val >= 0) calc_digit(&app->calc, (double)digit_val, digit_str);
-    if (dot_pressed) calc_dot(&app->calc);
-    if (sign_pressed) calc_sign(&app->calc);
-    if (percent_pressed) calc_percent(&app->calc);
-    if (op_pressed != 0) calc_op(&app->calc, op_pressed);
-    if (eq_pressed) calc_eq(&app->calc);
+    if (clear_pressed) this->calc.clear_all();
+    if (ce_pressed) this->calc.ce();
+    if (digit_val >= 0) this->calc.digit((double)digit_val, digit_str);
+    if (dot_pressed) this->calc.dot();
+    if (sign_pressed) this->calc.sign();
+    if (percent_pressed) this->calc.percent();
+    if (op_pressed != 0) this->calc.op(op_pressed);
+    if (eq_pressed) this->calc.equals();
 
     /* keyboard */
-    if (cui_key_pressed(c, SDLK_ESCAPE))
+    if (c->key_pressed(SDLK_ESCAPE))
         c->quit = 1;
-    if (cui_key_pressed(c, SDLK_RETURN) || cui_key_pressed(c, SDLK_KP_ENTER))
-        calc_eq(&app->calc);
-    if (cui_key_pressed(c, SDLK_BACKSPACE))
-        calc_backspace(&app->calc);
+    if (c->key_pressed(SDLK_RETURN) || c->key_pressed(SDLK_KP_ENTER))
+        this->calc.equals();
+    if (c->key_pressed(SDLK_BACKSPACE))
+        this->calc.backspace();
     for (int i = 0; i < c->text_len; i++)
-        handle_key_cp(app, (unsigned char)c->text[i]);
+        this->calc.press_char((unsigned char)c->text_buf[i]);
 
     return 0;
 }
 
+static void calc_cmd(void *ctx, char **tok, int nt) {
+    CalculatorApp *app = (CalculatorApp *)ctx;
+    app->command(tok, nt);
+}
+
 int main(int argc, char **argv) {
-    CalcApp app;
-    calc_reset(&app.calc);
+    CalculatorApp app;
+    app.calc.reset();
     app.demo = 0;
 
     int selftest = 0;
@@ -607,17 +690,11 @@ int main(int argc, char **argv) {
     if (selftest)
         return run_selftest();
 
-    if (app.demo) {
-        calc_digit(&app.calc, 1.0, "1");
-        calc_digit(&app.calc, 2.0, "2");
-        calc_digit(&app.calc, 8.0, "8");
-        calc_op(&app.calc, 3);
-        calc_digit(&app.calc, 4.0, "4");
-        calc_eq(&app.calc);
-    }
+    if (app.demo)
+        app.preload_demo();
 
-    Cui c;
-    if (!cui_open_mode(&c, "C+ Calculator", 360, 480, 1, bench > 0 ? 0 : 1)) {
+    Cui c = Cui();
+    if (!c.open_mode("C+ Calculator", 360, 480, 1, bench > 0 ? 0 : 1)) {
         fprintf(stderr, "calculator: failed to open the SDL3 window\n");
         return 1;
     }
@@ -628,19 +705,19 @@ int main(int argc, char **argv) {
     if (shot != nullptr)
         snprintf(c.shot_path, sizeof(c.shot_path), "%s", shot);
     if (script != nullptr)
-        cui_script_load(&c, script);
+        c.script_load(script);
 
     Uint64 bench_start = SDL_GetPerformanceCounter();
     while (!c.quit) {
-        cui_begin_frame(&c);
+        c.begin_frame();
         if (c.script_active)
-            cui_script_step(&c);
-        cui_pump(&c);
-        cui_sync_size(&c);
-        ui_run(&app, &c);
+            c.script_step();
+        c.pump();
+        c.sync_size();
+        app.ui(&c);
         if (shot != nullptr && !c.script_active && c.frame_count == c.frames_limit - 1)
             c.shot_pending = 1;
-        cui_end_frame(&c);
+        c.end_frame();
         if (c.frames_limit > 0 && c.frame_count >= c.frames_limit)
             break;
     }
@@ -650,6 +727,6 @@ int main(int argc, char **argv) {
         double ms = bench_sec * 1000.0 / (double)rendered;
         printf("{\"frames\":%d,\"ms_per_frame\":%.4f,\"fps\":%.2f}\n", rendered, ms, 1000.0 / ms);
     }
-    cui_close(&c);
+    c.close();
     return 0;
 }

@@ -113,9 +113,10 @@ quoted. Details in `benchmarks/calculator/results.md`.
 
 ## Port notes
 
-The arithmetic state machine (`calc_digit`, `calc_dot`, `calc_backspace`,
-`calc_sign`, `calc_percent`, `calc_op`, `calc_eq`, `calc_ce`, `calc_clear`)
-is a direct port of the Goose functions with the same fields and edge cases
+The arithmetic state machine is a `Calculator` class whose methods (`digit`,
+`dot`, `backspace`, `sign`, `percent`, `op`, `equals`, `ce`, `clear_all`)
+port the Goose functions with the same fields and edge cases, and the
+`CalculatorApp` class owns the state plus the `ui()` frame
 (leading-zero handling, fresh-input semantics, negative-zero normalisation,
 18-character cap). The Goose `gfx + ui` immediate-mode widgets are replaced by
 the shared Modern C+ `apps/common/cui.hp` toolkit (SDL3 renderer, stb_truetype
