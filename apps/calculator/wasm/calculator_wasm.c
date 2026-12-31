@@ -2,7 +2,7 @@
  * calculator_wasm.c — WebAssembly wrapper for the Goose calculator port.
  *
  * Includes the lowered apps/calculator/src/main.cp (its main() renamed away)
- * and drives the same CalcApp state + ui_run() UI every frame on the shim's
+ * and drives the same CalculatorApp state + UI every frame on the shim's
  * RGBA framebuffer. Mouse clicks reach the real buttons through cp_pointer(),
  * typed characters through cp_text(); cp_state() reports the display.
  */
@@ -19,24 +19,26 @@
 extern unsigned char cp_ui_font_ttf[];
 extern int cp_ui_font_ttf_len;
 
-static CalcApp g_app;
+static CalculatorApp g_app;
 static Cui g_cui;
 
 static void cp_app_frame(double dt) {
     (void)dt;
-    cui_begin_frame(&g_cui);
-    cui_pump(&g_cui);
-    cui_sync_size(&g_cui);
-    ui_run(&g_app, &g_cui);
-    cui_end_frame(&g_cui);
+    Cui_begin_frame(&g_cui);
+    Cui_pump(&g_cui);
+    Cui_sync_size(&g_cui);
+    CalculatorApp_ui(&g_app, &g_cui);
+    Cui_end_frame(&g_cui);
     g_cui.quit = 0;
 }
 
 static int cp_app_init(void) {
-    calc_reset(&g_app.calc);
+    g_app = CalculatorApp_ctor();
     g_app.demo = 0;
-    cui_set_builtin_font(cp_ui_font_ttf, cp_ui_font_ttf_len);
-    if (!cui_open_mode(&g_cui, "C+ Calculator", 360, 480, 0, 0))
+    Calculator_reset(&g_app.calc);
+    g_cui = Cui_ctor();
+    Cui_set_builtin_font(&g_cui, cp_ui_font_ttf, cp_ui_font_ttf_len);
+    if (!Cui_open_mode(&g_cui, "C+ Calculator", 360, 480, 0, 0))
         return 0;
     g_cui.frames_limit = -1;
     g_cui.bench = 0;
@@ -50,8 +52,8 @@ static char g_state[512];
 
 __attribute__((export_name("cp_state"))) const char *cp_wasm_state(void) {
     char disp[64];
-    calc_display(&g_app.calc, disp, sizeof(disp));
+    Calculator_display(&g_app.calc, disp, sizeof(disp));
     snprintf(g_state, sizeof(g_state), "display=%s;expr=%s;value=%.12g;error=%d",
-             disp, g_app.calc.expr, g_app.calc.current, g_app.calc.has_error);
+             disp, __cplus_stl_string_data_stack_c_str(&g_app.calc.expr), g_app.calc.current, g_app.calc.has_error);
     return g_state;
 }
