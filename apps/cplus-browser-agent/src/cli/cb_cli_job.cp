@@ -60,7 +60,8 @@ static void job_timing(CbJobOut *out, const char *stage, long long us) {
 }
 
 static void job_init(CbJobOut *out) {
-    memset(out, 0, sizeof(*out));
+    static const CbJobOut zero_job = {0};
+    *out = zero_job;
     out->body.init();
 }
 

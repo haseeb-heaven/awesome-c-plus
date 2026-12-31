@@ -161,6 +161,33 @@ static CbAffine cb_affine_mul(const CbAffine *lhs, const CbAffine *rhs) {
     return out;
 }
 
+/* Registered allocation helpers for class methods defined in headers.
+ * The C+ 0.4.0-alpha allocation instrumentation only rewrites malloc/calloc/
+ * realloc/free calls inside .cp translation units; a method body that lives
+ * in a .hp header must register its blocks itself or the runtime live table
+ * goes stale (see the C+ 0.4.0-alpha notes in the module headers). */
+static CPLUS_NULLABLE void *cb_alloc(size_t size) {
+    if (size == 0) size = 1;
+    return cplus_register_allocation(malloc(size), size, __FILE__, __LINE__);
+}
+
+static CPLUS_NULLABLE void *cb_alloc0(size_t count, size_t size) {
+    size_t total;
+    if (count == 0) count = 1;
+    if (size == 0) size = 1;
+    total = count * size;
+    return cplus_register_allocation(calloc(count, size), total, __FILE__, __LINE__);
+}
+
+static CPLUS_NULLABLE void *cb_realloc_mem(void *ptr, size_t size) {
+    if (size == 0) size = 1;
+    return cplus_realloc_registered(ptr, realloc(ptr, size), size, __FILE__, __LINE__);
+}
+
+static void cb_free_mem(void *ptr) {
+    if (ptr) cplus_free_registered(ptr, __FILE__, __LINE__);
+}
+
 /* ------------------------------------------------------------------ */
 /* Growable byte arena                                                 */
 /* ------------------------------------------------------------------ */
