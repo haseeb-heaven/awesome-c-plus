@@ -37,6 +37,8 @@
 #endif
 #include <cplus/cplus.h>
 #include "stdlib/error.hp"
+#include "stdlib/ctl/vector.hp"
+#include "stdlib/ctl/string.hp"
 
 #define CTMUX_VERSION "1.0.0"
 
@@ -87,65 +89,57 @@ static char *ct_strdup(const char *s) {
     return copy;
 }
 
-/* Growable byte buffer backed by the stdlib heap. */
-typedef struct OutBuf {
-    char *data;
-    size_t len;
-    size_t cap;
-} OutBuf;
+/* Growable byte buffer backed by the stdlib string. */
+class OutBuf {
+public:
+    string<arena> text;
 
-static void ob_init(OutBuf *b) {
-    b->data = (char *)0;
-    b->len = 0;
-    b->cap = 0;
-}
+    OutBuf() {
+    }
 
-static void ob_free(OutBuf *b) {
-    if (b->data != (char *)0)
-        stdlib_release(b->data);
-    b->data = (char *)0;
-    b->len = 0;
-    b->cap = 0;
-}
+    void init(void) {
+        this->text.clear();
+    }
 
-static void ob_reserve(OutBuf *b, size_t extra) {
-    if (b->len + extra + 1u <= b->cap)
-        return;
-    size_t next = b->cap == 0 ? (size_t)4096 : b->cap;
-    while (next < b->len + extra + 1u)
-        next *= 2u;
-    char *grown = (char *)stdlib_realloc(b->data, next);
-    b->data = grown;
-    b->cap = next;
-}
+    void release(void) {
+        this->text.drop();
+    }
 
-static void ob_putn(OutBuf *b, const char *s, size_t n) {
-    ob_reserve(b, n);
-    memcpy(b->data + b->len, s, n);
-    b->len += n;
-    b->data[b->len] = '\0';
-}
+    void putn(const char *s, size_t n) {
+        for (size_t i = 0; i < n; i++)
+            this->text.push(s[i]);
+    }
 
-static void ob_puts(OutBuf *b, const char *s) {
-    ob_putn(b, s, strlen(s));
-}
+    void puts(const char *s) {
+        this->text.append(s);
+    }
 
-static void ob_putc(OutBuf *b, char c) {
-    ob_putn(b, &c, 1);
-}
+    void putc(char c) {
+        this->text.push(c);
+    }
 
-static void ob_printf(OutBuf *b, const char *fmt, ...) {
-    char tmp[512];
-    va_list ap;
-    va_start(ap, fmt);
-    int n = vsnprintf(tmp, sizeof tmp, fmt, ap);
-    va_end(ap);
-    if (n < 0)
-        return;
-    if ((size_t)n >= sizeof tmp)
-        n = (int)sizeof tmp - 1;
-    ob_putn(b, tmp, (size_t)n);
-}
+    void printf(const char *fmt, ...) {
+        char tmp[512];
+        va_list ap;
+        va_start(ap, fmt);
+        int n = vsnprintf(tmp, sizeof tmp, fmt, ap);
+        va_end(ap);
+        if (n < 0)
+            return;
+        if ((size_t)n >= sizeof tmp)
+            n = (int)sizeof tmp - 1;
+        this->putn(tmp, (size_t)n);
+    }
+
+    const char *cstr(void) {
+        const char *s = this->text.c_str();
+        return s == (const char *)0 ? "" : s;
+    }
+
+    size_t size(void) {
+        return this->text.length();
+    }
+};
 
 static int write_all(int fd, const char *data, size_t len) {
     size_t off = 0;
@@ -202,10 +196,10 @@ static void base64_encode(const unsigned char *in, size_t n, OutBuf *out) {
     size_t i = 0;
     while (i + 2u < n) {
         uint32_t v = ((uint32_t)in[i] << 16) | ((uint32_t)in[i + 1] << 8) | (uint32_t)in[i + 2];
-        ob_putc(out, B64[(v >> 18) & 63u]);
-        ob_putc(out, B64[(v >> 12) & 63u]);
-        ob_putc(out, B64[(v >> 6) & 63u]);
-        ob_putc(out, B64[v & 63u]);
+        out->putc( B64[(v >> 18) & 63u]);
+        out->putc( B64[(v >> 12) & 63u]);
+        out->putc( B64[(v >> 6) & 63u]);
+        out->putc( B64[v & 63u]);
         i += 3u;
     }
     if (i < n) {
@@ -213,10 +207,10 @@ static void base64_encode(const unsigned char *in, size_t n, OutBuf *out) {
         int rem = (int)(n - i);
         if (rem == 2)
             v |= (uint32_t)in[i + 1] << 8;
-        ob_putc(out, B64[(v >> 18) & 63u]);
-        ob_putc(out, B64[(v >> 12) & 63u]);
-        ob_putc(out, rem == 2 ? B64[(v >> 6) & 63u] : '=');
-        ob_putc(out, '=');
+        out->putc( B64[(v >> 18) & 63u]);
+        out->putc( B64[(v >> 12) & 63u]);
+        out->putc( rem == 2 ? B64[(v >> 6) & 63u] : '=');
+        out->putc( '=');
     }
 }
 
@@ -224,14 +218,30 @@ static void base64_encode(const unsigned char *in, size_t n, OutBuf *out) {
 /* Screen model                                                        */
 /* ------------------------------------------------------------------ */
 
-typedef struct Cell {
+class Cell {
+public:
     uint32_t ch;
     int32_t fg;
     int32_t bg;
     uint8_t attrs;
-} Cell;
 
-typedef struct Pane {
+    Cell() {
+        this->ch = 0;
+        this->fg = 0;
+        this->bg = 0;
+        this->attrs = 0;
+    }
+
+    void reset(void) {
+        this->ch = (uint32_t)' ';
+        this->fg = COL_DEFAULT;
+        this->bg = COL_DEFAULT;
+        this->attrs = 0;
+    }
+};
+
+class Pane {
+public:
     int used;
     int master;
     pid_t pid;
@@ -264,7 +274,51 @@ typedef struct Pane {
     int hist_count;
     int hist_head;
     int hist_limit;
-} Pane;
+
+    Pane() {
+        this->used = 0;
+        this->master = -1;
+        this->pid = -1;
+        this->alive = 0;
+        this->width = 0;
+        this->height = 0;
+        this->cells = (Cell *)0;
+        this->hist = (char **)0;
+        this->hist_cap = 0;
+        this->hist_count = 0;
+        this->hist_head = 0;
+        this->hist_limit = 0;
+    }
+
+    int cell_index(int x, int y);
+    Cell cell_at(int x, int y);
+    void cell_put(int x, int y, Cell c);
+    void cell_blank(int x, int y);
+    void fill_blank(void);
+    void release_history(void);
+    void release(void);
+    void hist_push(void);
+    const char *hist_line(int i);
+    void scroll_up(int n);
+    void scroll_down(int n);
+    void line_feed(void);
+    void emit_char(uint32_t ch);
+    void putc_run(const unsigned char *data, int n);
+    void resize(int w, int h);
+    int row_text(int y, char *out, int outsz);
+    void sgr(const int *params, int n);
+    void csi_exec(char final, const int *params, int n, int priv);
+    void feed(const unsigned char *data, int len);
+    void init(int cols, int rows);
+    int spawn_shell(int cols, int rows);
+    void terminate(void);
+    void mark_dead(void);
+    void write_input(const unsigned char *data, int len);
+    int total_lines(void);
+    int line_global(int copy_off, int copy_cy);
+    void line_global_text(int g, char *out, int outsz);
+    int search(const char *needle, int from, int dir);
+};
 
 enum {
     PS_GROUND = 0,
@@ -275,64 +329,74 @@ enum {
     PS_SKIP1 = 5
 };
 
-static void cell_reset(Cell *c) {
-    c->ch = (uint32_t)' ';
-    c->fg = COL_DEFAULT;
-    c->bg = COL_DEFAULT;
-    c->attrs = 0;
-}
-
-static void pane_fill_blank(Pane *p) {
-    int i;
-    int total = p->width * p->height;
-    for (i = 0; i < total; i++)
-        cell_reset(&p->cells[i]);
-}
-
-static void pane_free_history(Pane *p) {
-    int i;
-    if (p->hist != (char **)0) {
-        for (i = 0; i < p->hist_cap; i++) {
-            if (p->hist[i] != (char *)0)
-                stdlib_release(p->hist[i]);
-        }
-        stdlib_release(p->hist);
-    }
-    p->hist = (char **)0;
-    p->hist_cap = 0;
-    p->hist_count = 0;
-    p->hist_head = 0;
-}
-
-static void pane_free(Pane *p) {
-    if (p->cells != (Cell *)0)
-        stdlib_release(p->cells);
-    p->cells = (Cell *)0;
-    pane_free_history(p);
-    p->used = 0;
-}
-
-static Cell *pane_at(Pane *p, int x, int y) {
+int Pane::cell_index(int x, int y) {
     if (x < 0)
         x = 0;
-    if (x >= p->width)
-        x = p->width - 1;
+    if (x >= this->width)
+        x = this->width - 1;
     if (y < 0)
         y = 0;
-    if (y >= p->height)
-        y = p->height - 1;
-    return &p->cells[y * p->width + x];
+    if (y >= this->height)
+        y = this->height - 1;
+    return y * this->width + x;
 }
 
-static void pane_hist_push(Pane *p, const Cell *row) {
+Cell Pane::cell_at(int x, int y) {
+    return this->cells[this->cell_index(x, y)];
+}
+
+void Pane::cell_put(int x, int y, Cell c) {
+    this->cells[this->cell_index(x, y)] = c;
+}
+
+void Pane::cell_blank(int x, int y) {
+    Cell c = Cell();
+    c.reset();
+    this->cell_put(x, y, c);
+}
+
+void Pane::fill_blank(void) {
+    int i;
+    int total = this->width * this->height;
+    for (i = 0; i < total; i++) {
+        Cell c = Cell();
+        c.reset();
+        this->cells[i] = c;
+    }
+}
+
+void Pane::release_history(void) {
+    int i;
+    if (this->hist != (char **)0) {
+        for (i = 0; i < this->hist_cap; i++) {
+            if (this->hist[i] != (char *)0)
+                stdlib_release(this->hist[i]);
+        }
+        stdlib_release(this->hist);
+    }
+    this->hist = (char **)0;
+    this->hist_cap = 0;
+    this->hist_count = 0;
+    this->hist_head = 0;
+}
+
+void Pane::release(void) {
+    if (this->cells != (Cell *)0)
+        stdlib_release(this->cells);
+    this->cells = (Cell *)0;
+    this->release_history();
+    this->used = 0;
+}
+
+void Pane::hist_push(void) {
     char buf[MAX_LINE_CHARS];
     int n = 0;
     int x;
-    int limit = p->hist_limit > 0 ? p->hist_limit : MAX_HIST_DEFAULT;
-    if (p->width > MAX_LINE_CHARS - 8)
+    int limit = this->hist_limit > 0 ? this->hist_limit : MAX_HIST_DEFAULT;
+    if (this->width > MAX_LINE_CHARS - 8)
         limit = limit; /* wide lines are truncated below */
-    for (x = 0; x < p->width && n < MAX_LINE_CHARS - 8; x++) {
-        uint32_t ch = row[x].ch;
+    for (x = 0; x < this->width && n < MAX_LINE_CHARS - 8; x++) {
+        uint32_t ch = this->cells[x].ch;
         if (ch == 0u)
             ch = (uint32_t)' ';
         n += utf8_encode(ch, &buf[n]);
@@ -342,7 +406,7 @@ static void pane_hist_push(Pane *p, const Cell *row) {
     buf[n] = '\0';
     if (limit <= 0)
         return;
-    if (p->hist_cap == 0) {
+    if (this->hist_cap == 0) {
         int cap = 64;
         if (cap > limit)
             cap = limit;
@@ -350,46 +414,46 @@ static void pane_hist_push(Pane *p, const Cell *row) {
         int i;
         for (i = 0; i < cap; i++)
             h[i] = (char *)0;
-        p->hist = h;
-        p->hist_cap = cap;
+        this->hist = h;
+        this->hist_cap = cap;
     }
-    if (p->hist_count == p->hist_cap && p->hist_cap < limit) {
-        int next = p->hist_cap * 2;
+    if (this->hist_count == this->hist_cap && this->hist_cap < limit) {
+        int next = this->hist_cap * 2;
         if (next > limit)
             next = limit;
         char **h = (char **)stdlib_alloc((size_t)next * sizeof(char *));
         int i;
         for (i = 0; i < next; i++)
             h[i] = (char *)0;
-        for (i = 0; i < p->hist_count; i++)
-            h[i] = p->hist[(p->hist_head + i) % p->hist_cap];
-        stdlib_release(p->hist);
-        p->hist = h;
-        p->hist_cap = next;
-        p->hist_head = 0;
+        for (i = 0; i < this->hist_count; i++)
+            h[i] = this->hist[(this->hist_head + i) % this->hist_cap];
+        stdlib_release(this->hist);
+        this->hist = h;
+        this->hist_cap = next;
+        this->hist_head = 0;
     }
-    if (p->hist_count < p->hist_cap) {
-        int slot = (p->hist_head + p->hist_count) % p->hist_cap;
-        p->hist[slot] = ct_strdup(buf);
-        p->hist_count++;
+    if (this->hist_count < this->hist_cap) {
+        int slot = (this->hist_head + this->hist_count) % this->hist_cap;
+        this->hist[slot] = ct_strdup(buf);
+        this->hist_count++;
     } else {
         /* ring is full: overwrite the oldest line */
-        if (p->hist[p->hist_head] != (char *)0)
-            stdlib_release(p->hist[p->hist_head]);
-        p->hist[p->hist_head] = ct_strdup(buf);
-        p->hist_head = (p->hist_head + 1) % p->hist_cap;
+        if (this->hist[this->hist_head] != (char *)0)
+            stdlib_release(this->hist[this->hist_head]);
+        this->hist[this->hist_head] = ct_strdup(buf);
+        this->hist_head = (this->hist_head + 1) % this->hist_cap;
     }
 }
 
 /* History line i, 0 = oldest. */
-static const char *pane_hist_line(Pane *p, int i) {
-    if (i < 0 || i >= p->hist_count || p->hist_cap <= 0)
+const char *Pane::hist_line(int i) {
+    if (i < 0 || i >= this->hist_count || this->hist_cap <= 0)
         return "";
-    return p->hist[(p->hist_head + i) % p->hist_cap];
+    return this->hist[(this->hist_head + i) % this->hist_cap];
 }
 
-static void pane_scroll_up(Pane *p, int n) {
-    int rows = p->scroll_bottom - p->scroll_top + 1;
+void Pane::scroll_up(int n) {
+    int rows = this->scroll_bottom - this->scroll_top + 1;
     int k;
     if (n <= 0)
         return;
@@ -397,20 +461,21 @@ static void pane_scroll_up(Pane *p, int n) {
         n = rows;
     for (k = 0; k < n; k++) {
         int y;
-        if (p->scroll_top == 0)
-            pane_hist_push(p, &p->cells[0]);
-        for (y = p->scroll_top; y < p->scroll_bottom; y++) {
-            memmove(&p->cells[y * p->width], &p->cells[(y + 1) * p->width],
-                    (size_t)p->width * sizeof(Cell));
+        if (this->scroll_top == 0)
+            this->hist_push();
+        for (y = this->scroll_top; y < this->scroll_bottom; y++) {
+            int x;
+            for (x = 0; x < this->width; x++)
+                this->cells[y * this->width + x] = this->cells[(y + 1) * this->width + x];
         }
         int x;
-        for (x = 0; x < p->width; x++)
-            cell_reset(&p->cells[p->scroll_bottom * p->width + x]);
+        for (x = 0; x < this->width; x++)
+            this->cells[this->scroll_bottom * this->width + x].reset();
     }
 }
 
-static void pane_scroll_down(Pane *p, int n) {
-    int rows = p->scroll_bottom - p->scroll_top + 1;
+void Pane::scroll_down(int n) {
+    int rows = this->scroll_bottom - this->scroll_top + 1;
     int k;
     if (n <= 0)
         return;
@@ -418,82 +483,83 @@ static void pane_scroll_down(Pane *p, int n) {
         n = rows;
     for (k = 0; k < n; k++) {
         int y;
-        for (y = p->scroll_bottom; y > p->scroll_top; y--) {
-            memmove(&p->cells[y * p->width], &p->cells[(y - 1) * p->width],
-                    (size_t)p->width * sizeof(Cell));
+        for (y = this->scroll_bottom; y > this->scroll_top; y--) {
+            int x;
+            for (x = 0; x < this->width; x++)
+                this->cells[y * this->width + x] = this->cells[(y - 1) * this->width + x];
         }
         int x;
-        for (x = 0; x < p->width; x++)
-            cell_reset(&p->cells[p->scroll_top * p->width + x]);
+        for (x = 0; x < this->width; x++)
+            this->cells[this->scroll_top * this->width + x].reset();
     }
 }
 
-static void pane_line_feed(Pane *p) {
-    p->wrap_pending = 0;
-    if (p->cur_y == p->scroll_bottom) {
-        pane_scroll_up(p, 1);
-    } else if (p->cur_y < p->height - 1) {
-        p->cur_y++;
+void Pane::line_feed(void) {
+    this->wrap_pending = 0;
+    if (this->cur_y == this->scroll_bottom) {
+        this->scroll_up(1);
+    } else if (this->cur_y < this->height - 1) {
+        this->cur_y++;
     }
 }
 
-static void pane_putc(Pane *p, uint32_t ch) {
-    Cell *c;
-    if (p->wrap_pending) {
-        p->wrap_pending = 0;
-        p->cur_x = 0;
-        pane_line_feed(p);
+void Pane::emit_char(uint32_t ch) {
+    if (this->wrap_pending) {
+        this->wrap_pending = 0;
+        this->cur_x = 0;
+        this->line_feed();
     }
-    c = pane_at(p, p->cur_x, p->cur_y);
-    c->ch = ch;
-    c->fg = p->cur_fg;
-    c->bg = p->cur_bg;
-    c->attrs = p->cur_attrs;
-    if (p->cur_x + 1 >= p->width) {
-        p->cur_x = p->width - 1;
-        p->wrap_pending = 1;
+    Cell c = this->cell_at(this->cur_x, this->cur_y);
+    c.ch = ch;
+    c.fg = this->cur_fg;
+    c.bg = this->cur_bg;
+    c.attrs = this->cur_attrs;
+    this->cell_put(this->cur_x, this->cur_y, c);
+    if (this->cur_x + 1 >= this->width) {
+        this->cur_x = this->width - 1;
+        this->wrap_pending = 1;
     } else {
-        p->cur_x++;
+        this->cur_x++;
     }
 }
 
 /* Fast path: write a run of printable ASCII bytes into the current row. */
-static void pane_putc_run(Pane *p, const unsigned char *data, int n) {
+void Pane::putc_run(const unsigned char *data, int n) {
     int i = 0;
     while (i < n) {
         int space;
         int take;
         int k;
-        if (p->wrap_pending) {
-            p->wrap_pending = 0;
-            p->cur_x = 0;
-            pane_line_feed(p);
+        if (this->wrap_pending) {
+            this->wrap_pending = 0;
+            this->cur_x = 0;
+            this->line_feed();
         }
-        space = p->width - p->cur_x;
+        space = this->width - this->cur_x;
         take = n - i;
         if (take > space)
             take = space;
-        Cell *row = &p->cells[p->cur_y * p->width];
-        int x = p->cur_x;
+        int x = this->cur_x;
         for (k = 0; k < take; k++) {
-            Cell *c = &row[x + k];
-            c->ch = (uint32_t)data[i + k];
-            c->fg = p->cur_fg;
-            c->bg = p->cur_bg;
-            c->attrs = p->cur_attrs;
+            Cell c = this->cell_at(x + k, this->cur_y);
+            c.ch = (uint32_t)data[i + k];
+            c.fg = this->cur_fg;
+            c.bg = this->cur_bg;
+            c.attrs = this->cur_attrs;
+            this->cell_put(x + k, this->cur_y, c);
         }
-        p->cur_x = x + take;
+        this->cur_x = x + take;
         i += take;
-        if (p->cur_x >= p->width) {
-            p->cur_x = p->width - 1;
-            p->wrap_pending = 1;
+        if (this->cur_x >= this->width) {
+            this->cur_x = this->width - 1;
+            this->wrap_pending = 1;
         }
     }
 }
 
-static void pane_resize(Pane *p, int w, int h) {
-    int old_w = p->width;
-    int old_h = p->height;
+void Pane::resize(int w, int h) {
+    int old_w = this->width;
+    int old_h = this->height;
     int y;
     if (w < 1)
         w = 1;
@@ -503,57 +569,60 @@ static void pane_resize(Pane *p, int w, int h) {
         return;
     Cell *nc = (Cell *)stdlib_alloc((size_t)w * (size_t)h * sizeof(Cell));
     int i;
-    for (i = 0; i < w * h; i++)
-        cell_reset(&nc[i]);
+    for (i = 0; i < w * h; i++) {
+        Cell c = Cell();
+        c.reset();
+        nc[i] = c;
+    }
     int max_y = h < old_h ? h : old_h;
     for (y = 0; y < max_y; y++) {
         int max_x = w < old_w ? w : old_w;
         int x;
         for (x = 0; x < max_x; x++) {
-            uint32_t ch = p->cells[y * old_w + x].ch;
-            if (ch != 0u)
-                nc[y * w + x] = p->cells[y * old_w + x];
+            Cell oldc = this->cells[y * old_w + x];
+            if (oldc.ch != 0u)
+                nc[y * w + x] = oldc;
         }
     }
-    if (p->cells != (Cell *)0)
-        stdlib_release(p->cells);
-    p->cells = nc;
-    p->width = w;
-    p->height = h;
-    if (p->cur_x >= w)
-        p->cur_x = w - 1;
-    if (p->cur_y >= h)
-        p->cur_y = h - 1;
-    if (p->saved_x >= w)
-        p->saved_x = w - 1;
-    if (p->saved_y >= h)
-        p->saved_y = h - 1;
-    p->scroll_top = 0;
-    p->scroll_bottom = h - 1;
-    p->wrap_pending = 0;
-    if (p->master >= 0) {
+    if (this->cells != (Cell *)0)
+        stdlib_release(this->cells);
+    this->cells = nc;
+    this->width = w;
+    this->height = h;
+    if (this->cur_x >= w)
+        this->cur_x = w - 1;
+    if (this->cur_y >= h)
+        this->cur_y = h - 1;
+    if (this->saved_x >= w)
+        this->saved_x = w - 1;
+    if (this->saved_y >= h)
+        this->saved_y = h - 1;
+    this->scroll_top = 0;
+    this->scroll_bottom = h - 1;
+    this->wrap_pending = 0;
+    if (this->master >= 0) {
         struct winsize ws;
         memset(&ws, 0, sizeof ws);
         ws.ws_row = (unsigned short)h;
         ws.ws_col = (unsigned short)w;
         ws.ws_xpixel = 0;
         ws.ws_ypixel = 0;
-        ioctl(p->master, TIOCSWINSZ, &ws);
+        ioctl(this->master, TIOCSWINSZ, &ws);
     }
 }
 
 /* Plain text of a screen row (right-trimmed). Returns characters written. */
-static int pane_row_text(Pane *p, int y, char *out, int outsz) {
+int Pane::row_text(int y, char *out, int outsz) {
     int x;
     int n = 0;
     char line[MAX_LINE_CHARS];
-    if (y < 0 || y >= p->height) {
+    if (y < 0 || y >= this->height) {
         if (outsz > 0)
             out[0] = '\0';
         return 0;
     }
-    for (x = 0; x < p->width && n < MAX_LINE_CHARS - 8; x++) {
-        uint32_t ch = p->cells[y * p->width + x].ch;
+    for (x = 0; x < this->width && n < MAX_LINE_CHARS - 8; x++) {
+        uint32_t ch = this->cells[y * this->width + x].ch;
         if (ch == 0u)
             ch = (uint32_t)' ';
         n += utf8_encode(ch, &line[n]);
@@ -580,52 +649,52 @@ static int csi_param_at(const int *params, int n, int idx, int def) {
     return params[idx];
 }
 
-static void pane_sgr(Pane *p, const int *params, int n) {
+void Pane::sgr(const int *params, int n) {
     int i = 0;
     if (n == 0) {
-        p->cur_fg = COL_DEFAULT;
-        p->cur_bg = COL_DEFAULT;
-        p->cur_attrs = 0;
+        this->cur_fg = COL_DEFAULT;
+        this->cur_bg = COL_DEFAULT;
+        this->cur_attrs = 0;
         return;
     }
     while (i < n) {
         int v = params[i];
         if (v == 0) {
-            p->cur_fg = COL_DEFAULT;
-            p->cur_bg = COL_DEFAULT;
-            p->cur_attrs = 0;
+            this->cur_fg = COL_DEFAULT;
+            this->cur_bg = COL_DEFAULT;
+            this->cur_attrs = 0;
         } else if (v == 1) {
-            p->cur_attrs |= ATTR_BOLD;
+            this->cur_attrs |= ATTR_BOLD;
         } else if (v == 2) {
-            p->cur_attrs |= ATTR_DIM;
+            this->cur_attrs |= ATTR_DIM;
         } else if (v == 3) {
-            p->cur_attrs |= ATTR_ITALIC;
+            this->cur_attrs |= ATTR_ITALIC;
         } else if (v == 4) {
-            p->cur_attrs |= ATTR_UNDERLINE;
+            this->cur_attrs |= ATTR_UNDERLINE;
         } else if (v == 7) {
-            p->cur_attrs |= ATTR_REVERSE;
+            this->cur_attrs |= ATTR_REVERSE;
         } else if (v == 22) {
-            p->cur_attrs &= (uint8_t)~(ATTR_BOLD | ATTR_DIM);
+            this->cur_attrs &= (uint8_t)~(ATTR_BOLD | ATTR_DIM);
         } else if (v == 23) {
-            p->cur_attrs &= (uint8_t)~ATTR_ITALIC;
+            this->cur_attrs &= (uint8_t)~ATTR_ITALIC;
         } else if (v == 24) {
-            p->cur_attrs &= (uint8_t)~ATTR_UNDERLINE;
+            this->cur_attrs &= (uint8_t)~ATTR_UNDERLINE;
         } else if (v == 27) {
-            p->cur_attrs &= (uint8_t)~ATTR_REVERSE;
+            this->cur_attrs &= (uint8_t)~ATTR_REVERSE;
         } else if (v >= 30 && v <= 37) {
-            p->cur_fg = v - 30;
+            this->cur_fg = v - 30;
         } else if (v == 39) {
-            p->cur_fg = COL_DEFAULT;
+            this->cur_fg = COL_DEFAULT;
         } else if (v >= 40 && v <= 47) {
-            p->cur_bg = v - 40;
+            this->cur_bg = v - 40;
         } else if (v == 49) {
-            p->cur_bg = COL_DEFAULT;
+            this->cur_bg = COL_DEFAULT;
         } else if (v >= 90 && v <= 97) {
-            p->cur_fg = v - 90 + 8;
+            this->cur_fg = v - 90 + 8;
         } else if (v >= 100 && v <= 107) {
-            p->cur_bg = v - 100 + 8;
+            this->cur_bg = v - 100 + 8;
         } else if (v == 38 || v == 48) {
-            int32_t *target = v == 38 ? &p->cur_fg : &p->cur_bg;
+            int32_t *target = v == 38 ? &this->cur_fg : &this->cur_bg;
             if (i + 1 < n && params[i + 1] == 5 && i + 2 < n) {
                 *target = params[i + 2] & 0xFF;
                 i += 2;
@@ -641,7 +710,7 @@ static void pane_sgr(Pane *p, const int *params, int n) {
     }
 }
 
-static void pane_csi_exec(Pane *p, char final, const int *params, int n, int priv) {
+void Pane::csi_exec(char final, const int *params, int n, int priv) {
     int px = csi_param_at(params, n, 0, 1);
     int py = csi_param_at(params, n, 1, 1);
     int x;
@@ -652,304 +721,304 @@ static void pane_csi_exec(Pane *p, char final, const int *params, int n, int pri
     }
     switch (final) {
     case 'A':
-        p->wrap_pending = 0;
-        p->cur_y -= px;
-        if (p->cur_y < p->scroll_top)
-            p->cur_y = p->scroll_top;
+        this->wrap_pending = 0;
+        this->cur_y -= px;
+        if (this->cur_y < this->scroll_top)
+            this->cur_y = this->scroll_top;
         break;
     case 'B':
-        p->wrap_pending = 0;
-        p->cur_y += px;
-        if (p->cur_y > p->scroll_bottom)
-            p->cur_y = p->scroll_bottom;
+        this->wrap_pending = 0;
+        this->cur_y += px;
+        if (this->cur_y > this->scroll_bottom)
+            this->cur_y = this->scroll_bottom;
         break;
     case 'C':
-        p->wrap_pending = 0;
-        p->cur_x += px;
-        if (p->cur_x > p->width - 1)
-            p->cur_x = p->width - 1;
+        this->wrap_pending = 0;
+        this->cur_x += px;
+        if (this->cur_x > this->width - 1)
+            this->cur_x = this->width - 1;
         break;
     case 'D':
-        p->wrap_pending = 0;
-        p->cur_x -= px;
-        if (p->cur_x < 0)
-            p->cur_x = 0;
+        this->wrap_pending = 0;
+        this->cur_x -= px;
+        if (this->cur_x < 0)
+            this->cur_x = 0;
         break;
     case 'E':
-        p->cur_y += px;
-        if (p->cur_y > p->scroll_bottom)
-            p->cur_y = p->scroll_bottom;
-        p->cur_x = 0;
+        this->cur_y += px;
+        if (this->cur_y > this->scroll_bottom)
+            this->cur_y = this->scroll_bottom;
+        this->cur_x = 0;
         break;
     case 'F':
-        p->cur_y -= px;
-        if (p->cur_y < p->scroll_top)
-            p->cur_y = p->scroll_top;
-        p->cur_x = 0;
+        this->cur_y -= px;
+        if (this->cur_y < this->scroll_top)
+            this->cur_y = this->scroll_top;
+        this->cur_x = 0;
         break;
     case 'G':
-        p->cur_x = px - 1;
-        if (p->cur_x < 0)
-            p->cur_x = 0;
-        if (p->cur_x > p->width - 1)
-            p->cur_x = p->width - 1;
+        this->cur_x = px - 1;
+        if (this->cur_x < 0)
+            this->cur_x = 0;
+        if (this->cur_x > this->width - 1)
+            this->cur_x = this->width - 1;
         break;
     case 'd':
-        p->cur_y = px - 1;
-        if (p->cur_y < 0)
-            p->cur_y = 0;
-        if (p->cur_y > p->height - 1)
-            p->cur_y = p->height - 1;
+        this->cur_y = px - 1;
+        if (this->cur_y < 0)
+            this->cur_y = 0;
+        if (this->cur_y > this->height - 1)
+            this->cur_y = this->height - 1;
         break;
     case 'H':
     case 'f':
-        p->cur_y = px - 1;
-        p->cur_x = py - 1;
-        if (p->cur_y < 0)
-            p->cur_y = 0;
-        if (p->cur_y > p->height - 1)
-            p->cur_y = p->height - 1;
-        if (p->cur_x < 0)
-            p->cur_x = 0;
-        if (p->cur_x > p->width - 1)
-            p->cur_x = p->width - 1;
-        p->wrap_pending = 0;
+        this->cur_y = px - 1;
+        this->cur_x = py - 1;
+        if (this->cur_y < 0)
+            this->cur_y = 0;
+        if (this->cur_y > this->height - 1)
+            this->cur_y = this->height - 1;
+        if (this->cur_x < 0)
+            this->cur_x = 0;
+        if (this->cur_x > this->width - 1)
+            this->cur_x = this->width - 1;
+        this->wrap_pending = 0;
         break;
     case 'J': {
         int mode = params[0];
         int top = 0;
-        int bot = p->height;
+        int bot = this->height;
         if (mode == 0) {
-            top = p->cur_y;
+            top = this->cur_y;
         } else if (mode == 1) {
-            bot = p->cur_y + 1;
+            bot = this->cur_y + 1;
         }
         if (mode == 0) {
-            for (x = p->cur_x; x < p->width; x++)
-                cell_reset(pane_at(p, x, p->cur_y));
-            for (int y = p->cur_y + 1; y < p->height; y++)
-                for (x = 0; x < p->width; x++)
-                    cell_reset(pane_at(p, x, y));
+            for (x = this->cur_x; x < this->width; x++)
+                this->cell_blank(x, this->cur_y);
+            for (int y = this->cur_y + 1; y < this->height; y++)
+                for (x = 0; x < this->width; x++)
+                    this->cell_blank(x, y);
         } else if (mode == 1) {
-            for (int y = 0; y < p->cur_y; y++)
-                for (x = 0; x < p->width; x++)
-                    cell_reset(pane_at(p, x, y));
-            for (x = 0; x <= p->cur_x && x < p->width; x++)
-                cell_reset(pane_at(p, x, p->cur_y));
+            for (int y = 0; y < this->cur_y; y++)
+                for (x = 0; x < this->width; x++)
+                    this->cell_blank(x, y);
+            for (x = 0; x <= this->cur_x && x < this->width; x++)
+                this->cell_blank(x, this->cur_y);
         } else {
             (void)top;
             (void)bot;
             int y;
-            for (y = 0; y < p->height; y++)
-                for (x = 0; x < p->width; x++)
-                    cell_reset(pane_at(p, x, y));
+            for (y = 0; y < this->height; y++)
+                for (x = 0; x < this->width; x++)
+                    this->cell_blank(x, y);
         }
         break;
     }
     case 'K': {
         int mode = params[0];
         if (mode == 0) {
-            for (x = p->cur_x; x < p->width; x++)
-                cell_reset(pane_at(p, x, p->cur_y));
+            for (x = this->cur_x; x < this->width; x++)
+                this->cell_blank(x, this->cur_y);
         } else if (mode == 1) {
-            for (x = 0; x <= p->cur_x && x < p->width; x++)
-                cell_reset(pane_at(p, x, p->cur_y));
+            for (x = 0; x <= this->cur_x && x < this->width; x++)
+                this->cell_blank(x, this->cur_y);
         } else {
-            for (x = 0; x < p->width; x++)
-                cell_reset(pane_at(p, x, p->cur_y));
+            for (x = 0; x < this->width; x++)
+                this->cell_blank(x, this->cur_y);
         }
         break;
     }
     case 'L':
-        if (p->cur_y >= p->scroll_top && p->cur_y <= p->scroll_bottom) {
-            int save_top = p->scroll_top;
-            p->scroll_top = p->cur_y;
-            pane_scroll_down(p, px);
-            p->scroll_top = save_top;
+        if (this->cur_y >= this->scroll_top && this->cur_y <= this->scroll_bottom) {
+            int save_top = this->scroll_top;
+            this->scroll_top = this->cur_y;
+            this->scroll_down(px);
+            this->scroll_top = save_top;
         }
         break;
     case 'M':
-        if (p->cur_y >= p->scroll_top && p->cur_y <= p->scroll_bottom) {
-            int save_top = p->scroll_top;
-            p->scroll_top = p->cur_y;
-            pane_scroll_up(p, px);
-            p->scroll_top = save_top;
+        if (this->cur_y >= this->scroll_top && this->cur_y <= this->scroll_bottom) {
+            int save_top = this->scroll_top;
+            this->scroll_top = this->cur_y;
+            this->scroll_up(px);
+            this->scroll_top = save_top;
         }
         break;
     case 'P': {
-        int y = p->cur_y;
+        int y = this->cur_y;
         int k;
-        if (px > p->width)
-            px = p->width;
-        for (k = p->cur_x; k < p->width; k++) {
-            if (k + px < p->width)
-                p->cells[y * p->width + k] = p->cells[y * p->width + k + px];
+        if (px > this->width)
+            px = this->width;
+        for (k = this->cur_x; k < this->width; k++) {
+            if (k + px < this->width)
+                this->cells[y * this->width + k] = this->cells[y * this->width + k + px];
             else
-                cell_reset(&p->cells[y * p->width + k]);
+                this->cell_blank(k, y);
         }
         break;
     }
     case '@': {
-        int y = p->cur_y;
+        int y = this->cur_y;
         int k;
-        if (px > p->width)
-            px = p->width;
-        for (k = p->width - 1; k >= p->cur_x; k--) {
-            if (k - px >= p->cur_x)
-                p->cells[y * p->width + k] = p->cells[y * p->width + k - px];
+        if (px > this->width)
+            px = this->width;
+        for (k = this->width - 1; k >= this->cur_x; k--) {
+            if (k - px >= this->cur_x)
+                this->cells[y * this->width + k] = this->cells[y * this->width + k - px];
             else
-                cell_reset(&p->cells[y * p->width + k]);
+                this->cell_blank(k, y);
         }
         break;
     }
     case 'X': {
         int k;
-        for (k = p->cur_x; k < p->cur_x + px && k < p->width; k++)
-            cell_reset(pane_at(p, k, p->cur_y));
+        for (k = this->cur_x; k < this->cur_x + px && k < this->width; k++)
+            this->cell_blank(k, this->cur_y);
         break;
     }
     case 'S':
-        pane_scroll_up(p, px);
+        this->scroll_up(px);
         break;
     case 'T':
-        pane_scroll_down(p, px);
+        this->scroll_down(px);
         break;
     case 'm':
-        pane_sgr(p, params, n);
+        this->sgr(params, n);
         break;
     case 'r': {
         int top = csi_param_at(params, n, 0, 1) - 1;
-        int bot = csi_param_at(params, n, 1, p->height) - 1;
+        int bot = csi_param_at(params, n, 1, this->height) - 1;
         if (top < 0)
             top = 0;
-        if (bot > p->height - 1)
-            bot = p->height - 1;
+        if (bot > this->height - 1)
+            bot = this->height - 1;
         if (top < bot) {
-            p->scroll_top = top;
-            p->scroll_bottom = bot;
-            p->cur_x = 0;
-            p->cur_y = 0;
+            this->scroll_top = top;
+            this->scroll_bottom = bot;
+            this->cur_x = 0;
+            this->cur_y = 0;
         }
         break;
     }
     case 's':
-        p->saved_x = p->cur_x;
-        p->saved_y = p->cur_y;
+        this->saved_x = this->cur_x;
+        this->saved_y = this->cur_y;
         break;
     case 'u':
-        p->cur_x = p->saved_x;
-        p->cur_y = p->saved_y;
+        this->cur_x = this->saved_x;
+        this->cur_y = this->saved_y;
         break;
     default:
         break;
     }
 }
 
-static void pane_feed(Pane *p, const unsigned char *data, int len) {
+void Pane::feed(const unsigned char *data, int len) {
     int i;
     for (i = 0; i < len; i++) {
         unsigned char b = data[i];
-        if (p->pstate == PS_GROUND) {
-            if (p->u_need > 0) {
+        if (this->pstate == PS_GROUND) {
+            if (this->u_need > 0) {
                 if ((b & 0xC0u) == 0x80u) {
-                    p->u_cp = (p->u_cp << 6) | (uint32_t)(b & 0x3Fu);
-                    p->u_need--;
-                    if (p->u_need == 0)
-                        pane_putc(p, p->u_cp);
+                    this->u_cp = (this->u_cp << 6) | (uint32_t)(b & 0x3Fu);
+                    this->u_need--;
+                    if (this->u_need == 0)
+                        this->emit_char(this->u_cp);
                     continue;
                 }
-                p->u_need = 0;
+                this->u_need = 0;
             }
             if (b >= 0x20 && b < 0x7f) {
                 int j = i + 1;
                 while (j < len && data[j] >= 0x20 && data[j] < 0x7f)
                     j++;
-                pane_putc_run(p, data + i, j - i);
+                this->putc_run(data + i, j - i);
                 i = j - 1;
                 continue;
             }
             if (b == 0x1Bu) {
-                p->pstate = PS_ESC;
+                this->pstate = PS_ESC;
             } else if (b == '\r') {
-                p->cur_x = 0;
-                p->wrap_pending = 0;
+                this->cur_x = 0;
+                this->wrap_pending = 0;
             } else if (b == '\n') {
-                pane_line_feed(p);
+                this->line_feed();
             } else if (b == '\b') {
-                p->wrap_pending = 0;
-                if (p->cur_x > 0)
-                    p->cur_x--;
+                this->wrap_pending = 0;
+                if (this->cur_x > 0)
+                    this->cur_x--;
             } else if (b == '\t') {
-                int next = ((p->cur_x / 8) + 1) * 8;
-                p->wrap_pending = 0;
-                if (next > p->width - 1)
-                    next = p->width - 1;
-                p->cur_x = next;
+                int next = ((this->cur_x / 8) + 1) * 8;
+                this->wrap_pending = 0;
+                if (next > this->width - 1)
+                    next = this->width - 1;
+                this->cur_x = next;
             } else if (b == 0x07) {
                 /* BEL: nothing */
             } else if (b < 0x20) {
                 /* other C0 controls ignored */
             } else if ((b & 0xE0u) == 0xC0u) {
-                p->u_cp = (uint32_t)(b & 0x1Fu);
-                p->u_need = 1;
+                this->u_cp = (uint32_t)(b & 0x1Fu);
+                this->u_need = 1;
             } else if ((b & 0xF0u) == 0xE0u) {
-                p->u_cp = (uint32_t)(b & 0x0Fu);
-                p->u_need = 2;
+                this->u_cp = (uint32_t)(b & 0x0Fu);
+                this->u_need = 2;
             } else if ((b & 0xF8u) == 0xF0u) {
-                p->u_cp = (uint32_t)(b & 0x07u);
-                p->u_need = 3;
+                this->u_cp = (uint32_t)(b & 0x07u);
+                this->u_need = 3;
             }
-        } else if (p->pstate == PS_ESC) {
+        } else if (this->pstate == PS_ESC) {
             if (b == '[') {
-                p->pstate = PS_CSI;
-                p->seq_len = 0;
-                p->seq_overflow = 0;
+                this->pstate = PS_CSI;
+                this->seq_len = 0;
+                this->seq_overflow = 0;
             } else if (b == ']') {
-                p->pstate = PS_OSC;
-                p->seq_len = 0;
-                p->seq_overflow = 0;
+                this->pstate = PS_OSC;
+                this->seq_len = 0;
+                this->seq_overflow = 0;
             } else if (b == '7') {
-                p->saved_x = p->cur_x;
-                p->saved_y = p->cur_y;
-                p->pstate = PS_GROUND;
+                this->saved_x = this->cur_x;
+                this->saved_y = this->cur_y;
+                this->pstate = PS_GROUND;
             } else if (b == '8') {
-                p->cur_x = p->saved_x;
-                p->cur_y = p->saved_y;
-                p->pstate = PS_GROUND;
+                this->cur_x = this->saved_x;
+                this->cur_y = this->saved_y;
+                this->pstate = PS_GROUND;
             } else if (b == 'M') {
-                if (p->cur_y == p->scroll_top) {
-                    pane_scroll_down(p, 1);
-                } else if (p->cur_y > 0) {
-                    p->cur_y--;
+                if (this->cur_y == this->scroll_top) {
+                    this->scroll_down(1);
+                } else if (this->cur_y > 0) {
+                    this->cur_y--;
                 }
-                p->pstate = PS_GROUND;
+                this->pstate = PS_GROUND;
             } else if (b == 'D') {
-                pane_line_feed(p);
-                p->pstate = PS_GROUND;
+                this->line_feed();
+                this->pstate = PS_GROUND;
             } else if (b == 'E') {
-                p->cur_x = 0;
-                pane_line_feed(p);
-                p->pstate = PS_GROUND;
+                this->cur_x = 0;
+                this->line_feed();
+                this->pstate = PS_GROUND;
             } else if (b == '(' || b == ')' || b == '*' || b == '+') {
-                p->pstate = PS_SKIP1;
+                this->pstate = PS_SKIP1;
             } else if (b == 'c') {
                 int k;
-                p->cur_fg = COL_DEFAULT;
-                p->cur_bg = COL_DEFAULT;
-                p->cur_attrs = 0;
-                p->cur_x = 0;
-                p->cur_y = 0;
-                p->scroll_top = 0;
-                p->scroll_bottom = p->height - 1;
-                for (k = 0; k < p->width * p->height; k++)
-                    cell_reset(&p->cells[k]);
-                p->pstate = PS_GROUND;
+                this->cur_fg = COL_DEFAULT;
+                this->cur_bg = COL_DEFAULT;
+                this->cur_attrs = 0;
+                this->cur_x = 0;
+                this->cur_y = 0;
+                this->scroll_top = 0;
+                this->scroll_bottom = this->height - 1;
+                for (k = 0; k < this->width * this->height; k++)
+                    this->cells[k].reset();
+                this->pstate = PS_GROUND;
             } else {
-                p->pstate = PS_GROUND;
+                this->pstate = PS_GROUND;
             }
-        } else if (p->pstate == PS_SKIP1) {
-            p->pstate = PS_GROUND;
-        } else if (p->pstate == PS_CSI) {
+        } else if (this->pstate == PS_SKIP1) {
+            this->pstate = PS_GROUND;
+        } else if (this->pstate == PS_CSI) {
             if (b >= 0x40 && b <= 0x7E) {
                 char final = (char)b;
                 int params[16];
@@ -958,8 +1027,8 @@ static void pane_feed(Pane *p, const unsigned char *data, int len) {
                 int have_digit = 0;
                 int priv = 0;
                 int k;
-                for (k = 0; k < p->seq_len; k++) {
-                    char c = p->seq[k];
+                for (k = 0; k < this->seq_len; k++) {
+                    char c = this->seq[k];
                     if (c == '?') {
                         priv = 1;
                     } else if (c >= '0' && c <= '9') {
@@ -976,43 +1045,43 @@ static void pane_feed(Pane *p, const unsigned char *data, int len) {
                     }
                 }
                 if (np < 16) {
-                    params[np++] = have_digit ? cur : (p->seq_len == 0 ? 0 : 0);
+                    params[np++] = have_digit ? cur : (this->seq_len == 0 ? 0 : 0);
                 }
-                if (!p->seq_overflow)
-                    pane_csi_exec(p, final, params, np, priv);
-                p->pstate = PS_GROUND;
-            } else if (p->seq_len < (int)sizeof(p->seq) - 1) {
-                p->seq[p->seq_len++] = (char)b;
+                if (!this->seq_overflow)
+                    this->csi_exec(final, params, np, priv);
+                this->pstate = PS_GROUND;
+            } else if (this->seq_len < (int)sizeof(this->seq) - 1) {
+                this->seq[this->seq_len++] = (char)b;
             } else {
-                p->seq_overflow = 1;
+                this->seq_overflow = 1;
             }
-        } else if (p->pstate == PS_OSC) {
+        } else if (this->pstate == PS_OSC) {
             if (b == 0x07) {
-                p->seq[p->seq_len < (int)sizeof(p->seq) - 1 ? p->seq_len : (int)sizeof(p->seq) - 2] = '\0';
-                if (p->seq_len > 2 && (p->seq[0] == '0' || p->seq[0] == '2') && p->seq[1] == ';') {
-                    strncpy(p->title, p->seq + 2, sizeof(p->title) - 1);
-                    p->title[sizeof(p->title) - 1] = '\0';
+                this->seq[this->seq_len < (int)sizeof(this->seq) - 1 ? this->seq_len : (int)sizeof(this->seq) - 2] = '\0';
+                if (this->seq_len > 2 && (this->seq[0] == '0' || this->seq[0] == '2') && this->seq[1] == ';') {
+                    strncpy(this->title, this->seq + 2, sizeof(this->title) - 1);
+                    this->title[sizeof(this->title) - 1] = '\0';
                 }
-                p->pstate = PS_GROUND;
+                this->pstate = PS_GROUND;
             } else if (b == 0x1B) {
-                p->pstate = PS_OSC_ESC;
-            } else if (p->seq_len < (int)sizeof(p->seq) - 1) {
-                p->seq[p->seq_len++] = (char)b;
+                this->pstate = PS_OSC_ESC;
+            } else if (this->seq_len < (int)sizeof(this->seq) - 1) {
+                this->seq[this->seq_len++] = (char)b;
             }
-        } else if (p->pstate == PS_OSC_ESC) {
+        } else if (this->pstate == PS_OSC_ESC) {
             if (b == '\\') {
-                if (p->seq_len > 2 && (p->seq[0] == '0' || p->seq[0] == '2') && p->seq[1] == ';') {
-                    p->seq[p->seq_len] = '\0';
-                    strncpy(p->title, p->seq + 2, sizeof(p->title) - 1);
-                    p->title[sizeof(p->title) - 1] = '\0';
+                if (this->seq_len > 2 && (this->seq[0] == '0' || this->seq[0] == '2') && this->seq[1] == ';') {
+                    this->seq[this->seq_len] = '\0';
+                    strncpy(this->title, this->seq + 2, sizeof(this->title) - 1);
+                    this->title[sizeof(this->title) - 1] = '\0';
                 }
-                p->pstate = PS_GROUND;
+                this->pstate = PS_GROUND;
             } else if (b == 0x07) {
-                p->pstate = PS_GROUND;
+                this->pstate = PS_GROUND;
             } else {
-                p->pstate = PS_OSC;
-                if (p->seq_len < (int)sizeof(p->seq) - 1)
-                    p->seq[p->seq_len++] = (char)b;
+                this->pstate = PS_OSC;
+                if (this->seq_len < (int)sizeof(this->seq) - 1)
+                    this->seq[this->seq_len++] = (char)b;
             }
         }
     }
@@ -1022,23 +1091,64 @@ static void pane_feed(Pane *p, const unsigned char *data, int len) {
 /* Layout tree                                                         */
 /* ------------------------------------------------------------------ */
 
-typedef struct Rect {
+class Rect {
+public:
     int x;
     int y;
     int w;
     int h;
-} Rect;
 
-typedef struct LayoutNode {
+    Rect() {
+        this->x = 0;
+        this->y = 0;
+        this->w = 0;
+        this->h = 0;
+    }
+};
+
+class LayoutNode {
+public:
     int leaf;
     int pane;
     int dir;
     double ratio;
     int a;
     int b;
-} LayoutNode;
 
-typedef struct Window {
+    LayoutNode() {
+        this->leaf = 0;
+        this->pane = -1;
+        this->dir = -2;
+        this->ratio = 0.5;
+        this->a = -1;
+        this->b = -1;
+    }
+
+    void reset_empty(void) {
+        this->leaf = 0;
+        this->pane = -1;
+        this->dir = -2;
+        this->ratio = 0.5;
+        this->a = -1;
+        this->b = -1;
+    }
+
+    void reset_leaf(void) {
+        this->leaf = 1;
+        this->pane = -1;
+        this->dir = -1;
+        this->ratio = 0.5;
+        this->a = -1;
+        this->b = -1;
+    }
+
+    int is_free(void) {
+        return this->leaf == 0 && this->pane == -1 && this->dir == -2;
+    }
+};
+
+class Window {
+public:
     int used;
     char name[64];
     Pane panes[MAX_PANES];
@@ -1047,14 +1157,36 @@ typedef struct Window {
     int root;
     int active;
     int zoomed;
-} Window;
+
+    Window() {
+        this->used = 0;
+        this->name[0] = '\0';
+        this->node_count = 0;
+        this->root = -1;
+        this->active = 0;
+        this->zoomed = 0;
+    }
+
+    Pane *active_pane(void);
+    int pane_count(void);
+    int layout_new_node(void);
+    void layout_reset(void);
+    int layout_leaf_for(int pane);
+    int layout_parent_of(int target);
+    int layout_split(int pane, int new_pane, int dir);
+    void layout_remove(int pane);
+    void compute_layout(int node, Rect r, Rect *out);
+    void prepare(const char *name);
+    void destroy(void);
+};
 
 #define PROMPT_NONE 0
 #define PROMPT_RENAME_WINDOW 1
 #define PROMPT_RENAME_SESSION 2
 #define PROMPT_SEARCH 3
 
-typedef struct SessionState {
+class SessionState {
+public:
     char name[64];
     Window windows[MAX_WINDOWS];
     int cur;
@@ -1094,160 +1226,216 @@ typedef struct SessionState {
     int frame_w;
     int frame_h;
     int listen_fd;
-} SessionState;
 
-static CPLUS_NULLABLE Window *session_cur_window(SessionState *s) {
-    if (s->cur < 0 || s->cur >= MAX_WINDOWS)
+    SessionState();
+    void reset(void);
+
+    Window *cur_window(void);
+    Pane *active_pane(void);
+    int next_free_window(void);
+    int create_window(int slot, const char *name);
+    void destroy_window(int slot);
+    int split(int dir);
+    int kill_pane(int pane_idx);
+    int new_window(void);
+    int window_gone(void);
+    void select_window(int slot);
+    void cycle_window(int dir);
+    void apply_layout(void);
+    void frame_ensure(int w, int h);
+    void frame_blank(void);
+    void frame_put(int x, int y, uint32_t ch, int fg, int bg, uint8_t attrs);
+    void frame_text(int x, int y, int maxw, const char *text, int fg, int bg, uint8_t attrs);
+    void copy_clamp(Pane *p);
+    void copy_start(void);
+    void copy_move(int dy);
+    void copy_search_commit(void);
+    void copy_search_next(int dir);
+    void copy_yank(void);
+    void draw_box(Rect r, int active);
+    void render_help_overlay(void);
+    void render_status_bar(void);
+    int composite(int w, int h, int *out_cx, int *out_cy);
+    void emit_ansi(OutBuf *o, int cx, int cy, int show_cursor);
+    void emit_text(OutBuf *o);
+    void render_to_client(void);
+    void set_msg(const char *text);
+    void prompt_begin(int kind);
+    void prompt_cancel(void);
+    void prompt_commit(void);
+    void select_pane_dir(int dir);
+    void cycle_pane(void);
+    void detach(void);
+    void command_char(unsigned char b);
+    void handle_prefix_arrow(unsigned char letter);
+    void set_size(int w, int h);
+    void handle_ctl(const char *ctl);
+    void handle_input(const unsigned char *buf, int n);
+    int rename_socket(const char *new_name);
+    void build_info(OutBuf *o);
+    void build_capture(int include_history, OutBuf *o);
+    void purge_dead(void);
+    void read_pane(int wslot, int pslot);
+    void handle_action(const char *action, char *resp, size_t respsz);
+    void handle_connection(int fd);
+    void run_server(void);
+    void render_pane_into(Window *w, int pane_idx, Rect r, int active, int *cur_x, int *cur_y,
+                          int *show_cursor);
+};
+
+CPLUS_NULLABLE Window * SessionState::cur_window() {
+    if (this->cur < 0 || this->cur >= MAX_WINDOWS)
         return (Window *)0;
-    if (!s->windows[s->cur].used)
+    if (!this->windows[this->cur].used)
         return (Window *)0;
-    return &s->windows[s->cur];
+    return &this->windows[this->cur];
 }
 
-static CPLUS_NULLABLE Pane *window_active_pane(Window *w) {
+CPLUS_NULLABLE Pane * Window::active_pane() {
+    if (this->active < 0 || this->active >= MAX_PANES)
+        return (Pane *)0;
+    if (!this->panes[this->active].used)
+        return (Pane *)0;
+    return &this->panes[this->active];
+}
+
+Pane * SessionState::active_pane() {
+    Window *w = this->cur_window();
     if (w == (Window *)0)
         return (Pane *)0;
-    if (w->active < 0 || w->active >= MAX_PANES)
-        return (Pane *)0;
-    if (!w->panes[w->active].used)
-        return (Pane *)0;
-    return &w->panes[w->active];
+    return w->active_pane();
 }
 
-static Pane *session_active_pane(SessionState *s) {
-    return window_active_pane(session_cur_window(s));
-}
-
-static int window_pane_count(Window *w) {
+int Window::pane_count() {
     int i;
     int n = 0;
     for (i = 0; i < MAX_PANES; i++) {
-        if (w->panes[i].used)
+        if (this->panes[i].used)
             n++;
     }
     return n;
 }
 
-static int layout_new_node(Window *w) {
+int Window::layout_new_node() {
     int i;
-    for (i = 0; i < w->node_count; i++) {
-        if (w->nodes[i].leaf == 0 && w->nodes[i].pane == -1 && w->nodes[i].dir == -2) {
-            w->nodes[i].leaf = 1;
-            w->nodes[i].dir = -1;
-            w->nodes[i].ratio = 0.5;
-            w->nodes[i].a = -1;
-            w->nodes[i].b = -1;
+    for (i = 0; i < this->node_count; i++) {
+        if (this->nodes[i].leaf == 0 && this->nodes[i].pane == -1 && this->nodes[i].dir == -2) {
+            this->nodes[i].leaf = 1;
+            this->nodes[i].dir = -1;
+            this->nodes[i].ratio = 0.5;
+            this->nodes[i].a = -1;
+            this->nodes[i].b = -1;
             return i;
         }
     }
-    if (w->node_count < MAX_LAYOUT_NODES) {
-        int idx = w->node_count++;
-        w->nodes[idx].leaf = 1;
-        w->nodes[idx].pane = -1;
-        w->nodes[idx].dir = -1;
-        w->nodes[idx].ratio = 0.5;
-        w->nodes[idx].a = -1;
-        w->nodes[idx].b = -1;
+    if (this->node_count < MAX_LAYOUT_NODES) {
+        int idx = this->node_count++;
+        this->nodes[idx].leaf = 1;
+        this->nodes[idx].pane = -1;
+        this->nodes[idx].dir = -1;
+        this->nodes[idx].ratio = 0.5;
+        this->nodes[idx].a = -1;
+        this->nodes[idx].b = -1;
         return idx;
     }
     return -1;
 }
 
-static void window_layout_reset(Window *w) {
+void Window::layout_reset() {
     int i;
     for (i = 0; i < MAX_LAYOUT_NODES; i++) {
-        w->nodes[i].leaf = 0;
-        w->nodes[i].pane = -1;
-        w->nodes[i].dir = -2;
-        w->nodes[i].ratio = 0.5;
-        w->nodes[i].a = -1;
-        w->nodes[i].b = -1;
+        this->nodes[i].leaf = 0;
+        this->nodes[i].pane = -1;
+        this->nodes[i].dir = -2;
+        this->nodes[i].ratio = 0.5;
+        this->nodes[i].a = -1;
+        this->nodes[i].b = -1;
     }
-    w->node_count = 0;
-    w->root = -1;
+    this->node_count = 0;
+    this->root = -1;
 }
 
-static int layout_leaf_for(Window *w, int pane) {
+int Window::layout_leaf_for(int pane) {
     int i;
-    for (i = 0; i < w->node_count; i++) {
-        if (w->nodes[i].leaf && w->nodes[i].pane == pane)
+    for (i = 0; i < this->node_count; i++) {
+        if (this->nodes[i].leaf && this->nodes[i].pane == pane)
             return i;
     }
     return -1;
 }
 
-static int layout_parent_of(Window *w, int target) {
+int Window::layout_parent_of(int target) {
     int i;
-    for (i = 0; i < w->node_count; i++) {
-        if (w->nodes[i].leaf)
+    for (i = 0; i < this->node_count; i++) {
+        if (this->nodes[i].leaf)
             continue;
-        if (w->nodes[i].a == target || w->nodes[i].b == target)
+        if (this->nodes[i].a == target || this->nodes[i].b == target)
             return i;
     }
     return -1;
 }
 
 /* Split the layout leaf holding `pane` with a new leaf for `new_pane`. */
-static int window_layout_split(Window *w, int pane, int new_pane, int dir) {
-    int leaf = layout_leaf_for(w, pane);
+int Window::layout_split(int pane, int new_pane, int dir) {
+    int leaf = this->layout_leaf_for(pane);
     int na, nb;
     if (leaf < 0)
         return -1;
-    na = layout_new_node(w);
+    na = this->layout_new_node();
     if (na < 0)
         return -1;
-    w->nodes[na].leaf = 1;
-    w->nodes[na].pane = pane;
-    w->nodes[na].dir = -1;
-    w->nodes[na].a = -1;
-    w->nodes[na].b = -1;
-    nb = layout_new_node(w);
+    this->nodes[na].leaf = 1;
+    this->nodes[na].pane = pane;
+    this->nodes[na].dir = -1;
+    this->nodes[na].a = -1;
+    this->nodes[na].b = -1;
+    nb = this->layout_new_node();
     if (nb < 0)
         return -1;
-    w->nodes[nb].leaf = 1;
-    w->nodes[nb].pane = new_pane;
-    w->nodes[nb].dir = -1;
-    w->nodes[nb].a = -1;
-    w->nodes[nb].b = -1;
-    w->nodes[leaf].leaf = 0;
-    w->nodes[leaf].pane = -1;
-    w->nodes[leaf].dir = dir;
-    w->nodes[leaf].ratio = 0.5;
-    w->nodes[leaf].a = na;
-    w->nodes[leaf].b = nb;
+    this->nodes[nb].leaf = 1;
+    this->nodes[nb].pane = new_pane;
+    this->nodes[nb].dir = -1;
+    this->nodes[nb].a = -1;
+    this->nodes[nb].b = -1;
+    this->nodes[leaf].leaf = 0;
+    this->nodes[leaf].pane = -1;
+    this->nodes[leaf].dir = dir;
+    this->nodes[leaf].ratio = 0.5;
+    this->nodes[leaf].a = na;
+    this->nodes[leaf].b = nb;
     return 0;
 }
 
-static void window_layout_remove(Window *w, int pane) {
-    int leaf = layout_leaf_for(w, pane);
+void Window::layout_remove(int pane) {
+    int leaf = this->layout_leaf_for(pane);
     int parent;
     if (leaf < 0)
         return;
-    if (leaf == w->root) {
-        w->nodes[leaf].leaf = 0;
-        w->nodes[leaf].pane = -1;
-        w->nodes[leaf].dir = -2;
-        w->root = -1;
+    if (leaf == this->root) {
+        this->nodes[leaf].leaf = 0;
+        this->nodes[leaf].pane = -1;
+        this->nodes[leaf].dir = -2;
+        this->root = -1;
         return;
     }
-    parent = layout_parent_of(w, leaf);
+    parent = this->layout_parent_of(leaf);
     if (parent < 0)
         return;
-    int sibling = w->nodes[parent].a == leaf ? w->nodes[parent].b : w->nodes[parent].a;
-    w->nodes[parent] = w->nodes[sibling];
-    w->nodes[leaf].leaf = 0;
-    w->nodes[leaf].pane = -1;
-    w->nodes[leaf].dir = -2;
-    w->nodes[sibling].leaf = 0;
-    w->nodes[sibling].pane = -1;
-    w->nodes[sibling].dir = -2;
+    int sibling = this->nodes[parent].a == leaf ? this->nodes[parent].b : this->nodes[parent].a;
+    this->nodes[parent] = this->nodes[sibling];
+    this->nodes[leaf].leaf = 0;
+    this->nodes[leaf].pane = -1;
+    this->nodes[leaf].dir = -2;
+    this->nodes[sibling].leaf = 0;
+    this->nodes[sibling].pane = -1;
+    this->nodes[sibling].dir = -2;
 }
 
-static void layout_compute(Window *w, int node, Rect r, Rect *out) {
+void Window::compute_layout(int node, Rect r, Rect *out) {
     LayoutNode *n;
-    if (node < 0 || node >= w->node_count)
+    if (node < 0 || node >= this->node_count)
         return;
-    n = &w->nodes[node];
+    n = &this->nodes[node];
     if (n->leaf) {
         if (n->pane >= 0 && n->pane < MAX_PANES)
             out[n->pane] = r;
@@ -1274,8 +1462,8 @@ static void layout_compute(Window *w, int node, Rect r, Rect *out) {
         rr.y = r.y;
         rr.w = avail - lw;
         rr.h = r.h;
-        layout_compute(w, n->a, lr, out);
-        layout_compute(w, n->b, rr, out);
+        this->compute_layout(n->a, lr, out);
+        this->compute_layout(n->b, rr, out);
     } else {
         int avail = r.h;
         int th;
@@ -1297,9 +1485,77 @@ static void layout_compute(Window *w, int node, Rect r, Rect *out) {
         br.y = r.y + th;
         br.w = r.w;
         br.h = avail - th;
-        layout_compute(w, n->a, tr, out);
-        layout_compute(w, n->b, br, out);
+        this->compute_layout(n->a, tr, out);
+        this->compute_layout(n->b, br, out);
     }
+}
+
+SessionState::SessionState() {
+    this->reset();
+}
+
+void SessionState::reset(void) {
+    int i;
+    this->name[0] = '\0';
+    this->cur = 0;
+    this->client_fd = -1;
+    this->client_w = 0;
+    this->client_h = 0;
+    this->cols = 0;
+    this->rows = 0;
+    this->prefix = 0;
+    this->prefix_esc = 0;
+    this->help = 0;
+    this->prompt_kind = 0;
+    this->prompt[0] = '\0';
+    this->prompt_len = 0;
+    this->copy_mode = 0;
+    this->copy_off = 0;
+    this->copy_cy = 0;
+    this->search[0] = '\0';
+    this->search_on = 0;
+    this->search_g = -1;
+    this->search_dir = 0;
+    this->copy_esc = 0;
+    this->copy_param = 0;
+    this->in_ctl = 0;
+    this->ctl[0] = '\0';
+    this->ctl_len = 0;
+    this->msg[0] = '\0';
+    this->msg_until = 0;
+    this->dirty = 0;
+    this->quit = 0;
+    this->frame = (Cell *)0;
+    this->frame_w = 0;
+    this->frame_h = 0;
+    this->listen_fd = -1;
+    for (i = 0; i < MAX_WINDOWS; i++)
+        this->windows[i].used = 0;
+}
+
+void Window::prepare(const char *name) {
+    int i;
+    this->used = 1;
+    strncpy(this->name, name, sizeof(this->name) - 1);
+    this->name[sizeof(this->name) - 1] = '\0';
+    this->layout_reset();
+    for (i = 0; i < MAX_PANES; i++)
+        this->panes[i].used = 0;
+    this->active = 0;
+    this->zoomed = 0;
+}
+
+void Window::destroy(void) {
+    int i;
+    if (!this->used)
+        return;
+    for (i = 0; i < MAX_PANES; i++) {
+        if (this->panes[i].used) {
+            this->panes[i].terminate();
+            this->panes[i].release();
+        }
+    }
+    this->used = 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1315,41 +1571,54 @@ static const char *session_shell(void) {
     return sh;
 }
 
-static const char *path_basename(const char *path) {
+static CPLUS_NULLABLE const char *path_basename(const char *path) {
     const char *slash = strrchr(path, '/');
     return slash != (const char *)0 ? slash + 1 : path;
 }
 
-static void pane_init(Pane *p, int cols, int rows) {
-    memset(p, 0, sizeof(*p));
-    p->used = 1;
-    p->master = -1;
-    p->pid = -1;
-    p->alive = 0;
-    p->width = cols > 0 ? cols : 1;
-    p->height = rows > 0 ? rows : 1;
-    p->cells = (Cell *)stdlib_alloc((size_t)p->width * (size_t)p->height * sizeof(Cell));
-    pane_fill_blank(p);
-    p->cur_fg = COL_DEFAULT;
-    p->cur_bg = COL_DEFAULT;
-    p->cur_attrs = 0;
-    p->scroll_top = 0;
-    p->scroll_bottom = p->height - 1;
-    p->pstate = PS_GROUND;
+void Pane::init(int cols, int rows) {
+    this->used = 1;
+    this->master = -1;
+    this->pid = -1;
+    this->alive = 0;
+    this->width = cols > 0 ? cols : 1;
+    this->height = rows > 0 ? rows : 1;
+    this->cells = (Cell *)stdlib_alloc((size_t)this->width * (size_t)this->height * sizeof(Cell));
+    this->fill_blank();
+    this->cur_x = 0;
+    this->cur_y = 0;
+    this->saved_x = 0;
+    this->saved_y = 0;
+    this->wrap_pending = 0;
+    this->cur_fg = COL_DEFAULT;
+    this->cur_bg = COL_DEFAULT;
+    this->cur_attrs = 0;
+    this->title[0] = '\0';
+    this->pstate = PS_GROUND;
+    this->seq_len = 0;
+    this->seq_overflow = 0;
+    this->u_cp = 0;
+    this->u_need = 0;
+    this->hist = (char **)0;
+    this->hist_cap = 0;
+    this->hist_count = 0;
+    this->hist_head = 0;
+    this->scroll_top = 0;
+    this->scroll_bottom = this->height - 1;
     const char *hl = getenv("CTMUX_HISTORY");
     int lim = hl != (const char *)0 ? atoi(hl) : MAX_HIST_DEFAULT;
     if (lim < 16)
         lim = 16;
     if (lim > 20000)
         lim = 20000;
-    p->hist_limit = lim;
+    this->hist_limit = lim;
 }
 
 /* Spawn the shell for a pane on a fresh pty. Returns 0 on success. */
-static int pane_spawn(Pane *p, int cols, int rows) {
+int Pane::spawn_shell(int cols, int rows) {
     char slave_name[128];
     char *sn;
-    pane_init(p, cols, rows);
+    this->init(cols, rows);
     int master = posix_openpt(O_RDWR | O_NOCTTY);
     if (master < 0)
         return -1;
@@ -1366,8 +1635,8 @@ static int pane_spawn(Pane *p, int cols, int rows) {
     slave_name[sizeof(slave_name) - 1] = '\0';
     struct winsize ws;
     memset(&ws, 0, sizeof ws);
-    ws.ws_row = (unsigned short)p->height;
-    ws.ws_col = (unsigned short)p->width;
+    ws.ws_row = (unsigned short)this->height;
+    ws.ws_col = (unsigned short)this->width;
     ioctl(master, TIOCSWINSZ, &ws);
 
     const char *shell = session_shell();
@@ -1400,68 +1669,62 @@ static int pane_spawn(Pane *p, int cols, int rows) {
     int flags = fcntl(master, F_GETFL, 0);
     if (flags >= 0)
         fcntl(master, F_SETFL, flags | O_NONBLOCK);
-    p->master = master;
-    p->pid = pid;
-    p->alive = 1;
+    this->master = master;
+    this->pid = pid;
+    this->alive = 1;
     return 0;
 }
 
-static void pane_kill(Pane *p) {
-    if (p->master >= 0) {
-        close(p->master);
-        p->master = -1;
+void Pane::terminate(void) {
+    if (this->master >= 0) {
+        close(this->master);
+        this->master = -1;
     }
-    if (p->pid > 0) {
+    if (this->pid > 0) {
         int status = 0;
         int i;
-        kill(p->pid, SIGHUP);
-        kill(p->pid, SIGTERM);
+        kill(this->pid, SIGHUP);
+        kill(this->pid, SIGTERM);
         for (i = 0; i < 20; i++) {
-            pid_t r = waitpid(p->pid, &status, WNOHANG);
-            if (r == p->pid || r < 0)
+            pid_t r = waitpid(this->pid, &status, WNOHANG);
+            if (r == this->pid || r < 0)
                 break;
             ct_sleep_ms(5);
         }
         if (i == 20) {
-            kill(p->pid, SIGKILL);
-            waitpid(p->pid, &status, 0);
+            kill(this->pid, SIGKILL);
+            waitpid(this->pid, &status, 0);
         }
-        p->pid = -1;
+        this->pid = -1;
     }
-    p->alive = 0;
+    this->alive = 0;
 }
 
-static void pane_mark_dead(Pane *p) {
-    if (p->master >= 0) {
-        close(p->master);
-        p->master = -1;
+void Pane::mark_dead(void) {
+    if (this->master >= 0) {
+        close(this->master);
+        this->master = -1;
     }
-    p->alive = 0;
+    this->alive = 0;
 }
 
 /* Create a window with one pane in the free slot `slot`; returns index or -1. */
-static int window_create(SessionState *s, int slot, const char *name) {
+int SessionState::create_window(int slot, const char *name) {
     Window *w;
-    int i;
     if (slot < 0 || slot >= MAX_WINDOWS)
         return -1;
-    w = &s->windows[slot];
-    memset(w, 0, sizeof(*w));
-    w->used = 1;
-    strncpy(w->name, name, sizeof(w->name) - 1);
-    window_layout_reset(w);
-    for (i = 0; i < MAX_PANES; i++)
-        w->panes[i].used = 0;
-    int cols = s->cols > 4 ? s->cols : 80;
-    int rows = s->rows > 4 ? s->rows - 4 : 24;
-    if (pane_spawn(&w->panes[0], cols, rows) != 0) {
+    w = &this->windows[slot];
+    w->prepare(name);
+    int cols = this->cols > 4 ? this->cols : 80;
+    int rows = this->rows > 4 ? this->rows - 4 : 24;
+    if (w->panes[0].spawn_shell(cols, rows) != 0) {
         w->used = 0;
         return -1;
     }
-    int leaf = layout_new_node(w);
+    int leaf = w->layout_new_node();
     if (leaf < 0) {
-        pane_kill(&w->panes[0]);
-        pane_free(&w->panes[0]);
+        w->panes[0].terminate();
+        w->panes[0].release();
         w->used = 0;
         return -1;
     }
@@ -1474,27 +1737,17 @@ static int window_create(SessionState *s, int slot, const char *name) {
     return slot;
 }
 
-static void window_destroy(SessionState *s, int slot) {
-    Window *w = &s->windows[slot];
-    int i;
-    if (!w->used)
-        return;
-    for (i = 0; i < MAX_PANES; i++) {
-        if (w->panes[i].used) {
-            pane_kill(&w->panes[i]);
-            pane_free(&w->panes[i]);
-        }
-    }
-    w->used = 0;
+void SessionState::destroy_window(int slot) {
+    this->windows[slot].destroy();
 }
 
-static int window_split(SessionState *s, int dir) {
-    Window *w = session_cur_window(s);
+int SessionState::split(int dir) {
+    Window *w = this->cur_window();
     int free_pane = -1;
     int i;
     if (w == (Window *)0)
         return -1;
-    Pane *act = window_active_pane(w);
+    Pane *act = w->active_pane();
     if (act == (Pane *)0)
         return -1;
     for (i = 0; i < MAX_PANES; i++) {
@@ -1504,8 +1757,8 @@ static int window_split(SessionState *s, int dir) {
         }
     }
     if (free_pane < 0) {
-        snprintf(s->msg, sizeof s->msg, "pane limit reached (%d)", MAX_PANES);
-        s->msg_until = ct_now_ms() + 2000;
+        snprintf(this->msg, sizeof this->msg, "pane limit reached (%d)", MAX_PANES);
+        this->msg_until = ct_now_ms() + 2000;
         return -1;
     }
     int cols = act->width > 0 ? act->width : 80;
@@ -1518,37 +1771,37 @@ static int window_split(SessionState *s, int dir) {
         rows = rows / 2 - 1;
     else
         rows = rows > 4 ? rows / 2 : rows;
-    if (pane_spawn(&w->panes[free_pane], cols, rows) != 0) {
-        snprintf(s->msg, sizeof s->msg, "failed to spawn pane: %s", strerror(errno));
-        s->msg_until = ct_now_ms() + 2000;
+    if (w->panes[free_pane].spawn_shell(cols, rows) != 0) {
+        snprintf(this->msg, sizeof this->msg, "failed to spawn pane: %s", strerror(errno));
+        this->msg_until = ct_now_ms() + 2000;
         return -1;
     }
-    if (window_layout_split(w, w->active, free_pane, dir) != 0) {
-        pane_kill(&w->panes[free_pane]);
-        pane_free(&w->panes[free_pane]);
-        snprintf(s->msg, sizeof s->msg, "layout full");
-        s->msg_until = ct_now_ms() + 2000;
+    if (w->layout_split(w->active, free_pane, dir) != 0) {
+        w->panes[free_pane].terminate();
+        w->panes[free_pane].release();
+        snprintf(this->msg, sizeof this->msg, "layout full");
+        this->msg_until = ct_now_ms() + 2000;
         return -1;
     }
     w->active = free_pane;
     w->zoomed = 0;
-    s->dirty = 1;
+    this->dirty = 1;
     return free_pane;
 }
 
 /* Remove a pane from the current window (kills its process). */
-static int window_kill_pane(SessionState *s, int pane_idx) {
-    Window *w = session_cur_window(s);
+int SessionState::kill_pane(int pane_idx) {
+    Window *w = this->cur_window();
     int i;
     if (w == (Window *)0)
         return -1;
     if (pane_idx < 0 || pane_idx >= MAX_PANES || !w->panes[pane_idx].used)
         return -1;
-    pane_kill(&w->panes[pane_idx]);
-    pane_free(&w->panes[pane_idx]);
-    window_layout_remove(w, pane_idx);
-    if (window_pane_count(w) == 0) {
-        window_destroy(s, s->cur);
+    w->panes[pane_idx].terminate();
+    w->panes[pane_idx].release();
+    w->layout_remove(pane_idx);
+    if (w->pane_count() == 0) {
+        this->destroy_window(this->cur);
         return 1;
     }
     if (w->active == pane_idx) {
@@ -1559,84 +1812,84 @@ static int window_kill_pane(SessionState *s, int pane_idx) {
             }
         }
     }
-    s->dirty = 1;
+    this->dirty = 1;
     return 0;
 }
 
-static int session_next_free_window(SessionState *s) {
+int SessionState::next_free_window() {
     int i;
     for (i = 0; i < MAX_WINDOWS; i++) {
-        if (!s->windows[i].used)
+        if (!this->windows[i].used)
             return i;
     }
     return -1;
 }
 
-static int window_new(SessionState *s) {
-    int slot = session_next_free_window(s);
+int SessionState::new_window() {
+    int slot = this->next_free_window();
     if (slot < 0) {
-        snprintf(s->msg, sizeof s->msg, "window limit reached (%d)", MAX_WINDOWS);
-        s->msg_until = ct_now_ms() + 2000;
+        snprintf(this->msg, sizeof this->msg, "window limit reached (%d)", MAX_WINDOWS);
+        this->msg_until = ct_now_ms() + 2000;
         return -1;
     }
     char name[64];
     strncpy(name, path_basename(session_shell()), sizeof(name) - 1);
     name[sizeof(name) - 1] = '\0';
-    if (window_create(s, slot, name) < 0)
+    if (this->create_window(slot, name) < 0)
         return -1;
-    s->cur = slot;
-    s->dirty = 1;
+    this->cur = slot;
+    this->dirty = 1;
     return slot;
 }
 
 /* After removing the current window, pick another or quit the session. */
-static int session_window_gone(SessionState *s) {
+int SessionState::window_gone() {
     int i;
     int alive = 0;
     for (i = 0; i < MAX_WINDOWS; i++) {
-        if (s->windows[i].used) {
+        if (this->windows[i].used) {
             alive++;
-            s->cur = i;
+            this->cur = i;
             break;
         }
     }
     if (alive == 0) {
-        s->quit = 1;
+        this->quit = 1;
         return 0;
     }
-    s->dirty = 1;
+    this->dirty = 1;
     return 1;
 }
 
-static void session_select_window(SessionState *s, int slot) {
-    if (slot < 0 || slot >= MAX_WINDOWS || !s->windows[slot].used)
+void SessionState::select_window(int slot) {
+    if (slot < 0 || slot >= MAX_WINDOWS || !this->windows[slot].used)
         return;
-    s->cur = slot;
-    s->copy_mode = 0;
-    s->dirty = 1;
+    this->cur = slot;
+    this->copy_mode = 0;
+    this->dirty = 1;
 }
 
-static void session_cycle_window(SessionState *s, int dir) {
+void SessionState::cycle_window(int dir) {
     int i;
-    int idx = s->cur;
+    int idx = this->cur;
     for (i = 0; i < MAX_WINDOWS; i++) {
         idx = (idx + dir + MAX_WINDOWS) % MAX_WINDOWS;
-        if (s->windows[idx].used) {
-            session_select_window(s, idx);
+        if (this->windows[idx].used) {
+            this->select_window(idx);
             return;
         }
     }
 }
 
 /* Resize every pane to its layout rect for the current client geometry. */
-static void session_apply_layout(SessionState *s) {
-    Window *w = session_cur_window(s);
+void SessionState::apply_layout() {
+    Window *w = this->cur_window();
     Rect rects[MAX_PANES];
     int i;
     if (w == (Window *)0)
         return;
-    int cols = s->cols > 0 ? s->cols : 80;
-    int rows = s->rows > 0 ? s->rows : 24;
+    int cols = this->cols > 0 ? this->cols : 80;
+    int rows = this->rows > 0 ? this->rows : 24;
     for (i = 0; i < MAX_PANES; i++) {
         rects[i].x = 0;
         rects[i].y = 0;
@@ -1651,7 +1904,7 @@ static void session_apply_layout(SessionState *s) {
         root.h = rows - 1;
         if (root.h < 1)
             root.h = 1;
-        layout_compute(w, w->root, root, rects);
+        w->compute_layout(w->root, root, rects);
     }
     for (i = 0; i < MAX_PANES; i++) {
         if (!w->panes[i].used)
@@ -1662,7 +1915,7 @@ static void session_apply_layout(SessionState *s) {
             iw = 1;
         if (ih < 1)
             ih = 1;
-        pane_resize(&w->panes[i], iw, ih);
+        w->panes[i].resize(iw, ih);
     }
 }
 
@@ -1670,46 +1923,34 @@ static void session_apply_layout(SessionState *s) {
 /* Frame composition                                                   */
 /* ------------------------------------------------------------------ */
 
-static void frame_ensure(SessionState *s, int w, int h) {
+void SessionState::frame_ensure(int w, int h) {
     if (w < 1)
         w = 1;
     if (h < 1)
         h = 1;
-    if (s->frame_w == w && s->frame_h == h && s->frame != (Cell *)0)
+    if (this->frame_w == w && this->frame_h == h && this->frame != (Cell *)0)
         return;
-    if (s->frame != (Cell *)0)
-        stdlib_release(s->frame);
-    s->frame_w = w;
-    s->frame_h = h;
-    s->frame = (Cell *)stdlib_alloc((size_t)w * (size_t)h * sizeof(Cell));
+    if (this->frame != (Cell *)0)
+        stdlib_release(this->frame);
+    this->frame_w = w;
+    this->frame_h = h;
+    this->frame = (Cell *)stdlib_alloc((size_t)w * (size_t)h * sizeof(Cell));
     int i;
     for (i = 0; i < w * h; i++)
-        cell_reset(&s->frame[i]);
+        this->frame[i].reset();
 }
 
-static Cell *frame_at(SessionState *s, int x, int y) {
-    if (x < 0)
-        x = 0;
-    if (x >= s->frame_w)
-        x = s->frame_w - 1;
-    if (y < 0)
-        y = 0;
-    if (y >= s->frame_h)
-        y = s->frame_h - 1;
-    return &s->frame[y * s->frame_w + x];
-}
-
-static void frame_blank(SessionState *s) {
+void SessionState::frame_blank() {
     int i;
-    int total = s->frame_w * s->frame_h;
+    int total = this->frame_w * this->frame_h;
     for (i = 0; i < total; i++)
-        cell_reset(&s->frame[i]);
+        this->frame[i].reset();
 }
 
-static void frame_put(SessionState *s, int x, int y, uint32_t ch, int fg, int bg, uint8_t attrs) {
-    if (x < 0 || y < 0 || x >= s->frame_w || y >= s->frame_h)
+void SessionState::frame_put(int x, int y, uint32_t ch, int fg, int bg, uint8_t attrs) {
+    if (x < 0 || y < 0 || x >= this->frame_w || y >= this->frame_h)
         return;
-    Cell *c = &s->frame[y * s->frame_w + x];
+    Cell *c = &this->frame[y * this->frame_w + x];
     c->ch = ch;
     c->fg = fg;
     c->bg = bg;
@@ -1743,92 +1984,91 @@ static uint32_t utf8_decode_at(const char *str, int *pi) {
     return (uint32_t)'?';
 }
 
-static void frame_text(SessionState *s, int x, int y, int maxw, const char *text, int fg, int bg, uint8_t attrs) {
+void SessionState::frame_text(int x, int y, int maxw, const char *text, int fg, int bg, uint8_t attrs) {
     int i = 0;
     int col = 0;
     int len = (int)strlen(text);
     while (i < len && col < maxw) {
         uint32_t cp = utf8_decode_at(text, &i);
-        frame_put(s, x + col, y, cp, fg, bg, attrs);
+        this->frame_put(x + col, y, cp, fg, bg, attrs);
         col++;
     }
 }
 
-/* Visible lines of a pane in copy mode: total = history + screen height. */
-static int pane_total_lines(Pane *p) {
-    return p->hist_count + p->height;
+int Pane::total_lines(void) {
+    return this->hist_count + this->height;
 }
 
-static int copy_line_global(Pane *p, int copy_off, int copy_cy) {
-    return p->hist_count - copy_off + copy_cy;
+int Pane::line_global(int copy_off, int copy_cy) {
+    return this->hist_count - copy_off + copy_cy;
 }
 
-static void copy_clamp(SessionState *s, Pane *p) {
+void SessionState::copy_clamp(Pane *p) {
     int h = p->height;
-    if (s->copy_off > p->hist_count)
-        s->copy_off = p->hist_count;
-    if (s->copy_off < 0)
-        s->copy_off = 0;
-    if (s->copy_cy < 0)
-        s->copy_cy = 0;
-    if (s->copy_cy > h - 1)
-        s->copy_cy = h - 1;
-    if (s->copy_off == 0 && s->copy_cy > p->hist_count + h - 1 - p->hist_count)
-        s->copy_cy = h - 1;
+    if (this->copy_off > p->hist_count)
+        this->copy_off = p->hist_count;
+    if (this->copy_off < 0)
+        this->copy_off = 0;
+    if (this->copy_cy < 0)
+        this->copy_cy = 0;
+    if (this->copy_cy > h - 1)
+        this->copy_cy = h - 1;
+    if (this->copy_off == 0 && this->copy_cy > p->hist_count + h - 1 - p->hist_count)
+        this->copy_cy = h - 1;
 }
 
 /* Fetch the text of global line G of a pane (copy mode / capture). */
-static void pane_line_global_text(Pane *p, int g, char *out, int outsz) {
+void Pane::line_global_text(int g, char *out, int outsz) {
     if (outsz <= 0)
         return;
     out[0] = '\0';
-    if (g < 0 || g >= pane_total_lines(p))
+    if (g < 0 || g >= this->total_lines())
         return;
-    if (g < p->hist_count) {
-        const char *line = pane_hist_line(p, g);
+    if (g < this->hist_count) {
+        const char *line = this->hist_line(g);
         strncpy(out, line, (size_t)outsz - 1);
         out[outsz - 1] = '\0';
     } else {
-        pane_row_text(p, g - p->hist_count, out, outsz);
+        this->row_text(g - this->hist_count, out, outsz);
     }
 }
 
-static void copy_start(SessionState *s) {
-    Pane *p = session_active_pane(s);
+void SessionState::copy_start() {
+    Pane *p = this->active_pane();
     if (p == (Pane *)0)
         return;
-    s->copy_mode = 1;
-    s->copy_off = 0;
-    s->copy_cy = 0;
-    s->search_on = 0;
-    s->search_g = -1;
-    s->dirty = 1;
+    this->copy_mode = 1;
+    this->copy_off = 0;
+    this->copy_cy = 0;
+    this->search_on = 0;
+    this->search_g = -1;
+    this->dirty = 1;
 }
 
-static void copy_move(SessionState *s, int dy) {
-    Pane *p = session_active_pane(s);
+void SessionState::copy_move(int dy) {
+    Pane *p = this->active_pane();
     if (p == (Pane *)0)
         return;
     if (dy > 0) {
         int i;
         for (i = 0; i < dy; i++) {
-            if (s->copy_cy < p->height - 1) {
-                s->copy_cy++;
-            } else if (s->copy_off > 0) {
-                s->copy_off--;
+            if (this->copy_cy < p->height - 1) {
+                this->copy_cy++;
+            } else if (this->copy_off > 0) {
+                this->copy_off--;
             }
         }
     } else if (dy < 0) {
         int i;
         for (i = 0; i < -dy; i++) {
-            if (s->copy_cy > 0) {
-                s->copy_cy--;
-            } else if (s->copy_off < p->hist_count) {
-                s->copy_off++;
+            if (this->copy_cy > 0) {
+                this->copy_cy--;
+            } else if (this->copy_off < p->hist_count) {
+                this->copy_off++;
             }
         }
     }
-    s->dirty = 1;
+    this->dirty = 1;
 }
 
 static int str_contains_ci(const char *hay, const char *needle) {
@@ -1858,12 +2098,12 @@ static int str_contains_ci(const char *hay, const char *needle) {
 
 /* Search history + screen for `needle`, starting at G_from and walking in dir
  * (-1 = older, +1 = newer). Returns the global line index or -1. */
-static int pane_search(Pane *p, const char *needle, int from, int dir) {
-    int total = pane_total_lines(p);
+int Pane::search(const char *needle, int from, int dir) {
+    int total = this->total_lines();
     char buf[MAX_LINE_CHARS + 64];
     int g = from;
     while (g >= 0 && g < total) {
-        pane_line_global_text(p, g, buf, sizeof buf);
+        this->line_global_text(g, buf, sizeof buf);
         if (str_contains_ci(buf, needle))
             return g;
         g += dir;
@@ -1871,97 +2111,97 @@ static int pane_search(Pane *p, const char *needle, int from, int dir) {
     return -1;
 }
 
-static void copy_search_commit(SessionState *s) {
-    Pane *p = session_active_pane(s);
+void SessionState::copy_search_commit() {
+    Pane *p = this->active_pane();
     if (p == (Pane *)0)
         return;
-    strncpy(s->search, s->prompt, SEARCH_MAX - 1);
-    s->search[SEARCH_MAX - 1] = '\0';
-    s->search_on = s->search[0] != '\0';
-    if (!s->search_on) {
-        snprintf(s->msg, sizeof s->msg, "empty search");
-        s->msg_until = ct_now_ms() + 1500;
+    strncpy(this->search, this->prompt, SEARCH_MAX - 1);
+    this->search[SEARCH_MAX - 1] = '\0';
+    this->search_on = this->search[0] != '\0';
+    if (!this->search_on) {
+        snprintf(this->msg, sizeof this->msg, "empty search");
+        this->msg_until = ct_now_ms() + 1500;
         return;
     }
-    int from = copy_line_global(p, s->copy_off, s->copy_cy) - 1;
-    int hit = pane_search(p, s->search, from, -1);
+    int from = p->line_global(this->copy_off, this->copy_cy) - 1;
+    int hit = p->search(this->search, from, -1);
     if (hit < 0) {
         /* wrap around from the newest line */
-        hit = pane_search(p, s->search, pane_total_lines(p) - 1, -1);
-        s->search_dir = -1;
+        hit = p->search(this->search, p->total_lines() - 1, -1);
+        this->search_dir = -1;
     }
     if (hit < 0) {
-        snprintf(s->msg, sizeof s->msg, "pattern not found: %s", s->search);
-        s->msg_until = ct_now_ms() + 2000;
+        snprintf(this->msg, sizeof this->msg, "pattern not found: %s", this->search);
+        this->msg_until = ct_now_ms() + 2000;
     } else {
-        s->search_g = hit;
-        s->copy_off = 0;
-        s->copy_cy = 0;
+        this->search_g = hit;
+        this->copy_off = 0;
+        this->copy_cy = 0;
         if (hit < p->hist_count) {
-            s->copy_off = p->hist_count - hit;
+            this->copy_off = p->hist_count - hit;
         } else {
-            s->copy_cy = hit - p->hist_count;
+            this->copy_cy = hit - p->hist_count;
         }
-        copy_clamp(s, p);
-        snprintf(s->msg, sizeof s->msg, "match: line %d", hit + 1);
-        s->msg_until = ct_now_ms() + 2000;
+        this->copy_clamp(p);
+        snprintf(this->msg, sizeof this->msg, "match: line %d", hit + 1);
+        this->msg_until = ct_now_ms() + 2000;
     }
-    s->dirty = 1;
+    this->dirty = 1;
 }
 
-static void copy_search_next(SessionState *s, int dir) {
-    Pane *p = session_active_pane(s);
-    if (p == (Pane *)0 || !s->search_on || s->search[0] == '\0') {
-        snprintf(s->msg, sizeof s->msg, "no active search");
-        s->msg_until = ct_now_ms() + 1500;
+void SessionState::copy_search_next(int dir) {
+    Pane *p = this->active_pane();
+    if (p == (Pane *)0 || !this->search_on || this->search[0] == '\0') {
+        snprintf(this->msg, sizeof this->msg, "no active search");
+        this->msg_until = ct_now_ms() + 1500;
         return;
     }
-    int from = copy_line_global(p, s->copy_off, s->copy_cy) + dir;
-    int hit = pane_search(p, s->search, from, dir);
+    int from = p->line_global(this->copy_off, this->copy_cy) + dir;
+    int hit = p->search(this->search, from, dir);
     if (hit < 0)
-        hit = pane_search(p, s->search, dir < 0 ? pane_total_lines(p) - 1 : 0, dir);
+        hit = p->search(this->search, dir < 0 ? p->total_lines() - 1 : 0, dir);
     if (hit < 0) {
-        snprintf(s->msg, sizeof s->msg, "pattern not found: %s", s->search);
-        s->msg_until = ct_now_ms() + 2000;
+        snprintf(this->msg, sizeof this->msg, "pattern not found: %s", this->search);
+        this->msg_until = ct_now_ms() + 2000;
     } else {
-        s->search_g = hit;
-        s->copy_off = 0;
-        s->copy_cy = 0;
+        this->search_g = hit;
+        this->copy_off = 0;
+        this->copy_cy = 0;
         if (hit < p->hist_count) {
-            s->copy_off = p->hist_count - hit;
+            this->copy_off = p->hist_count - hit;
         } else {
-            s->copy_cy = hit - p->hist_count;
+            this->copy_cy = hit - p->hist_count;
         }
-        copy_clamp(s, p);
-        snprintf(s->msg, sizeof s->msg, "match: line %d", hit + 1);
-        s->msg_until = ct_now_ms() + 2000;
+        this->copy_clamp(p);
+        snprintf(this->msg, sizeof this->msg, "match: line %d", hit + 1);
+        this->msg_until = ct_now_ms() + 2000;
     }
-    s->dirty = 1;
+    this->dirty = 1;
 }
 
-static void copy_yank(SessionState *s) {
-    Pane *p = session_active_pane(s);
+void SessionState::copy_yank() {
+    Pane *p = this->active_pane();
     if (p == (Pane *)0)
         return;
     char buf[MAX_LINE_CHARS + 64];
-    int g = copy_line_global(p, s->copy_off, s->copy_cy);
-    pane_line_global_text(p, g, buf, sizeof buf);
-    OutBuf b64;
-    ob_init(&b64);
+    int g = p->line_global(this->copy_off, this->copy_cy);
+    p->line_global_text(g, buf, sizeof buf);
+    OutBuf b64 = OutBuf();
+    b64.init();
     base64_encode((const unsigned char *)buf, strlen(buf), &b64);
-    if (s->client_fd >= 0) {
-        OutBuf osc;
-        ob_init(&osc);
-        ob_puts(&osc, "\x1b]52;c;");
-        ob_puts(&osc, b64.data != (char *)0 ? b64.data : "");
-        ob_puts(&osc, "\x07");
-        write_all(s->client_fd, osc.data, osc.len);
-        ob_free(&osc);
+    if (this->client_fd >= 0) {
+        OutBuf osc = OutBuf();
+        osc.init();
+        osc.puts("\x1b]52;c;");
+        osc.puts(b64.cstr());
+        osc.puts("\x07");
+        write_all(this->client_fd, osc.cstr(), osc.size());
+        osc.release();
     }
-    snprintf(s->msg, sizeof s->msg, "copied %d bytes (OSC 52)", (int)strlen(buf));
-    s->msg_until = ct_now_ms() + 2000;
-    ob_free(&b64);
-    s->dirty = 1;
+    snprintf(this->msg, sizeof this->msg, "copied %d bytes (OSC 52)", (int)strlen(buf));
+    this->msg_until = ct_now_ms() + 2000;
+    b64.release();
+    this->dirty = 1;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1975,28 +2215,27 @@ static void copy_yank(SessionState *s) {
 #define CP_BOX_BL 0x2514u
 #define CP_BOX_BR 0x2518u
 
-static void draw_box(SessionState *s, Rect r, int active) {
+void SessionState::draw_box(Rect r, int active) {
     int fg = active ? 6 : 8;
     uint8_t attrs = active ? ATTR_BOLD : ATTR_DIM;
     int x, y;
     if (r.w < 3 || r.h < 3)
         return;
     for (x = r.x + 1; x < r.x + r.w - 1; x++) {
-        frame_put(s, x, r.y, CP_BOX_H, fg, COL_DEFAULT, attrs);
-        frame_put(s, x, r.y + r.h - 1, CP_BOX_H, fg, COL_DEFAULT, attrs);
+        this->frame_put(x, r.y, CP_BOX_H, fg, COL_DEFAULT, attrs);
+        this->frame_put(x, r.y + r.h - 1, CP_BOX_H, fg, COL_DEFAULT, attrs);
     }
     for (y = r.y + 1; y < r.y + r.h - 1; y++) {
-        frame_put(s, r.x, y, CP_BOX_V, fg, COL_DEFAULT, attrs);
-        frame_put(s, r.x + r.w - 1, y, CP_BOX_V, fg, COL_DEFAULT, attrs);
+        this->frame_put(r.x, y, CP_BOX_V, fg, COL_DEFAULT, attrs);
+        this->frame_put(r.x + r.w - 1, y, CP_BOX_V, fg, COL_DEFAULT, attrs);
     }
-    frame_put(s, r.x, r.y, CP_BOX_TL, fg, COL_DEFAULT, attrs);
-    frame_put(s, r.x + r.w - 1, r.y, CP_BOX_TR, fg, COL_DEFAULT, attrs);
-    frame_put(s, r.x, r.y + r.h - 1, CP_BOX_BL, fg, COL_DEFAULT, attrs);
-    frame_put(s, r.x + r.w - 1, r.y + r.h - 1, CP_BOX_BR, fg, COL_DEFAULT, attrs);
+    this->frame_put(r.x, r.y, CP_BOX_TL, fg, COL_DEFAULT, attrs);
+    this->frame_put(r.x + r.w - 1, r.y, CP_BOX_TR, fg, COL_DEFAULT, attrs);
+    this->frame_put(r.x, r.y + r.h - 1, CP_BOX_BL, fg, COL_DEFAULT, attrs);
+    this->frame_put(r.x + r.w - 1, r.y + r.h - 1, CP_BOX_BR, fg, COL_DEFAULT, attrs);
 }
 
-static void render_pane_into(SessionState *s, Window *w, int pane_idx, Rect r, int active,
-                             int *cur_x, int *cur_y, int *show_cursor) {
+void SessionState::render_pane_into(Window *w, int pane_idx, Rect r, int active, int *cur_x, int *cur_y, int *show_cursor) {
     Pane *p = &w->panes[pane_idx];
     int iw = r.w - 2;
     int ih = r.h - 2;
@@ -2006,26 +2245,25 @@ static void render_pane_into(SessionState *s, Window *w, int pane_idx, Rect r, i
         iw = r.w;
         ih = r.h;
     } else {
-        draw_box(s, r, active);
+        this->draw_box(r, active);
         char label[32];
         snprintf(label, sizeof label, " %d ", pane_idx);
         int lx = r.x + 2;
         int li = 0;
         while (label[li] != '\0' && lx + li < r.x + r.w - 2) {
-            frame_put(s, lx + li, r.y, (uint32_t)(unsigned char)label[li], active ? 6 : 8,
-                      COL_DEFAULT, active ? ATTR_BOLD : ATTR_DIM);
+            this->frame_put(lx + li, r.y, (uint32_t)(unsigned char)label[li], active ? 6 : 8, COL_DEFAULT, active ? ATTR_BOLD : ATTR_DIM);
             li++;
         }
     }
     int ix = iw == r.w ? r.x : r.x + 1;
     int iy = ih == r.h ? r.y : r.y + 1;
-    int copy_here = active && s->copy_mode;
+    int copy_here = active && this->copy_mode;
     if (copy_here) {
-        int sel_g = copy_line_global(p, s->copy_off, s->copy_cy);
+        int sel_g = p->line_global(this->copy_off, this->copy_cy);
         for (y = 0; y < ih; y++) {
-            int g = p->hist_count - s->copy_off + y;
+            int g = p->hist_count - this->copy_off + y;
             char line[MAX_LINE_CHARS + 64];
-            pane_line_global_text(p, g, line, sizeof line);
+            p->line_global_text(g, line, sizeof line);
             int len = (int)strlen(line);
             int ci = 0;
             int col = 0;
@@ -2034,15 +2272,14 @@ static void render_pane_into(SessionState *s, Window *w, int pane_idx, Rect r, i
                 uint8_t attrs = 0;
                 if (g == sel_g)
                     attrs = ATTR_REVERSE;
-                if (s->search_on && g == s->search_g)
+                if (this->search_on && g == this->search_g)
                     attrs |= ATTR_BOLD;
-                frame_put(s, ix + col, iy + y, cp, COL_DEFAULT, COL_DEFAULT, attrs);
+                this->frame_put(ix + col, iy + y, cp, COL_DEFAULT, COL_DEFAULT, attrs);
                 col++;
             }
             if (g == sel_g) {
                 while (col < iw) {
-                    frame_put(s, ix + col, iy + y, (uint32_t)' ', COL_DEFAULT, COL_DEFAULT,
-                              ATTR_REVERSE);
+                    this->frame_put(ix + col, iy + y, (uint32_t)' ', COL_DEFAULT, COL_DEFAULT, ATTR_REVERSE);
                     col++;
                 }
             }
@@ -2053,9 +2290,8 @@ static void render_pane_into(SessionState *s, Window *w, int pane_idx, Rect r, i
         for (x = 0; x < iw; x++) {
             if (y >= p->height || x >= p->width)
                 continue;
-            Cell *c = &p->cells[y * p->width + x];
-            frame_put(s, ix + x, iy + y, c->ch != 0u ? c->ch : (uint32_t)' ', c->fg, c->bg,
-                      c->attrs);
+            Cell c = p->cells[y * p->width + x];
+            this->frame_put(ix + x, iy + y, c.ch != 0u ? c.ch : (uint32_t)' ', c.fg, c.bg, c.attrs);
         }
     }
     if (active) {
@@ -2089,9 +2325,9 @@ static const char *hlp_keys[] = {
     (const char *)0
 };
 
-static void render_help_overlay(SessionState *s) {
-    int w = s->frame_w;
-    int h = s->frame_h;
+void SessionState::render_help_overlay() {
+    int w = this->frame_w;
+    int h = this->frame_h;
     int bw = 64;
     if (bw > w - 4)
         bw = w - 4;
@@ -2104,18 +2340,18 @@ static void render_help_overlay(SessionState *s) {
     int by = (h - 1 - bh) / 2;
     for (int y = by; y < by + bh; y++)
         for (int x = bx; x < bx + bw; x++)
-            frame_put(s, x, y, (uint32_t)' ', COL_DEFAULT, COL_DEFAULT, 0);
+            this->frame_put(x, y, (uint32_t)' ', COL_DEFAULT, COL_DEFAULT, 0);
     Rect r;
     r.x = bx;
     r.y = by;
     r.w = bw;
     r.h = bh;
-    draw_box(s, r, 1);
-    frame_text(s, bx + 2, by, bw - 4, " ctmux key bindings (prefix C-b) ", 6, COL_DEFAULT, ATTR_BOLD);
+    this->draw_box(r, 1);
+    this->frame_text(bx + 2, by, bw - 4, " ctmux key bindings (prefix C-b) ", 6, COL_DEFAULT, ATTR_BOLD);
     int y = by + 2;
     int i;
     for (i = 0; hlp_keys[i] != (const char *)0 && y < by + bh - 1; i++) {
-        frame_text(s, bx + 3, y, bw - 4, hlp_keys[i], COL_DEFAULT, COL_DEFAULT, 0);
+        this->frame_text(bx + 3, y, bw - 4, hlp_keys[i], COL_DEFAULT, COL_DEFAULT, 0);
         y++;
     }
 }
@@ -2130,38 +2366,38 @@ static const char *prompt_label(int kind) {
     return "";
 }
 
-static void render_status_bar(SessionState *s) {
-    int w = s->frame_w;
-    int y = s->frame_h - 1;
+void SessionState::render_status_bar() {
+    int w = this->frame_w;
+    int y = this->frame_h - 1;
     int x;
     for (x = 0; x < w; x++)
-        frame_put(s, x, y, (uint32_t)' ', COL_DEFAULT, COL_DEFAULT, ATTR_REVERSE);
+        this->frame_put(x, y, (uint32_t)' ', COL_DEFAULT, COL_DEFAULT, ATTR_REVERSE);
     char left[512];
     left[0] = '\0';
     uint32_t now = ct_now_ms();
-    int have_msg = s->msg[0] != '\0' && (int32_t)(s->msg_until - now) > 0;
-    if (s->prompt_kind != PROMPT_NONE) {
-        snprintf(left, sizeof left, " [ctmux] %s%s_", prompt_label(s->prompt_kind), s->prompt);
+    int have_msg = this->msg[0] != '\0' && (int32_t)(this->msg_until - now) > 0;
+    if (this->prompt_kind != PROMPT_NONE) {
+        snprintf(left, sizeof left, " [ctmux] %s%s_", prompt_label(this->prompt_kind), this->prompt);
     } else if (have_msg) {
-        if (s->copy_mode)
-            snprintf(left, sizeof left, " [ctmux] [COPY] %s", s->msg);
+        if (this->copy_mode)
+            snprintf(left, sizeof left, " [ctmux] [COPY] %s", this->msg);
         else
-            snprintf(left, sizeof left, " [ctmux] %s", s->msg);
+            snprintf(left, sizeof left, " [ctmux] %s", this->msg);
     } else {
-        int off = snprintf(left, sizeof left, " [ctmux] \"%s\" ", s->name);
+        int off = snprintf(left, sizeof left, " [ctmux] \"%s\" ", this->name);
         int i;
         for (i = 0; i < MAX_WINDOWS && off < (int)sizeof(left) - 40; i++) {
-            if (!s->windows[i].used)
+            if (!this->windows[i].used)
                 continue;
             off += snprintf(left + off, sizeof(left) - (size_t)off, "%d:%s%s ", i,
-                            s->windows[i].name, i == s->cur ? "*" : "");
+                            this->windows[i].name, i == this->cur ? "*" : "");
         }
-        if (s->prefix) {
+        if (this->prefix) {
             snprintf(left + off, sizeof(left) - (size_t)off, "PREFIX");
-        } else if (s->copy_mode) {
-            Pane *p = session_active_pane(s);
-            int g = p != (Pane *)0 ? copy_line_global(p, s->copy_off, s->copy_cy) + 1 : 0;
-            int t = p != (Pane *)0 ? pane_total_lines(p) : 0;
+        } else if (this->copy_mode) {
+            Pane *p = this->active_pane();
+            int g = p != (Pane *)0 ? p->line_global(this->copy_off, this->copy_cy) + 1 : 0;
+            int t = p != (Pane *)0 ? p->total_lines() : 0;
             snprintf(left + off, sizeof(left) - (size_t)off, "[COPY] line %d/%d", g, t);
         }
     }
@@ -2172,19 +2408,19 @@ static void render_status_bar(SessionState *s) {
         snprintf(right, sizeof right, " %02d:%02d ", tmv->tm_hour, tmv->tm_min);
     else
         snprintf(right, sizeof right, " --:-- ");
-    frame_text(s, 0, y, w, left, COL_DEFAULT, COL_DEFAULT, ATTR_REVERSE);
+    this->frame_text(0, y, w, left, COL_DEFAULT, COL_DEFAULT, ATTR_REVERSE);
     int rlen = (int)strlen(right);
-    frame_text(s, w - rlen, y, rlen, right, COL_DEFAULT, COL_DEFAULT, ATTR_REVERSE);
+    this->frame_text(w - rlen, y, rlen, right, COL_DEFAULT, COL_DEFAULT, ATTR_REVERSE);
 }
 
 /* Compose the whole client frame. Returns 1 if the cursor should be shown. */
-static int session_composite(SessionState *s, int w, int h, int *out_cx, int *out_cy) {
-    frame_ensure(s, w, h);
-    frame_blank(s);
+int SessionState::composite(int w, int h, int *out_cx, int *out_cy) {
+    this->frame_ensure(w, h);
+    this->frame_blank();
     int show_cursor = 0;
     int cx = 0;
     int cy = 0;
-    Window *wnd = session_cur_window(s);
+    Window *wnd = this->cur_window();
     int area_h = h - 1;
     if (area_h < 1)
         area_h = 1;
@@ -2197,7 +2433,7 @@ static int session_composite(SessionState *s, int w, int h, int *out_cx, int *ou
             rects[i].w = 0;
             rects[i].h = 0;
         }
-        Pane *act = window_active_pane(wnd);
+        Pane *act = wnd->active_pane();
         if (wnd->zoomed && act != (Pane *)0 && wnd->active >= 0) {
             rects[wnd->active].x = 0;
             rects[wnd->active].y = 0;
@@ -2209,22 +2445,22 @@ static int session_composite(SessionState *s, int w, int h, int *out_cx, int *ou
             root.y = 0;
             root.w = w;
             root.h = area_h;
-            layout_compute(wnd, wnd->root, root, rects);
+            wnd->compute_layout(wnd->root, root, rects);
         }
         for (i = 0; i < MAX_PANES; i++) {
             if (!wnd->panes[i].used)
                 continue;
             if (rects[i].w <= 0 || rects[i].h <= 0)
                 continue;
-            render_pane_into(s, wnd, i, rects[i], i == wnd->active, &cx, &cy, &show_cursor);
+            this->render_pane_into(wnd, i, rects[i], i == wnd->active, &cx, &cy, &show_cursor);
         }
     } else {
-        frame_text(s, 1, 0, w - 2, "ctmux: no windows", COL_DEFAULT, COL_DEFAULT, 0);
+        this->frame_text(1, 0, w - 2, "ctmux: no windows", COL_DEFAULT, COL_DEFAULT, 0);
     }
-    render_status_bar(s);
-    if (s->help)
-        render_help_overlay(s);
-    if (s->copy_mode || s->prompt_kind != PROMPT_NONE)
+    this->render_status_bar();
+    if (this->help)
+        this->render_help_overlay();
+    if (this->copy_mode || this->prompt_kind != PROMPT_NONE)
         show_cursor = 0;
     *out_cx = cx;
     *out_cy = cy;
@@ -2232,50 +2468,50 @@ static int session_composite(SessionState *s, int w, int h, int *out_cx, int *ou
 }
 
 static void emit_style(OutBuf *o, int fg, int bg, uint8_t attrs) {
-    ob_puts(o, "\x1b[0");
+    o->puts("\x1b[0");
     if (attrs & ATTR_BOLD)
-        ob_puts(o, ";1");
+        o->puts(";1");
     if (attrs & ATTR_DIM)
-        ob_puts(o, ";2");
+        o->puts(";2");
     if (attrs & ATTR_ITALIC)
-        ob_puts(o, ";3");
+        o->puts(";3");
     if (attrs & ATTR_UNDERLINE)
-        ob_puts(o, ";4");
+        o->puts(";4");
     if (attrs & ATTR_REVERSE)
-        ob_puts(o, ";7");
+        o->puts(";7");
     if (fg >= 0) {
         if (fg < 8)
-            ob_printf(o, ";%d", 30 + fg);
+            o->printf(";%d", 30 + fg);
         else if (fg < 16)
-            ob_printf(o, ";%d", 90 + fg - 8);
+            o->printf(";%d", 90 + fg - 8);
         else if (fg < 256)
-            ob_printf(o, ";38;5;%d", fg);
+            o->printf(";38;5;%d", fg);
         else
-            ob_printf(o, ";38;2;%d;%d;%d", (fg >> 16) & 0xFF, (fg >> 8) & 0xFF, fg & 0xFF);
+            o->printf(";38;2;%d;%d;%d", (fg >> 16) & 0xFF, (fg >> 8) & 0xFF, fg & 0xFF);
     }
     if (bg >= 0) {
         if (bg < 8)
-            ob_printf(o, ";%d", 40 + bg);
+            o->printf(";%d", 40 + bg);
         else if (bg < 16)
-            ob_printf(o, ";%d", 100 + bg - 8);
+            o->printf(";%d", 100 + bg - 8);
         else if (bg < 256)
-            ob_printf(o, ";48;5;%d", bg);
+            o->printf(";48;5;%d", bg);
         else
-            ob_printf(o, ";48;2;%d;%d;%d", (bg >> 16) & 0xFF, (bg >> 8) & 0xFF, bg & 0xFF);
+            o->printf(";48;2;%d;%d;%d", (bg >> 16) & 0xFF, (bg >> 8) & 0xFF, bg & 0xFF);
     }
-    ob_putc(o, 'm');
+    o->putc('m');
 }
 
-static void frame_emit_ansi(SessionState *s, OutBuf *o, int cx, int cy, int show_cursor) {
+void SessionState::emit_ansi(OutBuf *o, int cx, int cy, int show_cursor) {
     int x, y;
-    ob_puts(o, "\x1b[?25l");
-    for (y = 0; y < s->frame_h; y++) {
-        ob_printf(o, "\x1b[%d;1H", y + 1);
+    o->puts("\x1b[?25l");
+    for (y = 0; y < this->frame_h; y++) {
+        o->printf("\x1b[%d;1H", y + 1);
         int last_fg = -2;
         int last_bg = -2;
         int last_attrs = 0xFF;
-        for (x = 0; x < s->frame_w; x++) {
-            Cell *c = &s->frame[y * s->frame_w + x];
+        for (x = 0; x < this->frame_w; x++) {
+            Cell *c = &this->frame[y * this->frame_w + x];
             if (c->fg != last_fg || c->bg != last_bg || (int)c->attrs != last_attrs) {
                 emit_style(o, c->fg, c->bg, c->attrs);
                 last_fg = c->fg;
@@ -2284,120 +2520,118 @@ static void frame_emit_ansi(SessionState *s, OutBuf *o, int cx, int cy, int show
             }
             char enc[8];
             int n = utf8_encode(c->ch != 0u ? c->ch : (uint32_t)' ', enc);
-            ob_putn(o, enc, (size_t)n);
+            o->putn(enc, (size_t)n);
         }
-        ob_puts(o, "\x1b[0m\x1b[K");
+        o->puts("\x1b[0m\x1b[K");
     }
     if (show_cursor) {
         if (cx < 0)
             cx = 0;
-        if (cx >= s->frame_w)
-            cx = s->frame_w - 1;
+        if (cx >= this->frame_w)
+            cx = this->frame_w - 1;
         if (cy < 0)
             cy = 0;
-        if (cy >= s->frame_h)
-            cy = s->frame_h - 1;
-        ob_printf(o, "\x1b[%d;%dH\x1b[?25h", cy + 1, cx + 1);
+        if (cy >= this->frame_h)
+            cy = this->frame_h - 1;
+        o->printf("\x1b[%d;%dH\x1b[?25h", cy + 1, cx + 1);
     } else {
-        ob_puts(o, "\x1b[?25l");
+        o->puts("\x1b[?25l");
     }
 }
 
-static void frame_emit_text(SessionState *s, OutBuf *o) {
+void SessionState::emit_text(OutBuf *o) {
     int x, y;
-    for (y = 0; y < s->frame_h; y++) {
+    for (y = 0; y < this->frame_h; y++) {
         char line[MAX_LINE_CHARS * 4];
         int n = 0;
-        for (x = 0; x < s->frame_w && n < (int)sizeof(line) - 8; x++) {
-            Cell *c = &s->frame[y * s->frame_w + x];
+        for (x = 0; x < this->frame_w && n < (int)sizeof(line) - 8; x++) {
+            Cell *c = &this->frame[y * this->frame_w + x];
             n += utf8_encode(c->ch != 0u ? c->ch : (uint32_t)' ', &line[n]);
         }
         while (n > 0 && line[n - 1] == ' ')
             n--;
         line[n] = '\0';
-        ob_puts(o, line);
-        ob_putc(o, '\n');
+        o->puts(line);
+        o->putc('\n');
     }
 }
 
-static void session_render_to_client(SessionState *s) {
-    if (s->client_fd < 0)
+void SessionState::render_to_client() {
+    if (this->client_fd < 0)
         return;
-    int w = s->client_w > 0 ? s->client_w : s->cols;
-    int h = s->client_h > 0 ? s->client_h : s->rows;
+    int w = this->client_w > 0 ? this->client_w : this->cols;
+    int h = this->client_h > 0 ? this->client_h : this->rows;
     int cx = 0;
     int cy = 0;
-    int show = session_composite(s, w, h, &cx, &cy);
-    OutBuf o;
-    ob_init(&o);
-    frame_emit_ansi(s, &o, cx, cy, show);
-    write_all(s->client_fd, o.data, o.len);
-    ob_free(&o);
+    int show = this->composite(w, h, &cx, &cy);
+    OutBuf o = OutBuf();
+    o.init();
+    this->emit_ansi(&o, cx, cy, show);
+    write_all(this->client_fd, o.cstr(), o.size());
+    o.release();
 }
 
 /* ------------------------------------------------------------------ */
 /* Prompts, key bindings, input handling                               */
 /* ------------------------------------------------------------------ */
 
-static void session_set_msg(SessionState *s, const char *text) {
-    snprintf(s->msg, sizeof s->msg, "%s", text);
-    s->msg_until = ct_now_ms() + 2000;
+void SessionState::set_msg(const char *text) {
+    snprintf(this->msg, sizeof this->msg, "%s", text);
+    this->msg_until = ct_now_ms() + 2000;
 }
 
-static void prompt_begin(SessionState *s, int kind) {
-    s->prompt_kind = kind;
-    s->prompt_len = 0;
-    s->prompt[0] = '\0';
-    s->dirty = 1;
+void SessionState::prompt_begin(int kind) {
+    this->prompt_kind = kind;
+    this->prompt_len = 0;
+    this->prompt[0] = '\0';
+    this->dirty = 1;
 }
 
-static void prompt_cancel(SessionState *s) {
-    s->prompt_kind = PROMPT_NONE;
-    s->dirty = 1;
+void SessionState::prompt_cancel() {
+    this->prompt_kind = PROMPT_NONE;
+    this->dirty = 1;
 }
 
-static void prompt_commit(SessionState *s);
 
 /* Try to rename the session's socket file. Returns 0 on success. */
-static int session_rename_socket(SessionState *s, const char *new_name);
 
-static void prompt_commit(SessionState *s) {
-    int kind = s->prompt_kind;
-    s->prompt_kind = PROMPT_NONE;
-    if (s->prompt_len == 0) {
-        s->dirty = 1;
+void SessionState::prompt_commit() {
+    int kind = this->prompt_kind;
+    this->prompt_kind = PROMPT_NONE;
+    if (this->prompt_len == 0) {
+        this->dirty = 1;
         return;
     }
     if (kind == PROMPT_RENAME_WINDOW) {
-        Window *w = session_cur_window(s);
+        Window *w = this->cur_window();
         if (w != (Window *)0) {
-            strncpy(w->name, s->prompt, sizeof(w->name) - 1);
+            strncpy(w->name, this->prompt, sizeof(w->name) - 1);
             w->name[sizeof(w->name) - 1] = '\0';
-            snprintf(s->msg, sizeof s->msg, "window renamed to %s", w->name);
-            s->msg_until = ct_now_ms() + 2000;
+            snprintf(this->msg, sizeof this->msg, "window renamed to %s", w->name);
+            this->msg_until = ct_now_ms() + 2000;
         }
     } else if (kind == PROMPT_RENAME_SESSION) {
-        if (session_rename_socket(s, s->prompt) == 0) {
-            strncpy(s->name, s->prompt, sizeof(s->name) - 1);
-            s->name[sizeof(s->name) - 1] = '\0';
-            snprintf(s->msg, sizeof s->msg, "session renamed to %s", s->name);
-            s->msg_until = ct_now_ms() + 2000;
+if (this->rename_socket(this->prompt) == 0) {
+            strncpy(this->name, this->prompt, sizeof(this->name) - 1);
+            this->name[sizeof(this->name) - 1] = '\0';
+            snprintf(this->msg, sizeof this->msg, "session renamed to %s", this->name);
+            this->msg_until = ct_now_ms() + 2000;
         } else {
-            snprintf(s->msg, sizeof s->msg, "rename failed: %s", strerror(errno));
-            s->msg_until = ct_now_ms() + 2000;
+            snprintf(this->msg, sizeof this->msg, "rename failed: %s", strerror(errno));
+            this->msg_until = ct_now_ms() + 2000;
         }
     } else if (kind == PROMPT_SEARCH) {
-        copy_search_commit(s);
+        this->copy_search_commit();
     }
-    s->dirty = 1;
+    this->dirty = 1;
 }
 
-static void pane_write_input(Pane *p, const unsigned char *data, int len) {
-    if (p == (Pane *)0 || !p->alive || p->master < 0)
+void Pane::write_input(const unsigned char *data, int len) {
+    if (!this->alive || this->master < 0)
         return;
     int off = 0;
     while (off < len) {
-        ssize_t n = write(p->master, data + off, (size_t)(len - off));
+        ssize_t n = write(this->master, data + off, (size_t)(len - off));
         if (n < 0) {
             if (errno == EINTR)
                 continue;
@@ -2416,14 +2650,14 @@ static void pane_write_input(Pane *p, const unsigned char *data, int len) {
 #define DIR_UP 2
 #define DIR_DOWN 3
 
-static void session_select_pane_dir(SessionState *s, int dir) {
-    Window *w = session_cur_window(s);
+void SessionState::select_pane_dir(int dir) {
+    Window *w = this->cur_window();
     Pane *act;
     Rect rects[MAX_PANES];
     int i;
     if (w == (Window *)0 || w->zoomed)
         return;
-    act = window_active_pane(w);
+    act = w->active_pane();
     if (act == (Pane *)0)
         return;
     for (i = 0; i < MAX_PANES; i++) {
@@ -2435,11 +2669,11 @@ static void session_select_pane_dir(SessionState *s, int dir) {
     Rect root;
     root.x = 0;
     root.y = 0;
-    root.w = s->cols > 0 ? s->cols : 80;
-    root.h = (s->rows > 0 ? s->rows : 24) - 1;
+    root.w = this->cols > 0 ? this->cols : 80;
+    root.h = (this->rows > 0 ? this->rows : 24) - 1;
     if (root.h < 1)
         root.h = 1;
-    layout_compute(w, w->root, root, rects);
+    w->compute_layout(w->root, root, rects);
     Rect ar = rects[w->active];
     int acx = ar.x * 2 + ar.w;
     int acy = ar.y * 2 + ar.h;
@@ -2472,12 +2706,12 @@ static void session_select_pane_dir(SessionState *s, int dir) {
     }
     if (best >= 0) {
         w->active = best;
-        s->dirty = 1;
+        this->dirty = 1;
     }
 }
 
-static void session_cycle_pane(SessionState *s) {
-    Window *w = session_cur_window(s);
+void SessionState::cycle_pane() {
+    Window *w = this->cur_window();
     int i;
     if (w == (Window *)0)
         return;
@@ -2485,44 +2719,44 @@ static void session_cycle_pane(SessionState *s) {
         int idx = (w->active + i) % MAX_PANES;
         if (w->panes[idx].used) {
             w->active = idx;
-            s->dirty = 1;
+            this->dirty = 1;
             return;
         }
     }
 }
 
-static void session_detach(SessionState *s) {
-    if (s->client_fd >= 0) {
-        close(s->client_fd);
-        s->client_fd = -1;
+void SessionState::detach() {
+    if (this->client_fd >= 0) {
+        close(this->client_fd);
+        this->client_fd = -1;
     }
-    s->prefix = 0;
-    s->copy_mode = 0;
-    s->prompt_kind = PROMPT_NONE;
-    s->help = 0;
-    s->dirty = 0;
+    this->prefix = 0;
+    this->copy_mode = 0;
+    this->prompt_kind = PROMPT_NONE;
+    this->help = 0;
+    this->dirty = 0;
 }
 
-static void session_command_char(SessionState *s, unsigned char b) {
-    Window *w = session_cur_window(s);
+void SessionState::command_char(unsigned char b) {
+    Window *w = this->cur_window();
     switch (b) {
     case '%':
-        window_split(s, SPLIT_V);
+        this->split(SPLIT_V);
         break;
     case '"':
-        window_split(s, SPLIT_H);
+        this->split(SPLIT_H);
         break;
     case 'c':
-        window_new(s);
-        session_apply_layout(s);
+        this->new_window();
+        this->apply_layout();
         break;
     case 'n':
-        session_cycle_window(s, 1);
-        session_apply_layout(s);
+        this->cycle_window(1);
+        this->apply_layout();
         break;
     case 'p':
-        session_cycle_window(s, -1);
-        session_apply_layout(s);
+        this->cycle_window(-1);
+        this->apply_layout();
         break;
     case '0':
     case '1':
@@ -2534,74 +2768,74 @@ static void session_command_char(SessionState *s, unsigned char b) {
     case '7':
     case '8':
     case '9':
-        session_select_window(s, (int)(b - '0'));
-        session_apply_layout(s);
+        this->select_window((int)(b - '0'));
+        this->apply_layout();
         break;
     case ',':
         if (w != (Window *)0)
-            prompt_begin(s, PROMPT_RENAME_WINDOW);
+            this->prompt_begin(PROMPT_RENAME_WINDOW);
         break;
     case '$':
-        prompt_begin(s, PROMPT_RENAME_SESSION);
+        this->prompt_begin(PROMPT_RENAME_SESSION);
         break;
     case '&':
         if (w != (Window *)0) {
-            window_destroy(s, s->cur);
-            session_window_gone(s);
+            this->destroy_window(this->cur);
+            this->window_gone();
         }
         break;
     case 'x': {
-        Pane *p = session_active_pane(s);
+        Pane *p = this->active_pane();
         if (p != (Pane *)0) {
             Pane *act = p;
             int idx = w != (Window *)0 ? w->active : 0;
             (void)act;
-            int r = window_kill_pane(s, idx);
+            int r = this->kill_pane(idx);
             if (r == 1)
-                session_window_gone(s);
+                this->window_gone();
         }
         break;
     }
     case 'd':
-        session_detach(s);
+        this->detach();
         break;
     case '[':
-        copy_start(s);
+        this->copy_start();
         break;
     case 'o':
-        session_cycle_pane(s);
+        this->cycle_pane();
         break;
     case 'h':
-        session_select_pane_dir(s, DIR_LEFT);
+        this->select_pane_dir(DIR_LEFT);
         break;
     case 'j':
-        session_select_pane_dir(s, DIR_DOWN);
+        this->select_pane_dir(DIR_DOWN);
         break;
     case 'k':
-        session_select_pane_dir(s, DIR_UP);
+        this->select_pane_dir(DIR_UP);
         break;
     case 'l':
-        session_select_pane_dir(s, DIR_RIGHT);
+        this->select_pane_dir(DIR_RIGHT);
         break;
     case 'z':
         if (w != (Window *)0) {
             w->zoomed = !w->zoomed;
-            s->dirty = 1;
+            this->dirty = 1;
         }
         break;
     case '?':
-        s->help = !s->help;
-        s->dirty = 1;
+        this->help = !this->help;
+        this->dirty = 1;
         break;
     case 'r':
-        s->dirty = 1;
+        this->dirty = 1;
         break;
     case 0x1b:
         break;
     default:
-        snprintf(s->msg, sizeof s->msg, "unknown key: %c (press prefix ? for help)", b);
-        s->msg_until = ct_now_ms() + 2000;
-        s->dirty = 1;
+        snprintf(this->msg, sizeof this->msg, "unknown key: %c (press prefix ? for help)", b);
+        this->msg_until = ct_now_ms() + 2000;
+        this->dirty = 1;
         break;
     }
 }
@@ -2621,18 +2855,18 @@ static unsigned char session_prefix_char(void) {
     return (unsigned char)PREFIX_DEFAULT;
 }
 
-static void session_handle_prefix_arrow(SessionState *s, unsigned char letter) {
+void SessionState::handle_prefix_arrow(unsigned char letter) {
     if (letter == 'A')
-        session_select_pane_dir(s, DIR_UP);
+        this->select_pane_dir(DIR_UP);
     else if (letter == 'B')
-        session_select_pane_dir(s, DIR_DOWN);
+        this->select_pane_dir(DIR_DOWN);
     else if (letter == 'C')
-        session_select_pane_dir(s, DIR_RIGHT);
+        this->select_pane_dir(DIR_RIGHT);
     else if (letter == 'D')
-        session_select_pane_dir(s, DIR_LEFT);
+        this->select_pane_dir(DIR_LEFT);
 }
 
-static void session_set_size(SessionState *s, int w, int h) {
+void SessionState::set_size(int w, int h) {
     if (w < 10)
         w = 10;
     if (h < 3)
@@ -2641,203 +2875,203 @@ static void session_set_size(SessionState *s, int w, int h) {
         w = 500;
     if (h > 300)
         h = 300;
-    s->client_w = w;
-    s->client_h = h;
-    s->cols = w;
-    s->rows = h;
-    session_apply_layout(s);
-    s->dirty = 1;
+    this->client_w = w;
+    this->client_h = h;
+    this->cols = w;
+    this->rows = h;
+    this->apply_layout();
+    this->dirty = 1;
 }
 
-static void session_handle_ctl(SessionState *s, const char *ctl) {
+void SessionState::handle_ctl(const char *ctl) {
     int w = 0;
     int h = 0;
     if (strncmp(ctl, "RESIZE ", 7) == 0 && sscanf(ctl + 7, "%d %d", &w, &h) == 2) {
-        session_set_size(s, w, h);
+        this->set_size(w, h);
     }
 }
 
-static void session_handle_input(SessionState *s, const unsigned char *buf, int n) {
+void SessionState::handle_input(const unsigned char *buf, int n) {
     unsigned char prefix = session_prefix_char();
     int i;
     for (i = 0; i < n; i++) {
         unsigned char b = buf[i];
 
-        if (s->in_ctl) {
+        if (this->in_ctl) {
             if (b == '\n') {
-                s->ctl[s->ctl_len] = '\0';
-                session_handle_ctl(s, s->ctl);
-                s->in_ctl = 0;
-                s->ctl_len = 0;
-            } else if (s->ctl_len < (int)sizeof(s->ctl) - 1) {
-                s->ctl[s->ctl_len++] = (char)b;
+                this->ctl[this->ctl_len] = '\0';
+                this->handle_ctl(this->ctl);
+                this->in_ctl = 0;
+                this->ctl_len = 0;
+            } else if (this->ctl_len < (int)sizeof(this->ctl) - 1) {
+                this->ctl[this->ctl_len++] = (char)b;
             }
             continue;
         }
-        if (b == 0 && s->prompt_kind == PROMPT_NONE && !s->copy_mode) {
-            s->in_ctl = 1;
-            s->ctl_len = 0;
+        if (b == 0 && this->prompt_kind == PROMPT_NONE && !this->copy_mode) {
+            this->in_ctl = 1;
+            this->ctl_len = 0;
             continue;
         }
 
-        if (s->prompt_kind != PROMPT_NONE) {
+        if (this->prompt_kind != PROMPT_NONE) {
             if (b == '\r' || b == '\n') {
-                prompt_commit(s);
+                this->prompt_commit();
             } else if (b == 0x1b) {
-                prompt_cancel(s);
+                this->prompt_cancel();
             } else if (b == 0x7f || b == 0x08) {
-                if (s->prompt_len > 0) {
-                    s->prompt_len--;
-                    s->prompt[s->prompt_len] = '\0';
+                if (this->prompt_len > 0) {
+                    this->prompt_len--;
+                    this->prompt[this->prompt_len] = '\0';
                 }
-                s->dirty = 1;
-            } else if (b >= 0x20 && b < 0x7f && s->prompt_len < PROMPT_MAX - 1) {
-                s->prompt[s->prompt_len++] = (char)b;
-                s->prompt[s->prompt_len] = '\0';
-                s->dirty = 1;
+                this->dirty = 1;
+            } else if (b >= 0x20 && b < 0x7f && this->prompt_len < PROMPT_MAX - 1) {
+                this->prompt[this->prompt_len++] = (char)b;
+                this->prompt[this->prompt_len] = '\0';
+                this->dirty = 1;
             }
             continue;
         }
 
-        if (s->help) {
+        if (this->help) {
             if (b == prefix) {
-                s->prefix = 1;
-                s->help = 0;
+                this->prefix = 1;
+                this->help = 0;
             } else {
-                s->help = 0;
+                this->help = 0;
             }
-            s->dirty = 1;
+            this->dirty = 1;
             continue;
         }
 
-        if (s->prefix) {
+        if (this->prefix) {
             if (b == 0x1b) {
-                s->prefix = 0;
-                s->prefix_esc = 1;
+                this->prefix = 0;
+                this->prefix_esc = 1;
             } else if (b == prefix) {
                 /* prefix twice sends the literal prefix key */
-                s->prefix = 0;
-                Pane *p = session_active_pane(s);
+                this->prefix = 0;
+                Pane *p = this->active_pane();
                 unsigned char lit = prefix;
-                pane_write_input(p, &lit, 1);
+                p->write_input(&lit, 1);
             } else {
-                s->prefix = 0;
-                session_command_char(s, b);
+                this->prefix = 0;
+                this->command_char(b);
             }
             continue;
         }
-        if (s->prefix_esc) {
-            if (s->prefix_esc == 1 && b == '[') {
-                s->prefix_esc = 2;
-            } else if (s->prefix_esc == 1 && b == 'O') {
-                s->prefix_esc = 3;
-            } else if (s->prefix_esc >= 2) {
-                s->prefix_esc = 0;
-                session_handle_prefix_arrow(s, b);
+        if (this->prefix_esc) {
+            if (this->prefix_esc == 1 && b == '[') {
+                this->prefix_esc = 2;
+            } else if (this->prefix_esc == 1 && b == 'O') {
+                this->prefix_esc = 3;
+            } else if (this->prefix_esc >= 2) {
+                this->prefix_esc = 0;
+                this->handle_prefix_arrow(b);
             } else {
-                s->prefix_esc = 0;
+                this->prefix_esc = 0;
             }
             continue;
         }
 
-        if (s->copy_mode) {
-            Pane *p = session_active_pane(s);
+        if (this->copy_mode) {
+            Pane *p = this->active_pane();
             if (p == (Pane *)0) {
-                s->copy_mode = 0;
+                this->copy_mode = 0;
                 continue;
             }
-            if (s->copy_esc > 0) {
-                if (s->copy_esc == 1) {
+            if (this->copy_esc > 0) {
+                if (this->copy_esc == 1) {
                     if (b == '[') {
-                        s->copy_esc = 2;
+                        this->copy_esc = 2;
                     } else if (b == 'O') {
-                        s->copy_esc = 3;
+                        this->copy_esc = 3;
                     } else {
-                        s->copy_esc = 0;
+                        this->copy_esc = 0;
                     }
                     continue;
                 }
-                if (s->copy_esc == 2) {
+                if (this->copy_esc == 2) {
                     if (b >= '0' && b <= '9') {
-                        s->copy_param = (int)(b - '0');
-                        s->copy_esc = 4;
+                        this->copy_param = (int)(b - '0');
+                        this->copy_esc = 4;
                     } else {
-                        s->copy_esc = 0;
+                        this->copy_esc = 0;
                         if (b == 'A')
-                            copy_move(s, -1);
+                            this->copy_move(-1);
                         else if (b == 'B')
-                            copy_move(s, 1);
+                            this->copy_move(1);
                         else if (b == 'H')
-                            copy_move(s, -10000);
+                            this->copy_move(-10000);
                         else if (b == 'F')
-                            copy_move(s, 10000);
+                            this->copy_move(10000);
                         else if (b == 'C' || b == 'D') {
-                            s->copy_mode = 0;
-                            s->dirty = 1;
+                            this->copy_mode = 0;
+                            this->dirty = 1;
                         }
                     }
                     continue;
                 }
-                if (s->copy_esc == 4) {
+                if (this->copy_esc == 4) {
                     if (b == '~') {
-                        int param = s->copy_param;
+                        int param = this->copy_param;
                         if (param == 5)
-                            copy_move(s, -(p->height > 2 ? p->height - 2 : 1));
+                            this->copy_move(-(p->height > 2 ? p->height - 2 : 1));
                         else if (param == 6)
-                            copy_move(s, p->height > 2 ? p->height - 2 : 1);
+                            this->copy_move(p->height > 2 ? p->height - 2 : 1);
                         else if (param == 1 || param == 7)
-                            copy_move(s, -10000);
+                            this->copy_move(-10000);
                         else if (param == 4 || param == 8)
-                            copy_move(s, 10000);
+                            this->copy_move(10000);
                     }
-                    s->copy_esc = 0;
+                    this->copy_esc = 0;
                     continue;
                 }
-                s->copy_esc = 0;
+                this->copy_esc = 0;
                 continue;
             }
             if (b == 0x1b) {
-                s->copy_esc = 1;
+                this->copy_esc = 1;
                 continue;
             }
             if (b == 'q' || b == 'Q') {
-                s->copy_mode = 0;
-                s->dirty = 1;
+                this->copy_mode = 0;
+                this->dirty = 1;
             } else if (b == 'j') {
-                copy_move(s, 1);
+                this->copy_move(1);
             } else if (b == 'k') {
-                copy_move(s, -1);
+                this->copy_move(-1);
             } else if (b == 'g') {
-                s->copy_off = p->hist_count;
-                s->copy_cy = 0;
-                s->dirty = 1;
+                this->copy_off = p->hist_count;
+                this->copy_cy = 0;
+                this->dirty = 1;
             } else if (b == 'G') {
-                s->copy_off = 0;
-                s->copy_cy = 0;
-                s->dirty = 1;
+                this->copy_off = 0;
+                this->copy_cy = 0;
+                this->dirty = 1;
             } else if (b == '/') {
-                prompt_begin(s, PROMPT_SEARCH);
+                this->prompt_begin(PROMPT_SEARCH);
             } else if (b == 'n') {
-                copy_search_next(s, s->search_dir != 0 ? s->search_dir : -1);
+                this->copy_search_next(this->search_dir != 0 ? this->search_dir : -1);
             } else if (b == 'N') {
-                copy_search_next(s, s->search_dir != 0 ? -s->search_dir : 1);
+                this->copy_search_next(this->search_dir != 0 ? -this->search_dir : 1);
             } else if (b == 'y' || b == '\r' || b == '\n') {
-                copy_yank(s);
+                this->copy_yank();
             } else if (b == ' ') {
-                copy_move(s, p->height > 2 ? p->height - 2 : 1);
+                this->copy_move(p->height > 2 ? p->height - 2 : 1);
             } else if (b == 'b') {
-                copy_move(s, -(p->height > 2 ? p->height - 2 : 1));
+                this->copy_move(-(p->height > 2 ? p->height - 2 : 1));
             }
             continue;
         }
 
         if (b == prefix) {
-            s->prefix = 1;
-            s->dirty = 1;
+            this->prefix = 1;
+            this->dirty = 1;
             continue;
         }
-        Pane *p = session_active_pane(s);
-        pane_write_input(p, &b, 1);
+        Pane *p = this->active_pane();
+        p->write_input(&b, 1);
     }
 }
 
@@ -2899,16 +3133,16 @@ static int connect_session(const char *name) {
     return fd;
 }
 
-static int session_rename_socket(SessionState *s, const char *new_name) {
+int SessionState::rename_socket(const char *new_name) {
     char old_path[600];
     char new_path[600];
     if (!valid_session_name(new_name)) {
         errno = EINVAL;
         return -1;
     }
-    if (strcmp(new_name, s->name) == 0)
+    if (strcmp(new_name, this->name) == 0)
         return 0;
-    session_path(s->name, old_path, sizeof old_path);
+    session_path(this->name, old_path, sizeof old_path);
     session_path(new_name, new_path, sizeof new_path);
     struct stat st;
     if (stat(new_path, &st) == 0) {
@@ -2924,27 +3158,27 @@ static int session_rename_socket(SessionState *s, const char *new_name) {
 /* Server                                                              */
 /* ------------------------------------------------------------------ */
 
-static void build_info(SessionState *s, OutBuf *o) {
+void SessionState::build_info(OutBuf *o) {
     int i;
     int nwin = 0;
     int npane = 0;
     for (i = 0; i < MAX_WINDOWS; i++) {
-        if (!s->windows[i].used)
+        if (!this->windows[i].used)
             continue;
         nwin++;
-        npane += window_pane_count(&s->windows[i]);
+        npane += this->windows[i].pane_count();
     }
-    ob_printf(o, "session %s windows=%d panes=%d attached=%d size=%dx%d\n", s->name, nwin, npane,
-              s->client_fd >= 0 ? 1 : 0, s->cols, s->rows);
+    o->printf("session %s windows=%d panes=%d attached=%d size=%dx%d\n", this->name, nwin, npane,
+              this->client_fd >= 0 ? 1 : 0, this->cols, this->rows);
     for (i = 0; i < MAX_WINDOWS; i++) {
-        Window *w = &s->windows[i];
+        Window *w = &this->windows[i];
         if (!w->used)
             continue;
-        ob_printf(o, "window %d %s name=%s panes=%d zoomed=%d\n", i, i == s->cur ? "active" : "-",
-                  w->name, window_pane_count(w), w->zoomed);
+        o->printf("window %d %s name=%s panes=%d zoomed=%d\n", i, i == this->cur ? "active" : "-",
+                  w->name, w->pane_count(), w->zoomed);
     }
     for (i = 0; i < MAX_WINDOWS; i++) {
-        Window *w = &s->windows[i];
+        Window *w = &this->windows[i];
         if (!w->used)
             continue;
         int k;
@@ -2952,52 +3186,52 @@ static void build_info(SessionState *s, OutBuf *o) {
             Pane *p = &w->panes[k];
             if (!p->used)
                 continue;
-            ob_printf(o, "pane %d window=%d %s cols=%d rows=%d pid=%d alive=%d\n", k, i,
+            o->printf("pane %d window=%d %s cols=%d rows=%d pid=%d alive=%d\n", k, i,
                       k == w->active ? "active" : "-", p->width, p->height, (int)p->pid, p->alive);
         }
     }
 }
 
-static void build_capture(SessionState *s, int include_history, OutBuf *o) {
-    Pane *p = session_active_pane(s);
+void SessionState::build_capture(int include_history, OutBuf *o) {
+    Pane *p = this->active_pane();
     if (p == (Pane *)0)
         return;
     char line[MAX_LINE_CHARS + 64];
     if (include_history) {
-        int total = pane_total_lines(p);
+        int total = p->total_lines();
         int g;
         for (g = 0; g < total; g++) {
-            pane_line_global_text(p, g, line, sizeof line);
-            ob_puts(o, line);
-            ob_putc(o, '\n');
+            p->line_global_text(g, line, sizeof line);
+            o->puts(line);
+            o->putc('\n');
         }
     } else {
         int y;
         for (y = 0; y < p->height; y++) {
-            pane_row_text(p, y, line, sizeof line);
-            ob_puts(o, line);
-            ob_putc(o, '\n');
+            p->row_text(y, line, sizeof line);
+            o->puts(line);
+            o->putc('\n');
         }
     }
 }
 
-static void server_purge_dead(SessionState *s) {
+void SessionState::purge_dead() {
     int changed = 0;
     int i;
     for (i = 0; i < MAX_WINDOWS; i++) {
-        Window *w = &s->windows[i];
+        Window *w = &this->windows[i];
         int k;
         if (!w->used)
             continue;
         for (k = 0; k < MAX_PANES; k++) {
             if (w->panes[k].used && !w->panes[k].alive) {
-                pane_free(&w->panes[k]);
-                window_layout_remove(w, k);
+                w->panes[k].release();
+                w->layout_remove(k);
                 changed = 1;
             }
         }
-        if (window_pane_count(w) == 0) {
-            window_destroy(s, i);
+        if (w->pane_count() == 0) {
+            this->destroy_window(i);
             changed = 1;
         } else if (!w->panes[w->active].used) {
             for (k = 0; k < MAX_PANES; k++) {
@@ -3009,39 +3243,39 @@ static void server_purge_dead(SessionState *s) {
         }
     }
     if (changed) {
-        Window *cw = session_cur_window(s);
+        Window *cw = this->cur_window();
         if (cw == (Window *)0) {
-            session_window_gone(s);
+            this->window_gone();
         } else {
-            session_apply_layout(s);
+            this->apply_layout();
         }
-        s->dirty = 1;
+        this->dirty = 1;
     }
 }
 
-static void server_read_pane(SessionState *s, int wslot, int pslot) {
-    Pane *p = &s->windows[wslot].panes[pslot];
+void SessionState::read_pane(int wslot, int pslot) {
+    Pane *p = &this->windows[wslot].panes[pslot];
     unsigned char buf[8192];
     int guard = 0;
     while (p->alive && guard < 64) {
         ssize_t n = read(p->master, buf, sizeof buf);
         if (n > 0) {
-            pane_feed(p, buf, (int)n);
-            s->dirty = 1;
+            p->feed(buf, (int)n);
+            this->dirty = 1;
             guard++;
             if (n < (ssize_t)sizeof buf)
                 break;
         } else if (n == 0) {
-            pane_mark_dead(p);
-            s->dirty = 1;
+            p->mark_dead();
+            this->dirty = 1;
             break;
         } else {
             if (errno == EINTR)
                 continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK)
                 break;
-            pane_mark_dead(p);
-            s->dirty = 1;
+            p->mark_dead();
+            this->dirty = 1;
             break;
         }
     }
@@ -3065,61 +3299,61 @@ static int read_line_fd(int fd, char *line, int max) {
     return len;
 }
 
-static void handle_action(SessionState *s, const char *action, char *resp, size_t respsz) {
+void SessionState::handle_action(const char *action, char *resp, size_t respsz) {
     if (strcmp(action, "split-v") == 0) {
-        if (window_split(s, SPLIT_V) < 0) {
-            snprintf(resp, respsz, "ERR %s\n", s->msg[0] ? s->msg : "split failed");
+        if (this->split(SPLIT_V) < 0) {
+            snprintf(resp, respsz, "ERR %s\n", this->msg[0] ? this->msg : "split failed");
             return;
         }
-        session_apply_layout(s);
+        this->apply_layout();
     } else if (strcmp(action, "split-h") == 0) {
-        if (window_split(s, SPLIT_H) < 0) {
-            snprintf(resp, respsz, "ERR %s\n", s->msg[0] ? s->msg : "split failed");
+        if (this->split(SPLIT_H) < 0) {
+            snprintf(resp, respsz, "ERR %s\n", this->msg[0] ? this->msg : "split failed");
             return;
         }
-        session_apply_layout(s);
+        this->apply_layout();
     } else if (strcmp(action, "new-window") == 0) {
-        if (window_new(s) < 0) {
-            snprintf(resp, respsz, "ERR %s\n", s->msg[0] ? s->msg : "new window failed");
+        if (this->new_window() < 0) {
+            snprintf(resp, respsz, "ERR %s\n", this->msg[0] ? this->msg : "new window failed");
             return;
         }
-        session_apply_layout(s);
+        this->apply_layout();
     } else if (strcmp(action, "next-window") == 0) {
-        session_cycle_window(s, 1);
-        session_apply_layout(s);
+        this->cycle_window(1);
+        this->apply_layout();
     } else if (strcmp(action, "prev-window") == 0) {
-        session_cycle_window(s, -1);
-        session_apply_layout(s);
+        this->cycle_window(-1);
+        this->apply_layout();
     } else if (strncmp(action, "select-window ", 14) == 0) {
-        session_select_window(s, atoi(action + 14));
-        session_apply_layout(s);
+        this->select_window(atoi(action + 14));
+        this->apply_layout();
     } else if (strcmp(action, "kill-pane") == 0) {
-        Window *w = session_cur_window(s);
+        Window *w = this->cur_window();
         if (w == (Window *)0) {
             snprintf(resp, respsz, "ERR no window\n");
             return;
         }
-        int r = window_kill_pane(s, w->active);
+        int r = this->kill_pane(w->active);
         if (r == 1)
-            session_window_gone(s);
+            this->window_gone();
         else
-            session_apply_layout(s);
+            this->apply_layout();
     } else if (strcmp(action, "kill-window") == 0) {
-        Window *w = session_cur_window(s);
+        Window *w = this->cur_window();
         if (w == (Window *)0) {
             snprintf(resp, respsz, "ERR no window\n");
             return;
         }
-        window_destroy(s, s->cur);
-        session_window_gone(s);
+        this->destroy_window(this->cur);
+        this->window_gone();
     } else if (strcmp(action, "next-pane") == 0) {
-        session_cycle_pane(s);
+        this->cycle_pane();
     } else if (strcmp(action, "zoom") == 0) {
-        Window *w = session_cur_window(s);
+        Window *w = this->cur_window();
         if (w != (Window *)0)
             w->zoomed = !w->zoomed;
     } else if (strncmp(action, "rename-window ", 14) == 0) {
-        Window *w = session_cur_window(s);
+        Window *w = this->cur_window();
         if (w == (Window *)0) {
             snprintf(resp, respsz, "ERR no window\n");
             return;
@@ -3127,12 +3361,12 @@ static void handle_action(SessionState *s, const char *action, char *resp, size_
         strncpy(w->name, action + 14, sizeof(w->name) - 1);
         w->name[sizeof(w->name) - 1] = '\0';
     } else if (strncmp(action, "rename-session ", 15) == 0) {
-        if (session_rename_socket(s, action + 15) != 0) {
+        if (this->rename_socket(action + 15) != 0) {
             snprintf(resp, respsz, "ERR %s\n", strerror(errno));
             return;
         }
-        strncpy(s->name, action + 15, sizeof(s->name) - 1);
-        s->name[sizeof(s->name) - 1] = '\0';
+        strncpy(this->name, action + 15, sizeof(this->name) - 1);
+        this->name[sizeof(this->name) - 1] = '\0';
     } else {
         snprintf(resp, respsz, "ERR unknown action\n");
         return;
@@ -3140,7 +3374,7 @@ static void handle_action(SessionState *s, const char *action, char *resp, size_
     snprintf(resp, respsz, "ok\n");
 }
 
-static void handle_connection(SessionState *s, int fd) {
+void SessionState::handle_connection(int fd) {
     char line[1024];
     struct timeval tv;
     tv.tv_sec = 3;
@@ -3151,8 +3385,8 @@ static void handle_connection(SessionState *s, int fd) {
         close(fd);
         return;
     }
-    OutBuf resp;
-    ob_init(&resp);
+    OutBuf resp = OutBuf();
+    resp.init();
     if (strncmp(line, "ATTACH", 6) == 0) {
         int w = 80;
         int h = 24;
@@ -3164,24 +3398,24 @@ static void handle_connection(SessionState *s, int fd) {
             w = 10;
         if (h < 3)
             h = 3;
-        if (s->client_fd >= 0) {
-            ob_puts(&resp, "ERR session already attached (detach it first)\n");
-            write_all(fd, resp.data, resp.len);
-            ob_free(&resp);
+        if (this->client_fd >= 0) {
+            resp.puts("ERR session already attached (detach it first)\n");
+            write_all(fd, resp.cstr(), resp.size());
+            resp.release();
             close(fd);
             return;
         }
-        ob_puts(&resp, "OK\n");
-        write_all(fd, resp.data, resp.len);
-        ob_free(&resp);
-        s->client_fd = fd;
-        s->client_w = w;
-        s->client_h = h;
-        s->cols = w;
-        s->rows = h;
-        session_apply_layout(s);
-        s->dirty = 1;
-        session_render_to_client(s);
+        resp.puts("OK\n");
+        write_all(fd, resp.cstr(), resp.size());
+        resp.release();
+        this->client_fd = fd;
+        this->client_w = w;
+        this->client_h = h;
+        this->cols = w;
+        this->rows = h;
+        this->apply_layout();
+        this->dirty = 1;
+        this->render_to_client();
         return;
     } else if (strncmp(line, "KEYS ", 5) == 0) {
         int n = atoi(line + 5);
@@ -3198,20 +3432,20 @@ static void handle_connection(SessionState *s, int fd) {
             got += (int)r;
         }
         data[got] = '\0';
-        Pane *p = session_active_pane(s);
-        pane_write_input(p, (unsigned char *)data, got);
+        Pane *p = this->active_pane();
+        p->write_input((unsigned char *)data, got);
         stdlib_release(data);
-        ob_puts(&resp, "ok\n");
-        write_all(fd, resp.data, resp.len);
-        ob_free(&resp);
+        resp.puts("ok\n");
+        write_all(fd, resp.cstr(), resp.size());
+        resp.release();
         close(fd);
         return;
     } else if (strncmp(line, "CAPTURE", 7) == 0) {
         int hist = strstr(line, " 1") != (char *)0;
-        build_capture(s, hist, &resp);
+        this->build_capture(hist, &resp);
     } else if (strncmp(line, "SCREEN", 6) == 0) {
-        int w = s->cols > 0 ? s->cols : 80;
-        int h = s->rows > 0 ? s->rows : 24;
+        int w = this->cols > 0 ? this->cols : 80;
+        int h = this->rows > 0 ? this->rows : 24;
         sscanf(line, "SCREEN %d %d", &w, &h);
         if (w < 10)
             w = 10;
@@ -3223,42 +3457,42 @@ static void handle_connection(SessionState *s, int fd) {
             h = 200;
         int cx = 0;
         int cy = 0;
-        session_composite(s, w, h, &cx, &cy);
-        frame_emit_text(s, &resp);
+        this->composite(w, h, &cx, &cy);
+        this->emit_text(&resp);
     } else if (strncmp(line, "INFO", 4) == 0) {
-        build_info(s, &resp);
+        this->build_info(&resp);
     } else if (strncmp(line, "ACTION ", 7) == 0) {
         char respbuf[256];
         respbuf[0] = '\0';
-        handle_action(s, line + 7, respbuf, sizeof respbuf);
-        ob_puts(&resp, respbuf);
+        this->handle_action(line + 7, respbuf, sizeof respbuf);
+        resp.puts(respbuf);
     } else if (strncmp(line, "KILL", 4) == 0) {
-        ob_puts(&resp, "ok\n");
-        write_all(fd, resp.data, resp.len);
-        ob_free(&resp);
+        resp.puts("ok\n");
+        write_all(fd, resp.cstr(), resp.size());
+        resp.release();
         close(fd);
-        s->quit = 1;
+        this->quit = 1;
         return;
     } else {
-        ob_puts(&resp, "ERR unknown request\n");
+        resp.puts("ERR unknown request\n");
     }
-    if (resp.data != (char *)0)
-        write_all(fd, resp.data, resp.len);
-    ob_free(&resp);
+    if (resp.size() > 0)
+        write_all(fd, resp.cstr(), resp.size());
+    resp.release();
     close(fd);
 }
 
-static void server_run(SessionState *s) {
+void SessionState::run_server() {
     signal(SIGPIPE, SIG_IGN);
     signal(SIGHUP, SIG_IGN);
-    while (!s->quit) {
+    while (!this->quit) {
         struct pollfd pfds[MAX_POLLFD];
         int kind[MAX_POLLFD];
         int wslot[MAX_POLLFD];
         int pslot[MAX_POLLFD];
         int nfds = 0;
         int i, k;
-        pfds[nfds].fd = s->listen_fd;
+        pfds[nfds].fd = this->listen_fd;
         pfds[nfds].events = POLLIN;
         pfds[nfds].revents = 0;
         kind[nfds] = 0;
@@ -3266,8 +3500,8 @@ static void server_run(SessionState *s) {
         pslot[nfds] = -1;
         nfds++;
         int client_idx = -1;
-        if (s->client_fd >= 0) {
-            pfds[nfds].fd = s->client_fd;
+        if (this->client_fd >= 0) {
+            pfds[nfds].fd = this->client_fd;
             pfds[nfds].events = POLLIN;
             pfds[nfds].revents = 0;
             kind[nfds] = 1;
@@ -3277,7 +3511,7 @@ static void server_run(SessionState *s) {
             nfds++;
         }
         for (i = 0; i < MAX_WINDOWS; i++) {
-            Window *w = &s->windows[i];
+            Window *w = &this->windows[i];
             if (!w->used)
                 continue;
             for (k = 0; k < MAX_PANES; k++) {
@@ -3303,25 +3537,25 @@ static void server_run(SessionState *s) {
                 if (pfds[i].revents == 0)
                     continue;
                 if (kind[i] == 0) {
-                    int c = accept(s->listen_fd, (struct sockaddr *)0, (socklen_t *)0);
+                    int c = accept(this->listen_fd, (struct sockaddr *)0, (socklen_t *)0);
                     if (c >= 0)
-                        handle_connection(s, c);
+                        this->handle_connection(c);
                 } else if (kind[i] == 1) {
                     unsigned char buf[4096];
-                    ssize_t n = read(s->client_fd, buf, sizeof buf);
+                    ssize_t n = read(this->client_fd, buf, sizeof buf);
                     if (n <= 0) {
-                        close(s->client_fd);
-                        s->client_fd = -1;
-                        s->prefix = 0;
-                        s->copy_mode = 0;
-                        s->dirty = 0;
+                        close(this->client_fd);
+                        this->client_fd = -1;
+                        this->prefix = 0;
+                        this->copy_mode = 0;
+                        this->dirty = 0;
                     } else {
-                        session_handle_input(s, buf, (int)n);
+                        this->handle_input(buf, (int)n);
                     }
                 } else if (kind[i] == 2) {
-                    if (wslot[i] >= 0 && s->windows[wslot[i]].used &&
-                        s->windows[wslot[i]].panes[pslot[i]].used) {
-                        server_read_pane(s, wslot[i], pslot[i]);
+                    if (wslot[i] >= 0 && this->windows[wslot[i]].used &&
+                        this->windows[wslot[i]].panes[pslot[i]].used) {
+                        this->read_pane(wslot[i], pslot[i]);
                     }
                 }
             }
@@ -3331,24 +3565,24 @@ static void server_run(SessionState *s) {
         pid_t wp;
         while ((wp = waitpid(-1, &status, WNOHANG)) > 0) {
             for (i = 0; i < MAX_WINDOWS; i++) {
-                if (!s->windows[i].used)
+                if (!this->windows[i].used)
                     continue;
                 for (k = 0; k < MAX_PANES; k++) {
-                    if (s->windows[i].panes[k].used && s->windows[i].panes[k].pid == wp) {
-                        pane_mark_dead(&s->windows[i].panes[k]);
-                        s->dirty = 1;
+                    if (this->windows[i].panes[k].used && this->windows[i].panes[k].pid == wp) {
+                        this->windows[i].panes[k].mark_dead();
+                        this->dirty = 1;
                     }
                 }
             }
         }
-        server_purge_dead(s);
-        if (s->msg[0] != '\0' && (int32_t)(s->msg_until - ct_now_ms()) <= 0) {
-            s->msg[0] = '\0';
-            s->dirty = 1;
+        this->purge_dead();
+        if (this->msg[0] != '\0' && (int32_t)(this->msg_until - ct_now_ms()) <= 0) {
+            this->msg[0] = '\0';
+            this->dirty = 1;
         }
-        if (s->dirty && !s->quit) {
-            s->dirty = 0;
-            session_render_to_client(s);
+        if (this->dirty && !this->quit) {
+            this->dirty = 0;
+            this->render_to_client();
         }
     }
 }
@@ -3401,21 +3635,21 @@ static int server_main(const char *name, int cols, int rows) {
     char wname[64];
     strncpy(wname, path_basename(session_shell()), sizeof(wname) - 1);
     wname[sizeof(wname) - 1] = '\0';
-    if (window_create(s, 0, wname) < 0) {
+    if (s->create_window(0, wname) < 0) {
         close(lfd);
         unlink(path);
         stdlib_release(s);
         return 1;
     }
     s->cur = 0;
-    session_apply_layout(s);
-    server_run(s);
+    s->apply_layout();
+    s->run_server();
 
     /* cleanup */
     int i;
     for (i = 0; i < MAX_WINDOWS; i++) {
         if (s->windows[i].used)
-            window_destroy(s, i);
+            s->destroy_window(i);
     }
     if (s->client_fd >= 0)
         close(s->client_fd);
@@ -3653,7 +3887,7 @@ static int request_session(const char *name, const char *req, size_t reqlen, Out
         ssize_t n = read(fd, buf, sizeof buf);
         if (n <= 0)
             break;
-        ob_putn(resp, buf, (size_t)n);
+        resp->putn(buf, (size_t)n);
     }
     close(fd);
     return 0;
@@ -3665,16 +3899,16 @@ static int request_session(const char *name, const char *req, size_t reqlen, Out
 
 static Pane test_pane;
 static void test_pane_make(int w, int h, int hist_limit) {
-    pane_init(&test_pane, w, h);
+    test_pane.init(w, h);
     test_pane.hist_limit = hist_limit;
 }
 
 static void test_pane_feed(const char *s) {
-    pane_feed(&test_pane, (const unsigned char *)s, (int)strlen(s));
+    test_pane.feed((const unsigned char *)s, (int)strlen(s));
 }
 
 static void test_pane_done(void) {
-    pane_free(&test_pane);
+    test_pane.release();
 }
 
 static int run_selftest(void) {
@@ -3695,50 +3929,55 @@ static int run_selftest(void) {
     /* plain text + cursor */
     test_pane_make(20, 3, 100);
     test_pane_feed("hello");
-    pane_row_text(&test_pane, 0, line, sizeof line);
+    test_pane.row_text(0, line, sizeof line);
     CT_CHECK(strcmp(line, "hello") == 0, "screen: plain text write");
     CT_CHECK(test_pane.cur_x == 5 && test_pane.cur_y == 0, "screen: cursor advances");
     /* CR/LF */
     test_pane_feed("\r\nworld");
-    pane_row_text(&test_pane, 1, line, sizeof line);
+    test_pane.row_text(1, line, sizeof line);
     CT_CHECK(strcmp(line, "world") == 0, "screen: CR/LF moves to next line");
     /* SGR 16-color */
     test_pane_feed("\x1b[1;1H\x1b[31mR\x1b[0mN");
-    CT_CHECK(test_pane.cells[0].ch == 'R' && test_pane.cells[0].fg == 1,
+    Cell c0 = test_pane.cell_at(0, 0);
+    Cell c1 = test_pane.cell_at(1, 0);
+    CT_CHECK(c0.ch == 'R' && c0.fg == 1,
              "screen: SGR 31 sets red foreground");
-    CT_CHECK(test_pane.cells[1].ch == 'N' && test_pane.cells[1].fg == COL_DEFAULT,
+    CT_CHECK(c1.ch == 'N' && c1.fg == COL_DEFAULT,
              "screen: SGR 0 resets color");
     /* 256-color + truecolor */
     test_pane_feed("\x1b[38;5;196mA\x1b[38;2;10;20;30mB");
-    CT_CHECK(test_pane.cells[2].fg == 196, "screen: SGR 38;5;N sets palette index");
-    CT_CHECK(test_pane.cells[3].fg == (0x1000000 | (10 << 16) | (20 << 8) | 30),
+    Cell c2 = test_pane.cell_at(2, 0);
+    Cell c3 = test_pane.cell_at(3, 0);
+    CT_CHECK(c2.fg == 196, "screen: SGR 38;5;N sets palette index");
+    CT_CHECK(c3.fg == (0x1000000 | (10 << 16) | (20 << 8) | 30),
              "screen: SGR 38;2;r;g;b sets truecolor");
     /* cursor positioning + erase line */
     test_pane_feed("\x1b[2J\x1b[2;3Hxy\x1b[K");
-    pane_row_text(&test_pane, 1, line, sizeof line);
+    test_pane.row_text(1, line, sizeof line);
     CT_CHECK(strcmp(line, "  xy") == 0, "screen: CUP + erase-to-end-of-line");
     /* erase display */
     test_pane_feed("\x1b[2J");
-    pane_row_text(&test_pane, 1, line, sizeof line);
+    test_pane.row_text(1, line, sizeof line);
     CT_CHECK(strlen(line) == 0, "screen: erase display clears the screen");
     /* tab stops + wrap */
     test_pane_feed("\x1b[1;1H\ta");
-    CT_CHECK(test_pane.cells[8].ch == 'a', "screen: tab advances to column 8");
+    Cell c8 = test_pane.cell_at(8, 0);
+    CT_CHECK(c8.ch == 'a', "screen: tab advances to column 8");
     test_pane_done();
 
     /* scrollback */
     test_pane_make(10, 3, 100);
     test_pane_feed("l0\r\nl1\r\nl2\r\nl3\r\nl4\r\nl5");
     CT_CHECK(test_pane.hist_count == 3, "scrollback: three lines pushed off a 3-row screen");
-    CT_CHECK(strcmp(pane_hist_line(&test_pane, 0), "l0") == 0, "scrollback: oldest line is l0");
-    CT_CHECK(strcmp(pane_hist_line(&test_pane, 2), "l2") == 0, "scrollback: newest history is l2");
-    pane_row_text(&test_pane, 2, line, sizeof line);
+    CT_CHECK(strcmp(test_pane.hist_line(0), "l0") == 0, "scrollback: oldest line is l0");
+    CT_CHECK(strcmp(test_pane.hist_line(2), "l2") == 0, "scrollback: newest history is l2");
+    test_pane.row_text(2, line, sizeof line);
     CT_CHECK(strcmp(line, "l5") == 0, "scrollback: live screen has the last line");
-    int hit = pane_search(&test_pane, "nomatch", 0, 1);
+    int hit = test_pane.search("nomatch", 0, 1);
     CT_CHECK(hit < 0, "scrollback: search returns -1 when nothing matches");
-    hit = pane_search(&test_pane, "L4", 0, 1);
+    hit = test_pane.search("L4", 0, 1);
     CT_CHECK(hit == test_pane.hist_count + 1, "scrollback: case-insensitive search finds l4");
-    hit = pane_search(&test_pane, "l1", 0, 1);
+    hit = test_pane.search("l1", 0, 1);
     CT_CHECK(hit == 1, "scrollback: search returns the global line index");
     /* ring eviction */
     test_pane_done();
@@ -3751,16 +3990,16 @@ static int run_selftest(void) {
         test_pane_feed(line);
     }
     CT_CHECK(test_pane.hist_count == 20, "scrollback: ring keeps the configured 20 lines");
-    CT_CHECK(strcmp(pane_hist_line(&test_pane, 0), "L19") == 0,
+    CT_CHECK(strcmp(test_pane.hist_line(0), "L19") == 0,
              "scrollback: ring evicts the oldest lines first");
-    CT_CHECK(strcmp(pane_hist_line(&test_pane, 19), "L38") == 0,
+    CT_CHECK(strcmp(test_pane.hist_line(19), "L38") == 0,
              "scrollback: ring ends with the newest line");
     /* resize keeps content */
     test_pane_done();
     test_pane_make(10, 3, 100);
     test_pane_feed("abcdef");
-    pane_resize(&test_pane, 6, 2);
-    pane_row_text(&test_pane, 0, line, sizeof line);
+    test_pane.resize(6, 2);
+    test_pane.row_text(0, line, sizeof line);
     CT_CHECK(strcmp(line, "abcdef") == 0 && test_pane.width == 6 && test_pane.height == 2,
              "screen: resize keeps existing content");
     test_pane_done();
@@ -3771,13 +4010,13 @@ static int run_selftest(void) {
     memset(&w, 0, sizeof(Window));
     for (i = 0; i < MAX_PANES; i++)
         w.panes[i].used = (i < 3);
-    window_layout_reset(&w);
-    int n0 = layout_new_node(&w);
+    w.layout_reset();
+    int n0 = w.layout_new_node();
     w.nodes[n0].leaf = 1;
     w.nodes[n0].pane = 0;
     w.root = n0;
-    CT_CHECK(window_layout_split(&w, 0, 1, SPLIT_V) == 0, "layout: vertical split");
-    CT_CHECK(window_layout_split(&w, 1, 2, SPLIT_H) == 0, "layout: horizontal split");
+    CT_CHECK(w.layout_split(0, 1, SPLIT_V) == 0, "layout: vertical split");
+    CT_CHECK(w.layout_split(1, 2, SPLIT_H) == 0, "layout: horizontal split");
     Rect rects[MAX_PANES];
     for (i = 0; i < MAX_PANES; i++)
         rects[i].w = 0;
@@ -3786,7 +4025,7 @@ static int run_selftest(void) {
     root.y = 0;
     root.w = 80;
     root.h = 24;
-    layout_compute(&w, w.root, root, rects);
+    w.compute_layout(w.root, root, rects);
     CT_CHECK(rects[0].w == 40 && rects[0].h == 24, "layout: left pane takes half the width");
     CT_CHECK(rects[1].x == 40 && rects[1].w == 40 && rects[1].h == 12,
              "layout: right-top pane shares the right half");
@@ -3794,14 +4033,14 @@ static int run_selftest(void) {
              "layout: right-bottom pane stacks below");
     CT_CHECK(rects[0].w + (rects[1].w) == 80 && rects[1].h + rects[2].h == 24,
              "layout: panes tile the window without gaps");
-    window_layout_remove(&w, 0);
+    w.layout_remove(0);
     for (i = 0; i < MAX_PANES; i++)
         rects[i].w = 0;
-    layout_compute(&w, w.root, root, rects);
+    w.compute_layout(w.root, root, rects);
     CT_CHECK(rects[1].x == 0 && rects[1].w == 80 && rects[1].h == 12,
              "layout: removing a pane collapses its sibling to the full area");
-    window_layout_remove(&w, 1);
-    window_layout_remove(&w, 2);
+    w.layout_remove(1);
+    w.layout_remove(2);
     CT_CHECK(w.root < 0, "layout: removing every pane empties the tree");
 
     /* bindings / command dispatch */
@@ -3809,13 +4048,13 @@ static int run_selftest(void) {
     memset(ss, 0, sizeof(*ss));
     ss->client_fd = -1;
     ss->copy_mode = 0;
-    session_command_char(ss, '?');
+    ss->command_char('?');
     CT_CHECK(ss->help == 1, "keys: prefix ? toggles the help overlay");
-    session_command_char(ss, '?');
+    ss->command_char('?');
     CT_CHECK(ss->help == 0, "keys: prefix ? closes the help overlay");
-    session_command_char(ss, 'r');
+    ss->command_char('r');
     CT_CHECK(ss->dirty == 1, "keys: prefix r marks the frame dirty");
-    session_command_char(ss, 'q');
+    ss->command_char('q');
     CT_CHECK(strstr(ss->msg, "unknown key") != (char *)0, "keys: unbound prefix key shows a message");
     stdlib_release(ss);
 
@@ -3827,11 +4066,11 @@ static int run_selftest(void) {
     n = utf8_encode(0x1F600, enc);
     pi = 0;
     CT_CHECK(n == 4 && utf8_decode_at(enc, &pi) == 0x1F600, "utf8: 4-byte emoji round trip");
-    OutBuf b64;
-    ob_init(&b64);
+    OutBuf b64 = OutBuf();
+    b64.init();
     base64_encode((const unsigned char *)"hello", 5, &b64);
-    CT_CHECK(strcmp(b64.data, "aGVsbG8=") == 0, "base64: hello -> aGVsbG8=");
-    ob_free(&b64);
+    CT_CHECK(strcmp(b64.cstr(), "aGVsbG8=") == 0, "base64: hello -> aGVsbG8=");
+    b64.release();
 
 #undef CT_CHECK
     printf("selftest: %d/%d passed\n", total - fails, total);
@@ -3842,44 +4081,43 @@ static void bench_fill(OutBuf *b, int ansi_heavy) {
     int i;
     for (i = 0; i < 200; i++) {
         if (ansi_heavy)
-            ob_puts(b, "\x1b[32m0123456789abcdef\x1b[0m\x1b[1;34m[ctmux bench] line of terminal output\x1b[0m\r\n");
+            b->puts("\x1b[32m0123456789abcdef\x1b[0m\x1b[1;34m[ctmux bench] line of terminal output\x1b[0m\r\n");
         else
-            ob_puts(b, "the quick brown fox jumps over the lazy dog 0123456789 0123456789\r\n");
-        ob_puts(b, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\r\n");
+            b->puts("the quick brown fox jumps over the lazy dog 0123456789 0123456789\r\n");
+        b->puts("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\r\n");
     }
 }
 
 static int run_bench(void) {
     /* 1. emulator throughput */
     test_pane_make(120, 40, 2000);
-    OutBuf blob;
-    ob_init(&blob);
+    OutBuf blob = OutBuf();
+    blob.init();
     bench_fill(&blob, 0);
     int iters = 20;
     uint32_t t0 = ct_now_ms();
     int i;
     for (i = 0; i < iters; i++)
-        pane_feed(&test_pane, (const unsigned char *)blob.data, (int)blob.len);
+        test_pane.feed((const unsigned char *)blob.cstr(), (int)blob.size());
     uint32_t dt = ct_now_ms() - t0;
     if (dt == 0)
         dt = 1;
-    double mbytes = (double)blob.len * (double)iters / (1024.0 * 1024.0);
+    double mbytes = (double)blob.size() * (double)iters / (1024.0 * 1024.0);
     printf("bench emulator_plain_mb_s %.2f\n", mbytes / ((double)dt / 1000.0));
-    ob_free(&blob);
     test_pane_done();
 
     test_pane_make(120, 40, 2000);
-    ob_init(&blob);
+    blob.init();
     bench_fill(&blob, 1);
     t0 = ct_now_ms();
     for (i = 0; i < iters; i++)
-        pane_feed(&test_pane, (const unsigned char *)blob.data, (int)blob.len);
+        test_pane.feed((const unsigned char *)blob.cstr(), (int)blob.size());
     dt = ct_now_ms() - t0;
     if (dt == 0)
         dt = 1;
-    mbytes = (double)blob.len * (double)iters / (1024.0 * 1024.0);
+    mbytes = (double)blob.size() * (double)iters / (1024.0 * 1024.0);
     printf("bench emulator_ansi_mb_s %.2f\n", mbytes / ((double)dt / 1000.0));
-    ob_free(&blob);
+    blob.release();
     test_pane_done();
 
     /* 2. composite + ANSI emit frame rate at two geometries */
@@ -3895,37 +4133,35 @@ static int run_bench(void) {
         strcpy(s->name, "bench");
         s->windows[0].used = 1;
         strcpy(s->windows[0].name, "sh");
-        window_layout_reset(&s->windows[0]);
-        pane_init(&s->windows[0].panes[0], w - 2, h - 3);
-        pane_init(&s->windows[0].panes[1], (w - 2) / 2, h - 3);
+        s->windows[0].layout_reset();
+        s->windows[0].panes[0].init(w - 2, h - 3);
+        s->windows[0].panes[1].init((w - 2) / 2, h - 3);
         s->windows[0].panes[0].used = 1;
         s->windows[0].panes[1].used = 1;
-        int n0 = layout_new_node(&s->windows[0]);
+        int n0 = s->windows[0].layout_new_node();
         s->windows[0].nodes[n0].leaf = 1;
         s->windows[0].nodes[n0].pane = 0;
         s->windows[0].root = n0;
-        window_layout_split(&s->windows[0], 0, 1, SPLIT_V);
+        s->windows[0].layout_split(0, 1, SPLIT_V);
         s->windows[0].active = 0;
         char line[128];
         for (int k = 0; k < 30; k++) {
             snprintf(line, sizeof line, "\x1b[3%dmline %d of benchmark output\x1b[0m\r\n", k % 8, k);
-            pane_feed(&s->windows[0].panes[0], (const unsigned char *)line, (int)strlen(line));
-            pane_feed(&s->windows[0].panes[1], (const unsigned char *)line, (int)strlen(line));
+            s->windows[0].panes[0].feed((const unsigned char *)line, (int)strlen(line));
+            s->windows[0].panes[1].feed((const unsigned char *)line, (int)strlen(line));
         }
         int nframes = 200;
         size_t bytes = 0;
-        OutBuf o;
-        ob_init(&o);
+        OutBuf o = OutBuf();
+        o.init();
         t0 = ct_now_ms();
         for (int k = 0; k < nframes; k++) {
             int cx = 0;
             int cy = 0;
-            session_composite(s, w, h, &cx, &cy);
-            o.len = 0;
-            if (o.data != (char *)0)
-                o.data[0] = '\0';
-            frame_emit_ansi(s, &o, cx, cy, 1);
-            bytes += o.len;
+            s->composite(w, h, &cx, &cy);
+            o.init();
+            s->emit_ansi(&o, cx, cy, 1);
+            bytes += o.size();
         }
         dt = ct_now_ms() - t0;
         if (dt == 0)
@@ -3933,9 +4169,9 @@ static int run_bench(void) {
         printf("bench render_%dx%d_fps %.1f\n", w, h, (double)nframes * 1000.0 / (double)dt);
         printf("bench render_%dx%d_bytes_per_frame %.0f\n", w, h,
                (double)bytes / (double)nframes);
-        ob_free(&o);
-        pane_free(&s->windows[0].panes[0]);
-        pane_free(&s->windows[0].panes[1]);
+        o.release();
+        s->windows[0].panes[0].release();
+        s->windows[0].panes[1].release();
         if (s->frame != (Cell *)0)
             stdlib_release(s->frame);
         stdlib_release(s);
@@ -3952,7 +4188,7 @@ static int run_bench(void) {
     int found = 0;
     t0 = ct_now_ms();
     for (i = 0; i < nsearch; i++)
-        found += pane_search(&test_pane, "needle-here", test_pane.hist_count - 1, -1) >= 0 ? 1 : 0;
+        found += test_pane.search("needle-here", test_pane.hist_count - 1, -1) >= 0 ? 1 : 0;
     dt = ct_now_ms() - t0;
     if (dt == 0)
         dt = 1;
@@ -4027,16 +4263,18 @@ static int cmd_ls(void) {
         if (nlen >= (int)sizeof name)
             continue;
         snprintf(name, sizeof name, "%.*s", nlen, de->d_name);
-        OutBuf resp;
-        ob_init(&resp);
-        if (request_session(name, "INFO\n", 5, &resp) == 0 && resp.len > 0) {
-            char *nl = strchr(resp.data, '\n');
-            if (nl != (char *)0)
-                *nl = '\0';
-            printf("%s\n", resp.data);
+        OutBuf resp = OutBuf();
+        resp.init();
+        if (request_session(name, "INFO\n", 5, &resp) == 0 && resp.size() > 0) {
+            const char *data = resp.cstr();
+            const char *nl = strchr(data, '\n');
+            if (nl != (const char *)0)
+                printf("%.*s\n", (int)(nl - data), data);
+            else
+                printf("%s\n", data);
             count++;
         }
-        ob_free(&resp);
+        resp.release();
     }
     closedir(d);
     if (count == 0)
@@ -4060,10 +4298,10 @@ static int cmd_kill_server(void) {
         if (nlen >= (int)sizeof name)
             continue;
         snprintf(name, sizeof name, "%.*s", nlen, de->d_name);
-        OutBuf resp;
-        ob_init(&resp);
+        OutBuf resp = OutBuf();
+        resp.init();
         request_session(name, "KILL\n", 5, &resp);
-        ob_free(&resp);
+        resp.release();
     }
     closedir(d);
     printf("killed all sessions\n");
@@ -4073,90 +4311,90 @@ static int cmd_kill_server(void) {
 static const char *g_target = "main";
 
 static int send_action(const char *action, int print_errors) {
-    OutBuf resp;
-    ob_init(&resp);
+    OutBuf resp = OutBuf();
+    resp.init();
     char req[512];
     int n = snprintf(req, sizeof req, "ACTION %s\n", action);
     int rc = request_session(g_target, req, (size_t)n, &resp);
     if (rc != 0) {
         if (print_errors)
             fprintf(stderr, "ctmux: no session named %s\n", g_target);
-        ob_free(&resp);
+        resp.release();
         return 1;
     }
-    if (strncmp(resp.data != (char *)0 ? resp.data : "", "ERR ", 4) == 0) {
+    const char *resp_data = resp.cstr();
+    if (strncmp(resp_data, "ERR ", 4) == 0) {
         if (print_errors)
-            fprintf(stderr, "ctmux: %s", resp.data + 4);
-        ob_free(&resp);
+            fprintf(stderr, "ctmux: %s", resp_data + 4);
+        resp.release();
         return 1;
     }
-    if (resp.len > 0)
-        fputs(resp.data, stdout);
-    ob_free(&resp);
+    if (resp.size() > 0)
+        fputs(resp_data, stdout);
+    resp.release();
     return 0;
 }
 
 static int cmd_capture(const char *target, int hist) {
-    OutBuf resp;
-    ob_init(&resp);
+    OutBuf resp = OutBuf();
+    resp.init();
     char req[64];
     int n = snprintf(req, sizeof req, "CAPTURE %d\n", hist ? 1 : 0);
     if (request_session(target, req, (size_t)n, &resp) != 0) {
         fprintf(stderr, "ctmux: no session named %s\n", target);
-        ob_free(&resp);
+        resp.release();
         return 1;
     }
-    if (resp.data != (char *)0)
-        fputs(resp.data, stdout);
-    ob_free(&resp);
+    if (resp.size() > 0)
+        fputs(resp.cstr(), stdout);
+    resp.release();
     return 0;
 }
 
 static int cmd_capture_screen(const char *target, int w, int h) {
-    OutBuf resp;
-    ob_init(&resp);
+    OutBuf resp = OutBuf();
+    resp.init();
     char req[64];
     int n = snprintf(req, sizeof req, "SCREEN %d %d\n", w, h);
     if (request_session(target, req, (size_t)n, &resp) != 0) {
         fprintf(stderr, "ctmux: no session named %s\n", target);
-        ob_free(&resp);
+        resp.release();
         return 1;
     }
-    if (resp.data != (char *)0)
-        fputs(resp.data, stdout);
-    ob_free(&resp);
+    if (resp.size() > 0)
+        fputs(resp.cstr(), stdout);
+    resp.release();
     return 0;
 }
 
 static int cmd_info(const char *target, int want) {
-    OutBuf resp;
-    ob_init(&resp);
+    OutBuf resp = OutBuf();
+    resp.init();
     if (request_session(target, "INFO\n", 5, &resp) != 0) {
         fprintf(stderr, "ctmux: no session named %s\n", target);
-        ob_free(&resp);
+        resp.release();
         return 1;
     }
-    if (resp.data != (char *)0) {
-        char *p = resp.data;
+    if (resp.size() > 0) {
+        const char *p = resp.cstr();
         while (*p) {
-            char *nl = strchr(p, '\n');
-            if (nl != (char *)0)
-                *nl = '\0';
+            const char *nl = strchr(p, '\n');
+            int plen = nl != (const char *)0 ? (int)(nl - p) : (int)strlen(p);
             int show = 0;
             if (want == 0)
                 show = 1;
-            else if (want == 1 && strncmp(p, "window ", 7) == 0)
+            else if (want == 1 && plen >= 7 && strncmp(p, "window ", 7) == 0)
                 show = 1;
-            else if (want == 2 && strncmp(p, "pane ", 5) == 0)
+            else if (want == 2 && plen >= 5 && strncmp(p, "pane ", 5) == 0)
                 show = 1;
             if (show)
-                printf("%s\n", p);
-            if (nl == (char *)0)
+                printf("%.*s\n", plen, p);
+            if (nl == (const char *)0)
                 break;
             p = nl + 1;
         }
     }
-    ob_free(&resp);
+    resp.release();
     return 0;
 }
 
@@ -4304,14 +4542,14 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "kill-server") == 0)
         return cmd_kill_server();
     if (strcmp(cmd, "kill-session") == 0) {
-        OutBuf resp;
-        ob_init(&resp);
+        OutBuf resp = OutBuf();
+        resp.init();
         if (request_session(target, "KILL\n", 5, &resp) != 0) {
             fprintf(stderr, "ctmux: no session named %s\n", target);
-            ob_free(&resp);
+            resp.release();
             return 1;
         }
-        ob_free(&resp);
+        resp.release();
         return 0;
     }
     if (strcmp(cmd, "capture-pane") == 0)
@@ -4355,8 +4593,8 @@ int main(int argc, char **argv) {
         return send_action(a, 1);
     }
     if (strcmp(cmd, "send-keys") == 0) {
-        OutBuf payload;
-        ob_init(&payload);
+        OutBuf payload = OutBuf();
+        payload.init();
         int i;
         for (i = 0; i < npos; i++) {
             const char *a = pos[i];
@@ -4394,28 +4632,28 @@ int main(int argc, char **argv) {
                 mapped = ctrl;
             }
             if (mapped != (const char *)0) {
-                ob_puts(&payload, mapped);
+                payload.puts(mapped);
             } else {
-                if (i > 0 && payload.len > 0 && pos[i - 1][0] != 'C' && strcmp(pos[i - 1], "Enter") != 0)
-                    ob_putc(&payload, ' ');
-                ob_puts(&payload, a);
+                if (i > 0 && payload.size() > 0 && pos[i - 1][0] != 'C' && strcmp(pos[i - 1], "Enter") != 0)
+                    payload.putc(' ');
+                payload.puts(a);
             }
         }
-        OutBuf req;
-        ob_init(&req);
-        ob_printf(&req, "KEYS %d\n", (int)payload.len);
-        ob_putn(&req, payload.data != (char *)0 ? payload.data : "", payload.len);
-        OutBuf resp;
-        ob_init(&resp);
-        int rc = request_session(target, req.data, req.len, &resp);
-        ob_free(&payload);
-        ob_free(&req);
+        OutBuf req = OutBuf();
+        req.init();
+        req.printf("KEYS %d\n", (int)payload.size());
+        req.putn(payload.cstr(), payload.size());
+        OutBuf resp = OutBuf();
+        resp.init();
+        int rc = request_session(target, req.cstr(), req.size(), &resp);
+        payload.release();
+        req.release();
         if (rc != 0) {
             fprintf(stderr, "ctmux: no session named %s\n", target);
-            ob_free(&resp);
+            resp.release();
             return 1;
         }
-        ob_free(&resp);
+        resp.release();
         return 0;
     }
     fprintf(stderr, "ctmux: unknown command '%s' (try --help)\n", cmd);
