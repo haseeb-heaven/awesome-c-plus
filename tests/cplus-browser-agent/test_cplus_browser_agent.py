@@ -233,7 +233,7 @@ def test_frozen_headers_present_and_guarded() -> None:
         assert len(text) > 500, header
     # every header includes cb_base or is cb_base
     base = (include_dir / "cb_base.hp").read_text(encoding="utf-8")
-    for contract in ("cb_arena_alloc", "cb_intern_get", "cb_buf_append", "CbRect", "CbAffine"):
+    for contract in ("class CbArena", "class CbIntern", "class CbBuf", "CbRect", "CbAffine"):
         assert contract in base
 
 
