@@ -5,29 +5,25 @@
  * reports the rest, and emits a C+ parser plus an optional header.
  *
  * Usage: cbison [options] grammar.y   (see --help) */
+#include <cplus/cplus.h>
 #include "cbison_gen.hp"
 
 #define CB_VERSION "1.0.0"
 
-static char *cb_read_file(const char *path, size_t *out_len) {
+static int cb_read_file(const char *path, CbBuf *out) {
     FILE *fp = fopen(path, "rb");
     if (fp == nullptr)
-        return nullptr;
-    long sz = -1;
-    if (fseek(fp, 0, SEEK_END) == 0)
-        sz = ftell(fp);
-    if (sz >= 0)
-        rewind(fp);
-    size_t cap = sz >= 0 ? (size_t)sz + 1u : 8192u;
-    char *buf = (char *)cb_xmalloc(cap);
-    size_t got = 0u;
-    if (sz >= 0)
-        got = fread(buf, 1u, (size_t)sz, fp);
+        return -1;
+    out->clear();
+    char buf[4096];
+    for (;;) {
+        size_t got = fread(buf, 1u, sizeof(buf), fp);
+        out->addn(buf, got);
+        if (got < sizeof(buf))
+            break;
+    }
     fclose(fp);
-    buf[got] = '\0';
-    if (out_len != nullptr)
-        *out_len = got;
-    return buf;
+    return 0;
 }
 
 static int cb_write_file(const char *path, const char *data, size_t len) {
@@ -79,55 +75,61 @@ static void cb_print_usage(FILE *fp) {
 /* selftest                                                            */
 /* ------------------------------------------------------------------ */
 
-typedef struct CbSelfCtx {
+class CbSelfCtx {
     int passed;
     int failed;
-} CbSelfCtx;
 
-static void cb_self_check(CbSelfCtx *ctx, int cond, const char *what) {
-    if (cond) {
-        ctx->passed++;
-    } else {
-        ctx->failed++;
-        printf("FAIL %s\n", what);
+    CbSelfCtx() {
+        this->passed = 0;
+        this->failed = 0;
     }
-}
 
-static void cb_self_eq(CbSelfCtx *ctx, int actual, int expected, const char *what) {
-    if (actual == expected) {
-        ctx->passed++;
-    } else {
-        ctx->failed++;
-        printf("FAIL %s (got %d, want %d)\n", what, actual, expected);
+    void check(int cond, const char *what) {
+        if (cond) {
+            this->passed++;
+        } else {
+            this->failed++;
+            printf("FAIL %s\n", what);
+        }
     }
-}
+
+    void eq(int actual, int expected, const char *what) {
+        if (actual == expected) {
+            this->passed++;
+        } else {
+            this->failed++;
+            printf("FAIL %s (got %d, want %d)\n", what, actual, expected);
+        }
+    }
+};
 
 /* Parses + builds tables for a grammar literal. Returns 0 on success. */
 static int cb_self_build(const char *text, CbGrammar *g, CbTables *t) {
     cb_grammar_init(g, "selftest.y");
     int rc = cb_parse_grammar(g, text, "selftest.y");
-    if (rc < 0)
+    if (rc < 0) {
         return rc;
-    memset(t, 0, sizeof(CbTables));
-    t->g = g;
+    }
+    t->reset();
+    t->set_grammar(g);
     cb_build_tables(t);
     return 0;
 }
 
 static void cb_selftest(CbSelfCtx *ctx) {
-    CbGrammar g;
-    CbTables t;
+    CbGrammar g = CbGrammar();
+    CbTables t = CbTables();
     const char *amb =
         "%token NUM\n"
         "%%\n"
         "expr: expr '+' expr | expr '*' expr | NUM ;\n";
     if (cb_self_build(amb, &g, &t) == 0) {
-        cb_self_eq(ctx, t.unresolved_sr, 4, "ambiguous expr grammar has 4 shift/reduce conflicts");
-        cb_self_eq(ctx, t.resolved_sr, 0, "ambiguous expr grammar resolves none");
-        cb_self_eq(ctx, t.nstates, 7, "ambiguous expr grammar has 7 states");
+        ctx->eq(t.unresolved_sr, 4, "ambiguous expr grammar has 4 shift/reduce conflicts");
+        ctx->eq(t.resolved_sr, 0, "ambiguous expr grammar resolves none");
+        ctx->eq(t.nstates, 7, "ambiguous expr grammar has 7 states");
         cb_tables_free(&t);
     } else {
-        cb_self_check(ctx, 0, "ambiguous expr grammar parses");
+        ctx->check(0, "ambiguous expr grammar parses");
     }
     cb_grammar_free(&g);
 
@@ -138,11 +140,11 @@ static void cb_selftest(CbSelfCtx *ctx) {
         "%%\n"
         "expr: expr '+' expr | expr '*' expr | NUM ;\n";
     if (cb_self_build(prec, &g, &t) == 0) {
-        cb_self_eq(ctx, t.unresolved_sr, 0, "%left/+ and %left/* resolve every conflict");
-        cb_self_eq(ctx, t.resolved_sr, 4, "four shift/reduce conflicts resolved by precedence");
+        ctx->eq(t.unresolved_sr, 0, "%left/+ and %left/* resolve every conflict");
+        ctx->eq(t.resolved_sr, 4, "four shift/reduce conflicts resolved by precedence");
         cb_tables_free(&t);
     } else {
-        cb_self_check(ctx, 0, "precedence grammar parses");
+        ctx->check(0, "precedence grammar parses");
     }
     cb_grammar_free(&g);
 
@@ -152,13 +154,14 @@ static void cb_selftest(CbSelfCtx *ctx) {
         "%%\n"
         "e: e '<' e | NUM ;\n";
     if (cb_self_build(nonassoc, &g, &t) == 0) {
-        cb_self_eq(ctx, t.unresolved_sr, 0, "%nonassoc resolves the conflict");
-        cb_self_eq(ctx, t.resolved_sr, 1, "one conflict resolved by %nonassoc");
-        cb_self_check(ctx, t.nconf == 1 && t.conflicts[0].resolution == 3,
+        ctx->eq(t.unresolved_sr, 0, "%nonassoc resolves the conflict");
+        ctx->eq(t.resolved_sr, 1, "one conflict resolved by %nonassoc");
+        CbConflict c0 = t.conflict_at(0);
+        ctx->check(t.nconf == 1 && c0.resolution == 3,
                       "%nonassoc resolves to an error action");
         cb_tables_free(&t);
     } else {
-        cb_self_check(ctx, 0, "nonassoc grammar parses");
+        ctx->check(0, "nonassoc grammar parses");
     }
     cb_grammar_free(&g);
 
@@ -167,10 +170,10 @@ static void cb_selftest(CbSelfCtx *ctx) {
         "%%\n"
         "stmt: IF stmt | IF stmt ELSE stmt | X ;\n";
     if (cb_self_build(dangling, &g, &t) == 0) {
-        cb_self_eq(ctx, t.unresolved_sr, 1, "dangling else has 1 shift/reduce conflict");
+        ctx->eq(t.unresolved_sr, 1, "dangling else has 1 shift/reduce conflict");
         cb_tables_free(&t);
     } else {
-        cb_self_check(ctx, 0, "dangling else grammar parses");
+        ctx->check(0, "dangling else grammar parses");
     }
     cb_grammar_free(&g);
 
@@ -180,11 +183,11 @@ static void cb_selftest(CbSelfCtx *ctx) {
         "x: 'a' ;\n"
         "y: 'a' ;\n";
     if (cb_self_build(rr, &g, &t) == 0) {
-        cb_self_eq(ctx, t.unresolved_rr, 1, "duplicate rules give 1 reduce/reduce conflict");
-        cb_self_eq(ctx, t.unresolved_sr, 0, "reduce/reduce grammar has no shift/reduce conflicts");
+        ctx->eq(t.unresolved_rr, 1, "duplicate rules give 1 reduce/reduce conflict");
+        ctx->eq(t.unresolved_sr, 0, "reduce/reduce grammar has no shift/reduce conflicts");
         cb_tables_free(&t);
     } else {
-        cb_self_check(ctx, 0, "reduce/reduce grammar parses");
+        ctx->check(0, "reduce/reduce grammar parses");
     }
     cb_grammar_free(&g);
 
@@ -195,11 +198,11 @@ static void cb_selftest(CbSelfCtx *ctx) {
         "l: '*' r | ID ;\n"
         "r: l ;\n";
     if (cb_self_build(lr1, &g, &t) == 0) {
-        cb_self_eq(ctx, t.unresolved_sr, 0, "LALR(1) grammar that is not SLR(1) has no conflicts");
-        cb_self_eq(ctx, t.unresolved_rr, 0, "LALR(1) grammar that is not SLR(1) has no reduce/reduce conflicts");
+        ctx->eq(t.unresolved_sr, 0, "LALR(1) grammar that is not SLR(1) has no conflicts");
+        ctx->eq(t.unresolved_rr, 0, "LALR(1) grammar that is not SLR(1) has no reduce/reduce conflicts");
         cb_tables_free(&t);
     } else {
-        cb_self_check(ctx, 0, "LR(1)-not-SLR grammar parses");
+        ctx->check(0, "LR(1)-not-SLR grammar parses");
     }
     cb_grammar_free(&g);
 
@@ -207,11 +210,11 @@ static void cb_selftest(CbSelfCtx *ctx) {
         "%%\n"
         "s: 'a' 'b' ;\n";
     if (cb_self_build(chain, &g, &t) == 0) {
-        cb_self_eq(ctx, t.nstates, 4, "two-symbol chain grammar has 4 states");
-        cb_self_eq(ctx, t.unresolved_sr + t.unresolved_rr, 0, "two-symbol chain grammar is conflict free");
+        ctx->eq(t.nstates, 4, "two-symbol chain grammar has 4 states");
+        ctx->eq(t.unresolved_sr + t.unresolved_rr, 0, "two-symbol chain grammar is conflict free");
         cb_tables_free(&t);
     } else {
-        cb_self_check(ctx, 0, "chain grammar parses");
+        ctx->check(0, "chain grammar parses");
     }
     cb_grammar_free(&g);
 
@@ -219,13 +222,13 @@ static void cb_selftest(CbSelfCtx *ctx) {
         "%%\n"
         "s: 'a' { $$ = 7; } 'b' { $$ = $2 + $3; } ;\n";
     if (cb_self_build(mid, &g, &t) == 0) {
-        cb_self_eq(ctx, g.nrules, 3, "mid-rule action adds one synthetic rule");
-        cb_self_eq(ctx, g.rules[1].rlen, 3, "mid-rule symbol is inserted into the outer rhs");
-        cb_self_eq(ctx, g.rules[2].mid_offset, 1, "mid-rule rule remembers its outer offset");
-        cb_self_eq(ctx, t.unresolved_sr + t.unresolved_rr, 0, "mid-rule grammar is conflict free");
+        ctx->eq(g.rule_count(), 3, "mid-rule action adds one synthetic rule");
+        ctx->eq(g.rule_len(1), 3, "mid-rule symbol is inserted into the outer rhs");
+        ctx->eq(g.rule_mid_offset_at(2), 1, "mid-rule rule remembers its outer offset");
+        ctx->eq(t.unresolved_sr + t.unresolved_rr, 0, "mid-rule grammar is conflict free");
         cb_tables_free(&t);
     } else {
-        cb_self_check(ctx, 0, "mid-rule grammar parses");
+        ctx->check(0, "mid-rule grammar parses");
     }
     cb_grammar_free(&g);
 
@@ -249,10 +252,10 @@ static void cb_selftest(CbSelfCtx *ctx) {
     bad[7] = "%%\ns: 'a' { x = @1; } ;\n";
     badname[7] = "location references are rejected";
     for (int i = 0; i < 8; i++) {
-        CbGrammar bg;
+        CbGrammar bg = CbGrammar();
         cb_grammar_init(&bg, "bad.y");
         int rc = cb_parse_grammar(&bg, bad[i], "bad.y");
-        cb_self_check(ctx, rc < 0, badname[i]);
+        ctx->check(rc < 0, badname[i]);
         cb_grammar_free(&bg);
     }
 
@@ -262,22 +265,20 @@ static void cb_selftest(CbSelfCtx *ctx) {
         CbBuf src = CbBuf();
         cb_emit_parser(&src, &g, &t, "selftest.y", CB_VERSION, nullptr);
         const char *s = src.str();
-        cb_self_check(ctx, strstr(s, "int yyparse(void)") != nullptr, "emitted parser defines yyparse");
-        cb_self_check(ctx, strstr(s, "static const int cfp_action[") != nullptr, "emitted parser carries the action table");
-        cb_self_check(ctx, strstr(s, "cfp_vals[cfp_base + 0]") != nullptr, "$1 is rewritten to the stack slot");
-        cb_self_check(ctx, strstr(s, "#define NUM 258") != nullptr, "token codes start at 258");
+        ctx->check(strstr(s, "int yyparse(void)") != nullptr, "emitted parser defines yyparse");
+        ctx->check(strstr(s, "static const int cfp_action[") != nullptr, "emitted parser carries the action table");
+        ctx->check(strstr(s, "cfp_vals[cfp_base + 0]") != nullptr, "$1 is rewritten to the stack slot");
+        ctx->check(strstr(s, "#define NUM 258") != nullptr, "token codes start at 258");
         src.drop();
         cb_tables_free(&t);
     } else {
-        cb_self_check(ctx, 0, "emitter grammar parses");
+        ctx->check(0, "emitter grammar parses");
     }
     cb_grammar_free(&g);
 }
 
 static int cb_selftest_all(void) {
-    CbSelfCtx ctx;
-    ctx.passed = 0;
-    ctx.failed = 0;
+    CbSelfCtx ctx = CbSelfCtx();
     cb_selftest(&ctx);
     printf("cbison selftest: %d passed, %d failed\n", ctx.passed, ctx.failed);
     return ctx.failed == 0 ? 0 : 1;
@@ -287,15 +288,15 @@ static int cb_selftest_all(void) {
 /* reporting                                                           */
 /* ------------------------------------------------------------------ */
 
-static void cb_print_stats(const CbGrammar *g, const CbTables *t) {
+static void cb_print_stats(CbGrammar *g, CbTables *t) {
     printf("cbison %s\n", CB_VERSION);
     printf("grammar: %s\n", g->fname);
-    printf("rules: %d\n", g->nrules - 1);
-    printf("terminals: %d\n", g->nterms - 1);
-    printf("nonterminals: %d\n", g->nnts - 1);
+    printf("rules: %d\n", g->rule_count() - 1);
+    printf("terminals: %d\n", g->term_count() - 1);
+    printf("nonterminals: %d\n", g->nt_count() - 1);
     printf("states: %d\n", t->nstates);
-    printf("action entries: %d\n", t->nstates * g->nterms);
-    printf("goto entries: %d\n", t->nstates * g->nnts);
+    printf("action entries: %d\n", t->nstates * g->term_count());
+    printf("goto entries: %d\n", t->nstates * g->nt_count());
     printf("shift/reduce resolved: %d\n", t->resolved_sr);
     printf("shift/reduce unresolved: %d\n", t->unresolved_sr);
     printf("reduce/reduce unresolved: %d\n", t->unresolved_rr);
@@ -382,28 +383,26 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    size_t text_len = 0u;
-    char *text = cb_read_file(spec_path, &text_len);
-    if (text == nullptr) {
+    CbBuf text = CbBuf();
+    if (cb_read_file(spec_path, &text) != 0) {
         fprintf(stderr, "cbison: cannot read grammar file '%s'\n", spec_path);
         return 1;
     }
 
-    CbGrammar g;
+    CbGrammar g = CbGrammar();
     cb_grammar_init(&g, spec_path);
-    int rc = cb_parse_grammar(&g, text, spec_path);
-    free(text);
+    int rc = cb_parse_grammar(&g, text.str(), spec_path);
+    text.drop();
     if (rc < 0) {
-        fprintf(stderr, "cbison: %s:%d: error: %s\n", spec_path, g.err_line, g.err);
+        fprintf(stderr, "cbison: %s:%d: error: %s\n", spec_path, g.err_line, g.err_cstr());
         cb_grammar_free(&g);
         return 2;
     }
     if (g.nwarnings > 0)
-        fputs(cb_buf_cstr(&g.warnings), stderr);
+        fputs(g.warnings_cstr(), stderr);
 
-    CbTables t;
-    memset(&t, 0, sizeof(CbTables));
-    t.g = &g;
+    CbTables t = CbTables();
+    t.set_grammar(&g);
     cb_build_tables(&t);
 
     if (g.expect >= 0 && t.unresolved_sr != g.expect) {
@@ -459,7 +458,7 @@ int main(int argc, char **argv) {
     if (do_check) {
         if (!quiet)
             fprintf(msg, "cbison: %s: grammar OK (%d rules, %d states)\n", spec_path,
-                    g.nrules - 1, t.nstates);
+                    g.rule_count() - 1, t.nstates);
     } else {
         int failed = 0;
         if (header_path != nullptr && strcmp(header_path, "-") != 0) {
@@ -491,7 +490,7 @@ int main(int argc, char **argv) {
                     failed = 1;
                 } else if (!quiet) {
                     fprintf(msg, "cbison: generated %s (%d rules, %d states, %d conflicts)\n",
-                            target, g.nrules - 1, t.nstates, t.unresolved_sr + t.unresolved_rr);
+                            target, g.rule_count() - 1, t.nstates, t.unresolved_sr + t.unresolved_rr);
                 }
                 defout.drop();
             }
