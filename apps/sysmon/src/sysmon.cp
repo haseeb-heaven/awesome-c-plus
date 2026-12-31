@@ -2238,6 +2238,21 @@ public:
 };
 
 /* ------------------------------------------------------------------ */
+/* Clock                                                               */
+/* ------------------------------------------------------------------ */
+
+class SysClock {
+public:
+    SysClock() {}
+
+    int64_t now_ms(void) {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000);
+    }
+};
+
+/* ------------------------------------------------------------------ */
 /* Application                                                         */
 /* ------------------------------------------------------------------ */
 
@@ -2245,17 +2260,12 @@ class SysmonApp {
     Formatter fmt;
     SysmonView view;
     Presenter presenter;
+    SysClock clock;
     string<arena> text_buf;
 
     void gp(const char *s) {
         fputs(s, stdout);
         fputc('\n', stdout);
-    }
-
-    int64_t now_ms(void) {
-        struct timespec ts;
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000);
     }
 
     bool check(bool ok, const char *msg) {
@@ -2606,12 +2616,12 @@ class SysmonApp {
         SysSnapshot snap = SysSnapshot();
         snap.init();
         MonState mon = MonState();
-        mon.last_poll_ms = this->now_ms();
+        mon.last_poll_ms = this->clock.now_ms();
 
         bool running = true;
         uint8_t inbuf[64];
         while (running) {
-            int64_t now = this->now_ms();
+            int64_t now = this->clock.now_ms();
             int nw = tw, nh = th;
             this->term_size(&nw, &nh);
             if (nw != cv.width() || nh != cv.height()) {
@@ -2646,7 +2656,7 @@ class SysmonApp {
                 }
             }
 
-            now = this->now_ms();
+            now = this->clock.now_ms();
             if (running && !mon.paused && (now - mon.last_poll_ms >= mon.rate_ms)) {
                 snap.sample(mon.sort_mode);
                 mon.last_poll_ms = now;
@@ -2678,6 +2688,7 @@ public:
         this->fmt = Formatter();
         this->view = SysmonView();
         this->presenter = Presenter();
+        this->clock = SysClock();
     }
 
     void drop(void) { this->text_buf.drop(); }

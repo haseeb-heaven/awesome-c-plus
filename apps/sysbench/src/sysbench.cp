@@ -149,12 +149,13 @@ public:
 class BenchResult {
 public:
     string<arena> name;
-    string<arena> unit;
+    const char *unit;
     double elapsed_ms;
     double rate;
     uint64_t checksum;
 
     BenchResult() {
+        this->unit = "";
         this->elapsed_ms = 0.0;
         this->rate = 0.0;
         this->checksum = 0;
@@ -165,15 +166,9 @@ public:
         this->name.append(text);
     }
 
-    void set_unit(const char *text) {
-        this->unit.clear();
-        this->unit.append(text);
-    }
+    void set_unit(const char *text) { this->unit = text; }
 
-    void drop(void) {
-        this->unit.drop();
-        this->name.drop();
-    }
+    void drop(void) { this->name.drop(); }
 };
 
 /* ------------------------------------------------------------------ */
@@ -337,41 +332,23 @@ public:
 /* ------------------------------------------------------------------ */
 
 class BenchSuite {
-    Benchmarks benchmarks;
+    void record(BenchResult *r, const char *label, double ms, double rate, const char *unit,
+                uint64_t checksum) {
+        r->set_name(label);
+        r->set_unit(unit);
+        r->elapsed_ms = ms;
+        r->rate = rate;
+        r->checksum = checksum;
+    }
 
 public:
-    BenchResult sieve;
-    BenchResult mandel;
-    BenchResult sort;
-    BenchResult memhash;
+    BenchSuite() {}
 
-    BenchSuite() {
-        this->benchmarks = Benchmarks();
-        this->sieve = BenchResult();
-        this->mandel = BenchResult();
-        this->sort = BenchResult();
-        this->memhash = BenchResult();
-    }
-
-    void drop(void) {
-        this->memhash.drop();
-        this->sort.drop();
-        this->mandel.drop();
-        this->sieve.drop();
-        this->benchmarks.drop();
-    }
-
-    BenchResult *at(int index) {
-        if (index == 0) return &this->sieve;
-        if (index == 1) return &this->mandel;
-        if (index == 2) return &this->sort;
-        return &this->memhash;
-    }
-
-    int run(bool quick) {
+    int run(Benchmarks *bench, bool quick, BenchResult *sieve, BenchResult *mandel,
+            BenchResult *sort, BenchResult *memhash) {
         double ms = 0.0;
         int64_t sieve_n = quick ? 200000 : 2000000;
-        int64_t primes = this->benchmarks.bench_sieve(sieve_n, &ms);
+        int64_t primes = bench->bench_sieve(sieve_n, &ms);
         int64_t expected = quick ? 17984 : 148933;
         if (primes != expected) {
             fprintf(stderr, "prime sieve count mismatch: %lld\n", (long long)primes);
@@ -381,27 +358,21 @@ public:
         if (sec < 0.0001) sec = 0.0001;
         char label[48];
         snprintf(label, sizeof(label), "Prime Sieve (%lldK)", (long long)(sieve_n / 1000));
-        this->sieve.set_name(label);
-        this->sieve.elapsed_ms = ms;
-        this->sieve.rate = ((double)sieve_n / 1000000.0) / sec;
-        this->sieve.set_unit("M nums/s");
-        this->sieve.checksum = (uint64_t)primes;
+        this->record(sieve, label, ms, ((double)sieve_n / 1000000.0) / sec, "M nums/s",
+                     (uint64_t)primes);
 
         int64_t mandel_dim = quick ? 256 : 512;
-        int64_t mandel_iters = this->benchmarks.bench_mandelbrot(mandel_dim, 80, &ms);
+        int64_t mandel_iters = bench->bench_mandelbrot(mandel_dim, 80, &ms);
         sec = ms / 1000.0;
         if (sec < 0.0001) sec = 0.0001;
         snprintf(label, sizeof(label), "Mandelbrot (%lldx%lld)", (long long)mandel_dim,
                  (long long)mandel_dim);
-        this->mandel.set_name(label);
-        this->mandel.elapsed_ms = ms;
-        this->mandel.rate = ((double)mandel_iters / 1000000.0) / sec;
-        this->mandel.set_unit("M iter/s");
-        this->mandel.checksum = (uint64_t)mandel_iters;
+        this->record(mandel, label, ms, ((double)mandel_iters / 1000000.0) / sec, "M iter/s",
+                     (uint64_t)mandel_iters);
 
         int64_t sort_n = quick ? 50000 : 250000;
         uint64_t sort_hash = 0;
-        bool sort_ok = this->benchmarks.bench_sort(sort_n, &sort_hash, &ms);
+        bool sort_ok = bench->bench_sort(sort_n, &sort_hash, &ms);
         if (!sort_ok) {
             fprintf(stderr, "sort invariant failed\n");
             return -1;
@@ -409,70 +380,17 @@ public:
         sec = ms / 1000.0;
         if (sec < 0.0001) sec = 0.0001;
         snprintf(label, sizeof(label), "Quicksort (%lldK i64)", (long long)(sort_n / 1000));
-        this->sort.set_name(label);
-        this->sort.elapsed_ms = ms;
-        this->sort.rate = ((double)sort_n / 1000000.0) / sec;
-        this->sort.set_unit("M keys/s");
-        this->sort.checksum = sort_hash;
+        this->record(sort, label, ms, ((double)sort_n / 1000000.0) / sec, "M keys/s",
+                     sort_hash);
 
         int64_t mem_mb = quick ? 2 : 8;
         uint64_t mem_hash = 0;
-        this->benchmarks.bench_memhash(mem_mb * 1024 * 1024, &mem_hash, &ms);
+        bench->bench_memhash(mem_mb * 1024 * 1024, &mem_hash, &ms);
         sec = ms / 1000.0;
         if (sec < 0.0001) sec = 0.0001;
         snprintf(label, sizeof(label), "Mem Hash (%lld MB)", (long long)mem_mb);
-        this->memhash.set_name(label);
-        this->memhash.elapsed_ms = ms;
-        this->memhash.rate = (double)mem_mb / sec;
-        this->memhash.set_unit("MB/s");
-        this->memhash.checksum = mem_hash;
+        this->record(memhash, label, ms, (double)mem_mb / sec, "MB/s", mem_hash);
         return 4;
-    }
-
-    int run_tests(void) {
-        BenchSuite a = BenchSuite();
-        BenchSuite b = BenchSuite();
-        if (a.run(true) != 4) {
-            fprintf(stderr, "expected 4 benchmark results\n");
-            b.drop();
-            a.drop();
-            return 1;
-        }
-        if (a.at(0)->checksum != 17984) {
-            fprintf(stderr, "quick sieve count must be 17984\n");
-            b.drop();
-            a.drop();
-            return 1;
-        }
-        if (a.at(1)->checksum <= 100000) {
-            fprintf(stderr, "mandelbrot iterations too low\n");
-            b.drop();
-            a.drop();
-            return 1;
-        }
-        if (b.run(true) != 4) {
-            fprintf(stderr, "expected 4 benchmark results\n");
-            b.drop();
-            a.drop();
-            return 1;
-        }
-        if (a.at(2)->checksum != b.at(2)->checksum) {
-            fprintf(stderr, "sort checksum must be deterministic\n");
-            b.drop();
-            a.drop();
-            return 1;
-        }
-        if (a.at(3)->checksum != b.at(3)->checksum) {
-            fprintf(stderr, "memhash checksum must be deterministic\n");
-            b.drop();
-            a.drop();
-            return 1;
-        }
-        printf("PASS sysbench (4/4 micro-benchmarks verified)\n");
-        printf("\n");
-        b.drop();
-        a.drop();
-        return 0;
     }
 };
 
@@ -560,7 +478,15 @@ class SysbenchCli {
     bool test_mode;
     bool show_help;
 
-    int run_json(BenchSuite *suite) {
+    BenchResult *pick(BenchResult *r0, BenchResult *r1, BenchResult *r2, BenchResult *r3,
+                      int index) {
+        if (index == 0) return r0;
+        if (index == 1) return r1;
+        if (index == 2) return r2;
+        return r3;
+    }
+
+    int run_json(BenchResult *r0, BenchResult *r1, BenchResult *r2, BenchResult *r3) {
         printf("{\"mode\":\"%s\",\"results\":[", this->quick ? "quick" : "full");
         printf("\n");
         for (int i = 0; i < 4; i++) {
@@ -568,13 +494,13 @@ class SysbenchCli {
                 printf(",");
                 printf("\n");
             }
-            BenchResult *r = suite->at(i);
+            BenchResult *r = this->pick(r0, r1, r2, r3, i);
             string<arena> ms_s;
             string<arena> rate_s;
             this->fmt.dec1(r->elapsed_ms, &ms_s);
             this->fmt.dec1(r->rate, &rate_s);
             printf("{\"name\":\"%s\",\"elapsed_ms\":%s,\"rate\":%s,\"unit\":\"%s\"}",
-                   r->name.c_str(), ms_s.c_str(), rate_s.c_str(), r->unit.c_str());
+                   r->name.c_str(), ms_s.c_str(), rate_s.c_str(), r->unit);
             printf("\n");
             rate_s.drop();
             ms_s.drop();
@@ -585,7 +511,7 @@ class SysbenchCli {
         return 0;
     }
 
-    int run_text(BenchSuite *suite) {
+    int run_text(BenchResult *r0, BenchResult *r1, BenchResult *r2, BenchResult *r3) {
         const char *c_title = this->no_color ? "" : "\x1b[1;38;2;110;210;255m";
         const char *c_dim = this->no_color ? "" : "\x1b[38;2;140;150;170m";
         const char *c_num = this->no_color ? "" : "\x1b[1;38;2;255;210;90m";
@@ -594,7 +520,7 @@ class SysbenchCli {
         double max_ms = 0.1;
         double total_ms = 0.0;
         for (int i = 0; i < 4; i++) {
-            BenchResult *r = suite->at(i);
+            BenchResult *r = this->pick(r0, r1, r2, r3, i);
             if (r->elapsed_ms > max_ms) max_ms = r->elapsed_ms;
             total_ms += r->elapsed_ms;
         }
@@ -610,7 +536,7 @@ class SysbenchCli {
         printf("\n");
 
         for (int i = 0; i < 4; i++) {
-            BenchResult *r = suite->at(i);
+            BenchResult *r = this->pick(r0, r1, r2, r3, i);
             string<arena> name_col;
             string<arena> ms_s;
             string<arena> ms_col;
@@ -625,7 +551,7 @@ class SysbenchCli {
             rate_str.clear();
             rate_str.append(rate_s.c_str());
             rate_str.push(' ');
-            rate_str.append(r->unit.c_str());
+            rate_str.append(r->unit);
             this->fmt.pad_left(rate_str.c_str(), 17, &rate_col);
             this->fmt.make_bar(r->elapsed_ms / max_ms, 18, !this->no_color, &bar);
             printf("%s  %s%s%s  %s  %s\n", name_col.c_str(), c_num, ms_col.c_str(), c_reset,
@@ -649,6 +575,53 @@ class SysbenchCli {
                total_s.c_str(), c_reset);
         printf("\n");
         total_s.drop();
+        return 0;
+    }
+
+    int run_tests(Benchmarks *bench) {
+        BenchSuite suite = BenchSuite();
+        BenchResult a0;
+        BenchResult a1;
+        BenchResult a2;
+        BenchResult a3;
+        if (suite.run(bench, true, &a0, &a1, &a2, &a3) != 4) {
+            fprintf(stderr, "expected 4 benchmark results\n");
+            return 1;
+        }
+        if (a0.checksum != 17984) {
+            fprintf(stderr, "quick sieve count must be 17984\n");
+            return 1;
+        }
+        if (a1.checksum <= 100000) {
+            fprintf(stderr, "mandelbrot iterations too low\n");
+            return 1;
+        }
+        BenchResult b0;
+        BenchResult b1;
+        BenchResult b2;
+        BenchResult b3;
+        if (suite.run(bench, true, &b0, &b1, &b2, &b3) != 4) {
+            fprintf(stderr, "expected 4 benchmark results\n");
+            return 1;
+        }
+        if (a2.checksum != b2.checksum) {
+            fprintf(stderr, "sort checksum must be deterministic\n");
+            return 1;
+        }
+        if (a3.checksum != b3.checksum) {
+            fprintf(stderr, "memhash checksum must be deterministic\n");
+            return 1;
+        }
+        printf("PASS sysbench (4/4 micro-benchmarks verified)\n");
+        printf("\n");
+        b3.drop();
+        b2.drop();
+        b1.drop();
+        b0.drop();
+        a3.drop();
+        a2.drop();
+        a1.drop();
+        a0.drop();
         return 0;
     }
 
@@ -679,18 +652,28 @@ public:
             return 0;
         }
 
-        BenchSuite suite = BenchSuite();
+        Benchmarks bench = Benchmarks();
         if (this->test_mode) {
-            int rc = suite.run_tests();
-            suite.drop();
+            int rc = this->run_tests(&bench);
+            bench.drop();
             return rc;
         }
-        if (suite.run(this->quick) != 4) {
-            suite.drop();
+        BenchSuite suite = BenchSuite();
+        BenchResult r0;
+        BenchResult r1;
+        BenchResult r2;
+        BenchResult r3;
+        if (suite.run(&bench, this->quick, &r0, &r1, &r2, &r3) != 4) {
+            bench.drop();
             return 1;
         }
-        int rc = this->json_out ? this->run_json(&suite) : this->run_text(&suite);
-        suite.drop();
+        int rc = this->json_out ? this->run_json(&r0, &r1, &r2, &r3)
+                                : this->run_text(&r0, &r1, &r2, &r3);
+        r3.drop();
+        r2.drop();
+        r1.drop();
+        r0.drop();
+        bench.drop();
         return rc;
     }
 
