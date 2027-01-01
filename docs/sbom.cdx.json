@@ -1,10 +1,10 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:b0ac7f4f-75f2-51f2-871e-00db390993aa",
+  "serialNumber": "urn:uuid:bb9eb922-14c6-5279-917f-240d0d167524",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-12-30T15:14:09+05:30",
+    "timestamp": "2026-12-31T09:20:28+05:30",
     "tools": {
       "components": [
         {
@@ -18,7 +18,7 @@
       "type": "application",
       "bom-ref": "awesome-c-plus",
       "name": "awesome-c-plus",
-      "version": "15a01af085e6",
+      "version": "c1efcac7ef70",
       "licenses": [
         {
           "license": {
@@ -40,7 +40,7 @@
       },
       {
         "name": "cplus:project-count",
-        "value": "92"
+        "value": "93"
       },
       {
         "name": "cplus:licence-note",
@@ -1202,6 +1202,29 @@
         {
           "name": "cplus:path",
           "value": "apps/cobs"
+        },
+        {
+          "name": "cplus:licence-source",
+          "value": "Root LICENSE (MIT)"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "project:code-editor",
+      "name": "code-editor",
+      "version": "0.4.0-alpha",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "properties": [
+        {
+          "name": "cplus:path",
+          "value": "apps/code-editor"
         },
         {
           "name": "cplus:licence-source",
@@ -2539,6 +2562,7 @@
         "project:cmemprof",
         "project:cnginx",
         "project:cobs",
+        "project:code-editor",
         "project:cody",
         "project:cpg",
         "project:cpip",
@@ -2833,6 +2857,12 @@
       "dependsOn": [
         "component:cplus-sdk",
         "component:sdl3"
+      ]
+    },
+    {
+      "ref": "project:code-editor",
+      "dependsOn": [
+        "component:cplus-sdk"
       ]
     },
     {

@@ -2,7 +2,7 @@
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![C+](https://img.shields.io/badge/C%2B-v0.4.0--alpha-6e40c9.svg)
-![Projects: 92](https://img.shields.io/badge/projects-92-brightgreen.svg)
+![Projects: 93](https://img.shields.io/badge/projects-93-brightgreen.svg)
 
 ![Release: v2.0.0](https://img.shields.io/badge/release-v2.0.0-blue.svg)
 ![Platform: macOS arm64 release | Linux and Windows source](https://img.shields.io/badge/platform-macOS%20release%20%7C%20Linux%20%26%20Windows%20source-lightgrey.svg)
@@ -13,9 +13,9 @@ supported patterns (experimental alpha; **not memory-safe in every situation**)
 from [haseeb-heaven/c-plus](https://github.com/haseeb-heaven/c-plus). See
 [Safety guarantees](#safety-guarantees) below.
 
-Every project here is a real, working implementation, not a stub. All 92
+Every project here is a real, working implementation, not a stub. All 93
 projects ship an end-to-end test suite, a measured benchmark and screenshots,
-and 87 of them commit a release build under `dist/` (`cmemprof` is built by its
+and 88 of them commit a release build under `dist/` (`cmemprof` is built by its
 `build.sh`). See [Platform support](docs/PLATFORM_SUPPORT_MATRIX.md) for the
 per-project matrix.
 
@@ -88,6 +88,7 @@ Homebrew library — install those before running the affected project:
 | `libSDL3.0.dylib` | 27 windowed apps and games: `calculator`, `caudacity`, `cblender`, `cdbstudio`, `cedit`, `cgimp`, `cinkscape`, `cobs`, `cody`, `cpostman`, `cstudio`, `cwriter`, `doom-cplus`, `e-journal`, `fleam-ide`, `formula-cplus`, `last-drop`, `macos-launcher`, `maze-3d`, `pacman`, `pixel-studio`, `pomodoro`, `retro-maze-3d`, `sewing-pattern`, `snake`, `theos-reader`, `tic-tac-toe` | `brew install sdl3` |
 | `openssl@4` (`libssl`, `libcrypto`) | `ccurl`, `cnginx`, `cssh` | `brew install openssl@4` |
 | `libcurl` | `cpostman` | `brew install curl` |
+| GTK4 + GtkSourceView 5 (`libgtk-4`, `libgtksourceview-5`) | `code-editor` (the only GTK4 app) | `brew install gtk4 gtksourceview` |
 
 The exact per-project list is generated in
 [docs/PLATFORM_SUPPORT_MATRIX.md](docs/PLATFORM_SUPPORT_MATRIX.md). Because the
@@ -138,7 +139,7 @@ probes behind it.
   checks and a static analyser on top of C, and still compiles through the host
   Clang/LLVM backend to native binaries. It is a pragmatic step up from C, not
   a borrow-checked language — see [Safety guarantees](#safety-guarantees).
-- **Built for real apps, not just demos.** These 92 projects exercise the
+- **Built for real apps, not just demos.** These 93 projects exercise the
   language across parsers, databases, servers, TUIs, native macOS apps, games
   and WebAssembly — with numbers to prove they hold up.
 - **Optional zero-heap stdlib.** When you want C++-style containers
@@ -162,12 +163,12 @@ The benchmark harness is [`benchmarks/cli-ports/`](benchmarks/cli-ports/README.m
 
 ## Projects & screenshots
 
-92 projects — 81 under `apps/` and 11 under `games/`. Every card links to the
+93 projects — 82 under `apps/` and 11 under `games/`. Every card links to the
 project README and shows its screenshot (when one exists) beside the one-line
 description and headline benchmark verdict (full numbers in
-[Benchmarks](#benchmarks)). All 92 ship an end-to-end test suite and a measured
-benchmark; 91 commit a macOS release build under `dist/` (`cmemprof` builds
-through its `build.sh`), and 91 have screenshots (`cplus-browser-agent` adds its
+[Benchmarks](#benchmarks)). All 93 ship an end-to-end test suite and a measured
+benchmark; 92 commit a macOS release build under `dist/` (`cmemprof` builds
+through its `build.sh`), and 92 have screenshots (`cplus-browser-agent` adds its
 window capture with the Wave 1 paint stream).
 
 ### Languages, parsers & compilers
@@ -255,6 +256,7 @@ window capture with the Wave 1 paint stream).
 | Project | Screenshot |
 | --- | --- |
 | **[apps/cody](apps/cody/README.md)** — Code editor in Modern C+: tabs (drag reorder), workspace tree, regex find/replace, line operations, syntax highlighting, indent detection, bracket matching, go-to-line, command palette, themes, preferences screen, atomic save + backup, session restore, piece-table buffer — SDL3 GUI + headless CLI + **browser WASM** (Play at `web/index.html?app=cody`)<br><sub>Case-insensitive match count, 5 MB · **C+ slower 1.3x**</sub> | <img src="docs/screenshots/cody/cody-editor.png" width="360" alt="cody screenshot"> |
+| **[apps/code-editor](apps/code-editor/README.md)** — GTK4 + GtkSourceView code editor in Modern C+: tabs, file explorer, C+ and six more language definitions, line numbers, undo/redo, find & replace, go-to-line, status bar, shortcuts, light/dark themes, 59-check selftest — native GTK4 window + **browser WASM** (Play at `web/index.html?app=code-editor`)<br><sub>Case-insensitive match count, 5 MB · **C+ faster 1.02x** (parity)</sub> | <img src="docs/screenshots/code-editor/editor-dark.png" width="360" alt="code-editor screenshot"> |
 | **[apps/fleam-ide](apps/fleam-ide/README.md)** — Full SDL3 desktop IDE for C+ / Blood in Modern C+ (port of anartz/Blood-Ide): tabs, explorer, find/replace, completion, hover, go-to-definition, LSP, diagnostics, lldb-dap debugger, run/test, themes, i18n<br><sub>Index 200-file project · `0.013 s`</sub> | <img src="docs/screenshots/fleam-ide/01-editor.png" width="360" alt="fleam-ide screenshot"> |
 | **[apps/cemacs](apps/cemacs/README.md)** — Emacs-style extensible terminal editor: buffers, windows, keymaps, major/minor modes, incremental search, dired, C+ mini-language init scripting<br><sub>Startup · **C+ faster 76x**</sub> | <img src="docs/screenshots/cemacs/cemacs-editing.png" width="360" alt="cemacs screenshot"> |
 | **[apps/cstudio](apps/cstudio/README.md)** — Native SDL3 development studio (IDE): explorer, tabbed highlighted editor, outline, find/replace, pty terminal, build/test runner, compiler diagnostics, LLDB debugger, LSP client/server, themes<br><sub>Project search over 206 kB · **C+ slower 1.4x**</sub> | <img src="docs/screenshots/cstudio/editor.png" width="360" alt="cstudio screenshot"> |
@@ -299,9 +301,11 @@ canvas (formula-cplus, snake, maze-3d, retro-maze-3d, pacman,
 **neon-breakout**, **sky-dash**, **super-goose**, **voxel-runner** (3D,
 software-rasterised), **tic-tac-toe** — mouse hover/click plus keyboard and
 minimax AI — and **doom-cplus**, the real DOOM Episode 1 with FM-synth audio)
-with keyboard, swipe, on-screen D-pad and pointer input, **1 code editor** renders to a
+with keyboard, swipe, on-screen D-pad and pointer input, **2 code editors** render to a
 canvas (**cody** — a piece-table document, find & replace with regex, syntax
-highlighting, line operations, indent detection and bracket matching),
+highlighting, line operations, indent detection and bracket matching — and
+**code-editor** — the GTK4 editor's shared core: tabs, find & replace,
+go-to-line, undo/redo, syntax colours for seven languages, save-to-download),
 **1 image editor** renders to a canvas (**cgimp** — brush/pencil/eraser/fill,
 rect and lasso selection, crop, filters, layers, undo/redo and PNG export),
 and **8 CLI/TUI tools** run behind a
@@ -331,6 +335,8 @@ throttle/brake, A/D steer, Shift boost, C camera, P pit, R reset, Esc pause).
 ▶ **[Play cgimp in the browser](https://haseeb-heaven.github.io/awesome-c-plus/index.html?app=cgimp)** — the raster image editor: the shared `cgimp_doc.hp` core (layers, selections, stroke engine, filters, geometry, undo/redo) compiled to wasm; load the bundled landscape sample, paint, select, filter, add layers and **Export PNG**.
 
 ▶ **[Play cody in the browser](https://haseeb-heaven.github.io/awesome-c-plus/index.html?app=cody)** — the code editor: the shared `cody_engine.hp` core (piece-table buffer, undo/redo, find & replace with regex, highlighting, line operations, indent detection, bracket matching) compiled to wasm; type in the editor, search, toggle a line comment, switch tabs.
+
+▶ **[Play code-editor in the browser](https://haseeb-heaven.github.io/awesome-c-plus/index.html?app=code-editor)** — the GTK4 editor's shared core (`editor_core.hp`: TextBuffer, grouped UndoHistory, literal TextSearch, LanguageMap and the line SyntaxHighlighter) compiled to wasm; type, search with `Ctrl+F`/`Ctrl+H`, jump with `Ctrl+G`, undo and save to a download.
 
 ▶ **[Play devbox in the browser](https://haseeb-heaven.github.io/awesome-c-plus/index.html?app=devbox)** — the developer Swiss-army CLI: `uuid`, `pass`, `b64`, `hash`, `stats` (on the terminal's virtual file system) and `demo`, running its real `main()` in the wasm terminal.
 
@@ -440,6 +446,7 @@ table, method and baseline details.
 | **[rivet-actors](benchmarks/rivet-actors/results.md)** | 2,000 sends, one connection | 0.094 | 0.142 | C+ slower 1.5x |
 | **[sewing-pattern](benchmarks/sewing-pattern/results.md)** | 20,000-step cloth simulation | — | 7.21 | — |
 | **[sky-dash](benchmarks/sky-dash/results.md)** | 900-frame demo at 960x540 | — | 0.356 | — |
+| **[code-editor](benchmarks/code-editor/results.md)** | Case-insensitive match count, 5 MB | 0.00520 | 0.00512 | C+ faster 1.02x |
 | **[cody](benchmarks/cody/results.md)** | Case-insensitive match count, 5 MB | 0.00558 | 0.00723 | C+ slower 1.3x |
 | **[stillroom-backend](benchmarks/stillroom-backend/results.md)** | 5,000 sequential GETs | 1.20 | 0.714 | C+ faster 1.7x |
 | **[super-goose](benchmarks/super-goose/results.md)** | 900-frame demo at 960x540 | — | 0.095 | — |

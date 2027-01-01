@@ -336,6 +336,18 @@ window.CPLUS_DEMOS = [
     "wasm": "cgimp"
   },
   {
+    "id": "code-editor",
+    "name": "code-editor",
+    "category": "Desktop apps",
+    "summary": "The GTK4 + GtkSourceView code editor from apps/code-editor, with its Modern C+ core compiled to WebAssembly: tabs for C+, Python, JavaScript, JSON, Markdown and shell files, live syntax colours, find & replace with match case, go-to-line, undo/redo, light/dark themes and save-to-download.",
+    "source": "apps/code-editor",
+    "sourceUrl": "https://github.com/haseeb-heaven/awesome-c-plus/blob/develop/apps/code-editor/README.md",
+    "run": "cd apps/code-editor && ./build.sh && ./bin/code-editor samples/welcome.cp",
+    "mode": "browser",
+    "screenshot": "shots/browser.png",
+    "wasm": "code-editor"
+  },
+  {
     "id": "cody",
     "name": "cody",
     "category": "Desktop apps",

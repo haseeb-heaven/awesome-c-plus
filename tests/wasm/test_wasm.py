@@ -42,6 +42,14 @@ CODY_SYMBOLS = [
     "cp_render", "cp_find", "cp_count", "cp_replace", "cp_lineop", "cp_indent",
     "cp_bracket", "cp_stats", "cp_lang", "cp_lang_name", "cp_detect_lang",
 ]
+CODE_EDITOR_SYMBOLS = [
+    "cp_init", "cp_alloc", "cp_free", "cp_doc_count", "cp_active", "cp_select",
+    "cp_new_doc", "cp_close_doc", "cp_doc_name", "cp_doc_text", "cp_doc_len",
+    "cp_doc_lang", "cp_doc_lang_name", "cp_line_count", "cp_insert", "cp_erase",
+    "cp_replace", "cp_undo", "cp_redo", "cp_can_undo", "cp_can_redo",
+    "cp_find", "cp_find_back", "cp_count", "cp_index_of", "cp_replace_all",
+    "cp_line_of", "cp_col_of", "cp_offset_at", "cp_render",
+]
 CUI_SYMBOLS = [
     "cp_init", "cp_frame", "cp_fb", "cp_w", "cp_h", "cp_hash",
     "cp_pointer", "cp_key", "cp_text", "cp_sound", "cp_state",
@@ -64,6 +72,7 @@ TARGETS = {
     "voxel-runner": GAME_SYMBOLS,
     "cgimp": CGIMP_SYMBOLS,
     "cody": CODY_SYMBOLS,
+    "code-editor": CODE_EDITOR_SYMBOLS,
     "doom": DOOM_SYMBOLS,
     "uq": APP_SYMBOLS,
     "cpython": APP_SYMBOLS,
@@ -227,6 +236,22 @@ class WasmArtifacts(unittest.TestCase):
         proc = subprocess.run([shutil.which("node") or "node", script, ROOT], capture_output=True, text=True, timeout=180)
         self.assertEqual(proc.returncode, 0, f"cody browser smoke failed:\n{proc.stdout}\n{proc.stderr}")
         self.assertIn("all cody browser checks passed", proc.stdout)
+
+    def test_code_editor_browser_smoke(self):
+        chrome_candidates = [
+            os.environ.get("CHROME_PATH"),
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "/usr/bin/google-chrome",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+        ]
+        if not any(c and os.path.exists(c) for c in chrome_candidates):
+            self.skipTest("Chrome/Chromium not installed")
+        script = os.path.join(ROOT, "tests", "wasm", "code_editor_browser.mjs")
+        proc = subprocess.run([shutil.which("node") or "node", script, ROOT], capture_output=True, text=True, timeout=180)
+        self.assertEqual(proc.returncode, 0, f"code-editor browser smoke failed:\n{proc.stdout}\n{proc.stderr}")
+        self.assertIn("all code-editor browser checks passed", proc.stdout)
 
     def test_games_browser_smoke(self):
         chrome_candidates = [

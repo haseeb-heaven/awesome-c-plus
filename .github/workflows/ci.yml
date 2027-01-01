@@ -101,19 +101,20 @@ jobs:
 
       # ccurl links OpenSSL + zlib (see apps/ccurl/build.sh); 15 apps and
       # games link SDL3. cgdb drives LLDB through its embedded Python bridge.
-      - name: Install OpenSSL, zlib, SDL3 and LLDB (Linux)
+      # code-editor is the one GTK4 app: it needs libgtk-4 and GtkSourceView 5.
+      - name: Install OpenSSL, zlib, SDL3, GTK4 and LLDB (Linux)
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update && sudo apt-get install -y libssl-dev libcurl4-openssl-dev zlib1g-dev pkg-config lldb
+          sudo apt-get update && sudo apt-get install -y libssl-dev libcurl4-openssl-dev zlib1g-dev pkg-config lldb libgtk-4-dev libgtksourceview-5-dev
           scripts/install-sdl3-linux.sh
 
       # 15 apps and games link SDL3 on macOS as well; Homebrew puts headers in
       # /opt/homebrew/include and the library in /opt/homebrew/lib, which the
       # build scripts already look for.
-      - name: Install SDL3 (macOS)
+      - name: Install SDL3 and GTK4 (macOS)
         if: runner.os == 'macOS'
         run: |
-          brew install sdl3 pkg-config
+          brew install sdl3 pkg-config gtk4 gtksourceview
           SDL3_PREFIX="$(brew --prefix sdl3)"
           echo "SDL3_PREFIX=$SDL3_PREFIX"
           echo "PKG_CONFIG_PATH=$SDL3_PREFIX/lib/pkgconfig:${PKG_CONFIG_PATH:-}" >> "$GITHUB_ENV"

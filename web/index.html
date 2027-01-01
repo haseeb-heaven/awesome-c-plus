@@ -222,7 +222,7 @@
 
 <footer>
   <div>Everything on this page is real WebAssembly compiled from the <code>games/</code> projects
-  (formula-cplus, snake, maze-3d, retro-maze-3d, pacman, doom-cplus, tic-tac-toe, neon-breakout, sky-dash, super-goose, voxel-runner) and the <code>apps/</code> projects (cgimp, cody, calculator, pomodoro, e-journal, pixel-studio, uq, cpython, cplusdb, mu, cpip, devbox, sysbench, sysmon).
+  (formula-cplus, snake, maze-3d, retro-maze-3d, pacman, doom-cplus, tic-tac-toe, neon-breakout, sky-dash, super-goose, voxel-runner) and the <code>apps/</code> projects (cgimp, cody, code-editor, calculator, pomodoro, e-journal, pixel-studio, uq, cpython, cplusdb, mu, cpip, devbox, sysbench, sysmon).
   The cgimp image editor renders its canvas from a wasm RGBA buffer and the cody code editor renders its text rows from the wasm editor core; the Goose GUI apps run the same C+ UI toolkit (apps/common/cui.hp) and app code as the desktop SDL3 binaries through a wasm SDL3 shim onto an RGBA framebuffer; the CLI apps run their real <code>main()</code> in a virtual terminal (sysmon also renders its TUI live from its wasm frame API). Rebuild with <code>web/build-wasm.sh</code>; the wasm modules and
   this page's base64 bundle live under <code>web/wasm/</code>. Works straight from disk (<code>file://</code>) or any static server.</div>
   <div class="note">cgimp editor API: <code>cp_load_rgba</code>, <code>cp_begin_stroke</code>/<code>cp_stroke_to</code>/<code>cp_end_stroke</code>, <code>cp_rect_select</code>/<code>cp_lasso_*</code>, <code>cp_fill_at</code>, <code>cp_apply_filter</code>, <code>cp_crop</code>, <code>cp_add_layer</code>, <code>cp_undo</code>/<code>cp_redo</code>, <code>cp_fb</code>.
@@ -237,6 +237,7 @@
 <script src="cgimp-sample.js"></script>
 <script src="cgimp.js"></script>
 <script src="cody.js"></script>
+<script src="code-editor.js"></script>
 <script src="sysmon.js"></script>
 <script src="cui.js"></script>
 <script>
@@ -297,6 +298,9 @@
     { id: 'cody', wasm: 'cody', kind: 'editor', name: 'cody', sub: 'code editor in Modern C+',
       tagline: 'A code editor in Modern C+ running as WebAssembly: the same editor core as the native SDL3 build — a piece-table document, grouped undo/redo, literal and regex find & replace, syntax highlighting for six languages, line operations (comment, indent, duplicate, move, delete, trim), indent detection and bracket matching. Type in the editor, search with the find bar, toggle a line comment and switch tabs; the core renders the rows and takes every edit back.',
       keys: [['type','insert at the caret'],['click / drag','place caret / select'],['Ctrl+F','focus the find bar'],['.*  Aa','regex / ignore-case search'],['Cmd+/','toggle line comment'],['Tab / Enter','indent / newline with auto-indent'],['Cmd+Z / Shift+Cmd+Z','undo / redo']] },
+    { id: 'code-editor', wasm: 'code-editor', kind: 'editor', name: 'code-editor', sub: 'GTK4 editor · C+ core in wasm',
+      tagline: 'The C+ code editor from apps/code-editor: the native window is GTK4 + GtkSourceView (tabs, explorer, find/replace, go-to-line, light/dark themes), and this browser build runs the same Modern C+ core — TextBuffer, grouped UndoHistory, literal TextSearch, LanguageMap and the line SyntaxHighlighter — compiled to WebAssembly. Tabs for C+, Python, JavaScript, JSON, Markdown and shell files, live syntax colours, find & replace, go-to-line, undo/redo and save-to-download.',
+      keys: [['type','insert at the caret'],['click / drag','place caret / select'],['Ctrl+F / Ctrl+H','find / replace'],['Aa','match case'],['Ctrl+G','go to line'],['Ctrl+S','download the file'],['Ctrl+Z / Shift+Ctrl+Z','undo / redo'],['Theme','light / dark']] },
 
     { id: 'calculator', wasm: 'calculator', kind: 'gui', name: 'calculator', sub: 'Goose GUI · arithmetic grid',
       tagline: 'The Goose calculator ported to Modern C+ and compiled to WebAssembly: the same colour-coded button grid, chained arithmetic, % conversion, +/- sign toggle, decimals, backspace and division-by-zero recovery as the native SDL3 window, drawn by the shared C+ UI toolkit into a software framebuffer.',
@@ -412,13 +416,13 @@
   }
 
   function renderEditor(c) {
-    var mod = c.wasm === 'cody' ? window.CPCody : window.CPGimp;
+    var mod = c.wasm === 'cody' ? window.CPCody : c.wasm === 'cgimp' ? window.CPGimp : window.CPCodeEditor;
     var note = el('div', 'note', 'Loading ' + c.wasm + '.wasm…');
     els.body.appendChild(note);
     mod.mount(els.body, {}).then(function (h) {
       if (note.parentNode) note.parentNode.removeChild(note);
       var sel = el('span');
-      sel.innerHTML = c.wasm === 'cody' ? 'editor <b>C+ core in wasm</b>' : 'format <b>PNG export</b>';
+      sel.innerHTML = (c.wasm === 'cody' || c.wasm === 'code-editor') ? 'editor <b>C+ core in wasm</b>' : 'format <b>PNG export</b>';
       els.hud.appendChild(sel);
       document.title = c.name + ' — C+ WASM showcase';
     }).catch(function (err) {

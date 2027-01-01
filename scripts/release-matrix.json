@@ -4,6 +4,7 @@
       "cbrowser": "AppKit GUI; build.ps1/build.sh documents a headless core",
       "cobs": "macOS-only (ScreenCaptureKit + VideoToolbox capture)",
       "cody": "AppKit GUI; headless core only",
+      "code-editor": "GTK4 GUI (Homebrew gtk4 + gtksourceview); headless core only",
       "macos-computer-use": "macOS-only (Computer Use APIs)",
       "macos-launcher": "macOS-only (LaunchServices / AppKit)",
       "sewing-pattern": "AppKit GUI; headless core only",
