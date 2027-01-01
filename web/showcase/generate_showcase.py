@@ -359,6 +359,16 @@ PROJECTS = [
         "run": "cd apps/cody && ./build.sh && ./bin/cody",
     },
     {
+        "id": "code-editor",
+        "name": "code-editor",
+        "category": "Desktop apps",
+        "summary": "The GTK4 + GtkSourceView code editor from apps/code-editor, with its Modern C+ core compiled to WebAssembly: tabs for C+, Python, JavaScript, JSON, Markdown and shell files, live syntax colours, find & replace with match case, go-to-line, undo/redo, light/dark themes and save-to-download.",
+        "dir": "apps/code-editor",
+        "wasm": "code-editor",
+        "screenshot": "docs/screenshots/code-editor/browser.png",
+        "run": "cd apps/code-editor && ./build.sh && ./bin/code-editor samples/welcome.cp",
+    },
+    {
         "id": "cdbstudio",
         "name": "cdbstudio",
         "category": "Desktop apps",

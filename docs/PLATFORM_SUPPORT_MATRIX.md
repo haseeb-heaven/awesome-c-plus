@@ -92,6 +92,7 @@ See [SAFETY_GUARANTEES.md](SAFETY_GUARANTEES.md) for what these flags do and do 
 | `rivet-actors` | apps | yes | source-portable | documented unsupported | — | — |
 | `sewing-pattern` | apps | yes | source; Homebrew paths hard-coded (+SDL3) | recipe only (exit 0, untested) | — | `libSDL3.0.dylib` |
 | `cody` | apps | yes | source; Homebrew paths hard-coded (+SDL3) | documented unsupported | — | `libSDL3.0.dylib` |
+| `code-editor` | apps | yes | source; Homebrew paths hard-coded (+GTK4, GtkSourceView 5) | documented unsupported | code-editor.wasm | `libgtk-4`, `libgtksourceview-5` |
 | `stillroom-backend` | apps | yes | source-portable | documented unsupported | — | — |
 | `theos-reader` | apps | yes | source; Homebrew paths hard-coded (+SDL3, system dev libs) | recipe only (exit 0, untested) | — | `libSDL3.0.dylib` |
 | `tic-tac-toe` | apps | yes | source; Homebrew paths hard-coded (+SDL3, system dev libs) | functional script (untested) | tic-tac-toe.wasm | `libSDL3.0.dylib`, `libclang_rt.ubsan_osx_dynamic.dylib` |

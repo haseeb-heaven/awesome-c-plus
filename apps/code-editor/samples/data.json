@@ -1,0 +1,7 @@
+{
+  "name": "code-editor",
+  "language": "C+",
+  "tabs": ["welcome.cp", "util.py", "app.js"],
+  "features": ["tabs", "find", "replace", "go to line"],
+  "version": 1
+}

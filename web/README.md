@@ -61,6 +61,18 @@ draws the browser toolbar and canvas from those RGBA buffers; the sample
 landscape is bundled as a data URL in `web/cgimp-sample.js` so the page works
 from `file://`. PNG export uses the browser's PNG encoder.
 
+`code-editor` (`web/wasm/code-editor.wasm`, `?app=code-editor`) is the GTK4
+editor from `apps/code-editor`: `wasm/editor_core.cp` compiles the same
+`src/editor_core.hp` core as the native window (TextBuffer with a lazy line
+index, grouped UndoHistory, literal TextSearch, LanguageMap and the line
+SyntaxHighlighter) and `wasm/editor_wasm.c` exports the `cp_*` API
+(`cp_new_doc`, `cp_insert`/`cp_erase`/`cp_replace`, `cp_undo`/`cp_redo`,
+`cp_find`/`cp_find_back`/`cp_count`/`cp_replace_all`, `cp_line_of`/`cp_col_of`/
+`cp_offset_at`, `cp_render`). `web/code-editor.js` paints the rows the core
+returns on a canvas with line numbers, caret, selection and match band, and
+owns the tabs, find/replace bar, go-to-line bar, theme toggle, Open file
+picker and Save-to-download.
+
 The Goose GUI apps `calculator`, `pomodoro`, `e-journal` and `pixel-studio`
 (`web/wasm/<id>.wasm`, `?app=<id>`) are the same `apps/<id>/src/main.cp`
 sources and shared `apps/common/cui.hp` toolkit as the desktop SDL3 binaries.

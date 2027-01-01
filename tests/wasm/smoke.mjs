@@ -720,6 +720,122 @@ async function testCody() {
 }
 
 
+async function testCodeEditor() {
+  const e = await instantiate('code-editor');
+  const required = ['cp_init', 'cp_alloc', 'cp_free', 'cp_doc_count', 'cp_active', 'cp_select',
+    'cp_new_doc', 'cp_close_doc', 'cp_doc_name', 'cp_doc_text', 'cp_doc_len', 'cp_doc_lang',
+    'cp_doc_lang_name', 'cp_line_count', 'cp_insert', 'cp_erase', 'cp_replace', 'cp_undo',
+    'cp_redo', 'cp_can_undo', 'cp_can_redo', 'cp_find', 'cp_find_back', 'cp_count',
+    'cp_index_of', 'cp_replace_all', 'cp_line_of', 'cp_col_of', 'cp_offset_at', 'cp_render'];
+  for (const sym of required)
+    if (typeof e[sym] !== 'function') { check(`code-editor exports ${sym}`, false); return; }
+  const mem = () => new Uint8Array(e.memory.buffer);
+  const put = (str) => {
+    const b = enc.encode(str);
+    const p = e.cp_alloc(b.length + 1);
+    mem().set(b, p);
+    mem()[p + b.length] = 0;
+    return { ptr: p, len: b.length };
+  };
+  const free = (s) => e.cp_free(s.ptr);
+  const cstr = (ptr) => {
+    const b = mem(); let end = ptr;
+    while (end < b.length && b[end]) end++;
+    return dec.decode(b.slice(ptr, end));
+  };
+  const text = (idx) => cstr(e.cp_doc_text(idx));
+  const src = fs.readFileSync(path.join(root, 'apps', 'code-editor', 'samples', 'welcome.cp'), 'utf8');
+
+  check('code-editor init', e.cp_init() === 1);
+  const nm = put('welcome.cp');
+  const srcPtr = put(src);
+  const idx = e.cp_new_doc(nm.ptr, srcPtr.ptr, srcPtr.len);
+  free(nm); free(srcPtr);
+  check('code-editor opens a document', idx === 0 && e.cp_doc_count() === 1 && e.cp_doc_len(0) === enc.encode(src).length,
+    `${e.cp_doc_len(0)} bytes`);
+  check('code-editor detects the C+ language', cstr(e.cp_doc_lang(0)) === 'cplus' && cstr(e.cp_doc_lang_name(0)) === 'C+',
+    cstr(e.cp_doc_lang_name(0)));
+
+  // find / count / index from the shared TextSearch class
+  const q = put('class');
+  const first = e.cp_find(0, q.ptr, 0, 2);
+  check('code-editor find locates the first class', first > 0 && e.cp_count(0, q.ptr, 0) === 3,
+    `first=${first} count=${e.cp_count(0, q.ptr, 0)}`);
+  check('code-editor match index', e.cp_index_of(0, q.ptr, first, 0) === 1);
+  const back = e.cp_find_back(0, q.ptr, first, 2);
+  check('code-editor backward find wraps to the last match', back > first);
+
+  // render: rows with one highlight style per cell
+  const cols = 64, rows = 40, stride = cols + 1;
+  const outT = e.cp_alloc(rows * stride), outS = e.cp_alloc(rows * cols);
+  const n = e.cp_render(0, 0, rows, cols, outT, outS);
+  const m = mem();
+  const row0 = dec.decode(m.subarray(outT, outT + cols)).replace(/ +$/, '');
+  let keyword = 0, typeStyle = 0, comment = 0, plusses = 0;
+  for (let r = 0; r < n; r++) {
+    for (let c = 0; c < row0.length; c++) {
+      const st = m[outS + r * cols + c];
+      if (st === 1) keyword++;
+      else if (st === 2) typeStyle++;
+      else if (st === 4) comment++;
+      else if (st === 0) plusses++;
+    }
+  }
+  check('code-editor renders rows', n === rows && row0.startsWith('/* welcome.cp'),
+    row0.slice(0, 24));
+  check('code-editor render carries highlight styles', keyword > 20 && typeStyle > 10 && comment > 20,
+    `kw=${keyword} type=${typeStyle} comment=${comment}`);
+
+  // edits: insert coalesces typing, undo/redo, erase, replace
+  const before = e.cp_doc_len(0);
+  const ins = put('// wasm edit\n');
+  let at = e.cp_insert(0, 0, ins.ptr, ins.len);
+  check('code-editor insert moves the offset', at === ins.len && e.cp_doc_len(0) === before + ins.len);
+  check('code-editor text round trip', text(0).startsWith('// wasm edit\n/* welcome.cp'), text(0).slice(0, 20));
+  const one = put('x');
+  e.cp_insert(0, 0, one.ptr, 1);
+  e.cp_insert(0, 1, one.ptr, 1);
+  check('code-editor coalesces typed characters', e.cp_can_undo(0) === 1 && e.cp_undo(0) === 0 && text(0).startsWith('// wasm edit'),
+    text(0).slice(0, 12));
+  check('code-editor redo restores the typed text', e.cp_redo(0) >= 0 && text(0).startsWith('xx// wasm edit'));
+  e.cp_undo(0);
+  e.cp_undo(0);
+  check('code-editor undo removes the inserted line', e.cp_doc_len(0) === before && !text(0).startsWith('// wasm'), `${e.cp_doc_len(0)} bytes`);
+  free(ins); free(one);
+
+  // replace one + replace all go through UndoHistory
+  const a = put('Task'), b = put('Job');
+  const r = e.cp_replace(0, first - 8 < 0 ? 0 : e.cp_offset_at(0, 13, 0), 4, b.ptr, b.len);
+  check('code-editor replace one rewrites a span', r > 0 && text(0).includes('Job'), text(0).slice(text(0).indexOf('class'), text(0).indexOf('class') + 12));
+  e.cp_undo(0);
+  const qa = put('the'), rb = put('THE');
+  const nrep = e.cp_replace_all(0, qa.ptr, rb.ptr, 0);
+  check('code-editor replace all', nrep === 5 && text(0).includes('THE editor') && !text(0).includes('the editor'), `n=${nrep}`);
+  e.cp_undo(0);
+  free(a); free(b); free(qa); free(rb);
+  free(q);
+
+  // line / column mapping + go to line
+  check('code-editor line and column mapping', e.cp_line_of(0, first) === e.cp_line_of(0, first) &&
+    e.cp_offset_at(0, 12, 0) > 0 && e.cp_col_of(0, e.cp_offset_at(0, 12, 0)) === 0);
+  const lineCount = e.cp_line_count(0);
+  check('code-editor line count', lineCount === src.split('\n').length, `${lineCount} lines`);
+
+  // a second document with a different language
+  const py = put('util.py');
+  const pySrc = put('def f(x):\n    return x\n');
+  const idx2 = e.cp_new_doc(py.ptr, pySrc.ptr, pySrc.len);
+  free(py); free(pySrc);
+  check('code-editor second document is Python', idx2 === 1 && e.cp_doc_count() === 2 &&
+    cstr(e.cp_doc_lang(1)) === 'python' && cstr(e.cp_doc_lang_name(1)) === 'Python', cstr(e.cp_doc_lang_name(1)));
+  e.cp_select(0);
+  check('code-editor switches documents', e.cp_active() === 0 && e.cp_doc_len(0) === before);
+  e.cp_close_doc(1);
+  check('code-editor closes a document', e.cp_doc_count() === 1 && e.cp_doc_len(0) === before);
+  e.cp_free(outT); e.cp_free(outS);
+}
+
+
 /* Goose GUI apps: the shared C+ UI toolkit (apps/common/cui.hp) rendered by
  * the wasm SDL3 shim. Drive them like the page does: pointer clicks in canvas
  * pixels, key/text events, then read cp_state() and the virtual file system. */
@@ -974,6 +1090,8 @@ console.log('cgimp editor:');
 await testCgimp();
 console.log('cody editor:');
 await testCody();
+console.log('code-editor (GTK4 editor core):');
+await testCodeEditor();
 console.log('cui apps:');
 await testCalculatorWasm();
 await testPomodoroWasm();

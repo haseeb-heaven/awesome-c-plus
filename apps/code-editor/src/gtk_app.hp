@@ -1,0 +1,138 @@
+/* C+ facade for the GTK4 + GtkSourceView editor shell.
+ *
+ * The C+ application includes only this header. Every GTK4 and GtkSourceView
+ * declaration stays behind the plain-C boundary in gtk4_ui.h, so the C+
+ * analyser never parses third-party headers and no GTK type crosses into C+
+ * source. Every method tolerates a closed or unopened shell: calls become
+ * inert instead of crashing.
+ */
+#ifndef CPLUS_CODE_EDITOR_GTK_APP_HP
+#define CPLUS_CODE_EDITOR_GTK_APP_HP
+
+#include "cplus/cplus.h"
+#include "gtk4_ui.h"
+
+class EditorShell {
+    void *handle;
+
+    EditorShell(void) { self->handle = (void *)0; }
+
+    int is_open(void) { return self->handle != (void *)0; }
+
+    int open(const char *title, int width, int height) {
+        self->handle = ed_open(title, width, height);
+        return self->handle != (void *)0;
+    }
+
+    void run(int argc, char **argv) { ed_run(self->handle, argc, argv); }
+    int pump(int rounds) { return ed_pump(self->handle, rounds); }
+    void quit(void) { ed_quit(self->handle); }
+
+    void close(void) {
+        ed_close(self->handle);
+        self->handle = (void *)0;
+    }
+
+    const char *error(void) { return ed_error(self->handle); }
+    int parts(void) { return ed_parts(self->handle); }
+
+    void set_action_handler(ed_action_handler handler, void *userdata) {
+        ed_set_action_handler(self->handle, handler, userdata);
+    }
+
+    int set_data_dir(const char *dir) { return ed_set_data_dir(self->handle, dir); }
+    int set_explorer_root(const char *path) {
+        return ed_set_explorer_root(self->handle, path);
+    }
+    void toggle_explorer(void) { ed_toggle_explorer(self->handle); }
+    int add_menu(const char *menu, const char *label, int action) {
+        return ed_add_menu(self->handle, menu, label, action);
+    }
+    int add_toolbar_button(const char *label, int action) {
+        return ed_add_toolbar_button(self->handle, label, action);
+    }
+
+    int tab_count(void) { return ed_tab_count(self->handle); }
+    int current_tab(void) { return ed_current_tab(self->handle); }
+    int new_tab(void) { return ed_new_tab(self->handle); }
+    int open_file(const char *path) { return ed_open_file(self->handle, path); }
+    int save_current(void) { return ed_save_current(self->handle); }
+    int save_as(const char *path) { return ed_save_as(self->handle, path); }
+    int close_current_tab(void) { return ed_close_current_tab(self->handle); }
+    void request_close(void) { ed_request_close(self->handle); }
+    void close_tab_at(int index) { ed_close_tab_at(self->handle, index); }
+    int next_tab(void) { return ed_next_tab(self->handle); }
+    int prev_tab(void) { return ed_prev_tab(self->handle); }
+    int goto_tab(int index) { return ed_goto_tab(self->handle, index); }
+    int is_dirty(void) { return ed_is_dirty(self->handle); }
+    int mark_clean(void) { return ed_mark_clean(self->handle); }
+
+    const char *text(void) { return ed_current_text(self->handle); }
+    int length(void) { return ed_current_length(self->handle); }
+    const char *current_path(void) { return ed_current_path(self->handle); }
+    const char *language_id(void) {
+        return ed_current_language_id(self->handle);
+    }
+    const char *language_name(void) {
+        return ed_current_language_name(self->handle);
+    }
+    int set_language(const char *lang_id) {
+        return ed_set_language(self->handle, lang_id);
+    }
+    int set_text(const char *text, int length) {
+        return ed_set_text(self->handle, text, length);
+    }
+    void insert_at_cursor(const char *text) {
+        ed_insert_at_cursor(self->handle, text);
+    }
+    int replace_range(int start, int end, const char *replacement) {
+        return ed_replace_range(self->handle, start, end, replacement);
+    }
+    void select_range(int start, int end) {
+        ed_select_range(self->handle, start, end);
+    }
+    void goto_offset(int offset) { ed_goto_offset(self->handle, offset); }
+    int cursor_offset(void) { return ed_cursor_offset(self->handle); }
+    int cursor_line(void) { return ed_cursor_line(self->handle); }
+    int cursor_column(void) { return ed_cursor_column(self->handle); }
+    void undo(void) { ed_undo(self->handle); }
+    void redo(void) { ed_redo(self->handle); }
+    int can_undo(void) { return ed_can_undo(self->handle); }
+    int can_redo(void) { return ed_can_redo(self->handle); }
+    void focus_editor(void) { ed_focus_editor(self->handle); }
+
+    void show_find_bar(int mode) { ed_show_find_bar(self->handle, mode); }
+    int set_find_query(const char *query) {
+        return ed_set_find_query(self->handle, query);
+    }
+    const char *find_query(void) { return ed_find_query(self->handle); }
+    int set_replace_query(const char *query) { return ed_set_replace_query(self->handle, query); }
+    const char *replace_query(void) { return ed_replace_query(self->handle); }
+    void set_find_status(const char *text) {
+        ed_set_find_status(self->handle, text);
+    }
+    int find_case_sensitive(void) {
+        return ed_find_case_sensitive(self->handle);
+    }
+    void show_goto_bar(int show) { ed_show_goto_bar(self->handle, show); }
+    const char *goto_query(void) { return ed_goto_query(self->handle); }
+
+    const char *set_theme(const char *name) {
+        return ed_set_theme(self->handle, name);
+    }
+    const char *current_theme(void) { return ed_current_theme(self->handle); }
+    void set_status(const char *left, const char *right) {
+        ed_set_status(self->handle, left, right);
+    }
+    void set_title(const char *title) { ed_set_title(self->handle, title); }
+    void set_output(const char *text) { ed_set_output(self->handle, text); }
+    void append_output(const char *text) { ed_append_output(self->handle, text); }
+    void show_open_dialog(void) { ed_show_open_dialog(self->handle); }
+    void show_save_dialog(void) { ed_show_save_dialog(self->handle); }
+    void show_about_dialog(void) { ed_show_about_dialog(self->handle); }
+    int save_screenshot(const char *path) {
+        return ed_save_screenshot(self->handle, path);
+    }
+};
+
+#endif /* CPLUS_CODE_EDITOR_GTK_APP_HP */

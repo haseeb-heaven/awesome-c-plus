@@ -49,6 +49,11 @@ CGIMP_MEM_MAX=$((192 * 1024 * 1024))
 CODY_HEAP=$((24 * 1024 * 1024))
 CODY_MEM_INIT=$((32 * 1024 * 1024))
 CODY_MEM_MAX=$((96 * 1024 * 1024))
+# code-editor (GTK4 editor core in the browser): document buffers + undo
+# history + the per-line highlight state cache; 24 MiB heap is plenty.
+CODE_EDITOR_HEAP=$((24 * 1024 * 1024))
+CODE_EDITOR_MEM_INIT=$((32 * 1024 * 1024))
+CODE_EDITOR_MEM_MAX=$((96 * 1024 * 1024))
 # Goose GUI apps (calculator, pomodoro, e-journal, pixel-studio): each font
 # size keeps a 1024x512 glyph atlas texture (2 MiB) plus the 1 MiB framebuffer.
 CUI_HEAP=$((32 * 1024 * 1024))
@@ -272,6 +277,25 @@ build_cody() {
   link_wasm "$OUT/cody.wasm" "$obj" "$BUILD/wasm_libc_cody.o" -- "$CODY_MEM_INIT" "$CODY_MEM_MAX"
 }
 
+# code-editor — the GTK4 editor's shared Modern C+ core (apps/code-editor):
+# TextBuffer, UndoHistory, TextSearch, LanguageMap and SyntaxHighlighter from
+# src/editor_core.hp, wrapped by wasm/editor_core.cp. The page draws the rows
+# returned by cp_render() and sends edits, undo and search back.
+build_code_editor() {
+  local entry="$ROOT/apps/code-editor/wasm/editor_core.cp"
+  local flat="$BUILD/code-editor.flat.cp"
+  python3 "$SHIM/flatten_hp.py" "$entry" "$flat" \
+    -I "$ROOT/apps/code-editor/src" -I "$ROOT/apps/code-editor/wasm" -I "$SDKDIR" -I "$SDKDIR/stdlib"
+  rm -f "$BUILD/code-editor.c"
+  CPLUS_KEEP_TEMP=1 "$CPLUS" "$flat" --release --sanitize=none --no-werror --emit-c "$BUILD/code-editor.c" \
+    -o "$BUILD/_link_probe" >"$BUILD/lower.log" 2>&1 || true
+  if [ ! -s "$BUILD/code-editor.c" ]; then echo "error: c+ could not lower $entry (see $BUILD/lower.log)" >&2; exit 1; fi
+  local obj="$BUILD/code-editor_wrap.o"
+  clang --target=wasm32 "${CFLAGS[@]}" -x c -DCP_LOWERED_SOURCE="\"$BUILD/code-editor.c\"" \
+    -I "$ROOT/apps/code-editor/src" -c "$ROOT/apps/code-editor/wasm/editor_wasm.c" -o "$obj"
+  link_wasm "$OUT/code-editor.wasm" "$obj" "$BUILD/wasm_libc_code_editor.o" -- "$CODE_EDITOR_MEM_INIT" "$CODE_EDITOR_MEM_MAX"
+}
+
 # Goose GUI apps — the shared SDL3 UI toolkit (apps/common/cui.hp) built
 # against web/wasm_shim/sdl3inc/SDL3/SDL.h (software RGBA framebuffer + event queue)
 # with an embedded TrueType font and the stb headers for the glyph atlas and
@@ -383,16 +407,19 @@ need_games_libc=0
 need_apps_libc=0
 need_cgimp=0
 need_cody=0
+need_code_editor=0
 need_cui=0
 if [ "${#TARGETS[@]}" -gt 0 ]; then
   for t in "${TARGETS[@]}"; do
     [ "$t" = "cgimp" ] && need_cgimp=1
     [ "$t" = "cody" ] && need_cody=1
+    [ "$t" = "code-editor" ] && need_code_editor=1
     for c in "${CUIAPPS[@]}"; do [ "$t" = "$c" ] && need_cui=1; done
   done
 else
   [ "$MODE" = "--games-only" ] || need_cgimp=1
   [ "$MODE" = "--games-only" ] || need_cody=1
+  [ "$MODE" = "--games-only" ] || need_code_editor=1
   [ "$MODE" = "--games-only" ] || need_cui=1
 fi
 [ "$MODE" = "--apps-only" ] || for g in "${GAMES[@]}"; do want "$g" && need_games_libc=1; done
@@ -424,6 +451,12 @@ if [ "$need_cody" = "1" ]; then
   echo "== editors (code editor -> page canvas)"
   build_libc "$CODY_HEAP" "$BUILD/wasm_libc_cody.o"
   build_cody
+fi
+
+if [ "$need_code_editor" = "1" ]; then
+  echo "== editors (GTK4 code editor core -> page canvas)"
+  build_libc "$CODE_EDITOR_HEAP" "$BUILD/wasm_libc_code_editor.o"
+  build_code_editor
 fi
 
 if [ "$need_cui" = "1" ]; then
@@ -459,7 +492,7 @@ import base64, json, os, sys
 out = sys.argv[1]
 names = ["formula", "snake", "maze-3d", "retro-maze-3d", "pacman", "doom",
          "tic-tac-toe", "neon-breakout", "sky-dash", "super-goose", "voxel-runner",
-         "cgimp", "cody", "uq", "cpython", "cplusdb", "mu", "cpip",
+         "cgimp", "cody", "code-editor", "uq", "cpython", "cplusdb", "mu", "cpip",
          "devbox", "sysbench", "sysmon",
          "calculator", "pomodoro", "e-journal", "pixel-studio"]
 entries = {}
