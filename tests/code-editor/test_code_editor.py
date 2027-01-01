@@ -19,8 +19,12 @@ SAMPLE = PROJECT / "samples" / "welcome.cp"
 def setUpModule():
     if os.environ.get("CODE_EDITOR_SKIP_BUILD") == "1" and BIN.exists():
         return
-    if shutil.which("pkg-config") is None and not BIN.exists():
-        raise unittest.SkipTest("pkg-config not available")
+    if shutil.which("pkg-config") is None:
+        raise unittest.SkipTest("pkg-config not available (GTK4 / GtkSourceView 5 needed)")
+    probe = subprocess.run(["pkg-config", "--exists", "gtk4", "gtksourceview-5"],
+                           capture_output=True)
+    if probe.returncode != 0:
+        raise unittest.SkipTest("GTK4 / GtkSourceView 5 development files not installed")
     res = subprocess.run(["bash", str(PROJECT / "build.sh")], capture_output=True, text=True)
     if res.returncode != 0:
         raise RuntimeError(f"build.sh failed:\n{res.stdout}\n{res.stderr}")
